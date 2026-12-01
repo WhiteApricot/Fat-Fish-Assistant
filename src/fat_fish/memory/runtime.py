@@ -64,6 +64,8 @@ class Evidence:
     revision: int
     speaker: str | None = None
     source_ref: str | None = None
+    recipient: str | None = None
+    purpose: str | None = None
 
 
 @dataclass(frozen=True)
@@ -112,6 +114,12 @@ CREATE TABLE IF NOT EXISTS publication (
     PRIMARY KEY(scope,memory)
 );
 CREATE INDEX IF NOT EXISTS publication_operation ON publication(operation);
+CREATE TABLE IF NOT EXISTS scope_grant (
+    scope TEXT NOT NULL, recipient TEXT NOT NULL, purpose TEXT NOT NULL,
+    actor TEXT NOT NULL, tenant TEXT NOT NULL, bot TEXT NOT NULL,
+    PRIMARY KEY(scope,recipient,purpose)
+);
+CREATE INDEX IF NOT EXISTS scope_grant_recipient ON scope_grant(recipient,purpose);
 CREATE TABLE IF NOT EXISTS tombstone (
     scope TEXT NOT NULL, event TEXT NOT NULL, PRIMARY KEY(scope,event)
 );
@@ -120,7 +128,7 @@ CREATE TABLE IF NOT EXISTS tombstone (
 
 class MemoryRuntime:
     def __init__(self, path, backend_factory: Callable[[], MemoryBackend], *, recall_timeout=.25, top_k=5,
-                 scope_limit=3, token_budget=600, queue_limit=256, recall_parallel=4):
+                 scope_limit=3, token_budget=600, queue_limit=256, recall_parallel=10):
         if min(top_k, scope_limit, token_budget, queue_limit, recall_parallel) < 1 or recall_timeout <= 0:
             raise ValueError("Invalid memory runtime limits")
         self.path = Path(path)
@@ -235,6 +243,25 @@ class MemoryRuntime:
     async def set_enabled(self, scope, enabled):
         await asyncio.to_thread(self._block, scope, None, None, bool(enabled))
         self.wake.set()
+
+    def _set_grant(self, scope, actor, recipient, purpose, allowed, authorize):
+        if not all((actor, recipient)) or scope.kind not in {"public", "work"} or purpose != "private_chat":
+            raise ValueError("Invalid cross-scope memory grant")
+        if not authorize(actor, scope):
+            raise PermissionError("Memory grant requires verified scope authority")
+        with self._db(True) as db:
+            key = (scope.namespace, recipient, purpose)
+            if allowed:
+                db.execute("INSERT OR IGNORE INTO scope_grant VALUES (?,?,?,?,?,?)", (*key, actor, scope.tenant, scope.bot))
+            else:
+                removed = db.execute("DELETE FROM scope_grant WHERE scope=? AND recipient=? AND purpose=?", key)
+                if removed.rowcount:
+                    db.execute("UPDATE policy SET revision=revision+1 WHERE scope=?", (scope.namespace,))
+
+    async def set_grant(self, scope, actor, recipient, *, purpose="private_chat", allowed,
+                        authorize: Callable[[str, Scope], bool]):
+        """The trusted source host supplies and verifies the acting principal."""
+        await asyncio.to_thread(self._set_grant, scope, actor, recipient, purpose, allowed, authorize)
 
     async def owns_event(self, scope, event_id, principal):
         def check():
@@ -402,15 +429,25 @@ class MemoryRuntime:
             except TimeoutError:
                 continue
 
-    def _read(self, query, scopes):
+    def _read(self, query, direct_scopes, principal, purpose, tenant, bot, deadline):
+        with self._db() as db:
+            shared = db.execute("""SELECT scope FROM scope_grant WHERE recipient=? AND purpose=? AND tenant=? AND bot=?
+                ORDER BY scope LIMIT ?""", (principal, purpose, tenant, bot, self.scope_limit)).fetchall()
+        scopes = tuple(dict.fromkeys((*direct_scopes, *(row["scope"] for row in shared))))[:self.scope_limit]
         evidence = []
+        # A UTF-8 byte is a conservative upper bound for text tokens. Hosts also budget prompt markup.
         remaining = self.token_budget
         for scope in scopes:
+            if time.monotonic() >= deadline:
+                break
             policy = self._policy(scope)
             if not policy or not policy["enabled"]:
                 continue
             points = self.backend.search(query, scope, self.top_k)
+            recipient = None if scope in direct_scopes else principal
             with self._db() as db:
+                if recipient is not None and not self._granted(db, scope, recipient, purpose):
+                    continue
                 for item in points:
                     row = db.execute("""SELECT j.event,j.kind,j.occurred,j.scope,j.scope_kind,j.principal,j.source_ref,p.direct,s.revision FROM publication p
                         JOIN job j USING (operation) JOIN policy s ON s.scope=p.scope
@@ -421,21 +458,33 @@ class MemoryRuntime:
                         continue
                     evidence.append(Evidence(str(item["id"]), value, row["event"], row["kind"], row["occurred"],
                                              bool(row["direct"]), scope, row["revision"],
-                                             self._speaker(row), row["source_ref"]))
+                                             self._speaker(row), row["source_ref"], recipient, purpose if recipient else None))
                     remaining -= len(value.encode())
                     if len(evidence) >= self.top_k:
                         return evidence
         return evidence
 
-    async def recall(self, query, scopes):
+    @staticmethod
+    def _granted(db, scope, recipient, purpose):
+        return db.execute("SELECT 1 FROM scope_grant WHERE scope=? AND recipient=? AND purpose=?",
+                          (scope, recipient, purpose)).fetchone() is not None
+
+    async def recall(self, query, scopes, *, principal=None, purpose=None):
         if self.backend is None or self.stopping or not query or len(self.readers) >= self.recall_parallel:
             return []
-        keys = tuple(dict.fromkeys(scope.namespace for scope in scopes))[:self.scope_limit]
-        task = asyncio.create_task(asyncio.to_thread(self._read, query[:6000], keys))
+        direct_scopes = tuple(dict.fromkeys(scopes))[:self.scope_limit]
+        keys = tuple(scope.namespace for scope in direct_scopes)
+        private_scope = next((scope for scope in direct_scopes if scope.kind == "private"
+                              and scope.owner == principal), None)
+        tenant = private_scope.tenant if private_scope and purpose == "private_chat" else None
+        bot = private_scope.bot if tenant is not None else None
+        deadline = time.monotonic() + self.recall_timeout
+        task = asyncio.create_task(asyncio.to_thread(
+            self._read, query[:6000], keys, principal, purpose, tenant, bot, deadline))
         self.readers.add(task)
         task.add_done_callback(self._finish_read)
         try:
-            return await asyncio.wait_for(asyncio.shield(task), self.recall_timeout)
+            return await asyncio.wait_for(asyncio.shield(task), max(0, deadline - time.monotonic()))
         except Exception:
             return []
 
@@ -447,7 +496,8 @@ class MemoryRuntime:
     async def evidence_active(self, evidence):
         def check():
             with self._db() as db:
-                return all(db.execute("""SELECT 1 FROM publication p JOIN policy s USING(scope)
+                return all((entry.recipient is None or self._granted(db, entry.scope, entry.recipient, entry.purpose))
+                    and db.execute("""SELECT 1 FROM publication p JOIN policy s USING(scope)
                     WHERE p.scope=? AND p.memory=? AND p.visible=1 AND s.enabled=1 AND s.revision=?""",
                     (entry.scope, entry.memory_id, entry.revision)).fetchone() for entry in evidence)
         return await asyncio.to_thread(check)

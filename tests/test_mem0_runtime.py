@@ -115,6 +115,32 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
         await self.evidence("durable")
         self.assertEqual(self.backend.calls, [operation])
 
+    async def test_public_and_work_only_recalled_under_current_verified_grants(self):
+        scopes = (Scope("tenant", "bot", "public", "channel"),
+                  Scope("tenant", "bot", "work", "project"))
+        for scope, kind in zip(scopes, ("public_activity", "work")):
+            self.assertEqual(await self.runtime.submit(SourceEvent(
+                kind, scope, kind, "source-principal", source_kind=kind, source_ref=kind)), "accepted")
+        scope = scopes[0]
+        owner = lambda actor, target: actor == "authorized-owner" and target in scopes
+        with self.assertRaises(PermissionError):
+            await self.runtime.set_grant(scope, "untrusted", "principal", allowed=True, authorize=owner)
+        for scope in scopes:
+            await self.runtime.set_grant(scope, "authorized-owner", "principal", allowed=True, authorize=owner)
+        for _ in range(100):
+            rows = await self.runtime.recall("query", (self.scope,), principal="principal", purpose="private_chat")
+            if len(rows) == 2:
+                break
+            await asyncio.sleep(.02)
+        self.assertEqual({row.source_kind for row in rows}, {"public_activity", "work"})
+        self.assertTrue(await self.runtime.evidence_active(rows))
+        await self.runtime.set_grant(scopes[0], "authorized-owner", "principal", allowed=False, authorize=owner)
+        self.assertFalse(await self.runtime.evidence_active(rows))
+        rows = await self.runtime.recall("query", (self.scope,), principal="principal", purpose="private_chat")
+        self.assertEqual([row.source_kind for row in rows], ["work"])
+        self.assertEqual(await self.runtime.recall("query", (self.scope,), principal="another", purpose="private_chat"), [])
+        self.assertEqual(await self.runtime.recall("query", (self.scope,), principal="principal", purpose="group_chat"), [])
+
     async def test_groups_opt_in_and_untrusted_roles_are_rejected(self):
         group = Scope("tenant", "bot", "group", "group")
         event = SourceEvent("group-event", group, "group memory", "principal")
