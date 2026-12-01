@@ -1,6 +1,6 @@
 """Verified source envelopes shared by external content and Work connectors."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from hashlib import sha256
 import ipaddress
@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 from fat_fish.memory.experience import sensitive_information
 from fat_fish.memory.policy import ScopeKind, ScopeRef
 from fat_fish.memory.records import EventRecord, ItemRecord, SourceRecord
+from fat_fish.memory.structured_memory import Claim
 
 
 class ContentAction(str, Enum):
@@ -41,6 +42,8 @@ class ContentExperience:
     revision: str
     summary: str
     action: ContentAction
+    entities: tuple[str, ...] = ()
+    episode: str | None = None
 
 
 @dataclass(frozen=True)
@@ -52,6 +55,8 @@ class WorkReceipt:
     summary: str
     artifact_ids: tuple[str, ...] = ()
     approval_id: str | None = None
+    entities: tuple[str, ...] = ()
+    episode: str | None = None
 
 
 @dataclass(frozen=True)
@@ -60,6 +65,7 @@ class PublishedReceipt:
     source_key: str
     item_id: int
     revision: int
+    public_asset: tuple[str, str] | None = None
 
 
 def _clean(value, maximum=160):
@@ -128,7 +134,10 @@ class SourceIngress:
                               digest, observed, principal, expires_at)
         event = EventRecord(source, metadata["content_id"], "content_experience", "observed",
                             actor, observed, body, principal, metadata)
-        return self._publish(event, now, verify, metadata, identity)
+        published_receipt = self._publish(event, now, verify, metadata, identity, value.entities, value.episode)
+        if value.action is ContentAction.RETRIEVED:
+            return replace(published_receipt, public_asset=(metadata["platform"], metadata["content_id"]))
+        return published_receipt
 
     def work(self, value: WorkReceipt, *, principal, producer, receipt, verify, now):
         if not isinstance(value.phase, WorkPhase):
@@ -149,32 +158,46 @@ class SourceIngress:
         digest = _fingerprint(identity, metadata, body, observed)
         source = SourceRecord(scope, identity, kind, producer, trust, digest, observed, principal)
         event = EventRecord(source, operation, kind, phase, "agent", observed, body, principal, metadata)
-        return self._publish(event, now, verify, metadata, identity)
+        return self._publish(event, now, verify, metadata, identity, value.entities, value.episode)
 
-    def _publish(self, event, now, verify, metadata, slot):
+    def _publish(self, event, now, verify, metadata, slot, entities, episode):
         source = event.source
+        if not isinstance(entities, tuple) or len(entities) > 8:
+            raise ValueError("Invalid connector entity labels")
+        labels = tuple(dict.fromkeys(_clean(label, 64) for label in entities))
+        episode = None if episode is None else _clean(episode, 64)
+        if any(label not in event.snippet for label in labels) or (episode and episode not in event.snippet):
+            raise ValueError("Connector labels require exact source evidence")
+        graph = None
+        if labels or episode:
+            # Attach only the publisher's attested, verbatim labels to this receipt.
+            metadata.update(entities=labels, episode=episode)
+            source = replace(source, receipt_digest=_fingerprint(source.receipt_digest, labels, episode))
+            event = replace(event, source=source)
+            graph = Claim(event.kind, event.snippet, event.snippet, 1.0, event.phase, None, None, None,
+                          labels, episode)
+
         def item(proof):
             return ItemRecord(source.scope, self.agent, source.author or self.agent, event.kind, slot,
                               event.phase, event.snippet, metadata, (proof,), source.trust, 1.0, .5)
-        item_id, revision = self.repository.publish_verified_event(event, item, now, authorize=lambda: verify(event))
+        item_id, revision = self.repository.publish_verified_event(event, item, now, authorize=lambda: verify(event),
+                                                                   graph=graph)
         return PublishedReceipt(source.scope, source.key, item_id, revision)
 
     def withdraw(self, published: PublishedReceipt, *, generation, verify, now):
         if published.scope.agent != self.agent:
             raise PermissionError("Receipt belongs to another installation audience")
-        with self.repository.fence.mutation():
-            if not verify():
-                raise PermissionError("Receipt withdrawal is not authorized")
-            return self.repository.erase("source", published.scope, published.source_key, generation, now)
-
-
+        if published.scope.kind is ScopeKind.PUBLIC:
+            if published.public_asset is None:
+                raise ValueError("A public withdrawal requires the canonical asset identity")
+            return self.withdraw_public_content(*published.public_asset, generation=generation, verify=verify,
+                                                now=now)
+        return self.repository.erase("source", published.scope, published.source_key, generation, now,
+                                     authorize=verify)
 
 
     def withdraw_public_content(self, platform, content_id, *, generation, verify, now):
         """Revoke every published version and reject future replay of the asset."""
         scope = ScopeRef(self.agent, ScopeKind.PUBLIC, self.agent)
         target = self.repository.public_asset_key(_clean(platform), _clean(content_id))
-        with self.repository.fence.mutation():
-            if not verify():
-                raise PermissionError("Public content withdrawal is not authorized")
-            return self.repository.erase("public_asset", scope, target, generation, now)
+        return self.repository.erase("public_asset", scope, target, generation, now, authorize=verify)

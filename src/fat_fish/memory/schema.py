@@ -2,7 +2,7 @@
 
 import sqlite3
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 10
 DATABASE_NAME = "ffa-cognitive-memory.sqlite3"
 
 DDL = """
@@ -427,7 +427,7 @@ def initialize(db: sqlite3.Connection, installation: str, database_id: str) -> N
     try:
         db.execute("BEGIN IMMEDIATE")
         version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version in (1, 2, 3, 4, SCHEMA_VERSION):
+        if 1 <= version <= SCHEMA_VERSION:
             row = db.execute("SELECT value FROM meta WHERE key='installation'").fetchone()
             if row is None or row[0] != installation:
                 raise ValueError("Memory database installation mismatch")
@@ -471,6 +471,53 @@ def initialize(db: sqlite3.Connection, installation: str, database_id: str) -> N
                 JOIN revision r ON r.item_id=m.anchor_item_id AND r.rev=m.anchor_rev
                 WHERE m.linked_source_id IS NOT NULL""")
             db.execute("DROP TRIGGER cleanup_graph_anchor")
+        if version < 6:
+            db.execute("""CREATE TABLE directed_relation (
+                scope_id INTEGER NOT NULL REFERENCES scope(id),
+                origin_node INTEGER NOT NULL,
+                destination_node INTEGER NOT NULL,
+                predicate TEXT NOT NULL,
+                claim_id INTEGER NOT NULL,
+                claim_rev INTEGER NOT NULL,
+                source_id INTEGER NOT NULL REFERENCES source(id),
+                quote_offset INTEGER NOT NULL,
+                quote_length INTEGER NOT NULL,
+                CHECK(origin_node<>destination_node),
+                PRIMARY KEY(scope_id,origin_node,destination_node,predicate,claim_id,claim_rev,source_id),
+                FOREIGN KEY(scope_id,origin_node) REFERENCES memory_node(scope_id,id) ON DELETE CASCADE,
+                FOREIGN KEY(scope_id,destination_node) REFERENCES memory_node(scope_id,id) ON DELETE CASCADE,
+                FOREIGN KEY(claim_id,claim_rev) REFERENCES revision(item_id,rev) ON DELETE CASCADE
+            )""")
+            db.execute("CREATE INDEX directed_relation_proof ON directed_relation(claim_id,claim_rev,source_id)")
+            db.execute("CREATE INDEX directed_relation_destination ON directed_relation(scope_id,destination_node,predicate)")
+        if version < 7:
+            db.execute("CREATE INDEX IF NOT EXISTS revision_order ON revision(item_id,known_from DESC,rev DESC)")
+            db.execute("CREATE INDEX IF NOT EXISTS item_global_recent ON item(state,updated_at DESC,id DESC)")
+        if version < 8:
+            db.execute("ALTER TABLE embedding ADD COLUMN scope_id INTEGER REFERENCES scope(id)")
+            db.execute("UPDATE embedding SET scope_id=(SELECT scope_id FROM search_doc WHERE id=embedding.doc_id)")
+            db.execute("CREATE INDEX embedding_scope_recent ON embedding(scope_id,space,dimension,generated_at DESC,doc_id DESC)")
+        if version < 9:
+            db.execute("""CREATE TABLE node_property (
+                scope_id INTEGER NOT NULL REFERENCES scope(id),
+                node_id INTEGER NOT NULL,
+                item_id INTEGER NOT NULL,
+                rev INTEGER NOT NULL,
+                source_id INTEGER NOT NULL REFERENCES source(id),
+                label TEXT NOT NULL,
+                attribute TEXT NOT NULL,
+                value TEXT NOT NULL,
+                quote_offset INTEGER NOT NULL,
+                quote_length INTEGER NOT NULL,
+                PRIMARY KEY(node_id,item_id,rev,source_id,label,attribute),
+                FOREIGN KEY(scope_id,node_id) REFERENCES memory_node(scope_id,id) ON DELETE CASCADE,
+                FOREIGN KEY(item_id,rev,node_id,label) REFERENCES memory_mention(item_id,rev,node_id,label)
+                    ON DELETE CASCADE
+            )""")
+            db.execute("CREATE INDEX node_property_scope_label ON node_property(scope_id,label,attribute)")
+            db.execute("CREATE INDEX node_property_source ON node_property(source_id)")
+        if version < 10:
+            db.execute("CREATE INDEX IF NOT EXISTS memory_mention_lookup ON memory_mention(scope_id,label,node_id,item_id,rev)")
             db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         db.commit()
     except BaseException:

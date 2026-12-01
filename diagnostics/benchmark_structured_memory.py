@@ -98,7 +98,7 @@ def benchmark(root, size, samples, seed_batch, embedding=None):
     queries = [(i * 7919) % size for i in range(samples)]
     cpu_start = time.process_time()
     started = time.perf_counter()
-    with ThreadPoolExecutor(max_workers=5) as pool:
+    with repository.keep_wal_open(), ThreadPoolExecutor(max_workers=5) as pool:
         writer = pool.submit(write)
         results = []
         for result in pool.map(read, queries):

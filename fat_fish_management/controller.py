@@ -47,18 +47,13 @@ P2F_R1_PATCH_TRANSITION=(
 
 COMPONENT_LAYOUT_PATCH = '690344201ffa2b36c23a67e612eb3eaeb3ce6ff1dd11ef31a0cba85928fdc0ac'
 
-PRE_NORMALIZATION_PATCHES = {'astrbot': '690344201ffa2b36c23a67e612eb3eaeb3ce6ff1dd11ef31a0cba85928fdc0ac', 'astrbot_plugin_livingmemory': '77ecabeea6b288758c6b1ea4584fbbedb2a377471563ee231a0761a29bc0585f', 'astrbot_plugin_continuous_message': '3c24c6ea166fcbdcfcd6f1ffd162e1b9805d1e013bce3da9e08c2727b018c4c5', 'meme_manager': 'a5338d955b09046ec0b16f3a9625b7955c763aae07dc722e474e6078745f932f'}
+PRE_NORMALIZATION_PATCHES = {'astrbot': '690344201ffa2b36c23a67e612eb3eaeb3ce6ff1dd11ef31a0cba85928fdc0ac', 'astrbot_plugin_continuous_message': '3c24c6ea166fcbdcfcd6f1ffd162e1b9805d1e013bce3da9e08c2727b018c4c5', 'meme_manager': 'a5338d955b09046ec0b16f3a9625b7955c763aae07dc722e474e6078745f932f'}
 
 # Previously shipped descriptors for these same pinned upstream revisions.
 P3_PATCH_TRANSITIONS = {
     'astrbot': {
         '4ceaa69c97a195cd093de050e9b247025672d45197aad61d7f523add71773183': 11,
         '4af65c9b77e2bd124bdfdf46d5934a287f2e14aa5a5bc1d16058eef4917fcdc6': 11,
-    },
-    'astrbot_plugin_livingmemory': {
-        '77ecabeea6b288758c6b1ea4584fbbedb2a377471563ee231a0761a29bc0585f': 3,
-        '22871a48905b003f05aae5efe66180ee71ea784a0d10a74557c38e77d14568a1': 3,
-        '85f5a4c731e31ee44c5e8f7434eafbf0c08570935c96a96bdddd2b09ebc6f4e1': 3,
     },
     'astrbot_plugin_continuous_message': {
         '58c96c43504a68b4a7da54a8c3b6db8aea11730fb88964244e6f97f1ef5d4957': 4,
@@ -716,7 +711,7 @@ def parser():
     p.add_argument('--root',type=Path,default=default_root());p.add_argument('--json',action='store_true',help='JSON is already the default output contract')
     sub=p.add_subparsers(dest='command',required=True)
     check=sub.add_parser('check');check.add_argument('--network',action='store_true')
-    setup=sub.add_parser('install');setup.add_argument('--components',default='chat');setup.add_argument('--plugins',default='astrbot_plugin_livingmemory,astrbot_plugin_continuous_message,meme_manager')
+    setup=sub.add_parser('install');setup.add_argument('--components',default='chat');setup.add_argument('--plugins',default='astrbot_plugin_continuous_message,meme_manager')
     setup.add_argument('--python',type=Path);setup.add_argument('--cache',type=Path);setup.add_argument('--offline',action='store_true');setup.add_argument('--accept-external-licenses',action='store_true');setup.add_argument('--no-instance',action='store_true')
     setup.add_argument('--dependency-profile',choices=['core','chat'])
     setup.add_argument('--retain-cache',action='store_true')
@@ -725,13 +720,16 @@ def parser():
     component=sub.add_parser('component');component.add_argument('name',choices=list(COMPONENTS));component.add_argument('action',choices=['status','version','dependencies','start','stop','restart','health','integrity','connection-health'])
     conf=sub.add_parser('config');conf.add_argument('config_action',choices=['show','validate','apply','initialize-chat','initialize-onebot','initialize-experience','initialize-local-models']);conf.add_argument('--file',default='-');conf.add_argument('--onebot-port',type=int,default=6199);conf.add_argument('--model',choices=[DEFAULT_CHAT_MODEL],default=DEFAULT_CHAT_MODEL);conf.add_argument('--bot-id')
     backup=sub.add_parser('backup');backup.add_argument('--destination',required=True,type=Path)
-    restore=sub.add_parser('restore');restore.add_argument('--snapshot',required=True,type=Path);restore.add_argument('--destination',type=Path);restore.add_argument('--erasure-ledger',type=Path)
+    restore=sub.add_parser('restore');restore.add_argument('--snapshot',required=True,type=Path);restore.add_argument('--destination',type=Path)
     restore.add_argument('--memory-controls',type=Path)
+    restore.add_argument('--memory-watermark',type=Path)
     upgrade=sub.add_parser('upgrade');upgrade.add_argument('--release',required=True,type=Path)
     recover=sub.add_parser('recover-upgrade')
     export=sub.add_parser('migration-export');export.add_argument('--destination',required=True,type=Path)
+    export.add_argument('--memory-watermark',type=Path)
     migration=sub.add_parser('migration-import');migration.add_argument('--package',required=True,type=Path);migration.add_argument('--confirm-source-offline',action='store_true');migration.add_argument('--cache',type=Path);migration.add_argument('--offline',action='store_true')
     migration.add_argument('--memory-controls',type=Path)
+    migration.add_argument('--memory-watermark',type=Path)
     resume=sub.add_parser('resume-source');resume.add_argument('--confirm-target-offline',action='store_true')
     register=sub.add_parser('register-external');register.add_argument('name',choices=list(COMPONENTS));register.add_argument('--path',required=True,type=Path);register.add_argument('--version',required=True)
     transport=sub.add_parser('snowluma')
@@ -816,11 +814,14 @@ def dispatch(args):
         password=read_stdin().get('password')
         if not isinstance(password,str):raise Fault('invalid','A migration password is required on stdin')
         argv=['--root',root,args.command]
-        if args.command=='migration-export':argv+=['--destination',args.destination]
+        if args.command=='migration-export':
+            argv+=['--destination',args.destination]
+            if args.memory_watermark:argv+=['--memory-watermark',args.memory_watermark.resolve()]
         else:
             argv+=['--package',args.package]
             if args.confirm_source_offline:argv+=['--confirm-source-offline']
             if args.memory_controls:argv+=['--memory-controls',args.memory_controls.resolve(strict=True)]
+            if args.memory_watermark:argv+=['--memory-watermark',args.memory_watermark.resolve(strict=True)]
             if args.cache:argv+=['--cache',args.cache]
             if args.offline:argv+=['--offline']
         return invoke(root,chat_python(root,record),'migration_cli.py',*argv,json_output=True,input_data=json.dumps({'password':password}))
@@ -889,9 +890,11 @@ def dispatch(args):
     if args.command=='restore':
         destination=args.destination.resolve() if args.destination else root/'instance'
         if root not in destination.parents:raise Fault('read_only','Restore destination must be inside this managed root')
-        erasure_options = ('--erasure-ledger', args.erasure_ledger.resolve(strict=True)) if args.erasure_ledger else ()
+        erasure_options = ()
         if args.memory_controls is not None:
             erasure_options += ('--memory-controls', args.memory_controls.resolve(strict=True))
+        if args.memory_watermark is not None:
+            erasure_options += ('--memory-watermark', args.memory_watermark.resolve(strict=True))
         result=invoke(root,chat_python(root,record),'instance.py','restore','--snapshot',args.snapshot.resolve(),'--destination',destination,'--release',resolve(root,record['release']),*erasure_options)
         record['instance']=rel(root,destination);atomic(root/'installation.json',record);return result
     if args.command=='upgrade':

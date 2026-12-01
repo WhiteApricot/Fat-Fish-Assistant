@@ -23,12 +23,7 @@ class FatFishGuard(Star):
         self.restore_file_support = install_deepseek_files()
         self.platform_gateway = gateway
         await self.platform_gateway.start_configured()
-        self.memory_bridge = gateway.memory_bridge
-        await self.memory_bridge.initialize()
-        self.memory_job = self.context.cron_manager.scheduler.add_job(
-            self.memory_bridge.maintenance_tick, "interval", seconds=60, id="ffa-memory-maintenance",
-            replace_existing=True, max_instances=1, coalesce=True, misfire_grace_time=60,
-        )
+        await gateway.cognitive_memory.start()
 
     async def terminate(self):
         if getattr(self, "restore_file_support", None):
@@ -37,15 +32,8 @@ class FatFishGuard(Star):
             self.restore_tool_output()
         if getattr(self, "restore_tool_boundary", None):
             self.restore_tool_boundary()
-        job = getattr(self, "memory_job", None)
-        if job is not None:
-            try:
-                job.remove()
-            except LookupError:
-                pass
-            self.memory_job = None
-            await self.memory_bridge.stop_maintenance()
         if getattr(self, "platform_gateway", None) is not None:
+            await self.platform_gateway.cognitive_memory.stop()
             await self.platform_gateway.stop_configured()
 
     @filter.on_platform_loaded()
@@ -105,12 +93,6 @@ class FatFishGuard(Star):
         preference=event.get_extra('_ffa_preference','标准')
         if event.is_private_chat() and preference in {'简短','详细'}:
             request.system_prompt=(request.system_prompt or '')+'\n当前用户在私聊中选择回复长度：'+preference+'；仅调整详略，不改变人格、事实或权限。'
-
-    @filter.on_llm_request(priority=99997)
-    async def add_scoped_memory(self, event, request):
-        if event.get_extra('_ffa_memory_access') is not None:
-            from astrbot.core.fat_fish_gateway import gateway
-            await gateway.memory_bridge.augment(event, request)
 
     @filter.on_llm_request(priority=99998)
     async def expose_requested_memes(self,event,request):

@@ -11,11 +11,12 @@ import sqlite3
 from threading import Lock
 from zoneinfo import ZoneInfo
 import time
-import unicodedata
 
 from fat_fish.communication.model import identifier
 from fat_fish.memory.activity import ActivityKind, ActivityState, TRANSITIONS
 from fat_fish.memory import card, public_experience
+from fat_fish.core.json_encoding import encode
+from fat_fish.memory.search_text import normalize
 from fat_fish.memory.projections import MemoryProjections, SCHEMA as PROJECTION_SCHEMA
 from fat_fish.memory.experience import contains_secret, sensitive_information
 
@@ -59,10 +60,6 @@ CREATE TABLE IF NOT EXISTS legacy_refs (
     PRIMARY KEY (scope, session, persona, row_id)
 );
 """
-
-
-def normalize(value):
-    return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
 
 
 def terms(query):
@@ -131,10 +128,6 @@ def validate_erasures(records):
             raise ValueError("Invalid erased memory scope")
         validated.append((scope, digest))
     return validated
-
-
-def encode(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
 class MemoryService:

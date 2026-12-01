@@ -969,7 +969,7 @@ class ChatMemoryTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(tmp.cleanup)
         self.private = Path(tmp.name)
         self.config = self.private / "ffa-memory.json"
-        self.gateway = PlatformGateway(private=self.private)
+        self.gateway = PlatformGateway(private=self.private, cognitive=False)
         self.addAsyncCleanup(self.gateway.memory_bridge.stop_maintenance)
         self.runtime = self.gateway.communication()
         self.lark = ProviderId("lark", "office")

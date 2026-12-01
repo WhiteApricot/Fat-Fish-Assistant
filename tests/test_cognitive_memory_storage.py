@@ -140,6 +140,49 @@ class CognitiveMemoryStorageTests(unittest.TestCase):
         with self.assertRaises(LedgerError):
             replay_snapshot(database, controls, archive)
 
+    def test_control_checkpoint_advances_and_detects_rolled_back_controls(self):
+        from contextlib import closing
+        from shutil import copytree
+        import sqlite3
+
+        from fat_fish.memory.recovery import (bind_controls, controls_directory, export_checkpoint,
+                                               initialize_controls, open_controlled_repository, replay_snapshot)
+
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            private = root / "live" / "private"
+            private.mkdir(parents=True)
+            controls = root / "kept-controls"
+            initialize_controls(controls)
+            stale_controls = root / "stale-controls"
+            copytree(controls, stale_controls)
+            database = private / "ffa-cognitive-memory.sqlite3"
+            bind_controls(private, controls, instance=private.parent)
+            self.assertEqual(controls_directory(database), controls)
+            repository, initial = open_controlled_repository(database, controls)
+            snapshot = root / "snapshot"
+            snapshot.mkdir()
+            saved_database = snapshot / "pre-erasure.sqlite3"
+            with closing(sqlite3.connect(database)) as source, closing(sqlite3.connect(saved_database)) as saved:
+                source.backup(saved)
+            scope = ScopeRef("fish", ScopeKind.PRIVATE, "alice")
+            erased = repository.erase("source", scope, "erased-event-id", 0, 1)
+            self.assertGreater(erased.seq, initial.seq)
+            external = root / "retained.watermark"
+            self.assertEqual(export_checkpoint(database, external), erased)
+            self.assertEqual(repository.ledger.authenticate_watermark(
+                (controls / "trusted.watermark").read_bytes()), erased)
+            restored_private = root / "different-instance" / "private"
+            restored_private.mkdir(parents=True)
+            restored = restored_private / database.name
+            restored.write_bytes(saved_database.read_bytes())
+            with self.assertRaises(LedgerError):
+                replay_snapshot(restored, stale_controls, snapshot, trusted_checkpoint=external)
+            self.assertEqual(replay_snapshot(restored, controls, snapshot, trusted_checkpoint=external), erased)
+            bind_controls(restored_private, controls, instance=restored_private.parent)
+            self.assertEqual(controls_directory(restored), controls)
+            self.assertEqual(open_controlled_repository(restored, controls)[1], erased)
+
     def test_rotation_and_missing_key_close_reads(self):
         self.ledger.append("item", self.private.identity, "old", 0, 10)
         self.ledger.rotate("two", 11)

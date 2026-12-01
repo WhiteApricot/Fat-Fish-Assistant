@@ -2,7 +2,7 @@
   {
     "path": "astrbot/core/fat_fish_gateway.py",
     "before": null,
-    "after": "b24013034a2c96c46f996b5b5a8081bc3d002932815fe18404c95e79f32b850e",
+    "after": "0d043aa3c4bcc8a8c2a30ec1cb869388648e54e4b9f6fb11fd3c248982c3541d",
     "edits": [
       {
         "start": 0,
@@ -15,7 +15,8 @@
           "source=Path(os.environ['FEIYU_SOURCE_ROOT']).resolve()\n",
           "sys.path.insert(0,str(source))\n",
           "from fat_fish.gateway.platform_gateway import PlatformGateway\n",
-          "gateway=PlatformGateway(private=Path(os.environ['FEIYU_RUNTIME_ROOT'])/'private')\n"
+          "gateway = PlatformGateway(private=Path(os.environ['FEIYU_RUNTIME_ROOT']) / 'private',\n",
+          "                          cognitive=True, memory_controls=os.environ.get('FFA_MEMORY_CONTROLS'))\n"
         ]
       }
     ]
@@ -72,7 +73,7 @@
   {
     "path": "astrbot/core/pipeline/scheduler.py",
     "before": "dfdb757e1ec30ebc84fa6c98d4ab7de3b4c5f967a5b57a4055c7ec307cc882a2",
-    "after": "9eb1359d4e94189cd1d8fe7fb4e65621957952e14d86a09318f02fd1e6eaf0ae",
+    "after": "ecaeaa622562f2d24d720fe5805c068eef18b089e415c4901826d09c199e8e4c",
     "edits": [
       {
         "start": 0,
@@ -84,27 +85,263 @@
       },
       {
         "start": 95,
-        "end": 101,
+        "end": 100,
         "old": [
           "            await self._process_stages(event)\n",
           "\n",
           "            # Send the closing frame before the event is marked complete.\n",
           "            if isinstance(event, WebChatMessageEvent | WecomAIBotMessageEvent):\n",
-          "                await event.send(None)\n",
-          "\n"
+          "                await event.send(None)\n"
         ],
         "new": [
           "            from astrbot.core.fat_fish_gateway import gateway\n",
-          "            gateway.context=self.ctx.plugin_manager.context\n",
+          "            gateway.context = self.ctx.plugin_manager.context\n",
           "            event.set_extra(\"_ffa_native_pipeline_handoff\", True)\n",
           "            completed = False\n",
           "            try:\n",
           "                await gateway.run(event, lambda: self._process_stages(event))\n",
-          "                terminal_frame = isinstance(event, WebChatMessageEvent | WecomAIBotMessageEvent)\n",
-          "                completed = not terminal_frame or (await event.send(None)) is not False\n",
+          "                if isinstance(event, WebChatMessageEvent):\n",
+          "                    completed = await gateway.finish_webchat_terminal(event)\n",
+          "                elif isinstance(event, WecomAIBotMessageEvent):\n",
+          "                    completed = await event.send(None) is not False\n",
+          "                else:\n",
+          "                    completed = True\n",
           "            finally:\n",
-          "                gateway.finish_pipeline_memory(event, completed)\n",
-          "\n"
+          "                await gateway.finish_pipeline_memory(event, completed)\n"
+        ]
+      }
+    ]
+  },
+  {
+    "path": "astrbot/core/platform/sources/webchat/webchat_event.py",
+    "before": "2e4fda73fd7ac63bf416716626c137283215abfef1df235afcc160857e9376d4",
+    "after": "706bad36c7c6256bc908009f6d5b09eda67212bf704fd9a7f0f4a3c5e9cd7deb",
+    "edits": [
+      {
+        "start": 0,
+        "end": 0,
+        "old": [],
+        "new": [
+          "# Modified for Fat-Fish-Assistant integration on 2026-10-29; see vendor-lock changes.json and THIRD_PARTY_NOTICES.md.\n"
+        ]
+      },
+      {
+        "start": 34,
+        "end": 35,
+        "old": [
+          "    ) -> str | None:\n"
+        ],
+        "new": [
+          "    ) -> str | bool | None:\n"
+        ]
+      },
+      {
+        "start": 37,
+        "end": 38,
+        "old": [
+          "            await webchat_queue_mgr.put_back_queue(\n"
+        ],
+        "new": [
+          "            return await webchat_queue_mgr.put_back_queue(\n"
+        ]
+      },
+      {
+        "start": 46,
+        "end": 47,
+        "old": [
+          "            return\n"
+        ],
+        "new": []
+      },
+      {
+        "start": 151,
+        "end": 152,
+        "old": [
+          "            await webchat_queue_mgr.put_back_queue(\n"
+        ],
+        "new": [
+          "            accepted = await webchat_queue_mgr.put_back_queue(\n"
+        ]
+      },
+      {
+        "start": 161,
+        "end": 161,
+        "old": [],
+        "new": [
+          "            if not accepted:\n",
+          "                return None\n"
+        ]
+      },
+      {
+        "start": 164,
+        "end": 165,
+        "old": [
+          "    async def send(self, message: MessageChain | None) -> None:\n"
+        ],
+        "new": [
+          "    async def send(self, message: MessageChain | None) -> bool:\n"
+        ]
+      },
+      {
+        "start": 169,
+        "end": 170,
+        "old": [
+          "            await webchat_queue_mgr.put_back_queue(\n"
+        ],
+        "new": [
+          "            accepted = await webchat_queue_mgr.put_back_queue(\n"
+        ]
+      },
+      {
+        "start": 178,
+        "end": 179,
+        "old": [
+          "        await WebChatMessageEvent._send(message_id, message, session_id=self.session_id)\n"
+        ],
+        "new": [
+          "            if not accepted:\n",
+          "                return False\n",
+          "        response = await WebChatMessageEvent._send(message_id, message, session_id=self.session_id)\n",
+          "        if response is False or response is None:\n",
+          "            return False\n"
+        ]
+      },
+      {
+        "start": 180,
+        "end": 180,
+        "old": [],
+        "new": [
+          "        return True\n",
+          "\n",
+          "    async def send_terminal_with_commit(self, commit):\n",
+          "        message_id = self.message_obj.message_id\n",
+          "        request_id = str(message_id)\n",
+          "        follow_up = self.get_extra(\"_follow_up_captured\")\n",
+          "        if isinstance(follow_up, dict):\n",
+          "            accepted = await webchat_queue_mgr.put_back_queue(request_id, {\n",
+          "                \"type\": \"follow_up_captured\",\n",
+          "                \"data\": follow_up,\n",
+          "                \"streaming\": False,\n",
+          "                \"message_id\": message_id,\n",
+          "            })\n",
+          "            if not accepted:\n",
+          "                return False\n",
+          "        accepted = webchat_queue_mgr.try_put_back_queue(request_id, {\n",
+          "            \"type\": \"end\",\n",
+          "            \"data\": \"\",\n",
+          "            \"streaming\": False,\n",
+          "            \"message_id\": message_id,\n",
+          "        }, before_put=commit)\n",
+          "        if accepted:\n",
+          "            await super().send(MessageChain([]))\n",
+          "        return accepted\n",
+          "\n",
+          "    async def send_guarded_text(self, text: str, consume):\n",
+          "        message_id = self.message_obj.message_id\n",
+          "        payload = {\n",
+          "            \"type\": \"plain\",\n",
+          "            \"data\": text,\n",
+          "            \"streaming\": False,\n",
+          "            \"chain_type\": None,\n",
+          "            \"message_id\": message_id,\n",
+          "        }\n",
+          "        verdict = consume(lambda: webchat_queue_mgr.try_put_back_queue(str(message_id), payload))\n",
+          "        if verdict == \"submitted\":\n",
+          "            await super().send(MessageChain([]).message(text))\n",
+          "        return verdict\n"
+        ]
+      },
+      {
+        "start": 195,
+        "end": 196,
+        "old": [
+          "    async def send_streaming(self, generator, use_fallback: bool = False) -> None:\n"
+        ],
+        "new": [
+          "    async def send_streaming(self, generator, use_fallback: bool = False) -> bool:\n"
+        ]
+      },
+      {
+        "start": 224,
+        "end": 225,
+        "old": [
+          "                    return\n"
+        ],
+        "new": [
+          "                    return False\n"
+        ]
+      },
+      {
+        "start": 245,
+        "end": 245,
+        "old": [],
+        "new": [
+          "            if not isinstance(r, str):\n",
+          "                return False\n"
+        ]
+      },
+      {
+        "start": 252,
+        "end": 253,
+        "old": [
+          "        await webchat_queue_mgr.put_back_queue(\n"
+        ],
+        "new": [
+          "        accepted = await webchat_queue_mgr.put_back_queue(\n"
+        ]
+      },
+      {
+        "start": 262,
+        "end": 262,
+        "old": [],
+        "new": [
+          "        if not accepted:\n",
+          "            return False\n"
+        ]
+      },
+      {
+        "start": 263,
+        "end": 263,
+        "old": [],
+        "new": [
+          "        return True\n"
+        ]
+      }
+    ]
+  },
+  {
+    "path": "astrbot/core/platform/sources/webchat/webchat_queue_mgr.py",
+    "before": "17e9422fc751afdcb2acf28a63d62dea4ec9d9c770d68829a1930c0f61d089ed",
+    "after": "756bc1c1935a2e6a1dc29390996d371ea93890bdfdba47d8b6b6328caded921e",
+    "edits": [
+      {
+        "start": 0,
+        "end": 0,
+        "old": [],
+        "new": [
+          "# Modified for Fat-Fish-Assistant integration on 2026-10-29; see vendor-lock changes.json and THIRD_PARTY_NOTICES.md.\n"
+        ]
+      },
+      {
+        "start": 46,
+        "end": 46,
+        "old": [],
+        "new": [
+          "\n",
+          "    def try_put_back_queue(self, request_id: str, data: object, *, before_put=None) -> bool:\n",
+          "        queue = self.back_queues.get(request_id)\n",
+          "        closed = self._back_queue_close_events.get(request_id)\n",
+          "        if queue is None or closed is None or closed.is_set() or queue.full():\n",
+          "            return False\n",
+          "        # The request queue cannot change during this synchronous acceptance.\n",
+          "        # Publish the in-memory END only after its durable receipt commits.\n",
+          "        if before_put is not None:\n",
+          "            before_put()\n",
+          "        try:\n",
+          "            queue.put_nowait(data)\n",
+          "        except asyncio.QueueFull:\n",
+          "            return False\n",
+          "        return True\n"
         ]
       }
     ]

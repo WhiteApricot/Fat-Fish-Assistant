@@ -158,7 +158,7 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.gateway = PlatformGateway(private=Path(tmp.name))
+        self.gateway = PlatformGateway(private=Path(tmp.name), cognitive=False)
         self.addAsyncCleanup(self.gateway.memory_bridge.stop_maintenance)
         self.gateway.chat_settings.save({"global_features": {"naturalcommand": True}})
         self.runtime = self.gateway.communication()
@@ -505,7 +505,7 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         from fat_fish.reminders.dispatch import ReminderDispatch
         from fat_fish.reminders.reminders import ReminderStore
 
-        gateway = PlatformGateway(private=self.gateway.path.parent)
+        gateway = PlatformGateway(private=self.gateway.path.parent, cognitive=False)
         gateway.runtime = self.runtime
         gateway.reminders = ReminderStore(self.gateway.path.with_name("reminders.sqlite3"))
         owner = Account(self.providers[0], "31")
@@ -1127,7 +1127,7 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         slot.provider.fail = False
         self.assertTrue(await self.gateway.retract(owner.provider, native))
 
-        restarted = PlatformGateway(private=self.gateway.path.parent)
+        restarted = PlatformGateway(private=self.gateway.path.parent, cognitive=False)
         self.addAsyncCleanup(restarted.memory_bridge.stop_maintenance)
         restarted.communication().register(RetractionProvider(owner.provider))
         await restarted.communication().enable(owner.provider)
@@ -1334,7 +1334,7 @@ class ParticipationTests(unittest.IsolatedAsyncioTestCase):
     async def test_group_mode_requires_current_moderator_confirmation(self):
         from fat_fish.permissions.service import Admission, PermissionService
 
-        gateway = PlatformGateway(private=Path("."))
+        gateway = PlatformGateway(private=Path("."), cognitive=False)
         message = convert(NativeEvent(group="123"))
         admission = Admission("principal", Role.MEMBER, "mention", True)
         change_mode = Mock(side_effect=PermissionError)
@@ -1390,7 +1390,7 @@ class ParticipationTests(unittest.IsolatedAsyncioTestCase):
     async def test_membership_change_during_judge_discards_context(self):
         from fat_fish.permissions.service import Admission
 
-        gateway = PlatformGateway(private=Path("."))
+        gateway = PlatformGateway(private=Path("."), cognitive=False)
         address = ProviderId("lark", "office")
         room = Conversation(address, "900", ChatKind.GROUP, "123", "123")
         event = NativeEvent(group="123")
@@ -1437,7 +1437,7 @@ class ProviderRegistryTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp, patch(
             "fat_fish.communication.registry.entry_points", return_value=[entry, untrusted]
         ):
-            gateway = PlatformGateway(private=Path(tmp))
+            gateway = PlatformGateway(private=Path(tmp), cognitive=False)
             gateway.context = SimpleNamespace(get_platform_inst=lambda _: None)
             platform_gateway = gateway
             platform_gateway.registry.path.write_text(json.dumps({
@@ -1477,7 +1477,7 @@ class CommunicationTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(tmp.cleanup)
         private = Path(tmp.name)
         self.private = private
-        self.gateway = PlatformGateway(private=private)
+        self.gateway = PlatformGateway(private=private, cognitive=False)
         self.addAsyncCleanup(self.gateway.memory_bridge.stop_maintenance)
         self.runtime = self.gateway.communication()
         self.ids = self.runtime.identities
@@ -1653,7 +1653,7 @@ class CommunicationTests(unittest.IsolatedAsyncioTestCase):
         blocked = NativeEvent()
         await self.deliver(blocked)
         self.assertTrue(blocked.stopped)
-        reloaded = PlatformGateway(private=self.private).communication()
+        reloaded = PlatformGateway(private=self.private, cognitive=False).communication()
         self.assertEqual(reloaded.identities.resolve(person), (ident, Role.MEMBER))
         self.assertEqual(await self.runtime.health(self.lark), "disabled")
 

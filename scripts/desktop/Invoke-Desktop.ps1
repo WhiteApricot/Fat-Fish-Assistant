@@ -260,17 +260,31 @@ try{
    $dialog=New-Object Windows.Forms.SaveFileDialog
    $dialog.Filter='肥鱼助手加密迁移包 (*.ffa.zip)|*.ffa.zip';$dialog.FileName='Fat-Fish-Assistant-Migration-'+(Get-Date -Format 'yyyy-MM-dd')+'.ffa.zip'
    try{if($dialog.ShowDialog() -ne 'OK'){throw '已取消保存'};$destination=$dialog.FileName}finally{$dialog.Dispose()}
+   $dialog=New-Object Windows.Forms.SaveFileDialog
+   $dialog.Title='选择独立可信水位的保存位置'
+   $dialog.Filter='记忆可信水位 (*.watermark)|*.watermark';$dialog.FileName='FFA-Memory.watermark'
+   try{if($dialog.ShowDialog() -ne 'OK'){throw '已取消保存可信水位'};$watermark=$dialog.FileName}finally{$dialog.Dispose()}
    $password=ReadSecret '设置迁移密码（至少 12 个字符；请妥善保管）' -Confirm
-   try{$result=SecretApi @('migration-export','--destination',$destination) @{password=$password}}finally{$password=$null}
+   try{$result=SecretApi @('migration-export','--destination',$destination,'--memory-watermark',$watermark) @{password=$password}}finally{$password=$null}
    Write-Host ('迁移包已保存：'+$result.path)
    Write-Host ('包含 '+$result.files+' 个数据文件，大小 '+[Math]::Round($result.bytes/1MB,1)+' MB')
    Write-Host ('文件校验码 SHA256：'+$result.sha256)
-   Write-Host '迁出完成。只需搬运这个加密包；源实例已暂停，请保持停止，在目标主机选择导入。'
+   Write-Host ('可信水位文件：'+$result.memory_watermark)
+   Write-Host ('外置记忆控制目录：'+$result.memory_controls)
+   Write-Host '独立保管迁移包、水位和控制目录。源实例保持停止，在目标主机选择导入。'
    exit 0
   }elseif($choice -eq '2'){
    $dialog=New-Object Windows.Forms.OpenFileDialog
    $dialog.Filter='肥鱼助手迁移包 (*.ffa.zip)|*.ffa.zip'
    try{if($dialog.ShowDialog() -ne 'OK'){throw '已取消导入'};$package=$dialog.FileName}finally{$dialog.Dispose()}
+   $dialog=New-Object Windows.Forms.OpenFileDialog
+   $dialog.Title='选择独立保管的记忆可信水位'
+   $dialog.Filter='记忆可信水位 (*.watermark)|*.watermark|所有文件 (*.*)|*.*'
+   try{if($dialog.ShowDialog() -ne 'OK'){throw '已取消选择可信水位'};$watermark=$dialog.FileName}finally{$dialog.Dispose()}
+   $dialog=New-Object Windows.Forms.FolderBrowserDialog
+   $dialog.Description='选择源安装的外置记忆控制目录'
+   $dialog.ShowNewFolderButton=$false
+   try{if($dialog.ShowDialog() -ne 'OK'){throw '已取消选择记忆控制目录'};$controls=$dialog.SelectedPath}finally{$dialog.Dispose()}
    $password=ReadSecret '请输入迁移密码'
    AcceptLicenses
    $root=Folder '选择新的空安装目录，不得覆盖现有实例' (Join-Path $env:LOCALAPPDATA 'Fat-Fish-Assistant-Imported')
@@ -278,7 +292,7 @@ try{
    Write-Host '准备固定版本运行环境；随后验证密码、数据和依赖版本，自动恢复到新实例。'
    try{
     Api @('install','--no-instance','--components','chat','--accept-external-licenses')|Out-Null
-    $result=SecretApi @('migration-import','--package',$package,'--confirm-source-offline') @{password=$password}
+    $result=SecretApi @('migration-import','--package',$package,'--confirm-source-offline','--memory-controls',$controls,'--memory-watermark',$watermark) @{password=$password}
    }finally{$password=$null}
    Write-Host ('已恢复 '+$result.files+' 个数据文件。正在准备登录……')
    SetBotIdentity

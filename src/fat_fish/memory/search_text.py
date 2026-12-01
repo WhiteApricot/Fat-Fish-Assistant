@@ -8,6 +8,10 @@ TOKENIZER_VERSION = 1
 TOKENS = re.compile(r"[\u3400-\u9fff]+|[^\W\d_]+|\d+")
 
 
+def normalize(text: str) -> str:
+    return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+
+
 def tokens(text: str) -> Counter[str]:
     normalized = unicodedata.normalize("NFKC", text).casefold()
     result = Counter()

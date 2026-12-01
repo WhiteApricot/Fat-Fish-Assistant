@@ -6,7 +6,7 @@ import math
 import sqlite3
 
 from fat_fish.memory.experience import sensitive_information
-from fat_fish.memory.service import normalize
+from fat_fish.memory.search_text import normalize
 
 logger = logging.getLogger(__name__)
 

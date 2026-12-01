@@ -176,7 +176,9 @@ class EventRetrieval:
                     timings["sqlite"] += (perf_counter() - start) * 1000
             except (TimeoutError, ValueError, OSError, sqlite3.Error, LedgerError):
                 pass
-        lexical_scores = _lexical_score(terms, lexical)
+        lexical_scores = {}
+        for (item_id, _revision), score in _lexical_score(terms, lexical).items():
+            lexical_scores[item_id] = max(lexical_scores.get(item_id, 0), score)
         lex_rank = sorted((k for k, score in lexical_scores.items() if score > 0),
                           key=lambda k: (-lexical_scores[k], k))
         sem_scores = {row["id"]: score for row, score in semantic}
@@ -184,7 +186,7 @@ class EventRetrieval:
         if strict or rows:
             start = perf_counter()
             try:
-                async with asyncio.timeout(.065):
+                async with asyncio.timeout(.16):
                     fresh = await asyncio.to_thread(
                         self.repository.event_candidates, audience, now,
                         actor=actor, phase=event_phase,

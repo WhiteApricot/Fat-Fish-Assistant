@@ -14,7 +14,7 @@ import sys
 sys.dont_write_bytecode=True
 from pathlib import Path
 from fat_fish_management.lifecycle_lock import exclusive
-from fat_fish_management.instance import require_platform_gateway_release, require_verified_instance
+from fat_fish_management.instance import provision_cognitive_memory, require_platform_gateway_release, require_verified_instance
 
 p=argparse.ArgumentParser()
 p.add_argument('--instance',type=Path,required=True)
@@ -43,6 +43,7 @@ logging.getLogger('astrbot').addFilter(filter_native_lark_chat_log)
 if (instance/'private/dashboard-password.txt').exists():load_password(instance)
 
 async def run():
+    await asyncio.to_thread(provision_cognitive_memory, instance)
     # The pinned Lark SDK captures an asyncio loop when AstrBot imports it.
     # Import the host on the same running loop that owns the adapter.
     # Load the large SDK before native listener tasks acquire startup deadlines.

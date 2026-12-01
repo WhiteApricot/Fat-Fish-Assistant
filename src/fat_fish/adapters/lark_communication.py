@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from fat_fish.adapters.astrbot_communication import AstrBotCommunication
 from fat_fish.adapters.lark_forwards import message_type, read_forward
+from fat_fish.adapters.lark_guarded_reply import collect_lark_receipts, message_id, record_lark_reply
 from fat_fish.adapters.lark_latency import attach_native_ingress, ensure_trace, submitted, trace
 from fat_fish.adapters.lark_retraction import LarkRetractions
 from fat_fish.communication.model import Capability, ChatKind, MessageRetraction, NotSubmitted
@@ -92,6 +93,7 @@ class LarkCommunication(AstrBotCommunication):
         Capability.MEDIA, Capability.IMAGE, Capability.FILE, Capability.RETRACT,
     }
     guard_stream = staticmethod(guard_stream)
+    collect_native_delivery = staticmethod(collect_lark_receipts)
 
     def ingress_trace(self, event, arrived):
         return ensure_trace(event, self.context.private_dir, arrived)
@@ -108,6 +110,47 @@ class LarkCommunication(AstrBotCommunication):
             if chat:
                 return await self._reply_to_private_chat(event, target, result, chat)
             return await super().reply_native(event, target, result, original_send)
+
+    async def reply_guarded(self, event, target, text, consume):
+        from astrbot.core.platform.astr_message_event import AstrMessageEvent
+        from httpx import HTTPError
+        from lark_oapi.api.im.v1 import ReplyMessageRequest, ReplyMessageRequestBody
+        from lark_oapi.core.exception import (
+            AccessTokenException, ClientAssertionException, NoAuthorizationException,
+            ObtainAccessTokenException, UnmarshalException,
+        )
+        from requests.exceptions import RequestException
+
+        from fat_fish.adapters.lark_guarded_reply import protected_lark_reply
+        from fat_fish.memory.reply_guard import Delivery
+
+        adapter = self.context.platform_instance()
+        native_id = getattr(event.message_obj, "message_id", None)
+        if (target.provider != self.address or target.bot != self.bot
+                or getattr(event, "bot", None) is not getattr(adapter, "lark_api", None)
+                or message_id(native_id) is None):
+            return Delivery.REVOKED
+        body = ReplyMessageRequestBody.builder().content(json.dumps({"text": text}, ensure_ascii=False)).msg_type(
+            "text").uuid(str(uuid4())).reply_in_thread(False).build()
+        request = ReplyMessageRequest.builder().message_id(native_id).request_body(body).build()
+        with protected_lark_reply(consume) as permit:
+            try:
+                response = await event.bot.im.v1.message.areply(request)
+            except (OSError, HTTPError, ValueError, RequestException, AccessTokenException,
+                    ClientAssertionException, NoAuthorizationException, ObtainAccessTokenException,
+                    UnmarshalException):
+                if permit.verdict in (Delivery.STALE, Delivery.REVOKED):
+                    return permit.verdict
+                return Delivery.UNKNOWN
+        if permit.verdict is not Delivery.SUBMITTED or not response.success():
+            return Delivery.UNKNOWN
+        native = getattr(response, "data", None)
+        receipt = message_id(getattr(native, "message_id", None))
+        if receipt is None:
+            return Delivery.UNKNOWN
+        record_lark_reply(receipt)
+        await AstrMessageEvent.send(event, event.plain_result(text))
+        return Delivery.SUBMITTED
 
     def _trusted_private_chat(self, event, target, result):
         if (target.kind is not ChatKind.PRIVATE or target.provider != self.address or target.bot != self.bot

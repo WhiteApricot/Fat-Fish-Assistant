@@ -8,7 +8,7 @@ import sqlite3
 import time
 
 from fat_fish.memory.experience import sensitive_information
-from fat_fish.memory.service import encode
+from fat_fish.core.json_encoding import encode
 
 logger = logging.getLogger(__name__)
 

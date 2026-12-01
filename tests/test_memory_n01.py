@@ -626,7 +626,7 @@ class GatewayAnalysisTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(folder.cleanup)
         private = Path(folder.name)
         (private / "ffa-memory.json").write_text('{"embedding_space":null}', encoding="utf-8")
-        gateway = PlatformGateway(private=private)
+        gateway = PlatformGateway(private=private, cognitive=False)
         runtime = gateway.communication()
         bridge = gateway.memory_bridge
         lark = ProviderId("lark", "office")

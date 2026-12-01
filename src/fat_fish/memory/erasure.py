@@ -67,9 +67,11 @@ class ErasureLedger:
     needs a checkpoint obtained outside the snapshot being restored.
     """
 
-    def __init__(self, path: Path, installation: str, keys: Mapping[str, bytes], first_key: str):
+    def __init__(self, path: Path, installation: str, keys: Mapping[str, bytes], first_key: str,
+                 *, independent_checkpoint: Path | None = None):
         self.path = path
         self.anchor_path = path.with_name(path.name + ".watermark")
+        self.independent_checkpoint = independent_checkpoint
         self.installation = installation
         self.keys = dict(keys)
         self.first_key = first_key
@@ -97,15 +99,16 @@ class ErasureLedger:
         except (TypeError, ValueError, KeyError) as exc:
             raise LedgerError("Invalid erasure watermark") from exc
 
-    def _persist_anchor(self, mark: Watermark, key_id: str) -> None:
-        fd, name = tempfile.mkstemp(prefix=".watermark-", dir=self.path.parent)
+    def _persist_anchor(self, mark: Watermark, key_id: str, *, destination=None) -> None:
+        destination = destination or self.anchor_path
+        fd, name = tempfile.mkstemp(prefix=".watermark-", dir=destination.parent)
         try:
             with os.fdopen(fd, "wb") as stream:
                 stream.write(self._anchor_bytes(mark, key_id))
                 stream.flush()
                 os.fsync(stream.fileno())
-            self._replace(Path(name), self.anchor_path)
-            self._sync_parent()
+            self._replace(Path(name), destination)
+            self._sync_parent(destination.parent)
         finally:
             Path(name).unlink(missing_ok=True)
 
@@ -124,12 +127,16 @@ class ErasureLedger:
         if not move(str(source), str(destination), replace_existing | write_through):
             raise ctypes.WinError(ctypes.get_last_error())
 
-    def _sync_parent(self) -> None:
+    def checkpoint(self, mark: Watermark, key_id: str) -> None:
+        if self.independent_checkpoint is not None:
+            self._persist_anchor(mark, key_id, destination=self.independent_checkpoint)
+
+    def _sync_parent(self, directory=None) -> None:
         if os.name == "nt":
             # The deployment's independent watermark is required to protect
             # against rollback of the volume and directory metadata.
             return
-        fd = os.open(self.path.parent, os.O_RDONLY)
+        fd = os.open(directory or self.path.parent, os.O_RDONLY)
         try:
             os.fsync(fd)
         finally:

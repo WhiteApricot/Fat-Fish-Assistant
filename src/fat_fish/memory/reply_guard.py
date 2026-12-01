@@ -14,6 +14,39 @@ UNAVAILABLE_REPLY = "刚才引用的资料已不可用。你可以补充需要�
 
 
 @dataclass(frozen=True)
+class RelationDependency:
+    seeds: tuple[int, ...]
+    predicate: str
+    inbound: bool
+    origin_node: int
+    destination_node: int
+    source_key: str
+    anchor: str | None = None
+
+
+@dataclass(frozen=True)
+class RelationPath:
+    seeds: tuple[int, ...]
+    anchor: str
+    steps: tuple[tuple[str, bool], ...]
+    edges: tuple[tuple[int, int, int, int, str], ...]
+    valid_at: int | None = None
+    known_at: int | None = None
+
+
+@dataclass(frozen=True)
+class PropertyDependency:
+    kind: str
+    label: str
+    attribute: str | None
+    node_id: int
+    source_key: str
+    value: str
+    valid_at: int | None = None
+    known_at: int | None = None
+
+
+@dataclass(frozen=True)
 class Dependency:
     item_id: int
     revision: int
@@ -21,6 +54,9 @@ class Dependency:
     valid_at: int | None = None
     known_at: int | None = None
     valid_window: tuple[int, int] | None = None
+    relation: RelationDependency | RelationPath | PropertyDependency | None = None
+    effective_spans: tuple[tuple[int, int], ...] = ()
+    assistant_quotes: bool = False
 
 
 @dataclass(frozen=True)
@@ -54,9 +90,13 @@ class PolicyFence:
         self._gate = RLock()
 
     @contextmanager
-    def mutation(self):
-        with self._gate:
+    def mutation(self, *, blocking=True):
+        if not self._gate.acquire(blocking=blocking):
+            raise OSError("Memory policy update is busy")
+        try:
             yield
+        finally:
+            self._gate.release()
 
     def revoke(self, mark_revoked):
         with self._gate:

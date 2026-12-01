@@ -71,3 +71,49 @@ class CognitiveMemoryReplyTests(unittest.IsolatedAsyncioTestCase):
     async def test_revoked_destination_never_sends(self):
         self.assertEqual(await self.run_scenario(changes=[], allowed=False),
                          (Delivery.REVOKED, [], [], []))
+
+
+class ModelPayloadBoundaryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_revocation_before_real_http_body_prevents_transmission(self):
+        try:
+            import httpx
+        except ModuleNotFoundError:
+            self.skipTest("Requires the AstrBot HTTP client dependency")
+        from types import SimpleNamespace
+
+        from fat_fish.integrations.model_dispatch import protect_model_payload
+
+        incoming = []
+        complete = asyncio.Event()
+
+        async def receive(reader, writer):
+            try:
+                headers = await reader.readuntil(b"\r\n\r\n")
+                if b"POST /v1/chat/completions " in headers:
+                    incoming.append(await reader.read())
+            finally:
+                writer.close()
+                await writer.wait_closed()
+                complete.set()
+
+        server = await asyncio.start_server(receive, "127.0.0.1", 0)
+        async with server, httpx.AsyncClient(trust_env=False) as client:
+            port = server.sockets[0].getsockname()[1]
+            provider = SimpleNamespace(client=SimpleNamespace(_client=client))
+            allowed = True
+
+            async def revoke_at_request(_):
+                nonlocal allowed
+                allowed = False
+
+            def verify():
+                if not allowed:
+                    raise PermissionError("Revoked before transfer")
+
+            client.event_hooks["request"].append(revoke_at_request)
+            with self.assertRaises(PermissionError):
+                with protect_model_payload(provider, verify):
+                    await client.post(f"http://127.0.0.1:{port}/v1/chat/completions",
+                                      json={"content": "synthetic revoked evidence"})
+            await asyncio.wait_for(complete.wait(), 5)
+        self.assertEqual(incoming, [b""])

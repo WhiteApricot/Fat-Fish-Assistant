@@ -273,7 +273,10 @@ class CommunicationRuntime:
             if submitted:
                 slot.state = "unhealthy"
             raise
-        await asyncio.to_thread(self.seen.finish_delivery, scope, operation, "submitted" if submitted else "retryable")
+        state = "retryable"
+        if submitted:
+            state = "unknown" if result is False or result == "unknown" else "submitted"
+        await asyncio.to_thread(self.seen.finish_delivery, scope, operation, state)
         return result
 
     async def send(self, actor: Account, target: Conversation, message: Outgoing, operation_id, *,

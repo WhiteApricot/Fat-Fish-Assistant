@@ -37,6 +37,7 @@ class LocalEmbeddingProvider:
     dimensions: int
     api_key: str = field(repr=False)
     lane: EmbeddingLane = field(default_factory=EmbeddingLane, repr=False, compare=False)
+    request_timeout: float = 3.0
 
     def __post_init__(self):
         if not isinstance(self.base_url, str):
@@ -52,6 +53,8 @@ class LocalEmbeddingProvider:
             raise ValueError("Invalid embedding model space")
         if not isinstance(self.api_key, str) or any(char in self.api_key for char in "\r\n"):
             raise ValueError("Invalid embedding credential")
+        if type(self.request_timeout) not in (int, float) or not 0 < self.request_timeout <= 30:
+            raise ValueError("Invalid loopback embedding timeout")
 
     def space(self, label):
         model_space = key(label, self.base_url, self.model, self.revision, self.dimensions)
@@ -82,7 +85,7 @@ class LocalEmbeddingProvider:
 
     def _request(self, text):
         endpoint = urlsplit(self.base_url)
-        connection = HTTPConnection(endpoint.hostname, endpoint.port, timeout=3)
+        connection = HTTPConnection(endpoint.hostname, endpoint.port, timeout=self.request_timeout)
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = "Bearer " + self.api_key

@@ -565,7 +565,7 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
             ):
                 patcher.start()
                 self.addCleanup(patcher.stop)
-            gateway = PlatformGateway(private=root)
+            gateway = PlatformGateway(private=root, cognitive=False)
             runtime = gateway.communication()
             ids = runtime.identities
             ids.confirm_owner_challenge(owner, ids.issue_owner_challenge(owner))
@@ -677,7 +677,7 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            first = PlatformGateway(private=root).communication()
+            first = PlatformGateway(private=root, cognitive=False).communication()
             ids = first.identities
             ids.confirm_owner_challenge(owner, ids.issue_owner_challenge(owner))
             store = ReminderStore(root / "reminders.sqlite3")
@@ -695,7 +695,7 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
                 db.execute("INSERT INTO deliveries VALUES (?, ?, 'sending', '', ?)",
                            (interrupted["id"], interrupted["due"], time.time()))
 
-            runtime = PlatformGateway(private=root).communication()
+            runtime = PlatformGateway(private=root, cognitive=False).communication()
             provider = create_provider(address, "ou_bot", ProviderContext(lambda: adapter, send_native), {})
             runtime.register(provider)
             adapter.bot_open_id = ""
@@ -880,7 +880,7 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            gateway = PlatformGateway(private=root)
+            gateway = PlatformGateway(private=root, cognitive=False)
             runtime = gateway.communication()
             ids = runtime.identities
             ids.confirm_owner_challenge(account, ids.issue_owner_challenge(account))

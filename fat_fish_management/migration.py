@@ -102,7 +102,7 @@ def validate_snapshot(snapshot):
     if set(plan['components'])-{'python','astrbot','plugins','embedding'}:raise ValueError('Unsupported components in migration')
     return manifest,plan
 
-def export(root,record,destination,password):
+def export(root,record,destination,password,*,memory_watermark=None):
     if destination.exists():raise ValueError('Migration output exists; choose a new file')
     target=c.instance(root,record)
     with c.installation_lock(root):
@@ -127,9 +127,22 @@ def export(root,record,destination,password):
             with tempfile.TemporaryDirectory(prefix='migration-export-',dir=root) as tmp:
                 work=Path(tmp);protect_boundary(work);snapshot=work/'snapshot'
                 c.invoke(root,c.chat_python(root,record),'instance.py','backup','--instance',target,'--destination',snapshot)
+                if memory_watermark is not None:
+                    import sys
+                    sys.path.insert(0, str(release/'src'))
+                    try:
+                        from fat_fish.memory.recovery import controls_directory, export_checkpoint
+                        database = target/'private/ffa-cognitive-memory.sqlite3'
+                        controls = controls_directory(database)
+                        memory_watermark = memory_watermark.resolve()
+                        if memory_watermark.is_relative_to(controls) or memory_watermark.is_relative_to(target):
+                            raise ValueError('Retain the trusted watermark outside the instance and controls')
+                        export_checkpoint(database, memory_watermark)
+                    finally:
+                        sys.path.pop(0)
                 release=Path(c.read(target/'instance.json')['release'])
                 metadata=c.read(release/'release.json')
-                plugins=[x['name'] for x in metadata['vendor'] if x['name'] in {'astrbot_plugin_livingmemory','astrbot_plugin_continuous_message','meme_manager'}]
+                plugins=[x['name'] for x in metadata['vendor'] if x['name'] in {'astrbot_plugin_continuous_message','meme_manager'}]
                 components=[name for name in ['python','astrbot','plugins','embedding'] if record['components'].get(name,{}).get('installed')]
                 dependencies={'python':c.load('python-runtime.json'),'sources':metadata['vendor'],'chat':c.load(record.get('dependency_profile','chat')+'.json'),'dashboard':c.load('dashboard.json'),'assets':c.load('assets.json')}
                 states={name:{key:record['components'][name].get(key) for key in ['installed','version','ownership']} for name in components}
@@ -140,16 +153,21 @@ def export(root,record,destination,password):
                 c.atomic(target/'private/MIGRATED-OUT.json',{'time':time.time(),'reason':'Migration export in progress; source suspended for safe host transfer'})
                 pack(snapshot,destination,password)
                 result={'path':str(destination),'bytes':destination.stat().st_size,'sha256':digest(destination),'files':len(manifest['files']),'encrypted':True,'source_stopped':True,'snowluma_managed_separately':True}
+                if memory_watermark is not None:
+                    result.update(memory_watermark=str(memory_watermark), memory_controls=str(controls))
                 c.atomic(target/'private/MIGRATED-OUT.json',{'time':time.time(),'sha256':result['sha256'],'reason':'Source suspended; activate only one host at a time'})
                 return result
 
-def import_package(root,package,password,confirm_source_offline=False,cache=None,offline=False,*,memory_controls=None):
+def import_package(root,package,password,confirm_source_offline=False,cache=None,offline=False,*,memory_controls=None,memory_watermark=None):
     if not confirm_source_offline:raise ValueError('Confirm source remains stopped before importing')
     if c.state(root).get('instance') or (root/'instance').exists():raise ValueError('Target already has an instance; choose a new empty installation root')
     with tempfile.TemporaryDirectory(prefix='migration-import-',dir=root) as tmp:
         work=Path(tmp);protect_boundary(work);snapshot=work/'snapshot'
         unpack(package,snapshot,password)
         manifest,plan=validate_snapshot(snapshot)
+        if any(row['path'].casefold() == 'private/ffa-cognitive-memory.sqlite3' for row in manifest['files']):
+            if memory_controls is None or memory_watermark is None:
+                raise ValueError('Cognitive migration requires external erasure controls and a separately retained watermark')
         # Reuse the single pinned installer, including model and plugin dependencies.
         base=c.resolve(root,c.state(root)['components']['python']['path'])
         args=c.parser().parse_args(['--root',str(root),'install','--no-instance','--python',str(base),'--components',','.join(plan['components']),'--plugins',','.join(plan['plugins']),'--accept-external-licenses'])
@@ -164,6 +182,8 @@ def import_package(root,package,password,confirm_source_offline=False,cache=None
             if manifest.get('software')!=software:raise ValueError('软件/数据版本不兼容：迁移已拒绝，没有创建目标实例。')
             destination=root/'instance'
             options = ('--memory-controls', memory_controls.resolve(strict=True)) if memory_controls else ()
+            if memory_watermark is not None:
+                options += ('--memory-watermark', memory_watermark.resolve(strict=True))
             c.invoke(root,c.chat_python(root,record),'instance.py','restore','--snapshot',snapshot,
                      '--destination',destination,'--release',release,'--installation-root',root,*options)
             record['instance']='instance'

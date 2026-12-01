@@ -24,4 +24,4 @@ Provider 定义可用 `platform_capabilities` 为指定平台追加能力，运�
 
 从项目根目录设置 `PYTHONPATH=src` 后运行 `python -m unittest discover -s tests`。Windows 与 Ubuntu CI 分别运行语法检查和离线测试。飞书原生契约测试需要锁定的 AstrBot 和 Lark SDK。真实模型、账号、WebSocket 与实际客户端投递通过独立测试实例验证。依赖构建和软件升级见[运维说明](../docs/OPERATIONS.md)。
 
-维护早期记忆快照时，可在受保护的本机实例中运行 `python -m fat_fish.communication.operator --private <实例的-private-目录> export-memory-erasures <新文件>` 导出删除账本，再通过恢复选项 `--erasure-ledger` 应用。快照与删除账本均保存在本地。
+恢复认知记忆快照需要外置控制目录 `--memory-controls` 和独立保管的可信水位文件 `--memory-watermark`。停止实例后，可用 `python -m fat_fish.communication.operator --private <实例的-private-目录> export-memory-erasures <新文件>` 导出当前水位。

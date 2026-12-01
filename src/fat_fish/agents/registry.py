@@ -12,7 +12,7 @@ from fat_fish.communication.model import identifier, key
 from fat_fish.memory.activity import Access, Activity, ActivityKind, ActivityState
 from fat_fish.memory.experience import contains_secret
 from fat_fish.memory.experience import sensitive_information
-from fat_fish.memory.service import encode
+from fat_fish.core.json_encoding import encode
 from fat_fish.agents.output import OutputAuthorization, check_external_output
 
 

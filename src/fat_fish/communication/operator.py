@@ -35,23 +35,14 @@ def main():
     args = parser.parse_args()
     path = args.private.resolve(strict=True)
     if args.command == "memory-status":
-        from fat_fish.gateway.platform_gateway import PlatformGateway
-        bridge = PlatformGateway(private=path).memory_bridge
-        options = bridge.options()
-        status = {"enabled": bool(options), "embedding": "disabled"}
-        space = None
-        if options and options.get("embedding_space"):
-            try:
-                provider = bridge.embedding.provider(options)
-                status["embedding"] = "configured" if provider else "unavailable"
-                if provider:
-                    space = provider.space(options["embedding_space"])
-                    status.update(embedding_revision=provider.revision, embedding_dimensions=provider.dimensions)
-            except (OSError, ValueError) as exc:
-                status.update(embedding="invalid", embedding_error=type(exc).__name__)
-        if (path / "ffa-memory.sqlite3").is_file():
-            status.update(bridge.memory().status(space))
-        print(json.dumps(status, ensure_ascii=False))
+        from fat_fish.memory.recovery import read_repository_status
+
+        print(json.dumps(read_repository_status(path / "ffa-cognitive-memory.sqlite3"), ensure_ascii=False))
+        return
+    if args.command == "export-memory-erasures":
+        from fat_fish.memory.recovery import export_checkpoint
+
+        export_checkpoint(path / "ffa-cognitive-memory.sqlite3", args.destination)
         return
     if args.command == "owner-providers":
         registry = ProviderRegistry(path / "ffa-communication.json")
@@ -73,14 +64,6 @@ def main():
         print(directory.invite(owner, account(args.existing), account(args.target)))
     elif args.command == "unlink":
         directory.unlink(owner, account(args.account))
-    elif args.command == "export-memory-erasures":
-        from fat_fish.memory.service import MemoryService
-
-        database = path / "ffa-memory.sqlite3"
-        entries = MemoryService(database).export_erasures() if database.is_file() else []
-        with args.destination.open("x", encoding="utf-8") as file:
-            json.dump({"schema": 2, "owner_principal": directory.principal_id(owner), "entries": entries},
-                      file, ensure_ascii=False)
     elif args.command == "room":
         platform, instance, bot, group, thread = args.address
         provider = ProviderId(platform, instance)

@@ -1,13 +1,51 @@
 """SnowLuma and OneBot capabilities exposed to the communication runtime."""
 import asyncio
+from contextvars import ContextVar
+import json
 import logging
+import re
+import secrets
 
 from fat_fish.communication.model import Capability, ChatKind, MessageRetraction
 from fat_fish.adapters.astrbot_communication import AstrBotCommunication, ONEBOT_NAME, convert
 from fat_fish.adapters.onebot_retraction import OneBotRetractions, qq_id
+from fat_fish.adapters.native_receipts import collect_receipts
 
 
 logger = logging.getLogger(__name__)
+_reply_receipts = ContextVar("ffa_onebot_reply_receipts", default=None)
+_SEND_ACTIONS = frozenset({"send_msg", "send_private_msg", "send_group_msg",
+                           "send_private_forward_msg", "send_group_forward_msg"})
+
+
+def _message_id(data):
+    receipt = data.get("message_id") if isinstance(data, dict) else None
+    if type(receipt) in (int, str) and re.fullmatch(r"-?[1-9][0-9]{0,19}", str(receipt)):
+        return str(receipt)
+    return None
+
+
+def _install_receipt_collection():
+    from aiocqhttp.api_impl import UnifiedApi
+
+    original = UnifiedApi.call_action
+    if getattr(original, "_ffa_collect_receipts", False):
+        return
+
+    async def collected(api, action, **params):
+        receipts = _reply_receipts.get()
+        if receipts is None or receipts.transport is not api or action not in _SEND_ACTIONS:
+            return await original(api, action, **params)
+        try:
+            result = await original(api, action, **params)
+        except BaseException:
+            receipts.record(None)
+            raise
+        receipts.record(_message_id(result))
+        return result
+
+    collected._ffa_collect_receipts = True
+    UnifiedApi.call_action = collected
 
 
 class OneBotCommunication(AstrBotCommunication):
@@ -15,6 +53,16 @@ class OneBotCommunication(AstrBotCommunication):
     requires_native_access = True
 
     capabilities = AstrBotCommunication.capabilities | {Capability.RETRACT}
+
+    @staticmethod
+    def collect_native_delivery(event):
+        from aiocqhttp.api_impl import UnifiedApi
+
+        api = getattr(getattr(event, "bot", None), "_api", None)
+        if not isinstance(api, UnifiedApi):
+            return None
+        _install_receipt_collection()
+        return collect_receipts(_reply_receipts, api)
 
     def __init__(self, address, bot, context):
         super().__init__(address, bot, context)
@@ -122,6 +170,82 @@ class OneBotCommunication(AstrBotCommunication):
         else:
             return
         identities.set_native_access(account, room, allowed=allowed)
+
+    async def reply_guarded(self, event, target, text, consume):
+        from aiocqhttp.api_impl import ResultStore, WebSocketReverseApi
+        from aiocqhttp.exceptions import NetworkError
+        from astrbot.core.platform.astr_message_event import AstrMessageEvent
+
+        from fat_fish.memory.reply_guard import Delivery
+
+        if target.provider != self.address or target.bot != self.bot:
+            return Delivery.REVOKED
+        if target.kind is ChatKind.GROUP:
+            action, route = "send_group_msg", "group_id"
+        elif target.kind is ChatKind.PRIVATE:
+            action, route = "send_private_msg", "user_id"
+        else:
+            return Delivery.REVOKED
+        peer = qq_id(target.peer)
+        self_id = qq_id(self.bot)
+        adapter = self.context.platform_instance()
+        if peer is None or self_id is None or adapter is None:
+            return Delivery.REVOKED
+        bot = adapter.get_client()
+        api = getattr(getattr(bot, "_api", None), "_wsr_api", None)
+        if getattr(event, "bot", None) is not bot or not isinstance(api, WebSocketReverseApi):
+            return Delivery.REVOKED
+        socket = api._api_clients.get(self.bot)
+        if socket is None or not callable(getattr(socket, "_send", None)):
+            return Delivery.REVOKED
+
+        # Complete the Quart WebSocket accept before passing the protected text
+        # to the native ASGI sender. Subscribe to the echo before it can arrive.
+        try:
+            await socket.accept()
+        except (OSError, RuntimeError):
+            return Delivery.UNKNOWN
+        # The SDK routes replies through a process-wide echo store. Give each
+        # protected request a nonce that other connected bots cannot predict.
+        sequence = -secrets.randbelow(2**53 - 1) - 1
+        payload = json.dumps({"action": action, "params": {
+            route: int(peer), "self_id": int(self_id), "message": [{"type": "text", "data": {"text": text}}],
+        }, "echo": {"seq": sequence}}, ensure_ascii=False)
+        loop = asyncio.get_running_loop()
+        acknowledgement = asyncio.Task(ResultStore.fetch(sequence, api._timeout_sec), loop=loop, eager_start=True)
+        dispatch = None
+
+        def transfer():
+            nonlocal dispatch
+            if api._api_clients.get(self.bot) is not socket:
+                return False
+            dispatch = asyncio.Task(socket._send(payload), loop=loop, eager_start=True)
+            return True
+
+        try:
+            verdict = consume(transfer)
+            if verdict is not Delivery.SUBMITTED or dispatch is None:
+                return verdict
+            await dispatch
+            response = await acknowledgement
+        except (OSError, NetworkError, RuntimeError, ValueError):
+            return Delivery.UNKNOWN
+        finally:
+            tasks = tuple(task for task in (dispatch, acknowledgement) if task is not None)
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if not isinstance(response, dict) or response.get("status") != "ok":
+            return Delivery.UNKNOWN
+        receipt = _message_id(response.get("data"))
+        if receipt is None:
+            return Delivery.UNKNOWN
+        receipts = _reply_receipts.get()
+        if receipts is not None and receipts.transport is bot._api:
+            receipts.record(receipt)
+        await AstrMessageEvent.send(event, event.plain_result(text))
+        return Delivery.SUBMITTED
 
     async def ready_for_push(self, target):
         if not await self.healthy():

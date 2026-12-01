@@ -19,7 +19,7 @@ class DualPlatformTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.gateway = PlatformGateway(private=Path(self.tmp.name))
+        self.gateway = PlatformGateway(private=Path(self.tmp.name), cognitive=False)
         self.addAsyncCleanup(self.gateway.memory_bridge.stop_maintenance)
         self.runtime = self.gateway.communication()
         self.ids = self.runtime.identities
@@ -157,7 +157,7 @@ class DualPlatformTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(order=order):
                 private = Path(self.tmp.name) / '-'.join(order)
                 private.mkdir()
-                gateway = PlatformGateway(private=private)
+                gateway = PlatformGateway(private=private, cognitive=False)
                 natives = {'office': self.native, QQ.instance: SimpleNamespace(meta=lambda: SimpleNamespace(name='aiocqhttp'))}
                 gateway.context = SimpleNamespace(get_platform_inst=natives.get, send_message=AsyncMock(return_value=True))
                 # Retraction listeners have separate focused coverage. No private
@@ -193,7 +193,7 @@ class DualPlatformTests(unittest.IsolatedAsyncioTestCase):
         from fat_fish.reminders.reminders import ReminderStore
         private = Path(self.tmp.name) / 'reminder-runtime'
         private.mkdir()
-        gateway = PlatformGateway(private=private)
+        gateway = PlatformGateway(private=private, cognitive=False)
         runtime = gateway.communication()
         identities = runtime.identities
         owner = Account(QQ, '32')
@@ -231,7 +231,7 @@ class DualPlatformTests(unittest.IsolatedAsyncioTestCase):
         from fat_fish.reminders.reminders import ReminderStore
         private = Path(self.tmp.name) / 'native-reminder-runtime'
         private.mkdir()
-        gateway = PlatformGateway(private=private)
+        gateway = PlatformGateway(private=private, cognitive=False)
         runtime = gateway.communication()
         owner = Account(QQ, '32')
         ids = runtime.identities

@@ -19,7 +19,6 @@
     "management_schema": 1,
     "instance_schema": 1,
     "snapshot_schema": 2,
-    "livingmemory_native_db_version": 8,
     "unknown_versions": "refuse before activation or data write"
   },
   "installation_state": "Outside the source repository: installation.json and component completion receipts",

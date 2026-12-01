@@ -13,10 +13,11 @@ from fat_fish.communication.model import identifier
 from fat_fish.memory import card, public_experience
 from fat_fish.memory.activity import ActivityKind, ActivityState
 from fat_fish.memory.experience import sensitive_information
+from fat_fish.memory.reasoner import DIMENSIONS
 
 
 logger = logging.getLogger(__name__)
-DIMENSIONS = frozenset({"humor", "banter", "formality", "directness", "detail", "warmth"})
+
 SCHEMA = (
     """CREATE TABLE memory_analysis (
         ref INTEGER PRIMARY KEY REFERENCES activities(ref) ON DELETE CASCADE,

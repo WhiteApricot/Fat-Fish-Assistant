@@ -7,7 +7,7 @@ import math
 from fat_fish.agents.registry import Manifest, Risk, Tool, ToolResult
 from fat_fish.communication.model import key
 from fat_fish.memory.activity import ActivityKind
-from fat_fish.memory.service import encode
+from fat_fish.core.json_encoding import encode
 
 
 MANIFEST = Manifest("dsh-bili-whale", "dsh",

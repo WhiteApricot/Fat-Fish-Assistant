@@ -155,7 +155,7 @@ class ManagementTest(unittest.TestCase):
         from fat_fish_management.instance import require_platform_gateway_release, require_verified_instance
         from fat_fish.communication.registry import ProviderRegistry
         from fat_fish.core.identity import IdentityDirectory
-        from fat_fish.memory.service import MemoryService
+        from fat_fish.memory.recovery import controls_directory, read_repository_status
 
         target = self.root / 'verified'
         release = self.root / 'release'
@@ -175,17 +175,22 @@ class ManagementTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'retired gateway'):
             require_platform_gateway_release(release)
         gateway_entry.write_text('from fat_fish.gateway.platform_gateway import PlatformGateway')
+        with self.assertRaisesRegex(ValueError, 'does not select cognitive memory'):
+            require_platform_gateway_release(release)
+        with gateway_entry.open('a') as stream:
+            stream.write('\ngateway = PlatformGateway(private=None, cognitive=True)\n')
         require_platform_gateway_release(release)
         private = target / 'private'
         self.assertFalse((private / 'p2c-access.json').exists())
         with self.assertRaises(c.Fault):
             c.parser().parse_args(['install', '--owner', '12345'])
         self.assertEqual(IdentityDirectory(private / 'ffa-identities.sqlite3').owner_account(), None)
-        self.assertEqual(MemoryService(private / 'ffa-memory.sqlite3').status()['activities'], 0)
+        database = private / 'ffa-cognitive-memory.sqlite3'
+        self.assertEqual(read_repository_status(database)['active_items'], 0)
+        self.assertTrue((controls_directory(database) / 'trusted.watermark').is_file())
+        self.assertFalse((private / 'ffa-memory.sqlite3').exists())
         from fat_fish_management.data_integrity import validate
-        with patch('fat_fish_management.data_integrity.subprocess.run') as native_validator:
-            self.assertEqual(validate(target, release)['native_memory'], 'unused')
-        native_validator.assert_not_called()
+        self.assertIn('private/ffa-cognitive-memory.sqlite3', validate(target, release)['sqlite'])
         registry = ProviderRegistry(private / 'ffa-communication.json')
         self.assertEqual(registry.configured(), {})
         c.atomic(target / 'data/cmd_config.json', {'platform': [self.platform]})

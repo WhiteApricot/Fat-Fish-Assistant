@@ -4,7 +4,8 @@ from dataclasses import dataclass
 import hashlib
 
 from fat_fish.memory.experience import contains_secret, sensitive_information
-from fat_fish.memory.service import encode, normalize
+from fat_fish.core.json_encoding import encode
+from fat_fish.memory.search_text import normalize
 
 
 PERSONAL_ID = re.compile(r"(?:qq|群号|微信|手机号|身份证)\s*[:：=]?\s*[0-9]{5,}", re.I)

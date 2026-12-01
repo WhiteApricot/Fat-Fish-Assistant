@@ -28,7 +28,9 @@ from fat_fish.commands.agent_tool import ManagementTurn
 from fat_fish.commands.command_help import platform_help
 from fat_fish.commands.registry import ROUTES, Command, CommandRegistry
 from fat_fish.reminders.dispatch import ReminderAccess
-from fat_fish.memory.gateway_bridge import GatewayMemory
+from fat_fish.memory.erasure import LedgerError
+from fat_fish.memory.reply_guard import Delivery
+from fat_fish.memory.runtime import CognitiveRuntime, CompletedTurn
 from fat_fish.gateway.media_ingress import UnsupportedMedia, prepare_media
 from fat_fish.integrations.text_files import release_attachments, upload_attachments
 from fat_fish.integrations.voice_input import VOICE_UNAVAILABLE
@@ -68,11 +70,13 @@ class _ManagementEvent:
 
 
 class PlatformGateway:
-    def __init__(self, *, private):
+    def __init__(self, *, private, cognitive=True, memory_controls=None):
         self.path = Path(private) / "instance-runtime"
         self.context = None
         self.reminders = None
-        self.memory_bridge = GatewayMemory(self)
+        if cognitive is not True:
+            raise ValueError("The platform gateway requires cognitive memory")
+        self.cognitive_memory = CognitiveRuntime(self, controls=memory_controls)
         self.chat_settings = ChatSettings(self.path.with_name("ffa-chat-settings.json"))
         self.runtime = None
         self.registry = ProviderRegistry(self.path.with_name("ffa-communication.json"))
@@ -240,6 +244,9 @@ class PlatformGateway:
         return reply or "当前会话没有可查询的近期指令回执"
 
     async def _help_command(self, runtime, message, admission, words, event):
+        if words[1:] in (["memory"], ["groupmemory"]):
+            return self.cognitive_memory.help(message.conversation.kind is ChatKind.PRIVATE,
+                                              admission.room_moderator)
         config = await asyncio.to_thread(self.chat_settings.read)
         return platform_help(message.conversation.kind is ChatKind.PRIVATE, admission, words[1:],
                              reminders=self.reminders is not None, registry=self.commands,
@@ -413,11 +420,11 @@ class PlatformGateway:
         async def execute(command, *, visible=True):
             selected = command
             if command.name == "memory" and command.args[:1] == ("remember",):
-                from fat_fish.memory.service import normalize
+                from fat_fish.memory.search_text import normalize
 
                 body = command.args[1]
                 key = hashlib.sha256(normalize(body).encode()).hexdigest()[:20]
-                selected = Command(command.name, ("remember", f"note-{key} {body}"))
+                selected = Command(command.name, ("remember", f"note-{key}", body))
             if command.name in {"confirm", "cancel"} and pending is None:
                 receipt = "当前消息发出时没有待确认的操作。"
             else:
@@ -456,16 +463,12 @@ class PlatformGateway:
     async def _memory_command(self, runtime, message, admission, words, event):
         if words[:2] == ["/memory", "reset"] or (
                 message.conversation.kind is ChatKind.GROUP and words[:2] == ["/groupmemory", "reset"]):
-            try:
-                return self._memory_reset(event, message, admission, words)
-            except PermissionError:
-                return "当前范围未启用记忆或权限不足。"
-        if not await self.memory_bridge.handle_preference(event):
-            if (not event.get_extra("_ffa_memory_receipt")
-                    or words[1:2] in (["search"], ["archive"], ["history"], ["card"], ["card-archive"])):
-                await self.memory_bridge.prepare(event)
-            await self.memory_bridge.handle_command(event)
-        return None
+            return self._memory_reset(message, admission, words)
+        try:
+            submit = event.get_extra("_ffa_protected_memory_reply") if not isinstance(event, _ManagementEvent) else None
+            return await self.cognitive_memory.command(runtime, message, admission, words, submit=submit)
+        except LedgerError:
+            return "当前记忆服务不可用。"
 
     async def _role_command(self, runtime, message, admission, words, event):
         command, *args = words
@@ -603,14 +606,22 @@ class PlatformGateway:
                 return "当前权限不足，账号未解绑。"
             return "已解绑目标账号。"
         if pending[0] == "reset-memory":
-            bridge = self.memory_bridge
-            access = bridge._access(event, message)
-            if (access.scope,) != pending[1]:
+            cognition = self.cognitive_memory.gateway
+            if cognition is None:
+                return "当前记忆服务不可用。"
+            scope = cognition._scope(message.conversation, admission.principal_id)
+            if (scope,) != pending[1]:
                 return "当前范围已变化，记忆未清除。"
+
+            def may_reset():
+                current = runtime.authorize(message)
+                return (current is not None and current.principal_id == admission.principal_id
+                        and (message.conversation.kind is ChatKind.PRIVATE or current.room_moderator))
+
             try:
-                await asyncio.to_thread(bridge.memory().reset_scope, access)
-            except PermissionError:
-                return "当前权限不足，记忆未清除。"
+                await self.cognitive_memory.reset(scope, may_reset)
+            except (PermissionError, LedgerError):
+                return "当前权限或记忆状态已变化。"
             return "已清除当前范围的长期记忆。"
         if message.conversation.provider.platform == "qq" and pending[0] in {"group-moderator", "scoped-moderator"}:
             return "QQ 群机器人管理资格随 QQ 或 FFA 全局管理身份更新。"
@@ -741,14 +752,15 @@ class PlatformGateway:
         self.pending.issue(actor, original.storage_key, "room-admission", (room, words[1] == "add"))
         return "请在 90 秒内发送 /confirm 确认群准入变更。"
 
-    def _memory_reset(self, event, message, admission, words):
+    def _memory_reset(self, message, admission, words):
         if len(words) != 2 or (message.conversation.kind != ChatKind.PRIVATE and not admission.room_moderator):
             return "只能在已授权的当前记忆范围申请重置。"
-        bridge = self.memory_bridge
-        access = bridge._access(event, message)
-        access.require(write=True, moderate=access.scope.kind == "group")
+        cognition = self.cognitive_memory.gateway
+        if cognition is None:
+            return "当前记忆服务不可用。"
+        scope = cognition._scope(message.conversation, admission.principal_id)
         actor = (admission.principal_id, message.sender.storage_key)
-        self.pending.issue(actor, message.conversation.storage_key, "reset-memory", (access.scope,))
+        self.pending.issue(actor, message.conversation.storage_key, "reset-memory", (scope,))
         return "请在 90 秒内发送 /confirm 清除当前范围的记忆，或使用 /cancel 取消。"
 
     def communication(self):
@@ -756,8 +768,8 @@ class PlatformGateway:
             self.runtime = CommunicationRuntime(
                 IdentityDirectory(self.path.with_name("ffa-identities.sqlite3")),
                 self.path.with_name("ffa-communication.seen.db"),
-                on_delivery=self.memory_bridge.provider_sent,
-                on_retraction=self.memory_bridge.provider_retracted,
+                on_delivery=self._memory_delivery,
+                on_retraction=self._memory_retracted,
             )
         return self.runtime
 
@@ -781,8 +793,17 @@ class PlatformGateway:
         return ProviderContext(
             lambda: native.get_platform_inst(address.instance), send_native,
             private_dir=self.path.parent, retract_native=self.retract,
-            retraction_source=self.memory_bridge.retraction_source,
+            retraction_source=self._memory_retraction_source,
         )
+
+    async def _memory_delivery(self, runtime, actor, room, operation_id, *, proactive):
+        return await self.cognitive_memory.record_provider_delivery(runtime, actor, room, operation_id, proactive)
+
+    async def _memory_retraction_source(self, notice):
+        return await self.cognitive_memory.retraction_source(notice)
+
+    async def _memory_retracted(self, notice, principal, allowed):
+        return await self.cognitive_memory.retract(notice, principal, allowed)
 
     async def start_configured(self):
         self._stopping = False
@@ -861,7 +882,7 @@ class PlatformGateway:
                         await asyncio.to_thread(runtime.identities.confirm_owner_challenge, account, args[0])
                     else:
                         def erase_previous(principal):
-                            self.memory_bridge.erase_private_principal(principal, message)
+                            self.cognitive_memory.erase_private_principal(principal)
                             self.chat_settings.erase_principal(principal)
                             if self.reminders is not None:
                                 self.reminders.erase_principal(principal)
@@ -960,14 +981,43 @@ class PlatformGateway:
         finally:
             self.chat_turns.resolve(item)
 
-    def finish_pipeline_memory(self, event, succeeded):
+    async def finish_webchat_terminal(self, event):
+        pending = event.get_extra("_ffa_completed_cognitive_turn")
+        if pending is None:
+            return await event.send(None) is True
+        capture, _ = pending
+        receipt = f"native-close:{capture.events[-1].event_id}"
+
+        def commit():
+            acknowledged = replace(capture, deliveries=(*capture.deliveries, (receipt, int(time.time() * 1000))))
+            self.cognitive_memory.commit_native_terminal(acknowledged)
+            event.set_extra("_ffa_native_capture_committed", True)
+
+        try:
+            return await event.send_terminal_with_commit(commit) is True
+        except (LedgerError, OSError, ValueError, sqlite3.Error) as exc:
+            logger.warning("FFA WebChat terminal could not be durably accepted (%s)", type(exc).__name__)
+            return False
+
+    async def finish_pipeline_memory(self, event, succeeded):
         """Called by the native scheduler after its closing frames are complete."""
-        replies = event.get_extra("_ffa_finished_memory_replies", ())
-        event.set_extra("_ffa_finished_memory_replies", None)
-        if succeeded and replies:
-            self.memory_bridge.enqueue_completed_reply(event, replies)
-        else:
-            event.set_extra("_ffa_pending_memory_capture", None)
+        turn = event.get_extra("_ffa_completed_cognitive_turn")
+        event.set_extra("_ffa_completed_cognitive_turn", None)
+        if turn is None:
+            return
+        capture, finish_receive = turn
+        committed = event.get_extra("_ffa_native_capture_committed", False)
+        if not committed and succeeded:
+            committed = await self._persist_completed_memory(capture)
+        await asyncio.to_thread(finish_receive, "completed" if committed else "unknown")
+
+    async def _persist_completed_memory(self, turn):
+        try:
+            await self.cognitive_memory.complete(turn)
+            return True
+        except (OSError, ValueError, sqlite3.Error, LedgerError) as exc:
+            logger.warning("FFA completed-turn memory commit unavailable (%s)", type(exc).__name__)
+            return False
 
     async def _qq_friend_notice(self, runtime, event, message):
         event.stop_event()
@@ -1077,6 +1127,11 @@ class PlatformGateway:
                 await asyncio.to_thread(runtime.finish_receive, message, "retryable")
             raise
         if admission is None:
+            if self.cognitive_memory.gateway is not None:
+                try:
+                    await self.cognitive_memory.reconcile_ingress(runtime, message)
+                except (LedgerError, OSError, sqlite3.Error) as exc:
+                    logger.warning("FFA ingress reconciliation deferred (%s)", type(exc).__name__)
             event.stop_event()
             if timeline is not None:
                 timeline.log()
@@ -1139,10 +1194,26 @@ class PlatformGateway:
         sequence = 0
         turn = None
         schedule = None
-        memory_task = None
-        reply_texts = []
+        deliveries = []
+
+        native_receipt_collector = getattr(slot.provider, "collect_native_delivery", None)
+
+        def collect_delivery():
+            if native_receipt_collector is not None:
+                collection = native_receipt_collector(event)
+                if collection is not None:
+                    return collection
+            return nullcontext()
+
+        def record_delivery(sequence, text=None, native_ids=()):
+            label = f"adapter-submit:{source_message.event_id}:{sequence}"
+            now = int(time.time() * 1000)
+            for index, native_id in enumerate(dict.fromkeys(native_ids or ("",))):
+                receipt = f"{label}:{native_id}" if native_id else label
+                deliveries.append((receipt, now, None if index else text))
         reply_failed = False
         reply_pipeline_done = False
+        capture_generation = None
         persona_result = None
 
         async def ready_to_submit():
@@ -1180,6 +1251,7 @@ class PlatformGateway:
             if event.get_extra("_ffa_reply_superseded", False):
                 return None
             sequence += 1
+            segment = sequence
 
             from fat_fish.integrations.deepseek_tool_output import clean_message, is_intermediate_message
 
@@ -1200,8 +1272,13 @@ class PlatformGateway:
                 submitted = True
                 native_reply = getattr(slot.provider, "reply_native", None)
                 try:
-                    response = (await native_reply(event, message.conversation, result, original_send)
-                                if native_reply else await original_send(result))
+                    with collect_delivery() as native:
+                        receipt_count = len(native.delivered) if native else 0
+                        response = (await native_reply(event, message.conversation, result, original_send)
+                                    if native_reply else await original_send(result))
+                    native_ids = native.delivered[receipt_count:] if native else ()
+                    if native is not None and response is not False:
+                        response = bool(native_ids) and not native.uncertain
                 except BaseException:
                     reply_failed = True
                     raise
@@ -1215,22 +1292,22 @@ class PlatformGateway:
                     if words:
                         self._record_command(receipt_key, words, text.removeprefix("【系统】"))
                 if response is not False and not (receipt or progress):
-                    if event.get_extra("_ffa_reply_is_command"):
-                        await self.memory_bridge.sent(event, result)
-                    else:
-                        reply_texts.append(text if isinstance(text, str) else "")
+                    if not event.get_extra("_ffa_reply_is_command"):
+                        captured = text if response is True and not event.get_extra("_ffa_web_material") else None
+                        record_delivery(segment, captured, native_ids)
                     if event.get_extra("_ffa_original_input") is None:
                         self._record_group_reply(message, admission, event,
                                                  result.get_plain_text() if hasattr(result, "get_plain_text") else "")
                 return response
 
-            return await runtime.reply(message, admission, sequence, send,
+            return await runtime.reply(message, admission, segment, send,
                                        ready=ready_to_submit if turn else None,
                                        commit=turn.commit if turn else None)
 
         async def checked_stream(generator, *args, **kwargs):
             nonlocal sequence
             sequence += 1
+            segment = sequence
 
             async def send(authorize):
                 nonlocal reply_failed
@@ -1264,23 +1341,80 @@ class PlatformGateway:
                         yield part
 
                 try:
-                    with guard(event, check_submission) if guard else nullcontext():
-                        result = await original_stream(guarded(), *args, **kwargs)
+                    with collect_delivery() as native:
+                        receipt_count = len(native.delivered) if native else 0
+                        deliveries_before = len(deliveries)
+                        with guard(event, check_submission) if guard else nullcontext():
+                            result = await original_stream(guarded(), *args, **kwargs)
+                    native_ids = native.delivered[receipt_count:] if native else ()
+                    if native is not None and streamed and result is not False:
+                        result = bool(native_ids) and not native.uncertain
                 except BaseException:
                     reply_failed = True
                     raise
                 if result is False:
                     reply_failed = True
                 if streamed and result is not False:
-                    reply_texts.append(preview)
+                    captured = preview if result is True and not event.get_extra("_ffa_web_material") else None
+                    if len(deliveries) == deliveries_before:
+                        record_delivery(segment, captured, native_ids)
                     if event.get_extra("_ffa_original_input") is None:
                         self._record_group_reply(message, admission, event, preview)
                 return result
 
-            return await runtime.reply(message, admission, sequence, send, check_on_submit=True,
+            return await runtime.reply(message, admission, segment, send, check_on_submit=True,
                                        commit=turn.commit if turn else None)
 
+        native_guarded_reply = getattr(event, "send_guarded_text", None)
+        adapter_guarded_reply = getattr(slot.provider, "reply_guarded", None)
+        if not callable(native_guarded_reply):
+            native_guarded_reply = None
+            if callable(adapter_guarded_reply):
+                async def native_guarded_reply(text, consume):
+                    return await adapter_guarded_reply(event, message.conversation, text, consume)
+
+        async def guarded_recall_send(text, permit):
+            nonlocal sequence
+            await before_reply()
+            if turn is not None:
+                await ready_to_submit()
+            sequence += 1
+            segment = sequence
+
+            async def send(authorize):
+                nonlocal submitted, reply_failed
+
+                def consume(enqueue):
+                    def dispatch():
+                        nonlocal submitted
+                        if not current_context():
+                            return Delivery.REVOKED
+                        authorize()
+                        submitted = True
+                        return Delivery.SUBMITTED if enqueue() else Delivery.UNKNOWN
+                    return permit(dispatch)
+
+                with collect_delivery() as native:
+                    receipt_count = len(native.delivered) if native else 0
+                    verdict = await native_guarded_reply(text, consume)
+                if verdict is Delivery.SUBMITTED:
+                    native_ids = native.delivered[receipt_count:] if native else ()
+                    if native is not None and (not native_ids or native.uncertain):
+                        reply_failed = True
+                        return Delivery.UNKNOWN
+                    record_delivery(segment, native_ids=native_ids)
+                    self._record_group_reply(message, admission, event, text)
+                elif verdict is Delivery.UNKNOWN:
+                    reply_failed = True
+                return verdict
+
+            result = await runtime.reply(message, admission, segment, send, check_on_submit=True,
+                                         commit=turn.commit if turn else None)
+            return result if result is not None else Delivery.UNKNOWN
+
         event.send = checked_send
+        if native_guarded_reply is not None:
+            event.set_extra("_ffa_protected_memory_reply", guarded_recall_send)
         if original_stream is not None:
             event.send_streaming = checked_stream
         try:
@@ -1289,6 +1423,9 @@ class PlatformGateway:
                 completed = True
                 return None
             window = getattr(slot.provider, "reply_window", DEFAULT_REPLY_WINDOW)
+            if window == DEFAULT_REPLY_WINDOW:
+                # Leave time for the native send and the short completion transaction.
+                window = (window[0], window[1] - 1.0)
             if item is not None:
                 turn = self.chat_turns.admit(item, admission.principal_id, reply_window=window)
                 event.set_extra("_ffa_chat_turn", turn)
@@ -1367,10 +1504,6 @@ class PlatformGateway:
                         await self._send_command_receipt(event, command, receipt)
                     completed = True
                     return None
-            if timeline is not None:
-                timeline.mark("memory_start")
-            media_ready = asyncio.Event()
-            memory_task = asyncio.create_task(self.memory_bridge.prepare(event, media_ready=media_ready, defer_capture=True))
             media = getattr(slot.provider, "prepare_media", None)
             def author_allowed(subject):
                 if subject == message.conversation.bot:
@@ -1422,13 +1555,6 @@ class PlatformGateway:
             finally:
                 if timeline is not None:
                     timeline.mark("media_end")
-            media_ready.set()
-            try:
-                await asyncio.wait_for(asyncio.shield(memory_task), timeout=0.65)
-            except TimeoutError:
-                logger.info("FFA memory capture did not finish before chat deadline")
-            if timeline is not None:
-                timeline.mark("memory_end")
             if not await asyncio.to_thread(allowed) or not await self._participate(message, admission, event):
                 event.stop_event()
                 completed = True
@@ -1467,7 +1593,21 @@ class PlatformGateway:
                 return None
             if timeline is not None:
                 timeline.mark("ready")
-            result = await downstream()
+            if self.cognitive_memory.gateway is not None and not event.get_extra("_ffa_material"):
+                try:
+                    capture_generation = await self.cognitive_memory.admit_capture(message, admission.principal_id)
+                except (LedgerError, OSError, sqlite3.Error) as exc:
+                    logger.warning("FFA memory admission unavailable (%s)", type(exc).__name__)
+            recall = None
+            if (self.cognitive_memory.gateway is not None and native_guarded_reply is not None
+                    and not message.media and not event.get_extra("_ffa_material") and not explicit_reminder):
+                def may_recall():
+                    return (turn is None or not turn.superseded) and allowed()
+
+                recall = await self.cognitive_memory.recall(
+                    event, message, admission, may_recall, lambda: turn.version if turn else 0,
+                    guarded_recall_send)
+            result = await downstream() if recall is None else None
             management = event.get_extra("_ffa_management_turn")
             if (event.get_extra("_ffa_management_followup") and event.get_extra("_ffa_agent_finished")
                     and not event.get_extra("_ffa_web_material") and await asyncio.to_thread(allowed)):
@@ -1497,12 +1637,10 @@ class PlatformGateway:
             raise
         finally:
             await release_attachments(event)
-            if memory_task is not None and not memory_task.done():
-                memory_task.cancel()
-                await asyncio.gather(memory_task, return_exceptions=True)
             if turn is not None:
                 self.chat_turns.finish(turn)
             event.set_extra("_ffa_platform_authorize", None)
+            event.set_extra("_ffa_protected_memory_reply", None)
             event.set_extra("_ffa_management_turn", None)
             event.set_extra("_ffa_chat_turn", None)
             event.send = original_send
@@ -1510,13 +1648,21 @@ class PlatformGateway:
                 event.send_streaming = original_stream
             state = ("completed" if completed else "unknown"
                      if submitted or event.get_extra("_ffa_mutating_tool_started") else "retryable")
-            await asyncio.to_thread(runtime.finish_receive, message, state)
-            if reply_pipeline_done and not reply_failed:
-                if event.get_extra("_ffa_native_pipeline_handoff"):
-                    event.set_extra("_ffa_finished_memory_replies", tuple(reply_texts))
-                else:
-                    self.memory_bridge.enqueue_completed_reply(event, tuple(reply_texts))
+            native_handoff = event.get_extra("_ffa_native_pipeline_handoff")
+            capture = None
+            if (capture_generation is not None and reply_pipeline_done and not reply_failed and deliveries):
+                inputs = tuple(item.message for item in turn.items) if turn is not None else (source_message,)
+                capture = CompletedTurn(inputs, admission.principal_id, capture_generation, allowed, tuple(deliveries))
+            if capture is not None and native_handoff:
+                def finish_receive(outcome):
+                    return runtime.finish_receive(message, outcome)
+
+                event.set_extra("_ffa_completed_cognitive_turn", (capture, finish_receive))
             else:
-                event.set_extra("_ffa_pending_memory_capture", None)
+                if capture is not None and not await self._persist_completed_memory(capture):
+                    state = "unknown"
+                if reply_failed and submitted:
+                    state = "unknown"
+                await asyncio.to_thread(runtime.finish_receive, message, state)
             if timeline is not None:
                 timeline.log()
