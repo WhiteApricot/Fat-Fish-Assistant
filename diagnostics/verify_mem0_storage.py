@@ -1,0 +1,117 @@
+"""Exercise the real Mem0/Qdrant/BGE stack with local fault injection."""
+
+import json
+import os
+import subprocess
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from tempfile import TemporaryDirectory
+
+from fat_fish.memory.mem0_adapter import Mem0Adapter
+
+
+def verify(directory):
+    scope = "test-scope"
+    message = [{"role": "user", "content": "我喜欢无糖乌龙茶。"}]
+    adapter = Mem0Adapter(directory, api_key="offline-probe")
+    started, release = threading.Event(), threading.Event()
+    try:
+        try:
+            second = Mem0Adapter(directory, api_key="offline-probe")
+        except RuntimeError as error:
+            assert "already accessed" in str(error)
+        else:
+            second.close()
+            raise AssertionError("A second Qdrant Local owner opened the same directory")
+
+        def generate(**kwargs):
+            started.set()
+            if not release.wait(10):
+                raise TimeoutError("probe model timeout")
+            return json.dumps({"memory": [{"text": "用户喜欢无糖乌龙茶。"}]})
+
+        adapter.sdk.llm.generate_response = generate
+        checkpoint = adapter.checkpoint(scope)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            writing = pool.submit(adapter.add, message, scope, "one")
+            try:
+                assert started.wait(10)
+                assert pool.submit(adapter.search, "乌龙茶", scope).result(2) == []
+                assert not writing.done()
+            finally:
+                release.set()
+            written = writing.result(10)
+        assert len(written) == 1
+        assert len(adapter.checkpoint(scope)) == 1
+        assert adapter.search("乌龙茶", scope)
+        assert not adapter.search("乌龙茶", "another-scope")
+        before_duplicate = adapter.checkpoint(scope)
+        assert adapter.add(message, scope, "duplicate") == []
+        adapter.rollback(scope, "duplicate", before_duplicate)
+        adapter.rollback(scope, "one", checkpoint)
+        assert adapter.scan(scope, "one") == []
+        assert adapter.checkpoint(scope) == checkpoint
+        written = adapter.add(message, scope, "persist")
+        assert len(written) == 1
+        memory_id = written[0]["id"]
+        adapter.update(memory_id, scope, "用户现在喜欢无糖绿茶。")
+
+        bad_scope = "partial"
+        upsert = adapter.client.upsert
+
+        def partial_insert(collection_name, points):
+            if any("苏打水" in point.payload["data"] for point in points):
+                raise OSError("injected vector rejection")
+            return upsert(collection_name=collection_name, points=points)
+
+        adapter.client.upsert = partial_insert
+        adapter.sdk.llm.generate_response = lambda **kwargs: json.dumps({"memory": [
+            {"text": "用户喜欢无糖乌龙茶。"}, {"text": "用户喝苏打水。"},
+        ]})
+        try:
+            adapter.add(message, bad_scope, "partial")
+        except Exception:
+            assert len(adapter.scan(bad_scope, "partial")) == 1
+        else:
+            raise AssertionError("Partial operation reported success")
+        adapter.rollback(bad_scope, "partial", [])
+        assert not adapter.scan(bad_scope) and not adapter.checkpoint(bad_scope)
+    finally:
+        adapter.close()
+
+    reopened = Mem0Adapter(directory, api_key="offline-probe")
+    try:
+        assert "绿茶" in reopened.scan(scope, "persist")[0]["memory"]
+        assert reopened.delete(memory_id, scope)
+        reopened.clear_context(scope)
+        assert not reopened.scan(scope)
+        assert not reopened.checkpoint(scope)
+    finally:
+        reopened.close()
+
+    child = subprocess.run([sys.executable, __file__, "crash", directory], check=False)
+    assert child.returncode == 42
+    recovered = Mem0Adapter(directory, api_key="offline-probe")
+    try:
+        assert recovered.scan("crash-scope", "crash-operation")
+        assert recovered.checkpoint("crash-scope")
+        recovered.rollback("crash-scope", "crash-operation", [])
+        assert not recovered.scan("crash-scope")
+        assert not recovered.checkpoint("crash-scope")
+    finally:
+        recovered.close()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "crash":
+        crashed = Mem0Adapter(sys.argv[2], api_key="offline-probe")
+        crashed.sdk.llm.generate_response = lambda **kwargs: json.dumps({
+            "memory": [{"text": "用户喜欢无糖乌龙茶。"}],
+        })
+        crashed.add([{"role": "user", "content": "我喜欢无糖乌龙茶。"}],
+                    "crash-scope", "crash-operation")
+        os._exit(42)
+    with TemporaryDirectory() as directory:
+        verify(directory)
+    print("PASS: persistent SDK storage, rollback, scope isolation and recall during model wait")
