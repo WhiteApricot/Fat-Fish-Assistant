@@ -20,7 +20,7 @@ class FaultBackend:
     def checkpoint(self, namespace):
         return list(self.messages.get(namespace, []))
 
-    def add(self, messages, namespace, operation_id):
+    def add(self, messages, namespace, operation_id, *, infer=True):
         text = messages[0]["content"]
         self.calls.append(operation_id)
         self.messages.setdefault(namespace, []).append(text)
@@ -114,6 +114,42 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
         await self.runtime.start()
         await self.evidence("durable")
         self.assertEqual(self.backend.calls, [operation])
+
+    async def test_source_authorization_changes_fence_late_writes_and_reads(self):
+        allowed = {"source"}
+        self.runtime.authorize_source = lambda ref, principal: ref in allowed and principal == "principal"
+        await self.runtime.submit(SourceEvent("first", self.scope, "original", "principal",
+                                              authorization_ref="source"))
+        old = await self.evidence("original")
+        await self.runtime.submit(SourceEvent("second", self.scope, "slow", "principal",
+                                              authorization_ref="source"))
+        self.assertTrue(await asyncio.to_thread(self.backend.extracting.wait, 2))
+        allowed.clear()
+        self.assertFalse(await self.runtime.evidence_active(old))
+        self.assertEqual(await self.runtime.recall("q", (self.scope,)), [])
+        self.backend.resume.set()
+        for _ in range(100):
+            if len(self.backend.points) == 1:
+                break
+            await asyncio.sleep(.02)
+        self.assertEqual(len(self.backend.points), 1)
+
+    async def test_correction_publishes_replacement_before_retiring_old_memory(self):
+        await self.runtime.submit(SourceEvent("first", self.scope, "original", "principal"))
+        old = (await self.evidence("original"))[0]
+        self.assertEqual(await self.runtime.correct(self.scope, old.memory_id, SourceEvent(
+            "other", self.scope, "misattributed", "intruder", role="confirmed", source_ref="cmd-2")), "denied")
+        replacement = SourceEvent("corrected", self.scope, "slow", "principal", role="confirmed",
+                                  source_ref="cmd-1")
+        self.assertEqual(await self.runtime.correct(self.scope, old.memory_id, replacement), "accepted")
+        self.assertTrue(await asyncio.to_thread(self.backend.extracting.wait, 2))
+        self.assertTrue(await self.runtime.evidence_active([old]))
+        self.assertEqual([r.text for r in await self.runtime.recall("q", (self.scope,))], ["original"])
+        self.backend.resume.set()
+        rows = await self.evidence("slow")
+        self.assertEqual([(row.text, row.source_ref, row.direct) for row in rows], [("slow", "cmd-1", True)])
+        self.assertFalse(await self.runtime.evidence_active([old]))
+        self.assertEqual(await self.runtime.correct(self.scope, old.memory_id, replacement), "duplicate")
 
     async def test_public_and_work_only_recalled_under_current_verified_grants(self):
         scopes = (Scope("tenant", "bot", "public", "channel"),

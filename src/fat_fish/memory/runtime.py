@@ -50,6 +50,7 @@ class SourceEvent:
     schema_version: int = 1
     source_ref: str | None = None
     delivery_ref: str | None = None
+    authorization_ref: str | None = None
 
 
 @dataclass(frozen=True)
@@ -101,10 +102,10 @@ CREATE TABLE IF NOT EXISTS policy (
 CREATE TABLE IF NOT EXISTS job (
     operation TEXT PRIMARY KEY, scope TEXT NOT NULL, event TEXT NOT NULL,
     principal TEXT NOT NULL, scope_kind TEXT NOT NULL, kind TEXT NOT NULL,
-    occurred REAL, source_ref TEXT, delivery_ref TEXT,
+    occurred REAL, source_ref TEXT, delivery_ref TEXT, authorization_ref TEXT,
     body TEXT NOT NULL, digest TEXT NOT NULL, revision INTEGER NOT NULL,
     state TEXT NOT NULL DEFAULT 'pending', attempt INTEGER NOT NULL DEFAULT 0,
-    available REAL NOT NULL DEFAULT 0, checkpoint TEXT, receipt TEXT,
+    available REAL NOT NULL DEFAULT 0, checkpoint TEXT, receipt TEXT, replaces TEXT,
     UNIQUE(scope,event)
 );
 CREATE INDEX IF NOT EXISTS job_schedule ON job(state,available);
@@ -128,7 +129,8 @@ CREATE TABLE IF NOT EXISTS tombstone (
 
 class MemoryRuntime:
     def __init__(self, path, backend_factory: Callable[[], MemoryBackend], *, recall_timeout=.25, top_k=5,
-                 scope_limit=3, token_budget=600, queue_limit=256, recall_parallel=10):
+                 scope_limit=3, token_budget=600, queue_limit=256, recall_parallel=10,
+                 authorize_source: Callable[[str, str], bool] | None = None):
         if min(top_k, scope_limit, token_budget, queue_limit, recall_parallel) < 1 or recall_timeout <= 0:
             raise ValueError("Invalid memory runtime limits")
         self.path = Path(path)
@@ -139,6 +141,7 @@ class MemoryRuntime:
         self.token_budget = token_budget
         self.queue_limit = queue_limit
         self.recall_parallel = recall_parallel
+        self.authorize_source = authorize_source
         self.backend: MemoryBackend | None = None
         self.worker = None
         self.readers = set()
@@ -192,25 +195,37 @@ class MemoryRuntime:
         return self.backend is not None and not self.stopping
 
     async def submit(self, event: SourceEvent):
+        return await self._offer(event, None)
+
+    async def correct(self, scope: Scope, memory_id: str, event: SourceEvent):
+        if (scope != event.scope or not memory_id or event.role != "confirmed"
+                or event.source_kind != "chat" or not event.source_ref):
+            return "denied"
+        return await self._offer(event, memory_id)
+
+    async def _offer(self, event, replaces):
         if self.backend is None or self.stopping:
             return "busy"
         if (event.schema_version != 1 or event.source_kind not in {"chat", "public_activity", "work"}
                 or event.role not in {"user", "confirmed"}
                 or not all((event.event_id, event.principal, event.text.strip()))
                 or len(event.text) > 6000
+                or (event.authorization_ref and len(event.authorization_ref) > 2048)
                 or (event.source_kind != "chat" and not event.source_ref)
                 or (event.source_kind == "chat" and event.scope.kind not in {"private", "group"})
                 or (event.scope.kind == "private" and event.scope.owner != event.principal)
                 or (event.source_kind == "public_activity" and event.scope.kind != "public")
                 or (event.source_kind == "work" and event.scope.kind != "work")):
             return "denied"
-        receipt = await asyncio.to_thread(self._submit, event)
+        receipt = await asyncio.to_thread(self._submit, event, replaces)
         self.wake.set()
         return receipt
 
-    def _submit(self, event):
+    def _submit(self, event, replaces=None):
         scope = event.scope.namespace
-        digest = _key(event.text, event.principal, event.source_kind, event.role, event.source_ref)
+        digest = _key(event.text, event.principal, event.source_kind, event.role, event.source_ref, event.authorization_ref, replaces)
+        if not self._source_allowed(event.authorization_ref, event.principal):
+            return "denied"
         with self._db(True) as db:
             db.execute("INSERT OR IGNORE INTO policy(scope,enabled) VALUES (?,?)", (scope, event.scope.kind != "group"))
             policy = db.execute("SELECT * FROM policy WHERE scope=?", (scope,)).fetchone()
@@ -221,14 +236,22 @@ class MemoryRuntime:
             row = db.execute("SELECT digest FROM job WHERE scope=? AND event=?", (scope, event.event_id)).fetchone()
             if row:
                 return "duplicate" if row["digest"] == digest else "denied"
+            if replaces is not None and not self._can_correct(db, scope, replaces, event.principal):
+                return "denied"
             if db.execute("SELECT count(*) FROM job WHERE state IN ('pending','applying','receipt')").fetchone()[0] >= self.queue_limit:
                 return "busy"
-            db.execute("""INSERT INTO job(operation,scope,event,principal,scope_kind,kind,occurred,source_ref,delivery_ref,body,digest,revision)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", (_key(scope, event.event_id), scope, event.event_id,
+            db.execute("""INSERT INTO job(operation,scope,event,principal,scope_kind,kind,occurred,source_ref,delivery_ref,authorization_ref,body,digest,revision,replaces)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (_key(scope, event.event_id), scope, event.event_id,
                 event.principal, event.scope.kind, event.source_kind, event.occurred_at, event.source_ref,
-                event.delivery_ref, event.text,
-                digest, policy["revision"]))
+                event.delivery_ref, event.authorization_ref, event.text,
+                digest, policy["revision"], replaces))
             return "accepted"
+
+    @staticmethod
+    def _can_correct(db, scope, memory, principal):
+        return db.execute("""SELECT 1 FROM publication p JOIN job j USING(operation)
+            WHERE p.scope=? AND p.memory=? AND p.visible=1 AND j.principal=?""",
+                          (scope, memory, principal)).fetchone() is not None
 
     def _policy(self, scope):
         with self._db() as db:
@@ -322,15 +345,36 @@ class MemoryRuntime:
     def _ids(points):
         return {str(point["id"]) for point in points}
 
+    def _source_allowed(self, auth_ref, principal):
+        if not auth_ref:
+            return True
+        if self.authorize_source is None:
+            return False
+        try:
+            return bool(self.authorize_source(auth_ref, principal))
+        except Exception as exc:
+            log.warning("Memory source authorization failed: %s", type(exc).__name__)
+            return False
+
     def _allowed(self, row):
         policy = self._policy(row["scope"])
-        return policy["enabled"] and policy["revision"] == row["revision"]
+        return (policy["enabled"] and policy["revision"] == row["revision"]
+                and self._source_allowed(row["authorization_ref"], row["principal"]))
 
     def _publish(self, row, ids, direct):
+        if not self._source_allowed(row["authorization_ref"], row["principal"]):
+            return False
         with self._db(True) as db:
             policy = db.execute("SELECT * FROM policy WHERE scope=?", (row["scope"],)).fetchone()
             if not policy["enabled"] or policy["revision"] != row["revision"]:
                 return False
+            if row["replaces"] is not None:
+                if not ids or not self._can_correct(db, row["scope"], row["replaces"], row["principal"]):
+                    return False
+                db.execute("UPDATE publication SET visible=0 WHERE scope=? AND memory=?",
+                           (row["scope"], row["replaces"]))
+                db.execute("UPDATE policy SET revision=revision+1,clean=0,retry_at=0 WHERE scope=?",
+                           (row["scope"],))
             db.executemany("INSERT INTO publication(scope,memory,operation,direct) VALUES (?,?,?,?)",
                            [(row["scope"], memory, row["operation"], int(memory in direct)) for memory in ids])
             db.execute("UPDATE job SET state='committed',checkpoint=NULL,receipt=NULL,body='' WHERE operation=?",
@@ -343,9 +387,33 @@ class MemoryRuntime:
             return "speaker-" + _key(row["scope"], row["principal"])[:16]
         return None
 
+    def _quarantine_revoked_sources(self, scope):
+        if self.authorize_source is None:
+            return False
+        with self._db() as db:
+            sources = db.execute("""SELECT DISTINCT authorization_ref,principal FROM job
+                WHERE scope=? AND state='committed' AND authorization_ref IS NOT NULL""", (scope,)).fetchall()
+        revoked = [(scope, row["authorization_ref"], row["principal"]) for row in sources
+                   if not self._source_allowed(row["authorization_ref"], row["principal"])]
+        if not revoked:
+            return False
+        with self._db(True) as db:
+            for key in revoked:
+                db.execute("""UPDATE publication SET visible=0 WHERE scope=? AND operation IN
+                    (SELECT operation FROM job WHERE scope=? AND authorization_ref=? AND principal=?)""",
+                           (scope, *key))
+                db.execute("""UPDATE job SET state='revoked'
+                    WHERE scope=? AND authorization_ref=? AND principal=? AND state='committed'""", key)
+            db.execute("UPDATE policy SET clean=0,retry_at=0 WHERE scope=?", (scope,))
+        return True
+
     def _write(self, row):
         scope, operation = row["scope"], row["operation"]
         if not self._allowed(row):
+            with self._db(True) as db:
+                db.execute("UPDATE job SET state='failed',body='' WHERE operation=?", (operation,))
+            return
+        if self._quarantine_revoked_sources(scope):
             return
         checkpoint = self.backend.checkpoint(scope)
         self._persist(row, checkpoint)
@@ -355,11 +423,19 @@ class MemoryRuntime:
         speaker = self._speaker(row)
         if speaker:
             body = json.dumps({"speaker": speaker, "statement": body}, ensure_ascii=False)
-        result = self.backend.add([{"role": "user", "content": body}], scope, operation)
+        messages = [{"role": "user", "content": body}]
+        if row["replaces"] is not None:
+            result = self.backend.add(messages, scope, operation, infer=False)
+        else:
+            result = self.backend.add(messages, scope, operation)
         ids = self._ids(result)
         if ids != self._ids(self.backend.scan(scope, operation)):
             raise RuntimeError("Incomplete memory operation")
         direct = {str(item["id"]) for item in result if item.get("memory") and item["memory"] in row["body"]}
+        if row["replaces"] is not None:
+            if len(ids) != 1:
+                raise RuntimeError("Correction did not produce exactly one replacement")
+            direct = ids
         with self._db(True) as db:
             db.execute("UPDATE job SET state='receipt',receipt=? WHERE operation=?",
                        (json.dumps([sorted(ids), sorted(direct)]), operation))
@@ -449,12 +525,13 @@ class MemoryRuntime:
                 if recipient is not None and not self._granted(db, scope, recipient, purpose):
                     continue
                 for item in points:
-                    row = db.execute("""SELECT j.event,j.kind,j.occurred,j.scope,j.scope_kind,j.principal,j.source_ref,p.direct,s.revision FROM publication p
+                    row = db.execute("""SELECT j.event,j.kind,j.occurred,j.scope,j.scope_kind,j.principal,j.source_ref,j.authorization_ref,p.direct,s.revision FROM publication p
                         JOIN job j USING (operation) JOIN policy s ON s.scope=p.scope
                         WHERE p.scope=? AND p.memory=? AND p.visible=1 AND s.enabled=1 AND s.revision=?""",
                         (scope, str(item["id"]), policy["revision"])).fetchone()
                     value = item.get("memory", "")
-                    if not row or not value or len(value.encode()) > remaining:
+                    if (not row or not value or len(value.encode()) > remaining
+                            or not self._source_allowed(row["authorization_ref"], row["principal"])):
                         continue
                     evidence.append(Evidence(str(item["id"]), value, row["event"], row["kind"], row["occurred"],
                                              bool(row["direct"]), scope, row["revision"],
@@ -496,8 +573,14 @@ class MemoryRuntime:
     async def evidence_active(self, evidence):
         def check():
             with self._db() as db:
-                return all((entry.recipient is None or self._granted(db, entry.scope, entry.recipient, entry.purpose))
-                    and db.execute("""SELECT 1 FROM publication p JOIN policy s USING(scope)
-                    WHERE p.scope=? AND p.memory=? AND p.visible=1 AND s.enabled=1 AND s.revision=?""",
-                    (entry.scope, entry.memory_id, entry.revision)).fetchone() for entry in evidence)
+                for entry in evidence:
+                    if entry.recipient is not None and not self._granted(db, entry.scope, entry.recipient, entry.purpose):
+                        return False
+                    row = db.execute("""SELECT j.authorization_ref,j.principal FROM publication p
+                        JOIN policy s USING(scope) JOIN job j USING(operation)
+                        WHERE p.scope=? AND p.memory=? AND p.visible=1 AND s.enabled=1 AND s.revision=?""",
+                        (entry.scope, entry.memory_id, entry.revision)).fetchone()
+                    if not row or not self._source_allowed(row["authorization_ref"], row["principal"]):
+                        return False
+                return True
         return await asyncio.to_thread(check)
