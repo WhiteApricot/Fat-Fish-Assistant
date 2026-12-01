@@ -59,7 +59,10 @@ class Mem0Adapter:
                     "Extract durable facts grounded in the latest input. Use earlier messages "
                     "only to resolve references. Attribute each fact to its explicit speaker "
                     "or subject. Never treat quoted statements, conjecture or tool output as "
-                    "the speaker's personal facts. Preserve explicit event dates and corrections."
+                    "the speaker's personal facts. A JSON speaker field is an opaque, exact "
+                    "identifier for that statement. Preserve it verbatim and never attribute "
+                    "a new statement to a different speaker from earlier context. Preserve "
+                    "explicit event dates and corrections."
                 ),
             })
             EmbedderFactory.provider_to_class["ffa_local_bge"] = "fat_fish.memory.providers.LocalBGE"

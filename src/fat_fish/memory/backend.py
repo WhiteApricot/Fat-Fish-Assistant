@@ -4,7 +4,8 @@ from typing import Protocol
 
 
 class MemoryBackend(Protocol):
-    def add(self, messages: list[dict], namespace: str, operation_id: str) -> list[dict]: ...
+    def add(self, messages: list[dict], namespace: str, operation_id: str,
+            *, infer: bool = True) -> list[dict]: ...
 
     def search(self, query: str, namespace: str, limit: int = 5) -> list[dict]: ...
 

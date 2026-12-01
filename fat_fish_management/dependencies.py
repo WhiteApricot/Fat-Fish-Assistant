@@ -25,7 +25,7 @@ import zipfile
 from pathlib import Path, PurePosixPath
 
 PROJECT=Path(__file__).resolve().parents[1]
-DEFAULT_PLUGINS=['astrbot_plugin_livingmemory','astrbot_plugin_continuous_message','meme_manager']
+DEFAULT_PLUGINS=['astrbot_plugin_continuous_message','meme_manager']
 RELEASE_LAYOUT='runtime-tree-v1'
 
 def link_or_copy(source,target):

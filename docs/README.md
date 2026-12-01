@@ -4,6 +4,7 @@
 
 - 安装与使用：[快速开始](QUICK_START.md)、[功能总览](FEATURES.md)、[聊天指令](COMMAND_REFERENCE.md)、[账号与权限](PERMISSIONS.md)、[长期记忆](MEMORY.md)。
 - 运维与数据：[日常运维](OPERATIONS.md)、[故障排查](TROUBLESHOOTING.md)、[加密换机](MIGRATION.md)、[数据与隐私](DATA_AND_PRIVACY.md)。
+- 记忆部署：[Mem0 启用与回滚](MEM0_OPERATIONS.md)。
 
 ## 平台与外部服务
 
