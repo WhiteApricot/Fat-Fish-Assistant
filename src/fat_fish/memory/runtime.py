@@ -361,10 +361,10 @@ class MemoryRuntime:
     def _allowed(self, row):
         policy = self._policy(row["scope"])
         return (policy["enabled"] and policy["revision"] == row["revision"]
-                and self._source_allowed(row["authorization_ref"], row["principal"]))
+                and self._source_allowed(row["authorization_ref"], row["principal"], strict=True))
 
     def _publish(self, row, ids, direct):
-        if not self._source_allowed(row["authorization_ref"], row["principal"]):
+        if not self._source_allowed(row["authorization_ref"], row["principal"], strict=True):
             return False
         with self._db(True) as db:
             policy = db.execute("SELECT * FROM policy WHERE scope=?", (row["scope"],)).fetchone()
