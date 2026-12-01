@@ -345,7 +345,7 @@ class MemoryRuntime:
     def _ids(points):
         return {str(point["id"]) for point in points}
 
-    def _source_allowed(self, auth_ref, principal):
+    def _source_allowed(self, auth_ref, principal, *, strict=False):
         if not auth_ref:
             return True
         if self.authorize_source is None:
@@ -353,6 +353,8 @@ class MemoryRuntime:
         try:
             return bool(self.authorize_source(auth_ref, principal))
         except Exception as exc:
+            if strict:
+                raise
             log.warning("Memory source authorization failed: %s", type(exc).__name__)
             return False
 
@@ -394,7 +396,7 @@ class MemoryRuntime:
             sources = db.execute("""SELECT DISTINCT authorization_ref,principal FROM job
                 WHERE scope=? AND state='committed' AND authorization_ref IS NOT NULL""", (scope,)).fetchall()
         revoked = [(scope, row["authorization_ref"], row["principal"]) for row in sources
-                   if not self._source_allowed(row["authorization_ref"], row["principal"])]
+                   if not self._source_allowed(row["authorization_ref"], row["principal"], strict=True)]
         if not revoked:
             return False
         with self._db(True) as db:
