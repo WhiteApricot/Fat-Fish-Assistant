@@ -1154,8 +1154,6 @@ class PlatformGateway:
                 return None
             if event.get_extra("_ffa_management_done") and not (progress or receipt or persona or event.get_extra("_ffa_web_material")):
                 return None
-            if not (progress or receipt or persona):
-                await before_reply()
             if event.get_extra("_ffa_reply_superseded", False):
                 return None
             sequence += 1
@@ -1172,6 +1170,16 @@ class PlatformGateway:
                 if clean_message(result) and not result.chain:
                     return None
 
+            paced = not (progress or receipt or persona)
+
+            async def ready_for_reply():
+                if paced:
+                    await before_reply()
+                if turn is not None:
+                    await ready_to_submit()
+                if event.get_extra("_ffa_reply_superseded", False) or not current_context():
+                    raise Superseded("FFA reply source or memory authorization changed")
+
             async def send(_):
                 nonlocal submitted
                 if not current_context() or not await self.memory_bridge.reply_valid(event):
@@ -1180,6 +1188,8 @@ class PlatformGateway:
                 native_reply = getattr(slot.provider, "reply_native", None)
                 response = (await native_reply(event, message.conversation, result, original_send)
                             if native_reply else await original_send(result))
+                if response is not False:
+                    event.set_extra("_ffa_native_reply_complete", time.monotonic())
                 if receipt:
                     event.set_extra("_ffa_management_receipt_acked", response is not False)
                 text = result.get_plain_text() if hasattr(result, "get_plain_text") else result
@@ -1195,7 +1205,7 @@ class PlatformGateway:
                 return response
 
             return await runtime.reply(message, admission, sequence, send,
-                                       ready=ready_to_submit if turn else None,
+                                       ready=ready_for_reply,
                                        commit=turn.commit if turn else None)
 
         async def checked_stream(generator, *args, **kwargs):
@@ -1237,6 +1247,7 @@ class PlatformGateway:
                 with guard(event, check_submission) if guard else nullcontext():
                     result = await original_stream(guarded(), *args, **kwargs)
                 if streamed and result is not False:
+                    event.set_extra("_ffa_native_reply_complete", time.monotonic())
                     await self.memory_bridge.sent(event, streamed_text=preview)
                     if event.get_extra("_ffa_original_input") is None:
                         self._record_group_reply(message, admission, event, preview)

@@ -226,6 +226,33 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("简短", receipts[0])
         self.assertIn("标准", receipts[1])
 
+    async def test_reply_claim_precedes_pace_and_cancel_releases_it(self):
+        owner = Account(self.providers[0], "31")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        self.gateway.context = SimpleNamespace(get_registered_star=lambda _: None)
+        event = NativeEvent("lark", owner.provider.instance, sender=owner.subject, ident="1531", text="你好")
+        source = convert(event)
+        scope = "reply:" + source.conversation.storage_key
+        operation = source.event_id + ":1"
+        entered = asyncio.Event()
+
+        async def wait_for_pace():
+            entered.set()
+            self.assertEqual(self.runtime.seen.delivery(scope, operation), "processing")
+            await asyncio.Future()
+
+        async def downstream():
+            await event.send("response")
+
+        with patch("fat_fish.gateway.reply_schedule.ReplySchedule.wait", side_effect=wait_for_pace):
+            task = asyncio.create_task(self.gateway.run(event, downstream))
+            await asyncio.wait_for(entered.wait(), 5)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual(event.sent, [])
+        self.assertIsNone(self.runtime.seen.delivery(scope, operation))
+
     async def test_new_input_supersedes_unsent_reply_and_moves_ingress_deadline(self):
         owner = Account(self.providers[0], "31")
         self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
