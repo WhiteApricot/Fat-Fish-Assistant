@@ -1316,12 +1316,22 @@ class PlatformGateway:
 
             async def send(_):
                 nonlocal submitted
-                if not current_context() or not await self.memory_bridge.reply_valid(event):
+                if not current_context():
+                    logger.info("FFA reply blocked before native send: source changed (event=%s)", source_message.event_id)
+                    raise Superseded("FFA reply source or memory authorization changed")
+                if not await self.memory_bridge.reply_valid(event):
+                    logger.info("FFA reply blocked before native send: memory evidence unavailable (event=%s)",
+                                source_message.event_id)
                     raise Superseded("FFA reply source or memory authorization changed")
                 submitted = True
                 native_reply = getattr(slot.provider, "reply_native", None)
-                response = (await native_reply(event, message.conversation, result, original_send)
-                            if native_reply else await original_send(result))
+                try:
+                    response = (await native_reply(event, message.conversation, result, original_send)
+                                if native_reply else await original_send(result))
+                except (Exception, asyncio.CancelledError) as exc:
+                    logger.warning("FFA native reply failed (event=%s, error=%s)",
+                                   source_message.event_id, type(exc).__name__)
+                    raise
                 if response is not False:
                     event.set_extra("_ffa_native_reply_complete", time.monotonic())
                 return response

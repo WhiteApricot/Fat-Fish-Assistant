@@ -194,7 +194,9 @@ class Mem0GatewayMemory:
             _, _, allowed = self._turn(event)
             return (self.runtime is not None and await asyncio.to_thread(allowed)
                     and await self.runtime.evidence_active(evidence))
-        except Exception:
+        except Exception as exc:
+            logger.warning("FFA reply memory evidence check failed (%s, sqlite_code=%s)",
+                           type(exc).__name__, getattr(exc, "sqlite_errorname", None))
             return False
 
     async def retraction_source(self, notice):
