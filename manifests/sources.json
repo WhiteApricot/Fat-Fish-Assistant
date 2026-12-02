@@ -15,21 +15,6 @@
     "patch_sha256": "78de5e8ddbe27e9bbf8efe1a5d080e5c2d4cf1d23ce44d62adee0a7dc65a6257"
   },
   {
-    "name": "astrbot_plugin_livingmemory",
-    "commit": "e95a5a9fa5f8a47f4d0b7274c1b646ea322b3d0b",
-    "archive_sha256": "343ca1c45bffa79c006096de966f0233a0368e36f76d060531c3501617d780e2",
-    "changes": 6,
-    "repository": "https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory",
-    "url": "https://codeload.github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory/zip/e95a5a9fa5f8a47f4d0b7274c1b646ea322b3d0b",
-    "filename": "astrbot_plugin_livingmemory-e95a5a9fa5f8a47f4d0b7274c1b646ea322b3d0b.zip",
-    "license": "AGPL-3.0",
-    "target": "plugins/astrbot_plugin_livingmemory",
-    "license_source": "https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory/blob/e95a5a9fa5f8a47f4d0b7274c1b646ea322b3d0b/LICENSE",
-    "strip_prefix": "astrbot_plugin_livingmemory-e95a5a9fa5f8a47f4d0b7274c1b646ea322b3d0b/",
-    "patches": "patches/astrbot_plugin_livingmemory/changes.json",
-    "patch_sha256": "85f5a4c731e31ee44c5e8f7434eafbf0c08570935c96a96bdddd2b09ebc6f4e1"
-  },
-  {
     "name": "astrbot_plugin_continuous_message",
     "commit": "4a2a52ba90544d1527a72602762ae5ce3ae27dca",
     "archive_sha256": "bfefb9ef7cb61c739c092f14c088716564b0fb8dce1e50f67e323108055bb7fc",

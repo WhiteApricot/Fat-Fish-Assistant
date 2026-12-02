@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import hashlib
 
 from fat_fish.memory.experience import contains_secret, sensitive_information
-from fat_fish.memory.service import encode, normalize
+from fat_fish.agents.codec import encode, normalize
 
 
 PERSONAL_ID = re.compile(r"(?:qq|群号|微信|手机号|身份证)\s*[:：=]?\s*[0-9]{5,}", re.I)
@@ -52,16 +52,7 @@ def check_external_output(memory, access, arguments, *, protected_ids=()):
         raise PermissionError("External output contains sensitive data or protected identity")
     # The host independently authorizes provenance and knows the exact target
     # account. This check catches verbatim reuse of locally scoped data as well.
-    with memory.transaction() as db:
-        rows = db.execute("""SELECT summary AS text FROM activities
-            WHERE scope=? AND redacted=0 AND producer='core'
-              AND kind IN ('message_received','message_sent')
-              AND summary NOT IN ('收到消息','通信适配器已返回回复提交')
-            UNION ALL
-            SELECT v.content FROM fact_versions v
-            WHERE v.scope=? AND v.content IS NOT NULL""", (access.scope.storage_key,) * 2)
-        for row in rows:
-            value = normalize(row["text"])
-            if value and any(value in text for text in values):
-                raise PermissionError("External output repeats scoped memory")
+    check_scoped = getattr(memory, "contains_scoped_output", None)
+    if not callable(check_scoped) or check_scoped(access, values):
+        raise PermissionError("External output could not be cleared against scoped data")
     access.require(write=True)

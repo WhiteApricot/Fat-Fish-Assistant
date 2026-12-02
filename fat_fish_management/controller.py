@@ -47,18 +47,13 @@ P2F_R1_PATCH_TRANSITION=(
 
 COMPONENT_LAYOUT_PATCH = '690344201ffa2b36c23a67e612eb3eaeb3ce6ff1dd11ef31a0cba85928fdc0ac'
 
-PRE_NORMALIZATION_PATCHES = {'astrbot': '690344201ffa2b36c23a67e612eb3eaeb3ce6ff1dd11ef31a0cba85928fdc0ac', 'astrbot_plugin_livingmemory': '77ecabeea6b288758c6b1ea4584fbbedb2a377471563ee231a0761a29bc0585f', 'astrbot_plugin_continuous_message': '3c24c6ea166fcbdcfcd6f1ffd162e1b9805d1e013bce3da9e08c2727b018c4c5', 'meme_manager': 'a5338d955b09046ec0b16f3a9625b7955c763aae07dc722e474e6078745f932f'}
+PRE_NORMALIZATION_PATCHES = {'astrbot': '690344201ffa2b36c23a67e612eb3eaeb3ce6ff1dd11ef31a0cba85928fdc0ac', 'astrbot_plugin_continuous_message': '3c24c6ea166fcbdcfcd6f1ffd162e1b9805d1e013bce3da9e08c2727b018c4c5', 'meme_manager': 'a5338d955b09046ec0b16f3a9625b7955c763aae07dc722e474e6078745f932f'}
 
 # Previously shipped descriptors for these same pinned upstream revisions.
 P3_PATCH_TRANSITIONS = {
     'astrbot': {
         '4ceaa69c97a195cd093de050e9b247025672d45197aad61d7f523add71773183': 11,
         '4af65c9b77e2bd124bdfdf46d5934a287f2e14aa5a5bc1d16058eef4917fcdc6': 11,
-    },
-    'astrbot_plugin_livingmemory': {
-        '77ecabeea6b288758c6b1ea4584fbbedb2a377471563ee231a0761a29bc0585f': 3,
-        '22871a48905b003f05aae5efe66180ee71ea784a0d10a74557c38e77d14568a1': 3,
-        '85f5a4c731e31ee44c5e8f7434eafbf0c08570935c96a96bdddd2b09ebc6f4e1': 3,
     },
     'astrbot_plugin_continuous_message': {
         '58c96c43504a68b4a7da54a8c3b6db8aea11730fb88964244e6f97f1ef5d4957': 4,
@@ -652,7 +647,7 @@ def config_view(root,record):
     from fat_fish_management.instance import require_verified_instance
     target=instance(root,record);cfg=read(target/'data/cmd_config.json')
     require_verified_instance(target)
-    identity_db = (target / 'private/ffa-identities.sqlite3').resolve().as_uri() + '?mode=ro'
+    identity_db = (target / 'private/ffa-mem0-identities.sqlite3').resolve().as_uri() + '?mode=ro'
     with closing(sqlite3.connect(identity_db, uri=True)) as db:
         approved_groups = db.execute('SELECT COUNT(*) FROM rooms').fetchone()[0]
     return {'project':'Fat-Fish-Assistant','dashboard':{'host':cfg['dashboard']['host'],'port':cfg['dashboard']['port']},'identity_valid':True,
@@ -716,7 +711,7 @@ def parser():
     p.add_argument('--root',type=Path,default=default_root());p.add_argument('--json',action='store_true',help='JSON is already the default output contract')
     sub=p.add_subparsers(dest='command',required=True)
     check=sub.add_parser('check');check.add_argument('--network',action='store_true')
-    setup=sub.add_parser('install');setup.add_argument('--components',default='chat');setup.add_argument('--plugins',default='astrbot_plugin_livingmemory,astrbot_plugin_continuous_message,meme_manager')
+    setup=sub.add_parser('install');setup.add_argument('--components',default='chat');setup.add_argument('--plugins',default='astrbot_plugin_continuous_message,meme_manager')
     setup.add_argument('--python',type=Path);setup.add_argument('--cache',type=Path);setup.add_argument('--offline',action='store_true');setup.add_argument('--accept-external-licenses',action='store_true');setup.add_argument('--no-instance',action='store_true')
     setup.add_argument('--dependency-profile',choices=['core','chat'])
     setup.add_argument('--retain-cache',action='store_true')

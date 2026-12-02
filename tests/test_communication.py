@@ -167,6 +167,32 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
             self.runtime.register(VerifiedProvider(address))
             await self.runtime.enable(address)
         self.sequence = 0
+        from test_mem0_runtime import FaultBackend
+
+        self.memory_backend = FaultBackend()
+        self.memory_path = Path(tmp.name) / "memory-governance.sqlite3"
+        await self.start_memory(self.gateway)
+
+    async def start_memory(self, gateway):
+        from fat_fish.memory.runtime import MemoryRuntime
+
+        memory = MemoryRuntime(self.memory_path, lambda: self.memory_backend,
+                               authorize_source=gateway.memory_bridge.authorize_source)
+        await memory.start()
+        gateway.memory_bridge.runtime = memory
+        gateway.memory_bridge.loop = asyncio.get_running_loop()
+        self.addAsyncCleanup(memory.close)
+
+    async def wait_for_memory(self, account, query):
+        room = Conversation(account.provider, "900", ChatKind.PRIVATE, account.subject, account.subject)
+        bridge = self.gateway.memory_bridge
+        scope = bridge.scope(room, self.ids.principal_id(account))
+        for _ in range(60):
+            evidence = await bridge.runtime.recall(query, (scope,))
+            if any(query in item.text for item in evidence):
+                return
+            await asyncio.sleep(.025)
+        self.fail(f"Memory did not publish: {query}")
 
     async def event(self, account, text, *, group="", message_id=None, mentions=(), proposal=None):
         self.sequence += 1
@@ -176,8 +202,9 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
                             group=group, ident=message_id or str(self.sequence), parts=[At(x) for x in mentions])
 
         async def downstream():
-            access = event.get_extra("_ffa_memory_access")
-            event.recalled = self.gateway.memory_bridge.memory().context(access, text) if access else ""
+            request = SimpleNamespace(system_prompt="")
+            await self.gateway.memory_bridge.augment(event, request)
+            event.recalled = request.system_prompt
             turn = event.get_extra("_ffa_management_turn")
             if proposal is not None and turn is not None and turn.available():
                 event.tool_result = await turn.call(proposal[0], list(proposal[1:]))
@@ -612,15 +639,12 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([message.text for _, message in provider.deliveries], ["时间到了。", "记得去做。"] * 2)
         self.assertEqual([message.mentions for _, message in provider.deliveries], [(owner.subject,), ()] * 2)
 
-    async def test_natural_remember_dispatch_and_matching_help(self):
+    async def test_memory_capture_and_matching_help(self):
         owner = Account(self.providers[0], "31")
         self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
-        get_model = unittest.mock.AsyncMock()
-        self.gateway.context = SimpleNamespace(get_using_provider_async=get_model)
-        result = await self.event(owner, "请帮我记住我喜欢蒸栗子。", proposal=("memory", "remember", "我喜欢蒸栗子。"))
-        self.assertTrue(result.sent[0].startswith("【系统】已保存"))
+        await self.event(owner, "我喜欢蒸栗子。")
+        await self.wait_for_memory(owner, "蒸栗子")
         self.assertIn("蒸栗子", (await self.event(owner, "/memory search 蒸栗子")).sent[0])
-        get_model.assert_not_awaited()
         for command in ("memory", "persona", "websearch", "role", "owner"):
             menu = (await self.event(owner, f"/help {command}")).sent
             self.assertEqual(menu, (await self.event(owner, f"/{command} help")).sent)
@@ -703,17 +727,12 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("未完成", (await self.event(third, "/link " + token)).sent[0])
         for account in (owner, qq, third):
             self.assertEqual(self.ids.resolve(account), (principal, Role.OWNER))
-        first = await self.event(owner, "我最喜欢观赏鲸鱼")
-        second = await self.event(qq, "鲸鱼")
-        bridge = self.gateway.memory_bridge
-        self.assertEqual(first.get_extra("_ffa_memory_access").principal, principal)
-        self.assertEqual(second.get_extra("_ffa_memory_access").principal, principal)
-        self.assertIn("观赏鲸鱼", second.recalled)
+        await self.event(owner, "我最喜欢观赏鲸鱼")
+        await self.wait_for_memory(owner, "观赏鲸鱼")
+        self.assertIn("观赏鲸鱼", (await self.event(qq, "鲸鱼")).recalled)
         room = Conversation(qq.provider, "900", ChatKind.GROUP, "123", "123")
         self.ids.set_room(owner, room, "open", [qq])
         self.assertNotIn("观赏鲸鱼", (await self.event(qq, "鲸鱼", group="123")).recalled)
-        self.assertTrue(bridge.options()["reflect"])
-        self.assertEqual(bridge.options()["embedding_space"], "local-bge")
         self.ids.unlink(third, owner)
         self.assertEqual(self.ids.resolve(owner), (None, Role.VISITOR))
         self.assertEqual(self.ids.resolve(qq), (principal, Role.OWNER))
@@ -752,27 +771,19 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已暂停", (await self.event(qq, "/memory off")).sent[0])
         paused = await self.event(owner, "观赏鲸鱼")
         self.assertEqual(paused.recalled, "")
-        self.assertIsNone(paused.get_extra("_ffa_memory_access"))
+        self.assertIn("已暂停", (await self.event(owner, "/memory status")).sent[0])
         room = Conversation(qq.provider, "900", ChatKind.GROUP, "123", "123")
         member = Account(QQ, "43")
         await self.event(member, "你好")
         self.ids.provision(owner, member, Role.MEMBER)
         self.ids.set_room(owner, room, "open", [qq, member])
-        self.assertIn("无法修改", (await self.event(member, "/memory off", group="123")).sent[0])
-        self.assertIsNone((await self.event(qq, "群默认关闭", group="123")).get_extra("_ffa_memory_access"))
+        self.assertIn("没有操作", (await self.event(member, "/memory on", group="123")).sent[0])
+        self.assertIn("已暂停", (await self.event(qq, "/memory status", group="123")).sent[0])
         self.assertIn("已开启", (await self.event(qq, "/memory on", group="123")).sent[0])
-        remembered = (await self.event(qq, "/groupmemory remember 本群观察蓝鲸", group="123")).sent[0]
-        self.assertIn("已保存", remembered)
-        fact_key = remembered.split()[1]
-        self.assertIn("本群观察蓝鲸", (await self.event(qq, "/groupmemory search 蓝鲸", group="123")).sent[0])
-        self.assertIn("未生效", (await self.event(member, "/groupmemory delete " + fact_key, group="123")).sent[0])
-        self.assertIn("已删除", (await self.event(qq, "/groupmemory delete " + fact_key, group="123")).sent[0])
-        self.assertIsNotNone((await self.event(qq, "群聊活动", group="123")).get_extra("_ffa_memory_access"))
+        self.assertIn("已暂停", (await self.event(owner, "/memory status")).sent[0])
         self.assertIn("已暂停", (await self.event(qq, "/memory off", group="123")).sent[0])
-        self.assertIsNone((await self.event(member, "暂停期间", group="123")).get_extra("_ffa_memory_access"))
-        await self.event(owner, "/memory on")
-        self.assertIn("观赏鲸鱼", (await self.event(qq, "鲸鱼")).recalled)
-        self.assertIsNone((await self.event(qq, "仍然暂停", group="123")).get_extra("_ffa_memory_access"))
+        self.assertIn("已开启", (await self.event(owner, "/memory on")).sent[0])
+        self.assertIn("已暂停", (await self.event(qq, "/memory status", group="123")).sent[0])
 
     async def test_persona_shared_by_principal_and_stale_undo_is_rejected(self):
         owner = Account(self.providers[0], "31")
@@ -1007,10 +1018,8 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         probe = NativeEvent(platform="aiocqhttp", instance=QQ.instance, sender="31", ident="-43", text="回忆茶的偏好")
         probe.bot = bot
         await self.gateway.run(probe, AsyncMock())
-        access = probe.get_extra("_ffa_memory_access")
-        memory = self.gateway.memory_bridge.memory()
-        self.assertEqual(memory.search(access, "桂花茶"), [])
-        self.assertEqual(memory.filter_retracted_context(access, [{"content": "我喜欢桂花茶"}]), [])
+        scope = self.gateway.memory_bridge.scope(message.conversation, self.ids.principal_id(owner))
+        self.assertEqual(await self.gateway.memory_bridge.runtime.recall("桂花茶", (scope,)), [])
 
         await self.runtime.disable(QQ)
         native, bot = await self._install_native_qq_fixture()
@@ -1053,12 +1062,13 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(provider.is_recalled(message))
         self.assertNotIn(cache_key, self.gateway.participation.rooms)
 
-    async def test_qq_recall_uses_existing_scoped_evidence_for_pre_upgrade_message(self):
+    async def test_qq_recall_uses_published_scoped_evidence_after_provider_restart(self):
         from unittest.mock import AsyncMock
 
         owner = Account(QQ, "31")
         self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
         old_event = await self.event(owner, "我喜欢桂花茶", message_id="-91")
+        await self.wait_for_memory(owner, "桂花茶")
         old_message = convert(old_event)
         notice = MessageRetraction(old_message.conversation, owner, old_message.message_id)
         self.assertTrue(await self.gateway.memory_bridge.retraction_source(notice))
@@ -1066,13 +1076,10 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         raw = {"post_type": "notice", "notice_type": "friend_recall", "self_id": 900,
                "user_id": 31, "message_id": -91}
         await native.handle_msg(SimpleNamespace(raw_message=raw))
-        self.assertFalse(await self.gateway.memory_bridge.retraction_source(notice))
-        probe = NativeEvent(platform="aiocqhttp", instance=QQ.instance, sender="31", ident="-92")
-        probe.bot = bot
-        await self.gateway.run(probe, AsyncMock())
-        access = probe.get_extra("_ffa_memory_access")
-        memory = self.gateway.memory_bridge.memory()
-        self.assertEqual(memory.search(access, "桂花茶"), [])
+        self.assertTrue(self.runtime.connections[QQ].provider.is_recalled(old_message))
+        bridge = self.gateway.memory_bridge
+        scope = bridge.scope(old_message.conversation, self.ids.principal_id(owner))
+        self.assertEqual(await bridge.runtime.recall("桂花茶", (scope,)), [])
 
     async def test_verified_retraction_erases_memory_once(self):
         owner = Account(self.providers[0], "31")
@@ -1102,11 +1109,7 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.runtime.retract(notice))
         self.assertFalse(await self.runtime.retract(notice))
         probe = await self.event(owner, "回忆我喜欢的茶")
-        access = probe.get_extra("_ffa_memory_access")
-        rendered = self.gateway.memory_bridge.memory().context(access, "桂花茶",
-                                                               exclude_turn=convert(probe).event_id)
-        self.assertNotIn("桂花茶", rendered)
-        self.assertEqual(self.gateway.memory_bridge.memory().search(access, "桂花茶"), [])
+        self.assertNotIn("桂花茶", probe.recalled)
 
     async def test_early_native_retraction_blocks_late_evidence_across_restart(self):
         owner = Account(self.providers[0], "31")
@@ -1125,18 +1128,21 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         slot.provider.fail = False
         self.assertTrue(await self.gateway.retract(owner.provider, native))
 
+        await self.gateway.memory_bridge.runtime.close()
         restarted = PlatformGateway(private=self.gateway.path.parent)
+        await self.start_memory(restarted)
         restarted.communication().register(RetractionProvider(owner.provider))
         await restarted.communication().enable(owner.provider)
         self.gateway = restarted
         self.assertFalse(await self.gateway.retract(owner.provider, native))
         late = await self.event(owner, "我喜欢桂花茶", message_id="late")
-        self.assertIsNone(late.get_extra("_ffa_memory_receipt"))
-        probe = await self.event(owner, "请回忆我的偏好")
-        self.assertNotIn("桂花茶", probe.recalled)
-
-        other = await self.event(owner, "我喜欢桂花茶", message_id="unrelated")
-        self.assertIsNotNone(other.get_extra("_ffa_memory_receipt"))
+        self.assertNotIn("桂花茶", late.recalled)
+        scope = self.gateway.memory_bridge.scope(room, self.ids.principal_id(owner))
+        memory = self.gateway.memory_bridge.runtime
+        self.assertFalse(await memory.owns_event(scope, self.gateway.memory_bridge.source_id(room, convert(late).event_id),
+                                                self.ids.principal_id(owner)))
+        await self.event(owner, "我喜欢桂花茶", message_id="unrelated")
+        await self.wait_for_memory(owner, "桂花茶")
 
     async def test_expired_and_concurrent_invites_cannot_overwrite_bindings(self):
         owner = Account(self.providers[0], "31")

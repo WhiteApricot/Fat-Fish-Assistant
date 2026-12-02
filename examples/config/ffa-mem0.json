@@ -1,0 +1,8 @@
+{
+  "enabled": false,
+  "model": "deepseek-flash",
+  "bot_namespace": "ffa",
+  "top_k": 5,
+  "scope_limit": 3,
+  "token_budget": 600
+}

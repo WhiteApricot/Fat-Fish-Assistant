@@ -155,7 +155,7 @@ class ManagementTest(unittest.TestCase):
         from fat_fish_management.instance import require_platform_gateway_release, require_verified_instance
         from fat_fish.communication.registry import ProviderRegistry
         from fat_fish.core.identity import IdentityDirectory
-        from fat_fish.memory.service import MemoryService
+        from fat_fish.memory.gateway_runtime import IDENTITY_DATABASE
 
         target = self.root / 'verified'
         release = self.root / 'release'
@@ -180,12 +180,16 @@ class ManagementTest(unittest.TestCase):
         self.assertFalse((private / 'p2c-access.json').exists())
         with self.assertRaises(c.Fault):
             c.parser().parse_args(['install', '--owner', '12345'])
-        self.assertEqual(IdentityDirectory(private / 'ffa-identities.sqlite3').owner_account(), None)
-        self.assertEqual(MemoryService(private / 'ffa-memory.sqlite3').status()['activities'], 0)
+        self.assertEqual(IdentityDirectory(private / IDENTITY_DATABASE).owner_account(), None)
+        self.assertFalse((private / "ffa-memory.sqlite3").exists())
+        self.assertFalse((private / "ffa-mem0/governance.sqlite3").exists())
         from fat_fish_management.data_integrity import validate
-        with patch('fat_fish_management.data_integrity.subprocess.run') as native_validator:
-            self.assertEqual(validate(target, release)['native_memory'], 'unused')
-        native_validator.assert_not_called()
+        self.assertIn("private/" + IDENTITY_DATABASE, validate(target, release)["sqlite"])
+        legacy = private / "ffa-identities.sqlite3"
+        legacy.touch()
+        with self.assertRaisesRegex(ValueError, "fresh Mem0 instance"):
+            validate(target, release)
+        legacy.unlink()
         registry = ProviderRegistry(private / 'ffa-communication.json')
         self.assertEqual(registry.configured(), {})
         c.atomic(target / 'data/cmd_config.json', {'platform': [self.platform]})

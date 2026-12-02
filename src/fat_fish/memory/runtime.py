@@ -294,13 +294,19 @@ class MemoryRuntime:
         return self.backend is not None and await asyncio.to_thread(check)
 
     async def erase(self, scope, event_id=None, memory_id=None):
-        await asyncio.to_thread(self._block, scope, event_id, memory_id, None)
+        changed = await asyncio.to_thread(self._block, scope, event_id, memory_id, None)
+        if changed is False:
+            return "duplicate"
         self.wake.set()
         return "blocked"
 
     def _block(self, target, event_id, memory_id, enabled):
         scope = target.namespace
         with self._db(True) as db:
+            if event_id is not None and not db.execute(
+                "INSERT OR IGNORE INTO tombstone VALUES (?,?)", (scope, event_id),
+            ).rowcount:
+                return False
             db.execute("INSERT OR IGNORE INTO policy(scope,enabled) VALUES (?,?)", (scope, target.kind != "group"))
             db.execute("UPDATE policy SET revision=revision+1,clean=0,retry_at=0,enabled=coalesce(?,enabled) WHERE scope=?",
                        (enabled, scope))
@@ -309,9 +315,7 @@ class MemoryRuntime:
             if memory_id is not None:
                 db.execute("UPDATE publication SET visible=0 WHERE scope=? AND memory=?", (scope, memory_id))
                 return
-            if event_id is not None:
-                db.execute("INSERT OR IGNORE INTO tombstone VALUES (?,?)", (scope, event_id))
-            else:
+            if event_id is None:
                 db.execute("INSERT OR IGNORE INTO tombstone SELECT scope,event FROM job WHERE scope=?", (scope,))
             db.execute("""UPDATE publication SET visible=0 WHERE scope=? AND operation IN
                        (SELECT operation FROM job WHERE scope=? AND (? IS NULL OR event=?))""",

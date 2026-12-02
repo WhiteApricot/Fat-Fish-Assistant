@@ -35,40 +35,12 @@ def recover_stale(instance):
             raise ValueError('Recorded PID still exists; identity requires investigation')
     dirty=instance/'private/DIRTY'
     if not marker.exists() and not dirty.exists():return
-    from fat_fish_management.data_integrity import validate,sqlite_checks,active_indexes
+    from fat_fish_management.data_integrity import validate
     pointer=instance/'instance.json'
     if not pointer.exists():raise ValueError('Instance metadata missing; lifecycle markers retained')
     release=Path(json.loads(pointer.read_text())['release'])
     verify_release(release)
-    sqlite_checks(instance)
-    try:validate(instance,release)
-    except (ValueError,RuntimeError):
-        # A failed vector check may be repaired only through the native adapter.
-        cfgpath=instance/'data/config/astrbot_plugin_livingmemory_config.json'
-        cfg=json.loads(cfgpath.read_text(encoding='utf-8-sig')) if cfgpath.exists() else {}
-        if cfg.get('graph_memory',{}).get('enabled'):raise ValueError('graph_memory recovery is unsupported; original state retained')
-        if not (instance/'data/plugin_data/astrbot_plugin_livingmemory/livingmemory.db').exists():raise
-        expected_index=instance/'data/plugin_data/astrbot_plugin_livingmemory/livingmemory.index'
-        if any(p!=expected_index for p in active_indexes(instance)):
-            raise ValueError('Unsupported vector state; originals retained')
-        import asyncio
-        from fat_fish_management.rebuild_memory import repair_index
-        from fat_fish_management.service_health import probe
-        try:probe(instance,'embedding')
-        except Exception as exc:raise ValueError('Embedding health unavailable; native recovery blocked; original data retained') from exc
-        provider_id=cfg.get('provider_settings',{}).get('embedding_provider_id')
-        providers=json.loads((instance/'data/cmd_config.json').read_text(encoding='utf-8-sig')).get('provider',[])
-        selected=next((p for p in providers if p.get('id')==provider_id and p.get('type')=='openai_embedding'),None)
-        if selected is None:raise ValueError('Configured Embedding provider unavailable; state retained')
-        sys.path[:0]=[str(release/'astrbot'),str(release/'plugins')]
-        os.environ.update(ASTRBOT_ROOT=str(instance),FEIYU_RUNTIME_ROOT=str(instance))
-        from astrbot.core.provider.sources.openai_embedding_source import OpenAIEmbeddingProvider
-        async def repair():
-            provider=OpenAIEmbeddingProvider(selected,{})
-            try:await repair_index(instance,provider,already_locked=True,clear_markers=False)
-            finally:await provider.client.close()
-        asyncio.run(repair())
-        validate(instance,release)
+    validate(instance,release)
     history=instance/'private/lifecycle-history'/secrets.token_hex(12)
     history.mkdir(parents=True)
     modified={name:(instance/'private'/name).stat().st_mtime for name in ['RUNNING','DIRTY'] if (instance/'private'/name).exists()}

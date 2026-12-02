@@ -24,10 +24,7 @@ class FatFishGuard(Star):
         self.platform_gateway = gateway
         await self.platform_gateway.start_configured()
         self.memory_bridge = gateway.memory_bridge
-        self.memory_job = self.context.cron_manager.scheduler.add_job(
-            self.memory_bridge.maintenance_tick, "interval", seconds=60, id="ffa-memory-maintenance",
-            replace_existing=True, max_instances=1, coalesce=True, misfire_grace_time=60,
-        )
+        await self.memory_bridge.start()
 
     async def terminate(self):
         if getattr(self, "restore_file_support", None):
@@ -36,14 +33,8 @@ class FatFishGuard(Star):
             self.restore_tool_output()
         if getattr(self, "restore_tool_boundary", None):
             self.restore_tool_boundary()
-        job = getattr(self, "memory_job", None)
-        if job is not None:
-            try:
-                job.remove()
-            except LookupError:
-                pass
-            self.memory_job = None
-            await self.memory_bridge.stop_maintenance()
+        if getattr(self, "memory_bridge", None) is not None:
+            await self.memory_bridge.close()
         if getattr(self, "platform_gateway", None) is not None:
             await self.platform_gateway.stop_configured()
 
@@ -107,7 +98,7 @@ class FatFishGuard(Star):
 
     @filter.on_llm_request(priority=99997)
     async def add_scoped_memory(self, event, request):
-        if event.get_extra('_ffa_memory_access') is not None:
+        if event.get_extra('_ffa_platform_admission') is not None:
             from astrbot.core.fat_fish_gateway import gateway
             await gateway.memory_bridge.augment(event, request)
 

@@ -1,6 +1,5 @@
 """AstrBot ingress for registered communication providers."""
 import asyncio
-import hashlib
 from dataclasses import replace
 from collections import OrderedDict, deque
 import json
@@ -28,7 +27,7 @@ from fat_fish.commands.agent_tool import ManagementTurn
 from fat_fish.commands.command_help import platform_help
 from fat_fish.commands.registry import ROUTES, Command, CommandRegistry
 from fat_fish.reminders.dispatch import ReminderAccess
-from fat_fish.memory.gateway_bridge import GatewayMemory
+from fat_fish.memory.gateway_runtime import IDENTITY_DATABASE, Mem0GatewayMemory
 from fat_fish.gateway.media_ingress import UnsupportedMedia, prepare_media
 from fat_fish.integrations.text_files import release_attachments, upload_attachments
 from fat_fish.integrations.voice_input import VOICE_UNAVAILABLE
@@ -72,7 +71,7 @@ class PlatformGateway:
         self.path = Path(private) / "instance-runtime"
         self.context = None
         self.reminders = None
-        self.memory_bridge = GatewayMemory(self)
+        self.memory_bridge = Mem0GatewayMemory(self)
         self.chat_settings = ChatSettings(self.path.with_name("ffa-chat-settings.json"))
         self.runtime = None
         self.registry = ProviderRegistry(self.path.with_name("ffa-communication.json"))
@@ -412,12 +411,6 @@ class PlatformGateway:
 
         async def execute(command, *, visible=True):
             selected = command
-            if command.name == "memory" and command.args[:1] == ("remember",):
-                from fat_fish.memory.service import normalize
-
-                body = command.args[1]
-                key = hashlib.sha256(normalize(body).encode()).hexdigest()[:20]
-                selected = Command(command.name, ("remember", f"note-{key} {body}"))
             if command.name in {"confirm", "cancel"} and pending is None:
                 receipt = "当前消息发出时没有待确认的操作。"
             else:
@@ -460,12 +453,7 @@ class PlatformGateway:
                 return self._memory_reset(event, message, admission, words)
             except PermissionError:
                 return "当前范围未启用记忆或权限不足。"
-        if not await self.memory_bridge.handle_preference(event):
-            if (not event.get_extra("_ffa_memory_receipt")
-                    or words[1:2] in (["search"], ["archive"], ["history"], ["card"], ["card-archive"])):
-                await self.memory_bridge.prepare(event)
-            await self.memory_bridge.handle_command(event)
-        return None
+        return await self.memory_bridge.command(event, message, admission, words)
 
     async def _role_command(self, runtime, message, admission, words, event):
         command, *args = words
@@ -604,13 +592,12 @@ class PlatformGateway:
             return "已解绑目标账号。"
         if pending[0] == "reset-memory":
             bridge = self.memory_bridge
-            access = bridge._access(event, message)
-            if (access.scope,) != pending[1]:
-                return "当前范围已变化，记忆未清除。"
-            try:
-                await asyncio.to_thread(bridge.memory().reset_scope, access)
-            except PermissionError:
+            scope = bridge.scope(message.conversation, admission.principal_id)
+            if (scope,) != pending[1] or bridge.runtime is None:
+                return "当前范围已变化或记忆不可用。"
+            if scope.kind == "group" and not admission.room_moderator:
                 return "当前权限不足，记忆未清除。"
+            await bridge.runtime.erase(scope)
             return "已清除当前范围的长期记忆。"
         if message.conversation.provider.platform == "qq" and pending[0] in {"group-moderator", "scoped-moderator"}:
             return "QQ 群机器人管理资格随 QQ 或 FFA 全局管理身份更新。"
@@ -745,16 +732,17 @@ class PlatformGateway:
         if len(words) != 2 or (message.conversation.kind != ChatKind.PRIVATE and not admission.room_moderator):
             return "只能在已授权的当前记忆范围申请重置。"
         bridge = self.memory_bridge
-        access = bridge._access(event, message)
-        access.require(write=True, moderate=access.scope.kind == "group")
+        if bridge.runtime is None:
+            raise PermissionError("Memory unavailable")
+        scope = bridge.scope(message.conversation, admission.principal_id)
         actor = (admission.principal_id, message.sender.storage_key)
-        self.pending.issue(actor, message.conversation.storage_key, "reset-memory", (access.scope,))
+        self.pending.issue(actor, message.conversation.storage_key, "reset-memory", (scope,))
         return "请在 90 秒内发送 /confirm 清除当前范围的记忆，或使用 /cancel 取消。"
 
     def communication(self):
         if self.runtime is None:
             self.runtime = CommunicationRuntime(
-                IdentityDirectory(self.path.with_name("ffa-identities.sqlite3")),
+                IdentityDirectory(self.path.with_name(IDENTITY_DATABASE)),
                 self.path.with_name("ffa-communication.seen.db"),
                 on_delivery=self.memory_bridge.provider_sent,
                 on_retraction=self.memory_bridge.provider_retracted,
@@ -1130,7 +1118,6 @@ class PlatformGateway:
         sequence = 0
         turn = None
         schedule = None
-        memory_task = None
         persona_result = None
 
         async def ready_to_submit():
@@ -1183,8 +1170,8 @@ class PlatformGateway:
 
             async def send(_):
                 nonlocal submitted
-                if not current_context():
-                    raise Superseded("FFA reply source changed")
+                if not current_context() or not await self.memory_bridge.reply_valid(event):
+                    raise Superseded("FFA reply source or memory authorization changed")
                 submitted = True
                 native_reply = getattr(slot.provider, "reply_native", None)
                 response = (await native_reply(event, message.conversation, result, original_send)
@@ -1196,7 +1183,7 @@ class PlatformGateway:
                     words = message.text.strip().split()
                     if words:
                         self._record_command(receipt_key, words, text.removeprefix("【系统】"))
-                if not (receipt or progress):
+                if response is not False and not (receipt or progress):
                     await self.memory_bridge.sent(event, result)
                     if event.get_extra("_ffa_original_input") is None:
                         self._record_group_reply(message, admission, event,
@@ -1232,6 +1219,8 @@ class PlatformGateway:
                             continue
                         if not guard and not streamed:
                             await before_stream_reply()
+                        if not await self.memory_bridge.reply_valid(event):
+                            raise Superseded("FFA stream memory authorization changed")
                         check_submission(not guard)
                         text = part if isinstance(part, str) else (
                             part.get_plain_text() if hasattr(part, "get_plain_text") else "")
@@ -1243,7 +1232,7 @@ class PlatformGateway:
 
                 with guard(event, check_submission) if guard else nullcontext():
                     result = await original_stream(guarded(), *args, **kwargs)
-                if streamed:
+                if streamed and result is not False:
                     await self.memory_bridge.sent(event, streamed_text=preview)
                     if event.get_extra("_ffa_original_input") is None:
                         self._record_group_reply(message, admission, event, preview)
@@ -1341,8 +1330,6 @@ class PlatformGateway:
                     return None
             if timeline is not None:
                 timeline.mark("memory_start")
-            media_ready = asyncio.Event()
-            memory_task = asyncio.create_task(self.memory_bridge.prepare(event, media_ready=media_ready))
             media = getattr(slot.provider, "prepare_media", None)
             def author_allowed(subject):
                 if subject == message.conversation.bot:
@@ -1394,8 +1381,6 @@ class PlatformGateway:
             finally:
                 if timeline is not None:
                     timeline.mark("media_end")
-            media_ready.set()
-            await memory_task
             if timeline is not None:
                 timeline.mark("memory_end")
             if not await asyncio.to_thread(allowed) or not await self._participate(message, admission, event):
@@ -1465,9 +1450,6 @@ class PlatformGateway:
             raise
         finally:
             await release_attachments(event)
-            if memory_task is not None and not memory_task.done():
-                memory_task.cancel()
-                await asyncio.gather(memory_task, return_exceptions=True)
             if turn is not None:
                 self.chat_turns.finish(turn)
             event.set_extra("_ffa_platform_authorize", None)

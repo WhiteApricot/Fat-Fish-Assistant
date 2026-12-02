@@ -18,7 +18,6 @@
         "astrbot"
       ],
       "sources": [
-        "astrbot_plugin_livingmemory",
         "astrbot_plugin_continuous_message",
         "meme_manager",
         "selfreply-decision"
