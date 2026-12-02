@@ -171,6 +171,7 @@ class Mem0GatewayMemory:
             event.set_extra("_ffa_memory_request", request)
             previous = event.get_extra("_ffa_memory_evidence", ())
             event.set_extra("_ffa_memory_evidence", tuple(dict.fromkeys((*previous, *evidence))))
+            event.set_extra("_ffa_memory_injected", True)
             context = json.dumps([{"text": item.text, "occurred_at": item.occurred_at,
                                    "source": item.source_kind, "direct": item.direct,
                                    "speaker": item.speaker}

@@ -268,7 +268,7 @@
   {
     "path": "astrbot/core/pipeline/process_stage/method/agent_sub_stages/internal.py",
     "before": "dbe18dec7382d788432e089b513c009dda038a9fc0225ca1fc1e2b2b8c8bd8dd",
-    "after": "a20ecdcc5d1454ec66ada06e99e11e1a6ae9e87137d3b5887f5b6e5c4e94041b",
+    "after": "4d6447905c681be82389e26993b8c3df08ec5f2f318f9cd2cbf86c1d78878309",
     "edits": [
       {
         "start": 0,
@@ -276,6 +276,17 @@
         "old": [],
         "new": [
           "# Modified for Fat-Fish-Assistant integration on 2026-10-29; see vendor-lock changes.json and THIRD_PARTY_NOTICES.md.\n"
+        ]
+      },
+      {
+        "start": 512,
+        "end": 512,
+        "old": [],
+        "new": [
+          "        # A reply or tool trace may contain scoped evidence from this turn.\n",
+          "        if event.get_extra(\"_ffa_memory_injected\", False):\n",
+          "            return\n",
+          "\n"
         ]
       }
     ]

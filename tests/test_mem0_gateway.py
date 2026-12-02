@@ -86,6 +86,7 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
         request = SimpleNamespace(system_prompt="")
         await self.bridge.augment(event, request)
         self.assertIn("桂花茶", request.system_prompt)
+        self.assertTrue(event.get_extra("_ffa_memory_injected"))
         self.assertTrue(await self.bridge.reply_valid(event))
         self.bridge.runtime.active = False
         self.assertFalse(await self.bridge.reply_valid(event))
