@@ -32,7 +32,8 @@ QQ 原生回复使用独立的 `*.reply-outbox` SQLite 文件，发送前以 FUL
 返回后先持久化回执，再写入 Claim Ledger。启动时有回执的待结算回复可恢复为
 `submitted`，仅有意图的回复进入 `uncertain`。恢复过程只操作数据库。
 最多允许 256 条待结算，达到上限后记录告警并拒绝新发送。旧 Ledger 仅保存
-散列键的 `processing` 记录缺少可查询的关联信息，继续阻止同一操作重新提交。
+散列键的 `processing` 记录缺少可查询的关联信息。若同一事件再次提供操作 ID，
+可将对应的遗留记录结算为 `uncertain`，期间不会重新发送。其余散列记录保留原有去重语义。
 
 OneBot v11 的 `echo` 用于关联 WebSocket 请求与响应，`get_msg` 需要已知
 `message_id`。SnowLuma 的群聊和私聊历史接口存在，但目前没有验证可用稳定

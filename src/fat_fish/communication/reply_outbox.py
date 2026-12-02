@@ -3,6 +3,7 @@ from contextlib import closing, contextmanager
 import logging
 from pathlib import Path
 import sqlite3
+from threading import Lock
 
 
 logger = logging.getLogger(__name__)
@@ -12,10 +13,11 @@ class ReplyOutbox:
     def __init__(self, ledger_path, capacity=256):
         self.path = Path(ledger_path).with_name(Path(ledger_path).name + ".reply-outbox")
         self.capacity = capacity
+        self._lock = Lock()
 
     @contextmanager
     def _database(self):
-        with closing(sqlite3.connect(self.path, timeout=3)) as db, db:
+        with self._lock, closing(sqlite3.connect(self.path, timeout=3)) as db, db:
             db.execute("PRAGMA synchronous=FULL")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS pending_reply (
@@ -49,6 +51,13 @@ class ReplyOutbox:
             return []
         with self._database() as db:
             return db.execute("SELECT scope, operation, state, receipt FROM pending_reply").fetchall()
+
+    def contains(self, scope, operation):
+        if not self.path.exists():
+            return False
+        with self._database() as db:
+            return db.execute("SELECT 1 FROM pending_reply WHERE scope=? AND operation=?",
+                              (scope, operation)).fetchone() is not None
 
     def remove(self, scope, operation):
         with self._database() as db:
