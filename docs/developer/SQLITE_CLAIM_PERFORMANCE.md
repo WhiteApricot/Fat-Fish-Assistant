@@ -26,6 +26,12 @@ Cursor 和 Connection，读取期间无 await。慢查询输出事务生命周�
 `PRAGMA integrity_check` 并验证恢复。回退时切回 `strict` 后重启，
 保留当前 Ledger 及其 WAL。尚未达到生产切换条件。
 
+使用生产实例的 Python 执行
+`python diagnostics/backup_claim_ledger.py <当前Ledger> <受控备份目录中的新文件>`。
+该命令读取包含已提交 WAL 事务的快照，对备份以及单独恢复的副本执行完整性检查，
+并验证恢复副本包含 Ledger 的 `delivery` 表。备份目录必须预先存在，
+以便在同一文件系统内发布，并避免覆盖已有备份。非 Windows 平台通过硬链接发布。
+
 基线为 `01d42f1`。探针使用生产 `SeenMessages`、真实 SQLite 和独立临时数据库。每轮同时释放 1、2、5 或 10 个已经启动的线程，每个场景分别使用不同 ID 和同一个 ID。每轮验证成功领取数分别为并发数和 1。每波使用新 ID，因此相同 ID 场景仍需要一次持久化写入。
 
 ## 调用链
