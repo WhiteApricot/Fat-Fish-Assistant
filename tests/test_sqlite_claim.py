@@ -6,9 +6,12 @@ from subprocess import run
 import sys
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event
+from unittest.mock import patch
 import unittest
 
 from fat_fish.gateway.dedup import SeenMessages
+from fat_fish.gateway.claim_checkpoint import ClaimLedgerBusy
+from time import monotonic, sleep
 
 
 class SQLiteClaimTests(unittest.TestCase):
@@ -19,6 +22,93 @@ class SQLiteClaimTests(unittest.TestCase):
         self.ledger = SeenMessages(self.path)
         self.ledger.open()
         self.addCleanup(self.ledger.close)
+
+    @unittest.skipIf(sqlite3.sqlite_version_info < (3, 51, 3), "requires WAL-reset fix")
+    def test_balanced_backpressure_and_reader_release(self):
+        self.ledger.close()
+        ledger = SeenMessages(self.path, durability="balanced")
+        ledger.open()
+        self.addCleanup(ledger.close)
+        worker = ledger._checkpoint
+        worker.soft = 24_000
+        worker.hard = 200_000
+        self.assertEqual(ledger._writer.execute("PRAGMA synchronous").fetchone(), (1,))
+        self.assertEqual(ledger._writer.execute("PRAGMA wal_autocheckpoint").fetchone(), (0,))
+        with closing(sqlite3.connect(self.path)) as reader:
+            reader.execute("BEGIN")
+            reader.execute("SELECT count(*) FROM delivery").fetchone()
+            with self.assertRaises(ClaimLedgerBusy):
+                for index in range(200):
+                    self.assertTrue(ledger.begin_delivery("reply", str(index)))
+            peak = worker.size()
+            for _ in range(3):
+                with self.assertRaises(ClaimLedgerBusy):
+                    ledger.begin_delivery("reply", "blocked")
+            self.assertEqual(worker.size(), peak)
+        deadline = monotonic() + 30
+        while True:
+            try:
+                self.assertTrue(ledger.begin_delivery("reply", "blocked"))
+                break
+            except ClaimLedgerBusy:
+                if monotonic() >= deadline:
+                    raise
+                sleep(.1)
+        self.assertFalse(ledger.begin_delivery("reply", "blocked"))
+        self.assertEqual(ledger._writer.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+        ledger.close()
+        self.assertFalse(worker.worker.is_alive())
+
+    @unittest.skipIf(sqlite3.sqlite_version_info < (3, 51, 3), "requires WAL-reset fix")
+    def test_balanced_concurrent_writer_and_checkpoint(self):
+        self.ledger.close()
+        ledger = SeenMessages(self.path, durability="balanced")
+        ledger.open()
+        self.addCleanup(ledger.close)
+        worker = ledger._checkpoint
+        worker.soft = 16_384
+        with ThreadPoolExecutor(10) as pool:
+            for wave in range(40):
+                gate = Barrier(10)
+
+                def claim(index):
+                    gate.wait()
+                    ident = str(index) if wave % 2 else "shared"
+                    return ledger.begin_delivery("reply", f"{wave}:{ident}")
+
+                self.assertEqual(sum(pool.map(claim, range(10))), 10 if wave % 2 else 1)
+        deadline = monotonic() + 20
+        while worker.last is None and monotonic() < deadline:
+            sleep(.1)
+        self.assertIsNotNone(worker.last)
+        self.assertEqual(ledger._writer.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+
+    @unittest.skipIf(sqlite3.sqlite_version_info < (3, 51, 3), "requires WAL-reset fix")
+    def test_balanced_retries_checkpoint_after_operational_error(self):
+        self.ledger.close()
+        ledger = SeenMessages(self.path, durability="balanced")
+        ledger.open()
+        self.addCleanup(ledger.close)
+        worker = ledger._checkpoint
+        real_checkpoint = worker.checkpoint
+        failed = Event()
+
+        def fail_once():
+            if not failed.is_set():
+                failed.set()
+                raise sqlite3.OperationalError("injected checkpoint failure")
+            return real_checkpoint()
+
+        with patch.object(worker, "checkpoint", fail_once):
+            self.assertTrue(ledger.begin_delivery("reply", "checkpoint-retry"))
+            worker.wake.set()
+            self.assertTrue(failed.wait(5))
+            deadline = monotonic() + 20
+            while worker.last is None and monotonic() < deadline:
+                sleep(.1)
+            self.assertIsNotNone(worker.last)
+            self.assertEqual(worker.failures, 1)
+        self.assertFalse(ledger.begin_delivery("reply", "checkpoint-retry"))
 
     def test_concurrent_claims_and_durable_reopen(self):
         with ThreadPoolExecutor(10) as pool:

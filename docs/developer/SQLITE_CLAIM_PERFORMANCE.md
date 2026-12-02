@@ -1,5 +1,26 @@
 # SQLite Claim 性能复测
 
+## 持久性模式
+
+`FFA_CLAIM_DURABILITY=strict` 为默认值，使用 WAL + FULL。`balanced`
+要求 AstrBot 实际 Python 的 `sqlite3.sqlite_version_info >= (3, 51, 3)`，
+仅为 Claim Ledger 启用 NORMAL 和独立 PASSIVE Checkpoint。
+系统崩溃或突然断电可能丢失近期已提交的 Claim，已经发送的消息可能因此重放。
+进程异常退出恢复测试无法验证断电耐久性。
+
+Ledger 的业务读取只有按主键读取发送状态。每次同步读取单行，立即关闭
+Cursor 和 Connection，读取期间无 await。慢查询输出事务生命周期告警。
+外部 SQLite 进程持有的读事务由其连接拥有者释放。无法从应用连接中断外部快照。
+
+软水位为 1 MiB，触发后台 PASSIVE。未完成的工作退避重试。硬水位为
+32 MiB，直到有新的完整 Checkpoint 才允许再试一个事务批次。
+物理文件可能保留高水位供 SQLite 重用，且检查后允许单批产生增量。
+发生保护时返回显式数据库错误，调用方对该事件的重试与状态对账仍须通过实链路验证。
+
+切换前应使用 SQLite Online Backup API 备份，然后打开备份执行
+`PRAGMA integrity_check` 并验证恢复。回退时切回 `strict` 后重启，
+保留当前 Ledger 及其 WAL。尚未达到生产切换条件。
+
 基线为 `01d42f1`。探针使用生产 `SeenMessages`、真实 SQLite 和独立临时数据库。每轮同时释放 1、2、5 或 10 个已经启动的线程，每个场景分别使用不同 ID 和同一个 ID。每轮验证成功领取数分别为并发数和 1。每波使用新 ID，因此相同 ID 场景仍需要一次持久化写入。
 
 ## 调用链

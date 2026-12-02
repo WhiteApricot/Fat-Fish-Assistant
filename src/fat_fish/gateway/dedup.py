@@ -1,27 +1,45 @@
 """Bounded, persistent delivery deduplication; no message bodies stored."""
 from contextlib import closing, contextmanager
 import hashlib
+import logging
+import os
 import sqlite3
 from threading import Lock
 import time
 
 from fat_fish.core.sqlite_batch import SQLiteWriteBatch
+from fat_fish.gateway.claim_checkpoint import ClaimCheckpoint, ClaimLedgerBusy, configure
+
+log = logging.getLogger(__name__)
 
 class SeenMessages:
-    def __init__(self,path,clock=time.time,ttl=86400):
+    def __init__(self,path,clock=time.time,ttl=86400, *, durability=None):
         self.path,self.clock,self.ttl=str(path),clock,ttl
         self._schema_lock = Lock()
         self._write_lock = Lock()
         self._ready = False
         self._writer = None
+        self._checkpoint = None
+        self._used_checkpoint = None
+        self._durability = durability or os.environ.get("FFA_CLAIM_DURABILITY", "strict")
+        if self._durability not in {"strict", "balanced"}:
+            raise ValueError("Invalid FFA Claim Ledger durability mode")
         self._admission_batch = SQLiteWriteBatch(self._admission_transaction)
 
     def open(self):
         with self._write_lock:
             if self._writer is None:
+                balanced = self._durability == "balanced"
+                if balanced and sqlite3.sqlite_version_info < (3, 51, 3):
+                    raise RuntimeError("Balanced Claim Ledger requires SQLite 3.51.3 or later")
                 connection = sqlite3.connect(self.path, timeout=3, check_same_thread=False)
                 try:
+                    configure(connection, balanced=balanced)
                     self._ensure_schema(connection)
+                    if balanced:
+                        checkpoint = ClaimCheckpoint(self.path)
+                        checkpoint.worker.start()
+                        self._checkpoint = checkpoint
                 except BaseException:
                     connection.close()
                     raise
@@ -30,6 +48,9 @@ class SeenMessages:
     def close(self):
         with self._write_lock:
             if self._writer is not None:
+                if self._checkpoint is not None:
+                    self._checkpoint.close()
+                    self._checkpoint = None
                 self._writer.close()
                 self._writer = None
 
@@ -37,6 +58,8 @@ class SeenMessages:
     def _admission_transaction(self):
         with self._write_lock:
             if self._writer is None:
+                if self._durability == "balanced":
+                    raise RuntimeError("Balanced Claim Ledger must be opened before writing")
                 with self._database() as db:
                     db.execute("BEGIN IMMEDIATE")
                     yield db
@@ -44,15 +67,33 @@ class SeenMessages:
             db = self._writer
             db.execute("BEGIN IMMEDIATE")
             try:
+                checkpoint = self._checkpoint
+                if checkpoint is not None and checkpoint.size() >= checkpoint.hard:
+                    checkpoint.wake.set()
+                    # File size alone does not show whether SQLite can recycle its frames.
+                    # The worker records completion so a previously filled WAL can recover.
+                    last = checkpoint.last
+                    if (last is None or last is self._used_checkpoint
+                            or last[0][0] or last[0][1] != last[0][2]):
+                        raise ClaimLedgerBusy("Claim Ledger WAL limit reached; retry after checkpoint")
+                    self._used_checkpoint = last
                 yield db
                 db.commit()
             except BaseException:
                 db.rollback()
                 raise
+            if checkpoint is not None:
+                checkpoint.commits += 1
+                try:
+                    if checkpoint.size() >= checkpoint.soft:
+                        checkpoint.wake.set()
+                except OSError:
+                    log.exception("Claim Ledger WAL size observation failed after commit")
 
     @contextmanager
     def _database(self):
         with closing(sqlite3.connect(self.path, timeout=3)) as db, db:
+            configure(db, balanced=self._durability == "balanced")
             self._ensure_schema(db)
             yield db
 
@@ -95,10 +136,18 @@ class SeenMessages:
         return self._admission_batch.submit(claim)
 
     def delivery(self, scope, ident):
-        with self._database() as db:
-            row = db.execute("SELECT state FROM delivery WHERE id=?",
-                             (self._delivery_id(scope, ident),)).fetchone()
-            return row[0] if row else None
+        started = time.monotonic()
+        try:
+            with self._database() as db:
+                db.set_progress_handler(lambda: time.monotonic() - started > 1, 1000)
+                with closing(db.execute("SELECT state FROM delivery WHERE id=?",
+                                        (self._delivery_id(scope, ident),))) as cursor:
+                    row = cursor.fetchone()
+                return row[0] if row else None
+        finally:
+            elapsed = time.monotonic() - started
+            if elapsed >= .25:
+                log.warning("Claim Ledger delivery reader lifetime %.3fs", elapsed)
 
     def finish_delivery(self, scope, ident, state, *, expected="processing"):
         key = self._delivery_id(scope, ident)
