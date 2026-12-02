@@ -1,10 +1,13 @@
 """Pinned Mem0 OSS integration. A single instance owns each local directory."""
 
 import json
+import logging
 import os
 import threading
 from functools import wraps
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 
 def _serialized_client(path):
@@ -108,6 +111,9 @@ class Mem0Adapter:
                 self.last_usage = None
                 response = request(*args, **kwargs)
                 self.last_usage = response.usage
+                if response.usage is not None:
+                    log.info("FFA memory provider usage input=%d output=%d",
+                             response.usage.prompt_tokens, response.usage.completion_tokens)
                 choice = response.choices[0]
                 if choice.finish_reason != "stop":
                     raise ValueError("Incomplete memory extraction")
