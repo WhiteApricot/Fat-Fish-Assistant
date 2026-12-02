@@ -26,7 +26,7 @@ from fat_fish.persona.persona_reply import management_reply, render, reply_segme
 from fat_fish.commands.confirmation import PendingActions
 from fat_fish.commands.agent_tool import ManagementTurn
 from fat_fish.commands.command_help import platform_help
-from fat_fish.commands.registry import ROUTES, Command, CommandRegistry
+from fat_fish.commands.registry import ROUTES, Command, CommandRegistry, is_lookup
 from fat_fish.reminders.dispatch import ReminderAccess
 from fat_fish.memory.gateway_runtime import IDENTITY_DATABASE, Mem0GatewayMemory
 from fat_fish.gateway.media_ingress import UnsupportedMedia, prepare_media
@@ -368,7 +368,12 @@ class PlatformGateway:
                 return "当前会话权限不足。"
             if args == ["help"]:
                 return await self._help_command(runtime, message, current, ["/help", name], event)
-            return await self.commands.dispatch(Command(name, tuple(args)), current, allowed,
+            selected = Command(name, tuple(args))
+            token = event.get_extra("_ffa_inbox_token")
+            if token is not None and not is_lookup(selected):
+                await asyncio.to_thread(self._onebot_inbox.mark_mutation, *token)
+                event.set_extra("_ffa_mutating_tool_started", True)
+            return await self.commands.dispatch(selected, current, allowed,
                                                 builtin_args=(runtime, message, current, words, event))
         except PermissionError:
             return "当前会话权限不足。"
@@ -1104,10 +1109,15 @@ class PlatformGateway:
                 event.set_extra("_ffa_inbox_retry", True)
                 event.stop_event()
                 return None
-            if event.get_extra("_ffa_inbox_replay") and await asyncio.to_thread(
-                runtime.seen.delivery, "ingress", message.event_id,
-            ) == "processing":
-                await runtime.finish_receive_async(message, "retryable")
+            if event.get_extra("_ffa_inbox_replay"):
+                token = event.get_extra("_ffa_inbox_token")
+                if await asyncio.to_thread(self._onebot_inbox.mutation_started, *token):
+                    await runtime.finish_receive_async(message, "uncertain")
+                    logger.warning("OneBot inbox skipped replay of an interrupted management mutation")
+                    event.stop_event()
+                    return None
+                if await asyncio.to_thread(runtime.seen.delivery, "ingress", message.event_id) == "processing":
+                    await runtime.finish_receive_async(message, "retryable")
             observe_trace = getattr(slot.provider, "ingress_trace", None) if slot else None
             if observe_trace is not None:
                 timeline = observe_trace(event, arrived)

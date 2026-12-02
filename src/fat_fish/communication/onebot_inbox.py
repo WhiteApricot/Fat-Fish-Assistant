@@ -31,6 +31,12 @@ class OneBotInbox:
                     UNIQUE (instance, bot, event_id)
                 )
             """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS mutation_started (
+                    instance TEXT NOT NULL, bot TEXT NOT NULL, event_id TEXT NOT NULL,
+                    PRIMARY KEY (instance, bot, event_id)
+                )
+            """)
             yield db
 
     def store(self, instance, bot, event_id, payload):
@@ -58,4 +64,24 @@ class OneBotInbox:
 
     def finish(self, instance, bot, event_id):
         with self._database() as db:
+            db.execute("DELETE FROM mutation_started WHERE instance=? AND bot=? AND event_id=?",
+                       (instance, bot, event_id))
             db.execute("DELETE FROM inbox WHERE instance=? AND bot=? AND event_id=?", (instance, bot, event_id))
+
+    def mark_mutation(self, instance, bot, event_id):
+        with self._database() as db:
+            affected = db.execute("""
+                INSERT OR IGNORE INTO mutation_started
+                SELECT instance,bot,event_id FROM inbox WHERE instance=? AND bot=? AND event_id=?
+            """, (instance, bot, event_id)).rowcount
+            if not affected and not self._has_mutation(db, instance, bot, event_id):
+                raise RuntimeError("Missing OneBot inbox event for management mutation")
+
+    @staticmethod
+    def _has_mutation(db, instance, bot, event_id):
+        return db.execute("SELECT 1 FROM mutation_started WHERE instance=? AND bot=? AND event_id=?",
+                          (instance, bot, event_id)).fetchone() is not None
+
+    def mutation_started(self, instance, bot, event_id):
+        with self._database() as db:
+            return self._has_mutation(db, instance, bot, event_id)

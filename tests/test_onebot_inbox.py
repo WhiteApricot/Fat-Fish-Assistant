@@ -29,6 +29,7 @@ from fat_fish.communication.onebot_inbox import InboxAdmission, OneBotInbox
 inbox = OneBotInbox(sys.argv[1], capacity=2)
 assert inbox.store("chat", "900", "42", {"time": 500, "message": [{"type": "text", "data": {"text": "测试"}}]}) is InboxAdmission.STORED
 assert inbox.store("chat", "900", "43", {"user_id": 32}) is InboxAdmission.STORED
+inbox.mark_mutation("chat", "900", "42")
 assert inbox.store("chat", "900", "42", {}) is InboxAdmission.DUPLICATE
 assert inbox.store("chat", "900", "44", {}) is InboxAdmission.FULL
 os._exit(0)
@@ -39,8 +40,11 @@ os._exit(0)
             self.assertEqual([row[0] for row in rows], ["42", "43"])
             self.assertEqual(rows[0][1]["message"][0]["data"]["text"], "测试")
             self.assertEqual(inbox.pending("chat", "another-bot"), [])
+            self.assertTrue(inbox.mutation_started("chat", "900", "42"))
+            self.assertFalse(inbox.mutation_started("chat", "900", "43"))
             self.assertIs(inbox.store("chat", "900", "45", {"message": "x" * 201}), InboxAdmission.OVERSIZE)
             inbox.finish("chat", "900", "42")
+            self.assertFalse(inbox.mutation_started("chat", "900", "42"))
             self.assertIs(inbox.store("chat", "900", "44", {}), InboxAdmission.STORED)
 
     async def test_native_dispatch_persists_before_conversion_and_releases_after_pipeline(self):
