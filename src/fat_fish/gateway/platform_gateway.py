@@ -779,6 +779,7 @@ class PlatformGateway:
             if configured:
                 runtime = self.communication()
                 await asyncio.to_thread(runtime.seen.open)
+                await runtime.recover_replies()
                 await asyncio.gather(*(self._configured_provider(runtime, address, instance[1])
                                        for address, instance in configured.items()
                                        if instance[0].provider_id != "astrbot"
@@ -1208,7 +1209,8 @@ class PlatformGateway:
             return await runtime.reply(message, admission, sequence, send,
                                        ready=ready_for_reply,
                                        commit=turn.commit if turn else None,
-                                       after_submit=after_submit)
+                                       after_submit=after_submit,
+                                       persistent=getattr(slot.provider, "native_platform", None) == "aiocqhttp")
 
         async def checked_stream(generator, *args, **kwargs):
             nonlocal sequence

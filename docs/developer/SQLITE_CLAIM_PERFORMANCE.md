@@ -19,8 +19,18 @@ Cursor 和 Connection，读取期间无 await。慢查询输出事务生命周�
 在原协程中重试，保留原事件和已生成的结果。发送结算有单独的批次和 1 MiB
 额外 WAL 预算，重试的单位仅为数据库状态更新。当前等待依赖进程内协程，
 信号量限制同时重试的操作数，尚未提供持久化的入站重放队列。
-若发送接口返回消息 ID，状态与 ID 在同一事务中写入。平台收到发送请求后、
-本地落账前的进程中断仍有不确定窗口，现有 processing 记录继续阻止盲目重发。
+QQ 原生回复使用独立的 `*.reply-outbox` SQLite 文件，发送前以 FULL 写入意图，
+返回后先持久化回执，再写入 Claim Ledger。启动时有回执的待结算回复可恢复为
+`submitted`，仅有意图的回复进入 `uncertain`。恢复过程只操作数据库。
+最多允许 256 条待结算，达到上限后记录告警并拒绝新发送。旧 Ledger 仅保存
+散列键的 `processing` 记录缺少可查询的关联信息，继续阻止同一操作重新提交。
+
+OneBot v11 的 `echo` 用于关联 WebSocket 请求与响应，`get_msg` 需要已知
+`message_id`。SnowLuma 的群聊和私聊历史接口存在，但目前没有验证可用稳定
+操作 ID 查询发送结果。平台提交和回执落盘之间仍可能崩溃，这类记录进入
+`uncertain` 后可能最终没有回复。无法在该窗口保证严格的 exactly-once。
+参见 [OneBot WebSocket](https://github.com/botuniverse/onebot-11/blob/master/communication/ws.md)
+和 [OneBot API](https://github.com/botuniverse/onebot-11/blob/master/api/public.md)。
 
 切换前应使用 SQLite Online Backup API 备份，然后打开备份执行
 `PRAGMA integrity_check` 并验证恢复。回退时切回 `strict` 后重启，

@@ -31,6 +31,7 @@ models/
 /tests/*
 !/tests/test_management.py
 !/tests/test_communication.py
+!/tests/test_reply_outbox.py
 !/tests/test_sqlite_claim.py
 !/tests/test_mem0_gateway.py
 !/tests/test_native_media.py
@@ -41,6 +42,7 @@ models/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+*.reply-outbox*
 
 *.pyo
 *.sqlite3

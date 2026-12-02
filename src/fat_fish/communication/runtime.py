@@ -8,6 +8,7 @@ from typing import Protocol
 from fat_fish.communication.model import (
     Account, AdapterManifest, Capability, ChatKind, Conversation, NotSubmitted, Outgoing, ProviderId, identifier,
 )
+from fat_fish.communication.reply_outbox import ReplyOutbox
 from fat_fish.gateway.dedup import SeenMessages
 from fat_fish.gateway.claim_checkpoint import ClaimLedgerBusy
 from fat_fish.permissions.service import PermissionService
@@ -45,6 +46,9 @@ class CommunicationRuntime:
         self.identities = identities
         self.permissions = PermissionService(identities)
         self.seen = SeenMessages(dedup_path)
+        self.reply_outbox = ReplyOutbox(dedup_path)
+        self._reply_recovery_lock = asyncio.Lock()
+        self._replies_recovered = False
         self.connections = {}
         self.on_delivery = on_delivery
         self.on_retraction = on_retraction
@@ -247,9 +251,35 @@ class CommunicationRuntime:
                 return None
             return await submit()
 
+    async def recover_replies(self):
+        async with self._reply_recovery_lock:
+            if not self._replies_recovered:
+                await self._recover_pending_replies()
+                self._replies_recovered = True
+
+    async def _recover_pending_replies(self):
+        for scope, operation, state, receipt in await asyncio.to_thread(self.reply_outbox.pending):
+            current = await asyncio.to_thread(self.seen.delivery, scope, operation)
+            if current is None and state == "retryable":
+                await asyncio.to_thread(self.reply_outbox.remove, scope, operation)
+                continue
+            if current is None:
+                await self._ledger_retry(self._claim_slots, self.seen.begin_delivery, scope, operation)
+            if current in {None, "processing"}:
+                settled = await self._ledger_retry(
+                    self._settlement_slots, self.seen.finish_delivery, scope, operation, state, receipt=receipt,
+                )
+                if not settled:
+                    logger.error("OneBot reply recovery could not settle a pending operation")
+                    continue
+                logger.info("Recovered OneBot reply settlement (%s)", state)
+            await asyncio.to_thread(self.reply_outbox.remove, scope, operation)
+
     async def reply(self, event, admission, sequence, submit, *, check_on_submit=False,
-                    ready=None, commit=None, after_submit=None):
+                    ready=None, commit=None, after_submit=None, persistent=False):
         """Dispatch a native envelope without losing its media or quote information."""
+        if persistent:
+            await self.recover_replies()
         target = event.conversation
         slot = self.connections[target.provider]
         scope = "reply:" + target.storage_key
@@ -257,12 +287,21 @@ class CommunicationRuntime:
         claim = asyncio.create_task(self._ledger_retry(
             self._claim_slots, self.seen.begin_delivery, scope, operation,
         ))
+        reserved = False
 
         async def settle(state, *, receipt=None):
             kwargs = {"receipt": receipt} if receipt is not None else {}
-            await asyncio.shield(self._ledger_retry(
-                self._settlement_slots, self.seen.finish_delivery, scope, operation, state, **kwargs,
-            ))
+
+            async def persist_and_settle():
+                if reserved:
+                    await asyncio.to_thread(self.reply_outbox.record, scope, operation, state, receipt)
+                settled = await self._ledger_retry(
+                    self._settlement_slots, self.seen.finish_delivery, scope, operation, state, **kwargs,
+                )
+                if reserved and settled:
+                    await asyncio.to_thread(self.reply_outbox.remove, scope, operation)
+
+            await asyncio.shield(persist_and_settle())
         try:
             if not await asyncio.shield(claim):
                 return None
@@ -291,9 +330,24 @@ class CommunicationRuntime:
                     if commit is None or commit():
                         submitted = True
                         break
+            if persistent:
+                submitted = False
+                reservation = asyncio.create_task(asyncio.to_thread(self.reply_outbox.reserve, scope, operation))
+                try:
+                    reserved = await asyncio.shield(reservation)
+                except asyncio.CancelledError:
+                    reserved = await reservation
+                    raise
+                if not reserved:
+                    await settle("retryable")
+                    return None
+                submitted = True
             result = await submit(authorize)
         except BaseException:
-            await settle("unknown" if submitted else "retryable")
+            if reserved and submitted:
+                await settle("uncertain")
+            else:
+                await settle("unknown" if submitted else "retryable")
             if submitted:
                 slot.state = "unhealthy"
             raise
@@ -306,7 +360,7 @@ class CommunicationRuntime:
                     receipt = str(value)[:128]
         state = "retryable"
         if submitted:
-            state = "unknown" if result is False else "submitted"
+            state = ("uncertain" if reserved else "unknown") if result is False else "submitted"
         await settle(state, receipt=receipt)
         if after_submit is not None:
             await after_submit(result)
