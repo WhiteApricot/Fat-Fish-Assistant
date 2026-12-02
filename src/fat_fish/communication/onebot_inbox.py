@@ -22,7 +22,7 @@ class OneBotInbox:
         self.capacity = capacity
         self.max_event_bytes = max_event_bytes
         self._lock = Lock()
-        self._admission = SQLiteWriteBatch(self._transaction)
+        self._writes = SQLiteWriteBatch(self._transaction)
 
     @contextmanager
     def _database(self):
@@ -63,7 +63,7 @@ class OneBotInbox:
             db.execute("INSERT INTO inbox(instance,bot,event_id,payload) VALUES (?,?,?,?)",
                        (instance, bot, event_id, encoded))
             return InboxAdmission.STORED
-        return self._admission.submit(store)
+        return self._writes.submit(store)
 
     def pending(self, instance, bot):
         if not self.path.exists():
@@ -74,19 +74,21 @@ class OneBotInbox:
         return [(event_id, json.loads(payload)) for event_id, payload in rows]
 
     def finish(self, instance, bot, event_id):
-        with self._database() as db:
+        def finish(db):
             db.execute("DELETE FROM mutation_started WHERE instance=? AND bot=? AND event_id=?",
                        (instance, bot, event_id))
             db.execute("DELETE FROM inbox WHERE instance=? AND bot=? AND event_id=?", (instance, bot, event_id))
+        self._writes.submit(finish)
 
     def mark_mutation(self, instance, bot, event_id):
-        with self._database() as db:
+        def mark(db):
             affected = db.execute("""
                 INSERT OR IGNORE INTO mutation_started
                 SELECT instance,bot,event_id FROM inbox WHERE instance=? AND bot=? AND event_id=?
             """, (instance, bot, event_id)).rowcount
-            if not affected and not self._has_mutation(db, instance, bot, event_id):
-                raise RuntimeError("Missing OneBot inbox event for management mutation")
+            return bool(affected) or self._has_mutation(db, instance, bot, event_id)
+        if not self._writes.submit(mark):
+            raise RuntimeError("Missing OneBot inbox event for management mutation")
 
     @staticmethod
     def _has_mutation(db, instance, bot, event_id):
