@@ -60,7 +60,13 @@ class Mem0GatewayMemory:
                 api_key = os.environ.get("DEEPSEEK_API_KEY")
                 if not api_key:
                     api_key = key_file.read_text(encoding="utf-8-sig").strip()
-                return Mem0Adapter(root, api_key=api_key, model=settings.get("model", "deepseek-flash"))
+                backend = Mem0Adapter(root, api_key=api_key, model=settings.get("model", "deepseek-flash"))
+                try:
+                    backend.search("本地检索预热", "__ffa_startup_probe__", 1)
+                except BaseException:
+                    backend.close()
+                    raise
+                return backend
 
             candidate = MemoryRuntime(
                 root / "governance.sqlite3", factory, top_k=settings.get("top_k", 5),
