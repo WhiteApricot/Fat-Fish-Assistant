@@ -8,7 +8,7 @@
 |---|---|---|
 |AstrBot|f61a7f42696da6df25dc7a249ec9b8d54ed9da18，[原文](https://github.com/AstrBotDevs/AstrBot/tree/f61a7f42696da6df25dc7a249ec9b8d54ed9da18)|AGPL-3.0；保留必要补丁及修改说明|
 |AstrBot WebUI|官方 v4.29.3 发布包，dashboard.json 固定 SHA|AGPL 及内含前端依赖声明；不捆绑，安装时校验并保留原资源|
-|LivingMemory|e95a5a9fa5f8a47f4d0b7274c1b646ea322b3d0b，[来源](https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory)|AGPL-3.0，6 个适配文件|
+|Mem0 OSS|Python SDK 2.2.1，[版本清单](manifests/mem0-requirements.txt)|Apache-2.0，作为独立 Python 包安装|
 |continuous_message|4a2a52ba90544d1527a72602762ae5ce3ae27dca，[来源](https://github.com/aliveriver/astrbot_plugin_continuous_message)|AGPL-3.0，4 个适配文件|
 |meme_manager|5cec301481b8b99682ba2a0021a432656a3a92ec，[来源](https://github.com/anka-afk/astrbot_plugin_meme_manager)|MIT，原版获取；不代表表情素材授权|
 |DeepSeek 鲸鱼娘动图（精选 24 张）|DejavuMoe/deepseek_wale_girl，提交 2e471f37d66fcc71274946d91f44da09c44fb7ad；[作者目录](https://github.com/DejavuMoe/deepseek_wale_girl/blob/2e471f37d66fcc71274946d91f44da09c44fb7ad/README.zh-CN.md)|[MIT](https://github.com/DejavuMoe/deepseek_wale_girl/blob/2e471f37d66fcc71274946d91f44da09c44fb7ad/LICENSE)，Copyright (c) 2026 Dejavu Moe；保留原始 GIF、作者 LICENSE 与 SOURCE，逐文件 SHA-256 见 starter-memes.json；非 DeepSeek 官方素材|
@@ -27,7 +27,6 @@ BGE 原模型为 MIT，但固定 GGUF 转换条件仍有核实项。固定模型
 
 ## 算法和接口参考
 
-- SurfCore 固定提交 `0ce8580048d3dddb21860114edb8b115d5d79d1e`。根许可的 MIT 版权行为 Copyright (c) 2026 Derpyu520 and qq-bridge / QSH contributors。FFA 对记忆分档和混合排序做 Python 算法适配，并借鉴事件、视图及外发检查设计。参考的 Node 模块及根文件列明的独立许可组件未随 FFA 分发。随包保留 [MIT 许可正文](src/fat_fish/memory/surfcore.LICENSE)。[固定上游许可及独立归属](https://github.com/Mieksido/surfcore/blob/0ce8580048d3dddb21860114edb8b115d5d79d1e/LICENSE)
 - dsh-bili-whale 固定提交 `8b0009f8ce2ebdc421afcb2e727b19ac18912ec6` 用于核对命令、日记和平台回读的输入输出。FFA 自有 Python 适配器独立提供。 [固定上游源码](https://github.com/Alterssss/dsh-bili-whale/tree/8b0009f8ce2ebdc421afcb2e727b19ac18912ec6)
 
-FFA 从固定版本适配 SurfCore 向量维护分工、复习与归档、隐私来源和提交状态边界。新代码以 Python/SQLite 实现。LivingMemory 提炼器通过固定插件 API 调用，未复制实现。IANA 时区在 Windows 使用锁定的 `tzdata` 包，许可证据在 `manifests/license-evidence.json`。
+IANA 时区在 Windows 使用锁定的 tzdata 包，许可证据在 manifests/license-evidence.json。

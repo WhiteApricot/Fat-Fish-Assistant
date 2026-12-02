@@ -6,8 +6,9 @@
 | AstrBot 与 Dashboard | 消息管线、模型和插件生命周期、本机管理页 | Dashboard 4.29.3，源码按提交固定，[源码清单](../manifests/sources.json)与[管理页清单](../manifests/dashboard.json) |
 | 飞书 | AstrBot 内置原生适配器与固定 SDK 提供长连接 | [飞书接入](LARK.md) |
 | SnowLuma / QQ | Windows QQ 兼容组件，使用官方发行包独立安装 | 官方 v2.4.2 Full，[Windows x64 发行锁](../manifests/snowluma/windows-x64.json) · [离线接入条件](SNOWLUMA_WINDOWS.md) |
-| LivingMemory、Continuous Message、Meme Manager、SelfReply 决策子集 | 记忆兼容、连续消息插件、表情和主动参与判断。受管聊天的回复轮次由 FFA 调度 | [固定提交及许可证](../manifests/sources.json) |
-| 嵌入与语音组件 | 可选本地记忆检索，语音通过 DeepSeek ASR | [模型清单](../manifests/model-runtime-lock.json) |
+| Continuous Message、Meme Manager、SelfReply 决策子集 | 连续消息插件、表情和主动参与判断。受管聊天的回复轮次由 FFA 调度 | [固定提交及许可证](../manifests/sources.json) |
+| Mem0、Qdrant Local、FastEmbed、ONNX Runtime | 持久记忆、向量索引和 CPU BGE | [版本清单](../manifests/mem0-requirements.txt) · [启用与回滚](MEM0_OPERATIONS.md) |
+| 语音组件 | DeepSeek ASR | [模型清单](../manifests/model-runtime-lock.json) |
 
 模型服务需按实际配置提供凭据。分发条件、模型与素材声明见 [第三方声明](../THIRD_PARTY_NOTICES.md)。
 

@@ -135,6 +135,13 @@ class Mem0Adapter:
             if (self._writes.embedding_failures
                     or self._writes.attempted != {str(item["id"]) for item in results}):
                 raise RuntimeError("Mem0 reported a partial vector write")
+            db = self.sdk.db
+            with db._lock:
+                if any(db.connection.execute(
+                    "SELECT 1 FROM history WHERE memory_id=? AND event='ADD'",
+                    (str(item["id"]),),
+                ).fetchone() is None for item in results):
+                    raise RuntimeError("Mem0 reported a vector without its ADD history")
             return results
         finally:
             del self._writes.attempted

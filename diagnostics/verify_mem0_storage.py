@@ -77,6 +77,27 @@ def verify(directory):
             raise AssertionError("Partial operation reported success")
         adapter.rollback(bad_scope, "partial", [])
         assert not adapter.scan(bad_scope) and not adapter.checkpoint(bad_scope)
+
+        adapter.client.upsert = upsert
+        db = adapter.sdk.db
+        batch_add_history, add_history = db.batch_add_history, db.add_history
+
+        def unavailable(*args, **kwargs):
+            raise OSError("injected history write failure")
+
+        db.batch_add_history = db.add_history = unavailable
+        adapter.sdk.llm.generate_response = generate
+        try:
+            adapter.add(message, "history-failure", "history-failure")
+        except RuntimeError as error:
+            assert "without its ADD history" in str(error)
+        else:
+            raise AssertionError("Missing SDK history reported as success")
+        finally:
+            db.batch_add_history, db.add_history = batch_add_history, add_history
+        adapter.rollback("history-failure", "history-failure", [])
+        assert not adapter.scan("history-failure")
+        assert not adapter.checkpoint("history-failure")
     finally:
         adapter.close()
 
