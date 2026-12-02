@@ -13,7 +13,25 @@ class SeenMessages:
         self._schema_lock = Lock()
         self._write_lock = Lock()
         self._ready = False
+        self._wal_connection = None
         self._admission_batch = SQLiteWriteBatch(self._admission_transaction)
+
+    def open(self):
+        with self._write_lock:
+            if self._wal_connection is None:
+                connection = sqlite3.connect(self.path, timeout=3, check_same_thread=False)
+                try:
+                    connection.execute("PRAGMA journal_mode=WAL").fetchone()
+                except BaseException:
+                    connection.close()
+                    raise
+                self._wal_connection = connection
+
+    def close(self):
+        with self._write_lock:
+            if self._wal_connection is not None:
+                self._wal_connection.close()
+                self._wal_connection = None
 
     @contextmanager
     def _admission_transaction(self):

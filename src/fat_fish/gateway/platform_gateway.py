@@ -778,6 +778,7 @@ class PlatformGateway:
             configured = self.registry.configured()
             if configured:
                 runtime = self.communication()
+                await asyncio.to_thread(runtime.seen.open)
                 await asyncio.gather(*(self._configured_provider(runtime, address, instance[1])
                                        for address, instance in configured.items()
                                        if instance[0].provider_id != "astrbot"
@@ -789,6 +790,7 @@ class PlatformGateway:
         self._stopping = True
         if self.runtime is not None:
             if await self.runtime.stop_all():
+                await asyncio.to_thread(self.runtime.seen.close)
                 self.runtime = None
 
     async def retract(self, provider, native_event):

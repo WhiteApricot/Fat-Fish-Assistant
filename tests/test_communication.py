@@ -1671,6 +1671,7 @@ class CommunicationTests(unittest.IsolatedAsyncioTestCase):
         (self.private / "ffa-communication.json").write_text(json.dumps(cfg))
         native = SimpleNamespace(meta=lambda: SimpleNamespace(name="lark"), bot_open_id="")
         self.gateway.context = SimpleNamespace(get_platform_inst=lambda name: native)
+        self.addAsyncCleanup(self.gateway.stop_configured)
         await self.gateway.start_configured()
         self.assertEqual(await self.runtime.health(address), "unhealthy")
         native.bot_open_id = "ou_wrong_bot"
