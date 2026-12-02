@@ -72,3 +72,25 @@ os._exit(0)
             gateway._run_event = AsyncMock(return_value=None)
             await gateway.run(event, None)
             self.assertEqual(gateway._onebot_inbox.pending("chat", "900"), [])
+
+    async def test_replay_with_submitted_reply_does_not_enter_model_pipeline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            gateway = PlatformGateway(private=directory)
+            address = ProviderId("qq", "chat")
+            message = SimpleNamespace(event_id="event", conversation=SimpleNamespace(
+                provider=address, bot="900", storage_key="conversation",
+            ))
+            runtime = gateway.communication()
+            runtime.connections[address] = SimpleNamespace(enabled=True, state="healthy", provider=SimpleNamespace(bot="900"))
+            self.assertTrue(runtime.seen.begin_delivery("ingress", "event"))
+            self.assertTrue(runtime.seen.begin_delivery("reply:conversation", "event:1"))
+            self.assertTrue(runtime.seen.finish_delivery("reply:conversation", "event:1", "submitted", receipt="123"))
+            token = ("chat", "900", "stored")
+            gateway._onebot_inbox.store(*token, {})
+            extras = {"_ffa_inbox_token": token, "_ffa_inbox_replay": True}
+            event = SimpleNamespace(get_extra=extras.get, set_extra=extras.__setitem__, stop_event=Mock())
+            downstream = AsyncMock()
+            await gateway._run(event, downstream, message, 0, None)
+            downstream.assert_not_awaited()
+            event.stop_event.assert_called_once()
+            self.assertEqual(runtime.seen.delivery("ingress", "event"), "completed")

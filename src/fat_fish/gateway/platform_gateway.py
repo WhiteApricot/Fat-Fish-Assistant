@@ -1116,6 +1116,15 @@ class PlatformGateway:
                     logger.warning("OneBot inbox skipped replay of an interrupted management mutation")
                     event.stop_event()
                     return None
+                reply_state = await asyncio.to_thread(
+                    runtime.seen.delivery, "reply:" + message.conversation.storage_key, message.event_id + ":1",
+                )
+                if reply_state in {"submitted", "uncertain", "unknown"}:
+                    await runtime.finish_receive_async(
+                        message, "completed" if reply_state == "submitted" else "uncertain",
+                    )
+                    event.stop_event()
+                    return None
                 if await asyncio.to_thread(runtime.seen.delivery, "ingress", message.event_id) == "processing":
                     await runtime.finish_receive_async(message, "retryable")
             observe_trace = getattr(slot.provider, "ingress_trace", None) if slot else None
