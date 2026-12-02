@@ -290,5 +290,24 @@
         ]
       }
     ]
+  },
+  {
+    "path": "astrbot/core/provider/sources/openai_source.py",
+    "before": "73c4f3675d5cbb1d448a13c8b43a12fe251aafdd60858066d32bae563a2d96f1",
+    "after": "623cf6ea1887bf46e870190ba1c35a9b06068d0525ae7e034e51406b9d15f0ee",
+    "edits": [
+      {
+        "start": 351,
+        "end": 352,
+        "old": [
+          "            httpx_module = getattr(openai_base_client, \"httpx\", httpx)\n"
+        ],
+        "new": [
+          "            httpx_module = getattr(\n",
+          "                openai_base_client, \"httpx2\", getattr(openai_base_client, \"httpx\", httpx)\n",
+          "            )\n"
+        ]
+      }
+    ]
   }
 ]
