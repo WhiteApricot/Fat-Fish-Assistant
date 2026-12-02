@@ -947,6 +947,7 @@ class PlatformGateway:
         return True
 
     async def queue_onebot(self, adapter, payload):
+        arrived = time.monotonic()
         address = ProviderId("qq", adapter.metadata.id)
         bot = str(payload.get("self_id", ""))
         configured = self.registry.configured().get(address)
@@ -967,7 +968,7 @@ class PlatformGateway:
         try:
             admitted = await asyncio.to_thread(self._onebot_inbox.store, *token, payload)
             if admitted is InboxAdmission.STORED:
-                if await self._dispatch_onebot(adapter, payload, token):
+                if await self._dispatch_onebot(adapter, payload, token, arrived=arrived):
                     return
             elif admitted is not InboxAdmission.DUPLICATE:
                 logger.warning("OneBot inbox rejected an event (%s)", admitted.name)
@@ -976,7 +977,7 @@ class PlatformGateway:
             raise
         self._onebot_pending.discard(token)
 
-    async def _dispatch_onebot(self, adapter, payload, token, *, replay=False):
+    async def _dispatch_onebot(self, adapter, payload, token, *, replay=False, arrived=None):
         message = await adapter.convert_message(payload)
         if message is None:
             await asyncio.to_thread(self._onebot_inbox.finish, *token)
@@ -984,6 +985,8 @@ class PlatformGateway:
         if replay and type(payload.get("time")) is int and 0 <= payload["time"] < 2**63:
             message.timestamp = payload["time"]
         event = adapter.create_event(message)
+        if arrived is not None:
+            event.set_extra("_ffa_ingress_monotonic", arrived)
         event.set_extra("_ffa_inbox_token", token)
         event.set_extra("_ffa_inbox_replay", replay)
         adapter.commit_event(event)

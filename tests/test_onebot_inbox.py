@@ -3,6 +3,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock
@@ -56,6 +57,7 @@ os._exit(0)
             event = SimpleNamespace(set_extra=extras.__setitem__, get_extra=extras.get)
 
             async def convert_message(native):
+                extras["conversion_started"] = time.monotonic()
                 self.assertEqual(gateway._onebot_inbox.pending("chat", "900")[0][1], native)
                 return native
 
@@ -65,6 +67,7 @@ os._exit(0)
             await gateway.queue_onebot(adapter, payload)
             await gateway.queue_onebot(adapter, payload)
             adapter.commit_event.assert_called_once_with(event)
+            self.assertLessEqual(extras["_ffa_ingress_monotonic"], extras["conversion_started"])
             gateway._run_event = AsyncMock(side_effect=ConnectionError)
             with self.assertRaises(ConnectionError):
                 await gateway.run(event, None)
