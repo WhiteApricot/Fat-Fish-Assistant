@@ -5,12 +5,21 @@ import sqlite3
 from threading import Lock
 import time
 
+from fat_fish.core.sqlite_batch import SQLiteWriteBatch
+
 class SeenMessages:
     def __init__(self,path,clock=time.time,ttl=86400):
         self.path,self.clock,self.ttl=str(path),clock,ttl
         self._schema_lock = Lock()
         self._write_lock = Lock()
         self._ready = False
+        self._admission_batch = SQLiteWriteBatch(self._admission_transaction)
+
+    @contextmanager
+    def _admission_transaction(self):
+        with self._write_lock, self._database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
 
     @contextmanager
     def _database(self):
@@ -43,12 +52,12 @@ class SeenMessages:
 
     def begin_delivery(self, scope, ident):
         key = self._delivery_id(scope, ident)
-        with self._write_lock, self._database() as db:
-            db.execute("BEGIN IMMEDIATE")
+        def claim(db):
             if db.execute("SELECT 1 FROM seen WHERE id=?", (key,)).fetchone():
                 return False
             return db.execute("INSERT OR IGNORE INTO delivery VALUES (?,'processing',?)",
                               (key, self.clock())).rowcount == 1
+        return self._admission_batch.submit(claim)
 
     def delivery(self, scope, ident):
         with self._database() as db:
@@ -58,9 +67,10 @@ class SeenMessages:
 
     def finish_delivery(self, scope, ident, state, *, expected="processing"):
         key = self._delivery_id(scope, ident)
-        with self._write_lock, self._database() as db:
+        def finish(db):
             if state == "retryable":
                 return db.execute("DELETE FROM delivery WHERE id=? AND state=?",
                                   (key, expected)).rowcount == 1
             return db.execute("UPDATE delivery SET state=?,updated=? WHERE id=? AND state=?",
                               (state, self.clock(), key, expected)).rowcount == 1
+        return self._admission_batch.submit(finish)

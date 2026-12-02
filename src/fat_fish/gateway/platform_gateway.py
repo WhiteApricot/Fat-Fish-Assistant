@@ -1109,6 +1109,8 @@ class PlatformGateway:
         if filter_history is not None:
             def native_history(messages):
                 inputs = [item.message for item in turn.items] if turn else (source_message,)
+                if event.get_extra("_ffa_memory_injected", False):
+                    inputs = ()
                 return filter_history(source_message.conversation, inputs, messages)
 
             event.set_extra("_ffa_filter_recalled_history", native_history)

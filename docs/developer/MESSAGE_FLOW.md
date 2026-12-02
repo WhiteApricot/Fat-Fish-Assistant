@@ -16,6 +16,8 @@ QQ 消息由 SnowLuma 经反向 OneBot WebSocket 送到 AstrBot。飞书消息�
 
 [Gateway](../../src/fat_fish/gateway/platform_gateway.py) · [插话决策](../../src/fat_fish/participation/participation.py) · [Guard](../../plugins/fat_fish_guard/main.py)
 
+同时到达的准入账本写入及 QQ 历史撤回索引写入各自合并为短事务。每批最多 16 项，收集窗口约 4 毫秒。等待方在提交成功后才取得结果。权限检查、同消息去重与撤回过滤语义继续生效。
+
 ## 撤回与提醒
 
 撤回由原生适配器核验来源，Runtime 再核对当前授权。Gateway 按原会话、作者和消息标识取消相关待发回复，交给记忆桥清理可追溯的活动、派生记录与上下文。清理能覆盖的范围取决于原消息证据和平台通知。
