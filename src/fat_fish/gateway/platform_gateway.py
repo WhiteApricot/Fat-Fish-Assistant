@@ -15,6 +15,7 @@ from fat_fish.adapters.astrbot_communication import convert
 from fat_fish.adapters.group_media import GroupMedia
 from fat_fish.communication.model import Account, Capability, ChatKind, Conversation, MessageRetraction, NotSubmitted, ProviderId
 from fat_fish.communication.registry import ProviderContext, ProviderRegistry
+from fat_fish.communication.onebot_inbox import InboxAdmission, OneBotInbox
 from fat_fish.communication.runtime import CommunicationRuntime
 from fat_fish.core.identity import IdentityDirectory, Role
 from fat_fish.memory.experience import contains_secret, sensitive_information
@@ -76,6 +77,9 @@ class PlatformGateway:
         self.runtime = None
         self.registry = ProviderRegistry(self.path.with_name("ffa-communication.json"))
         self._stopping = False
+        self._onebot_inbox = OneBotInbox(self.path.parent)
+        self._onebot_pending = set()
+        self._onebot_recovery = None
         self.participation = Participation()
         self.group_media = GroupMedia()
         self.participation.salt = secrets.token_hex(32)
@@ -784,11 +788,17 @@ class PlatformGateway:
                                        for address, instance in configured.items()
                                        if instance[0].provider_id != "astrbot"
                                        or self.context.get_platform_inst(address.instance) is not None))
+                if self._onebot_recovery is None and any(address.platform == "qq" for address in configured):
+                    self._onebot_recovery = asyncio.create_task(self._recover_onebot())
         except (AttributeError, KeyError, OSError, PermissionError, TypeError, ValueError, sqlite3.Error) as exc:
             logger.warning("FFA provider initialization skipped (%s)", type(exc).__name__)
 
     async def stop_configured(self):
         self._stopping = True
+        if self._onebot_recovery is not None:
+            self._onebot_recovery.cancel()
+            await asyncio.gather(self._onebot_recovery, return_exceptions=True)
+            self._onebot_recovery = None
         if self.runtime is not None:
             if await self.runtime.stop_all():
                 await asyncio.to_thread(self.runtime.seen.close)
@@ -931,7 +941,96 @@ class PlatformGateway:
         runtime.seen.finish_delivery("group-whitelist-command", message.event_id, "completed")
         return True
 
+    async def queue_onebot(self, adapter, payload):
+        address = ProviderId("qq", adapter.metadata.id)
+        bot = str(payload.get("self_id", ""))
+        configured = self.registry.configured().get(address)
+        if self._stopping or configured is None or configured[1] != bot:
+            return
+        peer = payload.get("group_id") if payload.get("message_type") == "group" else payload.get("user_id")
+        message_id = payload.get("message_id")
+        if peer is None or message_id is None:
+            logger.warning("OneBot inbox rejected an event without message or peer identity")
+            return
+        token = (address.instance, bot, json.dumps([payload["message_type"], str(peer), str(message_id)]))
+        if token in self._onebot_pending:
+            return
+        if len(self._onebot_pending) >= self._onebot_inbox.capacity:
+            logger.warning("OneBot inbox rejected an event because the dispatcher is full")
+            return
+        self._onebot_pending.add(token)
+        try:
+            admitted = await asyncio.to_thread(self._onebot_inbox.store, *token, payload)
+            if admitted is InboxAdmission.STORED:
+                if await self._dispatch_onebot(adapter, payload, token):
+                    return
+            elif admitted is not InboxAdmission.DUPLICATE:
+                logger.warning("OneBot inbox rejected an event (%s)", admitted.name)
+        except BaseException:
+            self._onebot_pending.discard(token)
+            raise
+        self._onebot_pending.discard(token)
+
+    async def _dispatch_onebot(self, adapter, payload, token, *, replay=False):
+        message = await adapter.convert_message(payload)
+        if message is None:
+            await asyncio.to_thread(self._onebot_inbox.finish, *token)
+            return False
+        if replay and type(payload.get("time")) is int and 0 <= payload["time"] < 2**63:
+            message.timestamp = payload["time"]
+        event = adapter.create_event(message)
+        event.set_extra("_ffa_inbox_token", token)
+        event.set_extra("_ffa_inbox_replay", replay)
+        adapter.commit_event(event)
+        return True
+
+    async def _recover_onebot(self):
+        while True:
+            if self._onebot_inbox.path.exists():
+                from aiocqhttp import Event
+
+                for address, slot in tuple(self.communication().connections.items()):
+                    if address.platform != "qq" or not slot.enabled:
+                        continue
+                    try:
+                        if not await slot.provider.healthy():
+                            continue
+                        adapter = self.context.get_platform_inst(address.instance)
+                        rows = await asyncio.to_thread(self._onebot_inbox.pending, address.instance, slot.provider.bot)
+                    except (AttributeError, OSError, sqlite3.Error):
+                        logger.exception("OneBot inbox could not load pending events")
+                        continue
+                    for event_id, payload in rows:
+                        token = (address.instance, slot.provider.bot, event_id)
+                        if token in self._onebot_pending or self._stopping:
+                            continue
+                        self._onebot_pending.add(token)
+                        try:
+                            native = Event.from_payload(payload)
+                            if native is None:
+                                logger.error("OneBot inbox retained an invalid stored event")
+                            elif await self._dispatch_onebot(adapter, native, token, replay=True):
+                                continue
+                        except asyncio.CancelledError:
+                            self._onebot_pending.discard(token)
+                            raise
+                        except Exception as exc:
+                            logger.warning("OneBot inbox replay deferred (%s)", type(exc).__name__)
+                        self._onebot_pending.discard(token)
+            await asyncio.sleep(5)
+
     async def run(self, event, downstream):
+        token = event.get_extra("_ffa_inbox_token")
+        try:
+            result = await self._run_event(event, downstream)
+            if token is not None and not event.get_extra("_ffa_inbox_retry"):
+                await asyncio.to_thread(self._onebot_inbox.finish, *token)
+            return result
+        finally:
+            if token is not None:
+                self._onebot_pending.discard(token)
+
+    async def _run_event(self, event, downstream):
         arrived = event.get_extra("_ffa_ingress_monotonic")
         if arrived is None:
             arrived = asyncio.get_running_loop().time()
@@ -990,6 +1089,7 @@ class PlatformGateway:
 
     async def _run(self, event, downstream, message, arrived, item):
         if self._stopping:
+            event.set_extra("_ffa_inbox_retry", True)
             event.stop_event()
             return None
         admission = None
@@ -1000,6 +1100,14 @@ class PlatformGateway:
             runtime = self.communication()
             await self._configured_provider(runtime, message.conversation.provider, message.conversation.bot)
             slot = runtime.connections.get(message.conversation.provider)
+            if event.get_extra("_ffa_inbox_token") is not None and (slot is None or not slot.enabled):
+                event.set_extra("_ffa_inbox_retry", True)
+                event.stop_event()
+                return None
+            if event.get_extra("_ffa_inbox_replay") and await asyncio.to_thread(
+                runtime.seen.delivery, "ingress", message.event_id,
+            ) == "processing":
+                await runtime.finish_receive_async(message, "retryable")
             observe_trace = getattr(slot.provider, "ingress_trace", None) if slot else None
             if observe_trace is not None:
                 timeline = observe_trace(event, arrived)
@@ -1009,6 +1117,8 @@ class PlatformGateway:
                 if message.conversation.kind is ChatKind.PRIVATE and friend is not True:
                     if friend is False:
                         await self._qq_friend_notice(runtime, event, message)
+                    else:
+                        event.set_extra("_ffa_inbox_retry", True)
                     event.stop_event()
                     return None
             if await self._identity_command(runtime, message, event):
@@ -1051,6 +1161,7 @@ class PlatformGateway:
                     await runtime.finish_receive_async(message, "completed")
                     admission = None
         except (AttributeError, KeyError, OSError, TypeError, ValueError, sqlite3.Error):
+            event.set_extra("_ffa_inbox_retry", True)
             if admission is not None:
                 await runtime.finish_receive_async(message, "retryable")
             admission = None
@@ -1480,5 +1591,6 @@ class PlatformGateway:
             state = ("completed" if completed else "unknown"
                      if submitted or event.get_extra("_ffa_mutating_tool_started") else "retryable")
             await runtime.finish_receive_async(message, state)
+            event.set_extra("_ffa_inbox_retry", state == "retryable")
             if timeline is not None:
                 timeline.log()

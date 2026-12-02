@@ -309,5 +309,38 @@
         ]
       }
     ]
+  },
+  {
+    "path": "astrbot/core/platform/sources/aiocqhttp/aiocqhttp_platform_adapter.py",
+    "before": "ea37f7677a08aa7ebcc982d9ac1b132d80b75d398d140a2531dcbc9c40f2387d",
+    "after": "aa94ebc30eed71322fed7ed459676baaceb59e755ca6372d6adb1d068aae27b3",
+    "edits": [
+      {
+        "start": 87,
+        "end": 90,
+        "old": [
+          "                abm = await self.convert_message(event)\n",
+          "                if abm:\n",
+          "                    await self.handle_msg(abm)\n"
+        ],
+        "new": [
+          "                from astrbot.core.fat_fish_gateway import gateway\n",
+          "                await gateway.queue_onebot(self, event)\n"
+        ]
+      },
+      {
+        "start": 97,
+        "end": 100,
+        "old": [
+          "                abm = await self.convert_message(event)\n",
+          "                if abm:\n",
+          "                    await self.handle_msg(abm)\n"
+        ],
+        "new": [
+          "                from astrbot.core.fat_fish_gateway import gateway\n",
+          "                await gateway.queue_onebot(self, event)\n"
+        ]
+      }
+    ]
   }
 ]

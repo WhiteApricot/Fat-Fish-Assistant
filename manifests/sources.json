@@ -3,7 +3,7 @@
     "name": "astrbot",
     "commit": "f61a7f42696da6df25dc7a249ec9b8d54ed9da18",
     "archive_sha256": "be20f687f9c0c5964bfaa806ed4ad6ec01c8db5d3f08f9c146d3fdd18839a33b",
-    "changes": 10,
+    "changes": 12,
     "repository": "https://github.com/AstrBotDevs/AstrBot",
     "url": "https://codeload.github.com/AstrBotDevs/AstrBot/zip/f61a7f42696da6df25dc7a249ec9b8d54ed9da18",
     "filename": "astrbot-f61a7f42696da6df25dc7a249ec9b8d54ed9da18.zip",
@@ -12,7 +12,7 @@
     "license_source": "https://github.com/AstrBotDevs/AstrBot/blob/f61a7f42696da6df25dc7a249ec9b8d54ed9da18/LICENSE",
     "strip_prefix": "AstrBot-f61a7f42696da6df25dc7a249ec9b8d54ed9da18/",
     "patches": "patches/astrbot/changes.json",
-    "patch_sha256": "dd56fd48672960996e2354068f9bc1b18cf19b251051bad21c74039607e853cf"
+    "patch_sha256": "4454c89c368762958e3238d9d46b41a995f6254777adbdf6db6cb0566dd3e7a2"
   },
   {
     "name": "astrbot_plugin_continuous_message",
