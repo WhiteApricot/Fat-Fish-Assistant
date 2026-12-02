@@ -5,6 +5,8 @@ from pathlib import Path
 import sqlite3
 from threading import Lock
 
+from fat_fish.core.sqlite_batch import SQLiteWriteBatch
+
 
 logger = logging.getLogger(__name__)
 
@@ -14,6 +16,7 @@ class ReplyOutbox:
         self.path = Path(ledger_path).with_name(Path(ledger_path).name + ".reply-outbox")
         self.capacity = capacity
         self._lock = Lock()
+        self._writes = SQLiteWriteBatch(self._transaction)
 
     @contextmanager
     def _database(self):
@@ -28,9 +31,14 @@ class ReplyOutbox:
             """)
             yield db
 
-    def reserve(self, scope, operation):
+    @contextmanager
+    def _transaction(self):
         with self._database() as db:
             db.execute("BEGIN IMMEDIATE")
+            yield db
+
+    def reserve(self, scope, operation):
+        def reserve(db):
             if db.execute("SELECT 1 FROM pending_reply WHERE scope=? AND operation=?",
                           (scope, operation)).fetchone():
                 return False
@@ -39,12 +47,14 @@ class ReplyOutbox:
                 return False
             db.execute("INSERT INTO pending_reply VALUES (?, ?, 'uncertain', NULL)", (scope, operation))
             return True
+        return self._writes.submit(reserve)
 
     def record(self, scope, operation, state, receipt):
-        with self._database() as db:
-            if db.execute("UPDATE pending_reply SET state=?, receipt=? WHERE scope=? AND operation=?",
-                          (state, receipt, scope, operation)).rowcount != 1:
-                raise RuntimeError("Missing OneBot reply outbox reservation")
+        def record(db):
+            return db.execute("UPDATE pending_reply SET state=?, receipt=? WHERE scope=? AND operation=?",
+                              (state, receipt, scope, operation)).rowcount == 1
+        if not self._writes.submit(record):
+            raise RuntimeError("Missing OneBot reply outbox reservation")
 
     def pending(self):
         if not self.path.exists():
@@ -60,5 +70,6 @@ class ReplyOutbox:
                               (scope, operation)).fetchone() is not None
 
     def remove(self, scope, operation):
-        with self._database() as db:
+        def remove(db):
             db.execute("DELETE FROM pending_reply WHERE scope=? AND operation=?", (scope, operation))
+        self._writes.submit(remove)
