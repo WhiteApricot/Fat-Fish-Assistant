@@ -128,11 +128,7 @@ class Mem0GatewayMemory:
             return
         try:
             turn_message, admission, allowed = self._turn(event)
-            if not await asyncio.to_thread(allowed):
-                return
             scope = self.scope(turn_message.conversation, admission.principal_id)
-            if not await runtime.enabled(scope):
-                return
             turn = event.get_extra("_ffa_chat_turn")
             original = event.get_extra("_ffa_original_input") or turn_message
             messages = [item.message for item in turn.items] if turn else [original]
@@ -143,7 +139,7 @@ class Mem0GatewayMemory:
                         or event.get_extra("_ffa_material") or _REPORTED.search(text) or _QUESTION.search(text)
                         or sensitive_information(text)):
                     continue
-                if not await asyncio.to_thread(allowed):
+                if not await asyncio.to_thread(allowed) or not await runtime.enabled(scope):
                     return
                 await runtime.submit(SourceEvent(
                     self.source_id(message.conversation, message.event_id), scope, text[:1500],
