@@ -9,6 +9,7 @@ from fat_fish.communication.model import (
     Account, AdapterManifest, Capability, ChatKind, Conversation, NotSubmitted, Outgoing, ProviderId, identifier,
 )
 from fat_fish.gateway.dedup import SeenMessages
+from fat_fish.gateway.claim_checkpoint import ClaimLedgerBusy
 from fat_fish.permissions.service import PermissionService
 
 
@@ -48,6 +49,8 @@ class CommunicationRuntime:
         self.on_delivery = on_delivery
         self.on_retraction = on_retraction
         self._inflight = set()
+        self._claim_slots = asyncio.Semaphore(32)
+        self._settlement_slots = asyncio.Semaphore(16)
 
     def register(self, provider):
         if provider.address in self.connections:
@@ -172,13 +175,26 @@ class CommunicationRuntime:
         return None
 
     async def admit_async(self, event):
-        claim = asyncio.create_task(asyncio.to_thread(self.admit, event))
+        claim = asyncio.create_task(self._ledger_retry(self._claim_slots, self.admit, event))
         try:
             return await asyncio.shield(claim)
         except asyncio.CancelledError:
             if await claim:
-                await asyncio.to_thread(self.finish_receive, event, "retryable")
+                await self.finish_receive_async(event, "retryable")
             raise
+
+    async def _ledger_retry(self, slots, operation, *args, **kwargs):
+        async with slots:
+            delay = .05
+            while True:
+                try:
+                    return await asyncio.to_thread(operation, *args, **kwargs)
+                except ClaimLedgerBusy:
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, .5)
+
+    async def finish_receive_async(self, event, state):
+        return await self._ledger_retry(self._settlement_slots, self.finish_receive, event, state)
 
     def finish_receive(self, event, state):
         return self.seen.finish_delivery("ingress", event.event_id, state)
@@ -232,19 +248,27 @@ class CommunicationRuntime:
             return await submit()
 
     async def reply(self, event, admission, sequence, submit, *, check_on_submit=False,
-                    ready=None, commit=None):
+                    ready=None, commit=None, after_submit=None):
         """Dispatch a native envelope without losing its media or quote information."""
         target = event.conversation
         slot = self.connections[target.provider]
         scope = "reply:" + target.storage_key
         operation = event.event_id + ":" + str(sequence)
-        claim = asyncio.create_task(asyncio.to_thread(self.seen.begin_delivery, scope, operation))
+        claim = asyncio.create_task(self._ledger_retry(
+            self._claim_slots, self.seen.begin_delivery, scope, operation,
+        ))
+
+        async def settle(state, *, receipt=None):
+            kwargs = {"receipt": receipt} if receipt is not None else {}
+            await asyncio.shield(self._ledger_retry(
+                self._settlement_slots, self.seen.finish_delivery, scope, operation, state, **kwargs,
+            ))
         try:
             if not await asyncio.shield(claim):
                 return None
         except asyncio.CancelledError:
             if await claim:
-                await asyncio.to_thread(self.seen.finish_delivery, scope, operation, "retryable")
+                await settle("retryable")
             raise
         submitted = False
 
@@ -269,11 +293,23 @@ class CommunicationRuntime:
                         break
             result = await submit(authorize)
         except BaseException:
-            await asyncio.to_thread(self.seen.finish_delivery, scope, operation, "unknown" if submitted else "retryable")
+            await settle("unknown" if submitted else "retryable")
             if submitted:
                 slot.state = "unhealthy"
             raise
-        await asyncio.to_thread(self.seen.finish_delivery, scope, operation, "submitted" if submitted else "retryable")
+        receipt = None
+        if submitted and isinstance(result, dict):
+            data = result.get("data", result)
+            if isinstance(data, dict):
+                value = data.get("message_id")
+                if isinstance(value, (str, int)) and not isinstance(value, bool):
+                    receipt = str(value)[:128]
+        state = "retryable"
+        if submitted:
+            state = "unknown" if result is False else "submitted"
+        await settle(state, receipt=receipt)
+        if after_submit is not None:
+            await after_submit(result)
         return result
 
     async def send(self, actor: Account, target: Conversation, message: Outgoing, operation_id, *,

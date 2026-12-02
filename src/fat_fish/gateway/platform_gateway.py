@@ -1047,15 +1047,15 @@ class PlatformGateway:
                     observe(message.conversation, event.unified_msg_origin)
                 track = getattr(slot.provider, "track_inbound", None)
                 if track is not None and not await asyncio.to_thread(track, event, message):
-                    await asyncio.to_thread(runtime.finish_receive, message, "completed")
+                    await runtime.finish_receive_async(message, "completed")
                     admission = None
         except (AttributeError, KeyError, OSError, TypeError, ValueError, sqlite3.Error):
             if admission is not None:
-                await asyncio.to_thread(runtime.finish_receive, message, "retryable")
+                await runtime.finish_receive_async(message, "retryable")
             admission = None
         except asyncio.CancelledError:
             if admission is not None:
-                await asyncio.to_thread(runtime.finish_receive, message, "retryable")
+                await runtime.finish_receive_async(message, "retryable")
             raise
         if admission is None:
             event.stop_event()
@@ -1190,6 +1190,9 @@ class PlatformGateway:
                             if native_reply else await original_send(result))
                 if response is not False:
                     event.set_extra("_ffa_native_reply_complete", time.monotonic())
+                return response
+
+            async def after_submit(response):
                 if receipt:
                     event.set_extra("_ffa_management_receipt_acked", response is not False)
                 text = result.get_plain_text() if hasattr(result, "get_plain_text") else result
@@ -1202,11 +1205,10 @@ class PlatformGateway:
                     if event.get_extra("_ffa_original_input") is None:
                         self._record_group_reply(message, admission, event,
                                                  result.get_plain_text() if hasattr(result, "get_plain_text") else "")
-                return response
-
             return await runtime.reply(message, admission, sequence, send,
                                        ready=ready_for_reply,
-                                       commit=turn.commit if turn else None)
+                                       commit=turn.commit if turn else None,
+                                       after_submit=after_submit)
 
         async def checked_stream(generator, *args, **kwargs):
             nonlocal sequence
@@ -1475,6 +1477,6 @@ class PlatformGateway:
                 event.send_streaming = original_stream
             state = ("completed" if completed else "unknown"
                      if submitted or event.get_extra("_ffa_mutating_tool_started") else "retryable")
-            await asyncio.to_thread(runtime.finish_receive, message, state)
+            await runtime.finish_receive_async(message, state)
             if timeline is not None:
                 timeline.log()

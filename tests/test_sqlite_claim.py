@@ -8,9 +8,11 @@ from tempfile import TemporaryDirectory
 from threading import Barrier, Event
 from unittest.mock import patch
 import unittest
+from types import SimpleNamespace
 
 from fat_fish.gateway.dedup import SeenMessages
 from fat_fish.gateway.claim_checkpoint import ClaimLedgerBusy
+from fat_fish.communication.runtime import CommunicationRuntime
 from time import monotonic, sleep
 
 
@@ -180,3 +182,69 @@ class SQLiteClaimTests(unittest.TestCase):
             finally:
                 other.rollback()
             self.assertTrue(future.result(timeout=5))
+
+
+class ClaimRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_ingress_retries_same_event_and_deduplicates_concurrent_arrival(self):
+        import asyncio
+
+        with TemporaryDirectory() as directory:
+            runtime = CommunicationRuntime(None, Path(directory) / "claim.db")
+            event = SimpleNamespace(event_id="original-onebot-id")
+            admission = object()
+            original = runtime.seen.begin_delivery
+            blocked = Event()
+            blocked.set()
+
+            def claim(scope, ident):
+                self.assertEqual((scope, ident), ("ingress", event.event_id))
+                if blocked.is_set():
+                    raise ClaimLedgerBusy("ingress pressure")
+                return original(scope, ident)
+
+            with (patch.object(runtime, "authorize", return_value=admission),
+                  patch.object(runtime.seen, "begin_delivery", claim)):
+                requests = [asyncio.create_task(runtime.admit_async(event)) for _ in range(2)]
+                await asyncio.sleep(.1)
+                self.assertTrue(all(not task.done() for task in requests))
+                blocked.clear()
+                results = await asyncio.wait_for(asyncio.gather(*requests), 3)
+            self.assertEqual(sum(result is admission for result in results), 1)
+
+    async def test_claim_and_settlement_retry_do_not_repeat_native_send(self):
+        with TemporaryDirectory() as directory:
+            runtime = CommunicationRuntime(None, Path(directory) / "claim.db")
+            event = SimpleNamespace(
+                event_id="message", conversation=SimpleNamespace(provider="qq", storage_key="peer"),
+            )
+            admission = SimpleNamespace(principal_id="principal")
+            runtime.connections["qq"] = SimpleNamespace(state="healthy")
+            begin, finish = runtime.seen.begin_delivery, runtime.seen.finish_delivery
+            calls = {"claim": 0, "finish": 0, "send": 0}
+
+            def claim(*args):
+                calls["claim"] += 1
+                if calls["claim"] == 1:
+                    raise ClaimLedgerBusy("claim pressure")
+                return begin(*args)
+
+            def settle(*args, **kwargs):
+                calls["finish"] += 1
+                if calls["finish"] == 1:
+                    raise ClaimLedgerBusy("settlement pressure")
+                return finish(*args, **kwargs)
+
+            async def send(_):
+                calls["send"] += 1
+                return {"data": {"message_id": 1729}}
+
+            with (patch.object(runtime, "authorize", return_value=admission),
+                  patch.object(runtime.seen, "begin_delivery", claim),
+                  patch.object(runtime.seen, "finish_delivery", settle)):
+                await runtime.reply(event, admission, 1, send)
+                await runtime.reply(event, admission, 1, send)
+            self.assertEqual(calls, {"claim": 3, "finish": 2, "send": 1})
+            self.assertEqual(runtime.seen.delivery("reply:peer", "message:1"), "submitted")
+            with closing(sqlite3.connect(runtime.seen.path)) as db:
+                self.assertEqual(db.execute("SELECT message_id FROM delivery_receipt").fetchone(),
+                                 ("1729",))

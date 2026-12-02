@@ -25,6 +25,10 @@ class SeenMessages:
         if self._durability not in {"strict", "balanced"}:
             raise ValueError("Invalid FFA Claim Ledger durability mode")
         self._admission_batch = SQLiteWriteBatch(self._admission_transaction)
+        self._settlement_batch = SQLiteWriteBatch(self._settlement_transaction, window=0)
+
+    def _settlement_transaction(self):
+        return self._admission_transaction(settlement=True)
 
     def open(self):
         with self._write_lock:
@@ -55,7 +59,7 @@ class SeenMessages:
                 self._writer = None
 
     @contextmanager
-    def _admission_transaction(self):
+    def _admission_transaction(self, *, settlement=False):
         with self._write_lock:
             if self._writer is None:
                 if self._durability == "balanced":
@@ -68,7 +72,8 @@ class SeenMessages:
             db.execute("BEGIN IMMEDIATE")
             try:
                 checkpoint = self._checkpoint
-                if checkpoint is not None and checkpoint.size() >= checkpoint.hard:
+                reserve = 2**20 if settlement else 0
+                if checkpoint is not None and checkpoint.size() >= checkpoint.hard + reserve:
                     checkpoint.wake.set()
                     # File size alone does not show whether SQLite can recycle its frames.
                     # The worker records completion so a previously filled WAL can recover.
@@ -106,6 +111,9 @@ class SeenMessages:
                 db.execute("CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY, expires REAL NOT NULL)")
                 db.execute("""CREATE TABLE IF NOT EXISTS delivery (
                     id TEXT PRIMARY KEY, state TEXT NOT NULL, updated REAL NOT NULL
+                )""")
+                db.execute("""CREATE TABLE IF NOT EXISTS delivery_receipt (
+                    id TEXT PRIMARY KEY, message_id TEXT NOT NULL
                 )""")
                 db.commit()
                 self._ready = True
@@ -149,12 +157,15 @@ class SeenMessages:
             if elapsed >= .25:
                 log.warning("Claim Ledger delivery reader lifetime %.3fs", elapsed)
 
-    def finish_delivery(self, scope, ident, state, *, expected="processing"):
+    def finish_delivery(self, scope, ident, state, *, expected="processing", receipt=None):
         key = self._delivery_id(scope, ident)
         def finish(db):
             if state == "retryable":
                 return db.execute("DELETE FROM delivery WHERE id=? AND state=?",
                                   (key, expected)).rowcount == 1
-            return db.execute("UPDATE delivery SET state=?,updated=? WHERE id=? AND state=?",
-                              (state, self.clock(), key, expected)).rowcount == 1
-        return self._admission_batch.submit(finish)
+            changed = db.execute("UPDATE delivery SET state=?,updated=? WHERE id=? AND state=?",
+                                 (state, self.clock(), key, expected)).rowcount == 1
+            if changed and receipt is not None:
+                db.execute("INSERT OR REPLACE INTO delivery_receipt VALUES (?, ?)", (key, receipt))
+            return changed
+        return self._settlement_batch.submit(finish)
