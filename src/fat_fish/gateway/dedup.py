@@ -9,6 +9,7 @@ class SeenMessages:
     def __init__(self,path,clock=time.time,ttl=86400):
         self.path,self.clock,self.ttl=str(path),clock,ttl
         self._schema_lock = Lock()
+        self._write_lock = Lock()
         self._ready = False
 
     @contextmanager
@@ -29,7 +30,7 @@ class SeenMessages:
     def claim(self,scope,ident):
         if not ident:return True
         now=self.clock();key=hashlib.sha256((scope+'|'+str(ident)).encode()).hexdigest()
-        with self._database() as db:
+        with self._write_lock, self._database() as db:
             db.execute('DELETE FROM seen WHERE expires <= ?',(now,))
             if db.execute('SELECT 1 FROM seen WHERE id=?',(key,)).fetchone():return False
             db.execute('INSERT INTO seen VALUES (?,?)',(key,now+self.ttl))
@@ -42,7 +43,7 @@ class SeenMessages:
 
     def begin_delivery(self, scope, ident):
         key = self._delivery_id(scope, ident)
-        with self._database() as db:
+        with self._write_lock, self._database() as db:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT 1 FROM seen WHERE id=?", (key,)).fetchone():
                 return False
@@ -57,7 +58,7 @@ class SeenMessages:
 
     def finish_delivery(self, scope, ident, state, *, expected="processing"):
         key = self._delivery_id(scope, ident)
-        with self._database() as db:
+        with self._write_lock, self._database() as db:
             if state == "retryable":
                 return db.execute("DELETE FROM delivery WHERE id=? AND state=?",
                                   (key, expected)).rowcount == 1
