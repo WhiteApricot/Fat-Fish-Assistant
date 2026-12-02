@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from hashlib import sha256
 import json
 import logging
 from pathlib import Path
 import sqlite3
+from threading import Lock
 import time
 from typing import Protocol
 
@@ -147,18 +148,16 @@ class MemoryRuntime:
         self.readers = set()
         self.wake = asyncio.Event()
         self.stopping = False
+        self._write_lock = Lock()
 
     @contextmanager
     def _db(self, write=False):
-        db = sqlite3.connect(self.path, timeout=.2)
-        db.row_factory = sqlite3.Row
-        try:
-            with db:
+        with self._write_lock if write else nullcontext():
+            with closing(sqlite3.connect(self.path, timeout=.2)) as db, db:
+                db.row_factory = sqlite3.Row
                 if write:
                     db.execute("BEGIN IMMEDIATE")
                 yield db
-        finally:
-            db.close()
 
     def _init(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
