@@ -4,6 +4,9 @@ from enum import Enum, auto
 import json
 from pathlib import Path
 import sqlite3
+from threading import Lock
+
+from fat_fish.core.sqlite_batch import SQLiteWriteBatch
 
 
 class InboxAdmission(Enum):
@@ -18,10 +21,12 @@ class OneBotInbox:
         self.path = Path(directory) / "onebot-inbox.sqlite"
         self.capacity = capacity
         self.max_event_bytes = max_event_bytes
+        self._lock = Lock()
+        self._admission = SQLiteWriteBatch(self._transaction)
 
     @contextmanager
     def _database(self):
-        with closing(sqlite3.connect(self.path, timeout=3)) as db, db:
+        with self._lock, closing(sqlite3.connect(self.path, timeout=3)) as db, db:
             db.execute("PRAGMA synchronous=FULL")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS inbox (
@@ -39,12 +44,17 @@ class OneBotInbox:
             """)
             yield db
 
+    @contextmanager
+    def _transaction(self):
+        with self._database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+
     def store(self, instance, bot, event_id, payload):
         encoded = json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
         if len(encoded) > self.max_event_bytes:
             return InboxAdmission.OVERSIZE
-        with self._database() as db:
-            db.execute("BEGIN IMMEDIATE")
+        def store(db):
             if db.execute("SELECT 1 FROM inbox WHERE instance=? AND bot=? AND event_id=?",
                           (instance, bot, event_id)).fetchone():
                 return InboxAdmission.DUPLICATE
@@ -53,6 +63,7 @@ class OneBotInbox:
             db.execute("INSERT INTO inbox(instance,bot,event_id,payload) VALUES (?,?,?,?)",
                        (instance, bot, event_id, encoded))
             return InboxAdmission.STORED
+        return self._admission.submit(store)
 
     def pending(self, instance, bot):
         if not self.path.exists():

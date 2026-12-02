@@ -349,16 +349,7 @@ class CommunicationRuntime:
                 submitted = True
 
         try:
-            if not check_on_submit:
-                while True:
-                    if ready is not None:
-                        await ready()
-                    await asyncio.to_thread(authorize, False)
-                    if commit is None or commit():
-                        submitted = True
-                        break
             if persistent:
-                submitted = False
                 reservation = asyncio.create_task(asyncio.to_thread(self.reply_outbox.reserve, scope, operation))
                 try:
                     reserved = await asyncio.shield(reservation)
@@ -368,8 +359,14 @@ class CommunicationRuntime:
                 if not reserved:
                     await settle("retryable")
                     return None
-                await asyncio.to_thread(authorize, False)
-                submitted = True
+            if not check_on_submit:
+                while True:
+                    if ready is not None:
+                        await ready()
+                    await asyncio.to_thread(authorize, False)
+                    if commit is None or commit():
+                        submitted = True
+                        break
             result = await submit(authorize)
         except BaseException:
             if reserved and submitted:
