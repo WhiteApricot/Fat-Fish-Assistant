@@ -129,7 +129,7 @@ def export(root,record,destination,password):
                 c.invoke(root,c.chat_python(root,record),'instance.py','backup','--instance',target,'--destination',snapshot)
                 release=Path(c.read(target/'instance.json')['release'])
                 metadata=c.read(release/'release.json')
-                plugins=[x['name'] for x in metadata['vendor'] if x['name'] in {'astrbot_plugin_livingmemory','astrbot_plugin_continuous_message','meme_manager'}]
+                plugins=[x['name'] for x in metadata['vendor'] if x['name'] in {'astrbot_plugin_continuous_message','meme_manager'}]
                 components=[name for name in ['python','astrbot','plugins','embedding'] if record['components'].get(name,{}).get('installed')]
                 dependencies={'python':c.load('python-runtime.json'),'sources':metadata['vendor'],'chat':c.load(record.get('dependency_profile','chat')+'.json'),'dashboard':c.load('dashboard.json'),'assets':c.load('assets.json')}
                 states={name:{key:record['components'][name].get(key) for key in ['installed','version','ownership']} for name in components}

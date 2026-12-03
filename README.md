@@ -10,3 +10,5 @@
 - [第三方声明](THIRD_PARTY_NOTICES.md) · [项目许可](LICENSE)
 
 [文档索引](docs/README.md) · [开发者入口](docs/developer/ARCHITECTURE.md) · [工程路线图](docs/ROADMAP.md)
+
+[Mem0 记忆启用与回滚](docs/MEM0_OPERATIONS.md)

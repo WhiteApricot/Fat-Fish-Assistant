@@ -1,0 +1,594 @@
+"""Durable publication boundary for a single Mem0 owner."""
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+from contextlib import closing, contextmanager, nullcontext
+from dataclasses import dataclass
+from hashlib import sha256
+import json
+import logging
+from pathlib import Path
+import sqlite3
+from threading import Lock
+import time
+from typing import Protocol
+
+from fat_fish.memory.backend import MemoryBackend
+
+log = logging.getLogger(__name__)
+
+
+def _key(*values):
+    return sha256(json.dumps(values, ensure_ascii=False).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class Scope:
+    tenant: str
+    bot: str
+    kind: str
+    owner: str
+
+    @property
+    def namespace(self):
+        if self.kind not in {"private", "group", "public", "work"} or not all(
+            (self.tenant, self.bot, self.owner)
+        ):
+            raise ValueError("Invalid memory scope")
+        return _key(self.tenant, self.bot, self.kind, self.owner)
+
+
+@dataclass(frozen=True)
+class SourceEvent:
+    event_id: str
+    scope: Scope
+    text: str
+    principal: str
+    source_kind: str = "chat"
+    role: str = "user"
+    occurred_at: float | None = None
+    schema_version: int = 1
+    source_ref: str | None = None
+    delivery_ref: str | None = None
+    authorization_ref: str | None = None
+
+
+@dataclass(frozen=True)
+class Evidence:
+    memory_id: str
+    text: str
+    event_id: str
+    source_kind: str
+    occurred_at: float | None
+    direct: bool
+    scope: str
+    revision: int
+    speaker: str | None = None
+    source_ref: str | None = None
+    recipient: str | None = None
+    purpose: str | None = None
+
+
+@dataclass(frozen=True)
+class ImportBatch:
+    import_id: str
+    source: str
+    schema_version: int
+    records: tuple[SourceEvent, ...]
+    cursor: str | None = None
+
+
+@dataclass(frozen=True)
+class ImportReceipt:
+    accepted: int
+    rejected: tuple[tuple[str, str], ...]
+    next_cursor: str | None
+
+
+class MemoryImport(Protocol):
+    """Future importers validate provenance/authorization before committing a batch."""
+
+    def validate(self, batch: ImportBatch, destination: Scope) -> ImportReceipt: ...
+    def submit(self, batch: ImportBatch, destination: Scope) -> ImportReceipt: ...
+    def status(self, import_id: str) -> ImportReceipt: ...
+
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS policy (
+    scope TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1,
+    revision INTEGER NOT NULL DEFAULT 0, clean INTEGER NOT NULL DEFAULT 1,
+    retry_at REAL NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS job (
+    operation TEXT PRIMARY KEY, scope TEXT NOT NULL, event TEXT NOT NULL,
+    principal TEXT NOT NULL, scope_kind TEXT NOT NULL, kind TEXT NOT NULL,
+    occurred REAL, source_ref TEXT, delivery_ref TEXT, authorization_ref TEXT,
+    body TEXT NOT NULL, digest TEXT NOT NULL, revision INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending', attempt INTEGER NOT NULL DEFAULT 0,
+    available REAL NOT NULL DEFAULT 0, checkpoint TEXT, receipt TEXT, replaces TEXT,
+    UNIQUE(scope,event)
+);
+CREATE INDEX IF NOT EXISTS job_schedule ON job(state,available);
+CREATE TABLE IF NOT EXISTS publication (
+    scope TEXT NOT NULL, memory TEXT NOT NULL, operation TEXT NOT NULL,
+    direct INTEGER NOT NULL, visible INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY(scope,memory)
+);
+CREATE INDEX IF NOT EXISTS publication_operation ON publication(operation);
+CREATE TABLE IF NOT EXISTS scope_grant (
+    scope TEXT NOT NULL, recipient TEXT NOT NULL, purpose TEXT NOT NULL,
+    actor TEXT NOT NULL, tenant TEXT NOT NULL, bot TEXT NOT NULL,
+    PRIMARY KEY(scope,recipient,purpose)
+);
+CREATE INDEX IF NOT EXISTS scope_grant_recipient ON scope_grant(recipient,purpose);
+CREATE TABLE IF NOT EXISTS tombstone (
+    scope TEXT NOT NULL, event TEXT NOT NULL, PRIMARY KEY(scope,event)
+);
+"""
+
+
+class MemoryRuntime:
+    def __init__(self, path, backend_factory: Callable[[], MemoryBackend], *, recall_timeout=.25, top_k=5,
+                 scope_limit=3, token_budget=600, queue_limit=256, recall_parallel=10,
+                 authorize_source: Callable[[str, str], bool] | None = None):
+        if min(top_k, scope_limit, token_budget, queue_limit, recall_parallel) < 1 or recall_timeout <= 0:
+            raise ValueError("Invalid memory runtime limits")
+        self.path = Path(path)
+        self.factory = backend_factory
+        self.recall_timeout = recall_timeout
+        self.top_k = top_k
+        self.scope_limit = scope_limit
+        self.token_budget = token_budget
+        self.queue_limit = queue_limit
+        self.recall_parallel = recall_parallel
+        self.authorize_source = authorize_source
+        self.backend: MemoryBackend | None = None
+        self.worker = None
+        self.readers = set()
+        self.wake = asyncio.Event()
+        self.stopping = False
+        self._write_lock = Lock()
+
+    @contextmanager
+    def _db(self, write=False):
+        with self._write_lock if write else nullcontext():
+            with closing(sqlite3.connect(self.path, timeout=.2)) as db, db:
+                db.row_factory = sqlite3.Row
+                if write:
+                    db.execute("BEGIN IMMEDIATE")
+                yield db
+
+    def _init(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self._db() as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript(_SCHEMA)
+
+    async def start(self):
+        if self.worker is not None:
+            return
+        self.backend = await asyncio.to_thread(self.factory)
+        try:
+            await asyncio.to_thread(self._init)
+        except BaseException:
+            await asyncio.to_thread(self.backend.close)
+            self.backend = None
+            raise
+        self.stopping = False
+        self.worker = asyncio.create_task(self._work())
+
+    async def close(self):
+        self.stopping = True
+        self.wake.set()
+        if self.worker is not None:
+            await self.worker
+            self.worker = None
+        await asyncio.gather(*self.readers, return_exceptions=True)
+        if self.backend is not None:
+            await asyncio.to_thread(self.backend.close)
+            self.backend = None
+
+    @property
+    def ready(self):
+        return self.backend is not None and not self.stopping
+
+    async def submit(self, event: SourceEvent):
+        return await self._offer(event, None)
+
+    async def correct(self, scope: Scope, memory_id: str, event: SourceEvent):
+        if (scope != event.scope or not memory_id or event.role != "confirmed"
+                or event.source_kind != "chat" or not event.source_ref):
+            return "denied"
+        return await self._offer(event, memory_id)
+
+    async def _offer(self, event, replaces):
+        if self.backend is None or self.stopping:
+            return "busy"
+        if (event.schema_version != 1 or event.source_kind not in {"chat", "public_activity", "work"}
+                or event.role not in {"user", "confirmed"}
+                or not all((event.event_id, event.principal, event.text.strip()))
+                or len(event.text) > 6000
+                or (event.authorization_ref and len(event.authorization_ref) > 2048)
+                or (event.source_kind != "chat" and not event.source_ref)
+                or (event.source_kind == "chat" and event.scope.kind not in {"private", "group"})
+                or (event.scope.kind == "private" and event.scope.owner != event.principal)
+                or (event.source_kind == "public_activity" and event.scope.kind != "public")
+                or (event.source_kind == "work" and event.scope.kind != "work")):
+            return "denied"
+        receipt = await asyncio.to_thread(self._submit, event, replaces)
+        self.wake.set()
+        return receipt
+
+    def _submit(self, event, replaces=None):
+        scope = event.scope.namespace
+        digest = _key(event.text, event.principal, event.source_kind, event.role, event.source_ref, event.authorization_ref, replaces)
+        if not self._source_allowed(event.authorization_ref, event.principal):
+            return "denied"
+        with self._db(True) as db:
+            db.execute("INSERT OR IGNORE INTO policy(scope,enabled) VALUES (?,?)", (scope, event.scope.kind != "group"))
+            policy = db.execute("SELECT * FROM policy WHERE scope=?", (scope,)).fetchone()
+            if not policy["enabled"] or db.execute(
+                "SELECT 1 FROM tombstone WHERE scope=? AND event=?", (scope, event.event_id)
+            ).fetchone():
+                return "denied"
+            row = db.execute("SELECT digest FROM job WHERE scope=? AND event=?", (scope, event.event_id)).fetchone()
+            if row:
+                return "duplicate" if row["digest"] == digest else "denied"
+            if replaces is not None and not self._can_correct(db, scope, replaces, event.principal):
+                return "denied"
+            if db.execute("SELECT count(*) FROM job WHERE state IN ('pending','applying','receipt')").fetchone()[0] >= self.queue_limit:
+                return "busy"
+            db.execute("""INSERT INTO job(operation,scope,event,principal,scope_kind,kind,occurred,source_ref,delivery_ref,authorization_ref,body,digest,revision,replaces)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (_key(scope, event.event_id), scope, event.event_id,
+                event.principal, event.scope.kind, event.source_kind, event.occurred_at, event.source_ref,
+                event.delivery_ref, event.authorization_ref, event.text,
+                digest, policy["revision"], replaces))
+            return "accepted"
+
+    @staticmethod
+    def _can_correct(db, scope, memory, principal):
+        return db.execute("""SELECT 1 FROM publication p JOIN job j USING(operation)
+            WHERE p.scope=? AND p.memory=? AND p.visible=1 AND j.principal=?""",
+                          (scope, memory, principal)).fetchone() is not None
+
+    def _policy(self, scope):
+        with self._db() as db:
+            return db.execute("SELECT * FROM policy WHERE scope=?", (scope,)).fetchone()
+
+    async def enabled(self, scope):
+        if self.backend is None:
+            return False
+        row = await asyncio.to_thread(self._policy, scope.namespace)
+        return scope.kind != "group" if row is None else bool(row["enabled"])
+
+    async def set_enabled(self, scope, enabled):
+        await asyncio.to_thread(self._block, scope, None, None, bool(enabled))
+        self.wake.set()
+
+    def _set_grant(self, scope, actor, recipient, purpose, allowed, authorize):
+        if not all((actor, recipient)) or scope.kind not in {"public", "work"} or purpose != "private_chat":
+            raise ValueError("Invalid cross-scope memory grant")
+        if not authorize(actor, scope):
+            raise PermissionError("Memory grant requires verified scope authority")
+        with self._db(True) as db:
+            key = (scope.namespace, recipient, purpose)
+            if allowed:
+                db.execute("INSERT OR IGNORE INTO scope_grant VALUES (?,?,?,?,?,?)", (*key, actor, scope.tenant, scope.bot))
+            else:
+                removed = db.execute("DELETE FROM scope_grant WHERE scope=? AND recipient=? AND purpose=?", key)
+                if removed.rowcount:
+                    db.execute("UPDATE policy SET revision=revision+1 WHERE scope=?", (scope.namespace,))
+
+    async def set_grant(self, scope, actor, recipient, *, purpose="private_chat", allowed,
+                        authorize: Callable[[str, Scope], bool]):
+        """The trusted source host supplies and verifies the acting principal."""
+        await asyncio.to_thread(self._set_grant, scope, actor, recipient, purpose, allowed, authorize)
+
+    async def owns_event(self, scope, event_id, principal):
+        def check():
+            with self._db() as db:
+                return db.execute("SELECT 1 FROM job WHERE scope=? AND event=? AND principal=?",
+                                  (scope.namespace, event_id, principal)).fetchone() is not None
+        return self.backend is not None and await asyncio.to_thread(check)
+
+    async def erase(self, scope, event_id=None, memory_id=None):
+        changed = await asyncio.to_thread(self._block, scope, event_id, memory_id, None)
+        if changed is False:
+            return "duplicate"
+        self.wake.set()
+        return "blocked"
+
+    def _block(self, target, event_id, memory_id, enabled):
+        scope = target.namespace
+        with self._db(True) as db:
+            if event_id is not None and not db.execute(
+                "INSERT OR IGNORE INTO tombstone VALUES (?,?)", (scope, event_id),
+            ).rowcount:
+                return False
+            db.execute("INSERT OR IGNORE INTO policy(scope,enabled) VALUES (?,?)", (scope, target.kind != "group"))
+            db.execute("UPDATE policy SET revision=revision+1,clean=0,retry_at=0,enabled=coalesce(?,enabled) WHERE scope=?",
+                       (enabled, scope))
+            if enabled is not None:
+                return
+            if memory_id is not None:
+                db.execute("UPDATE publication SET visible=0 WHERE scope=? AND memory=?", (scope, memory_id))
+                return
+            if event_id is None:
+                db.execute("INSERT OR IGNORE INTO tombstone SELECT scope,event FROM job WHERE scope=?", (scope,))
+            db.execute("""UPDATE publication SET visible=0 WHERE scope=? AND operation IN
+                       (SELECT operation FROM job WHERE scope=? AND (? IS NULL OR event=?))""",
+                       (scope, scope, event_id, event_id))
+            db.execute("UPDATE job SET body='' WHERE scope=? AND (? IS NULL OR event=?)", (scope, event_id, event_id))
+
+    def _next(self):
+        with self._db(True) as db:
+            row = db.execute("SELECT * FROM job WHERE state IN ('applying','receipt') AND available<=? ORDER BY rowid LIMIT 1",
+                             (time.time(),)).fetchone()
+            if row:
+                return "recover", row
+            row = db.execute("SELECT * FROM policy WHERE clean=0 AND retry_at<=? LIMIT 1", (time.time(),)).fetchone()
+            if row:
+                return "clean", row
+            db.execute("""UPDATE job SET state='failed',body='' WHERE state='pending' AND EXISTS
+                (SELECT 1 FROM policy p WHERE p.scope=job.scope AND (p.revision!=job.revision OR p.enabled=0))""")
+            row = db.execute("""SELECT * FROM job AS candidate WHERE state='pending' AND available<=?
+                AND EXISTS (SELECT 1 FROM policy WHERE scope=candidate.scope AND clean=1)
+                AND NOT EXISTS (SELECT 1 FROM job running WHERE running.scope=candidate.scope
+                                AND running.state IN ('applying','receipt'))
+                ORDER BY rowid LIMIT 1""", (time.time(),)).fetchone()
+            return ("write", row) if row else (None, None)
+
+    def _persist(self, row, checkpoint):
+        with self._db(True) as db:
+            db.execute("UPDATE job SET checkpoint=?,state='applying',attempt=attempt+1 WHERE operation=?",
+                       (json.dumps(checkpoint), row["operation"]))
+
+    @staticmethod
+    def _ids(points):
+        return {str(point["id"]) for point in points}
+
+    def _source_allowed(self, auth_ref, principal, *, strict=False):
+        if not auth_ref:
+            return True
+        if self.authorize_source is None:
+            return False
+        try:
+            return bool(self.authorize_source(auth_ref, principal))
+        except Exception as exc:
+            if strict:
+                raise
+            log.warning("Memory source authorization failed: %s", type(exc).__name__)
+            return False
+
+    def _allowed(self, row):
+        policy = self._policy(row["scope"])
+        return (policy["enabled"] and policy["revision"] == row["revision"]
+                and self._source_allowed(row["authorization_ref"], row["principal"], strict=True))
+
+    def _publish(self, row, ids, direct):
+        if not self._source_allowed(row["authorization_ref"], row["principal"], strict=True):
+            return False
+        with self._db(True) as db:
+            policy = db.execute("SELECT * FROM policy WHERE scope=?", (row["scope"],)).fetchone()
+            if not policy["enabled"] or policy["revision"] != row["revision"]:
+                return False
+            if row["replaces"] is not None:
+                if not ids or not self._can_correct(db, row["scope"], row["replaces"], row["principal"]):
+                    return False
+                db.execute("UPDATE publication SET visible=0 WHERE scope=? AND memory=?",
+                           (row["scope"], row["replaces"]))
+                db.execute("UPDATE policy SET revision=revision+1,clean=0,retry_at=0 WHERE scope=?",
+                           (row["scope"],))
+            db.executemany("INSERT INTO publication(scope,memory,operation,direct) VALUES (?,?,?,?)",
+                           [(row["scope"], memory, row["operation"], int(memory in direct)) for memory in ids])
+            db.execute("UPDATE job SET state='committed',checkpoint=NULL,receipt=NULL,body='' WHERE operation=?",
+                       (row["operation"],))
+            return True
+
+    @staticmethod
+    def _speaker(row):
+        if row["scope_kind"] == "group":
+            return "speaker-" + _key(row["scope"], row["principal"])[:16]
+        return None
+
+    def _quarantine_revoked_sources(self, scope):
+        if self.authorize_source is None:
+            return False
+        with self._db() as db:
+            sources = db.execute("""SELECT DISTINCT authorization_ref,principal FROM job
+                WHERE scope=? AND state='committed' AND authorization_ref IS NOT NULL""", (scope,)).fetchall()
+        revoked = [(scope, row["authorization_ref"], row["principal"]) for row in sources
+                   if not self._source_allowed(row["authorization_ref"], row["principal"], strict=True)]
+        if not revoked:
+            return False
+        with self._db(True) as db:
+            for key in revoked:
+                db.execute("""UPDATE publication SET visible=0 WHERE scope=? AND operation IN
+                    (SELECT operation FROM job WHERE scope=? AND authorization_ref=? AND principal=?)""",
+                           (scope, *key))
+                db.execute("""UPDATE job SET state='revoked'
+                    WHERE scope=? AND authorization_ref=? AND principal=? AND state='committed'""", key)
+            db.execute("UPDATE policy SET clean=0,retry_at=0 WHERE scope=?", (scope,))
+        return True
+
+    def _write(self, row):
+        scope, operation = row["scope"], row["operation"]
+        if not self._allowed(row):
+            with self._db(True) as db:
+                db.execute("UPDATE job SET state='failed',body='' WHERE operation=?", (operation,))
+            return
+        if self._quarantine_revoked_sources(scope):
+            return
+        checkpoint = self.backend.checkpoint(scope)
+        self._persist(row, checkpoint)
+        if not self._allowed(row):
+            return
+        body = row["body"]
+        speaker = self._speaker(row)
+        if speaker:
+            body = json.dumps({"speaker": speaker, "statement": body}, ensure_ascii=False)
+        messages = [{"role": "user", "content": body}]
+        if row["replaces"] is not None or row["kind"] == "public_activity":
+            result = self.backend.add(messages, scope, operation, infer=False)
+        else:
+            result = self.backend.add(messages, scope, operation)
+        ids = self._ids(result)
+        if ids != self._ids(self.backend.scan(scope, operation)):
+            raise RuntimeError("Incomplete memory operation")
+        direct = {str(item["id"]) for item in result if item.get("memory") and item["memory"] in row["body"]}
+        if row["replaces"] is not None:
+            if len(ids) != 1:
+                raise RuntimeError("Correction did not produce exactly one replacement")
+            direct = ids
+        with self._db(True) as db:
+            db.execute("UPDATE job SET state='receipt',receipt=? WHERE operation=?",
+                       (json.dumps([sorted(ids), sorted(direct)]), operation))
+        self._publish(row, ids, direct)
+
+    def _recover(self, row):
+        scope, operation = row["scope"], row["operation"]
+        allowed = self._allowed(row)
+        if row["state"] == "receipt" and allowed:
+            ids, direct = json.loads(row["receipt"])
+            if set(ids) == self._ids(self.backend.scan(scope, operation)):
+                if self._publish(row, ids, direct):
+                    return
+        self.backend.rollback(scope, operation, json.loads(row["checkpoint"]) if self._allowed(row) else [])
+        retry = row["attempt"] < 3 and self._allowed(row)
+        with self._db(True) as db:
+            db.execute("""UPDATE job SET state=?,available=?,checkpoint=NULL,receipt=NULL,
+                        body=CASE WHEN ? THEN body ELSE '' END WHERE operation=?""",
+                       ("pending" if retry else "failed", time.time() + row["attempt"], retry, operation))
+
+    def _clean(self, policy):
+        scope = policy["scope"]
+        with self._db() as db:
+            hidden = db.execute("SELECT memory FROM publication WHERE scope=? AND visible=0", (scope,)).fetchall()
+        existing = self._ids(self.backend.scan(scope))
+        for item in hidden:
+            if item["memory"] in existing:
+                self.backend.delete(item["memory"], scope)
+        self.backend.clear_context(scope)
+        with self._db(True) as db:
+            db.executemany("DELETE FROM publication WHERE scope=? AND memory=? AND visible=0",
+                           [(scope, item["memory"]) for item in hidden])
+            db.execute("UPDATE policy SET clean=1 WHERE scope=? AND revision=?", (scope, policy["revision"]))
+
+    def _defer_recovery(self, operation):
+        with self._db(True) as db:
+            db.execute("UPDATE job SET available=? WHERE operation=?", (time.time() + 5, operation))
+
+    def _defer_cleanup(self, policy):
+        with self._db(True) as db:
+            db.execute("UPDATE policy SET retry_at=? WHERE scope=? AND revision=?",
+                       (time.time() + 5, policy["scope"], policy["revision"]))
+
+    async def _work(self):
+        actions = {"write": self._write, "recover": self._recover, "clean": self._clean}
+        while not self.stopping:
+            self.wake.clear()
+            action = None
+            try:
+                action, row = await asyncio.to_thread(self._next)
+                if action:
+                    await asyncio.to_thread(actions[action], row)
+                    continue
+            except Exception as exc:
+                log.warning("Memory worker error: %s", type(exc).__name__)
+                if action in {"recover", "clean"}:
+                    try:
+                        if action == "recover":
+                            await asyncio.to_thread(self._defer_recovery, row["operation"])
+                        else:
+                            await asyncio.to_thread(self._defer_cleanup, row)
+                    except sqlite3.Error:
+                        log.warning("Memory recovery delay could not be persisted")
+                await asyncio.sleep(.25)
+            try:
+                await asyncio.wait_for(self.wake.wait(), timeout=.5)
+            except TimeoutError:
+                continue
+
+    def _read(self, query, direct_scopes, principal, purpose, tenant, bot, deadline, keywords):
+        with self._db() as db:
+            shared = db.execute("""SELECT scope FROM scope_grant WHERE recipient=? AND purpose=? AND tenant=? AND bot=?
+                ORDER BY scope LIMIT ?""", (principal, purpose, tenant, bot, self.scope_limit)).fetchall()
+        scopes = tuple(dict.fromkeys((*direct_scopes, *(row["scope"] for row in shared))))[:self.scope_limit]
+        evidence = []
+        # A UTF-8 byte is a conservative upper bound for text tokens. Hosts also budget prompt markup.
+        remaining = self.token_budget
+        for scope in scopes:
+            if time.monotonic() >= deadline:
+                break
+            policy = self._policy(scope)
+            if not policy or not policy["enabled"]:
+                continue
+            points = self.backend.search(query, scope, self.top_k)
+            recipient = None if scope in direct_scopes else principal
+            with self._db() as db:
+                if recipient is not None and not self._granted(db, scope, recipient, purpose):
+                    continue
+                for item in points:
+                    row = db.execute("""SELECT j.event,j.kind,j.occurred,j.scope,j.scope_kind,j.principal,j.source_ref,j.authorization_ref,p.direct,s.revision FROM publication p
+                        JOIN job j USING (operation) JOIN policy s ON s.scope=p.scope
+                        WHERE p.scope=? AND p.memory=? AND p.visible=1 AND s.enabled=1 AND s.revision=?""",
+                        (scope, str(item["id"]), policy["revision"])).fetchone()
+                    value = item.get("memory", "")
+                    if (not row or not value or len(value.encode()) > remaining
+                            or any(word not in value.casefold() for word in keywords)
+                            or not self._source_allowed(row["authorization_ref"], row["principal"])):
+                        continue
+                    evidence.append(Evidence(str(item["id"]), value, row["event"], row["kind"], row["occurred"],
+                                             bool(row["direct"]), scope, row["revision"],
+                                             self._speaker(row), row["source_ref"], recipient, purpose if recipient else None))
+                    remaining -= len(value.encode())
+                    if len(evidence) >= self.top_k:
+                        return evidence
+        return evidence
+
+    @staticmethod
+    def _granted(db, scope, recipient, purpose):
+        return db.execute("SELECT 1 FROM scope_grant WHERE scope=? AND recipient=? AND purpose=?",
+                          (scope, recipient, purpose)).fetchone() is not None
+
+    async def recall(self, query, scopes, *, principal=None, purpose=None, require_keywords=False):
+        if self.backend is None or self.stopping or not query or len(self.readers) >= self.recall_parallel:
+            return []
+        direct_scopes = tuple(dict.fromkeys(scopes))[:self.scope_limit]
+        keys = tuple(scope.namespace for scope in direct_scopes)
+        private_scope = next((scope for scope in direct_scopes if scope.kind == "private"
+                              and scope.owner == principal), None)
+        tenant = private_scope.tenant if private_scope and purpose == "private_chat" else None
+        bot = private_scope.bot if tenant is not None else None
+        deadline = time.monotonic() + self.recall_timeout
+        query = query[:6000]
+        keywords = tuple(query.casefold().split()) if require_keywords else ()
+        task = asyncio.create_task(asyncio.to_thread(
+            self._read, query, keys, principal, purpose, tenant, bot, deadline, keywords))
+        self.readers.add(task)
+        task.add_done_callback(self._finish_read)
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), max(0, deadline - time.monotonic()))
+        except Exception:
+            return []
+
+    def _finish_read(self, task):
+        self.readers.discard(task)
+        if not task.cancelled():
+            task.exception()
+
+    async def evidence_active(self, evidence):
+        def check():
+            with self._db() as db:
+                for entry in evidence:
+                    if entry.recipient is not None and not self._granted(db, entry.scope, entry.recipient, entry.purpose):
+                        return False
+                    row = db.execute("""SELECT j.authorization_ref,j.principal FROM publication p
+                        JOIN policy s USING(scope) JOIN job j USING(operation)
+                        WHERE p.scope=? AND p.memory=? AND p.visible=1 AND s.enabled=1 AND s.revision=?""",
+                        (entry.scope, entry.memory_id, entry.revision)).fetchone()
+                    if not row or not self._source_allowed(row["authorization_ref"], row["principal"]):
+                        return False
+                return True
+        return await asyncio.to_thread(check)

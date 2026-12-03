@@ -15,7 +15,9 @@ try{
   $command=Get-Command python -CommandType Application -ErrorAction SilentlyContinue|Select-Object -First 1
   if($command -and $command.Source -notlike '*WindowsApps*'){
    $savedPreference=$ErrorActionPreference
-   try{$ErrorActionPreference='Continue'; & $command.Source -I -c 'import sys,struct; assert sys.version_info[:3]==(3,12,3) and struct.calcsize("P")==8' 2>$null; $probeExit=$LASTEXITCODE}
+   $probe='import sys,struct; assert sys.version_info[:3]==(3,12,3) and struct.calcsize("P")==8'
+   if($Action -eq 'install' -and $env:FFA_CLAIM_DURABILITY -ne 'strict'){$probe+='; import sqlite3; assert sqlite3.sqlite_version_info >= (3,51,3)'}
+   try{$ErrorActionPreference='Continue'; & $command.Source -I -c $probe 2>$null; $probeExit=$LASTEXITCODE}
    finally{$ErrorActionPreference=$savedPreference}
    if($probeExit -eq 0){$Python=$command.Source}
   }
@@ -23,7 +25,7 @@ try{
  if(-not $Python){
   $runtime=Join-Path $Root 'bootstrap-python-3.12.3'
   $candidate=Join-Path $runtime 'tools\python.exe'
-  if(Test-Path -LiteralPath $candidate){$Python=$candidate}
+  if((Test-Path -LiteralPath $candidate) -and $Action -ne 'install'){$Python=$candidate}
   elseif($Action -eq 'install'){
    $absolute=[IO.Path]::GetFullPath($Root)
    $repository=[IO.Path]::GetFullPath($projectRoot)+[IO.Path]::DirectorySeparatorChar

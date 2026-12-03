@@ -172,6 +172,21 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
                         page = call.get("page") or {}
                         if call.get("signature") and public_url(page.get("url") or ""):
                             citations.setdefault(page["url"], {"title": page.get("title"), "url": page["url"]})
+            if read_url and targets and allowed():
+                pages = []
+                for call in success:
+                    page = call.get("page") or {}
+                    url = page.get("url")
+                    if not isinstance(url, str) or url not in targets:
+                        continue
+                    parsed = urlsplit(url)
+                    if parsed.query or parsed.fragment or len(url) > 500:
+                        continue
+                    title = page.get("title")
+                    title = " ".join(title.split())[:160] if isinstance(title, str) else ""
+                    pages.append((url, title if not contains_secret(title) else ""))
+                if pages:
+                    event.set_extra("_ffa_verified_public_pages", tuple(dict.fromkeys(pages))[:3])
             if (read_url and scope and revision == _history_revision
                     and (previous or any(call.get("signature") for call in success))):
                 # Keep the original signed assistant message in the same caller's conversation.

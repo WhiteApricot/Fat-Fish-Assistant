@@ -17,27 +17,9 @@ PERSONA = (
     ("reset", "清除当前范围的自定义表达要求"),
     ("undo", "撤销最近一次当前范围的人格变更"),
 )
-MEMORY_PRIVATE = (
-    ("remember [记忆键] [内容]", "保存一条记忆，记忆键为自定的无空格标识"),
-    ("search [关键词]", "查询当前记忆"),
-    ("archive [关键词]", "查询记忆，包含已归档内容"),
-    ("history [关键词]", "查看近期记忆经历，可省略关键词"),
-    ("update [记忆键] [修订号] [内容]", "修改记忆，修订号取自检索结果的 v 后数字"),
-    ("delete [记忆键] [修订号]", "删除指定修订的记忆"),
-)
-MEMORY_READ = (
-    ("card [关键词]", "查看记忆卡，可省略关键词"),
-    ("card-archive [关键词]", "查看归档记忆卡，可省略关键词"),
-)
-MEMORY_EDIT = (
-    ("pin [卡号]", "置顶记忆卡"),
-    ("unpin [卡号]", "取消记忆卡置顶"),
-    ("merge [卡号] [卡号] [| 标题]", "合并多张卡；标题可省略，填写时在前面加竖线"),
-    ("meet [卡号] [更多卡号] [| 标题]", "整理相关记忆卡；更多卡号和标题可省略"),
-    ("auto-meet", "自动选择相关记忆卡整理"),
-    ("rename [卡号] | [标题]", "用竖线分隔卡号和新标题"),
-    ("erase-card [卡号]", "移除指定记忆卡"),
-)
+MEMORY_SEARCH = ("search [关键词]", "查询当前范围的长期记忆")
+MEMORY_UPDATE = ("update [编号] [新内容]", "提交对本人记忆的事实更正")
+MEMORY_DELETE = ("delete [编号]", "删除检索结果中的指定记忆")
 MEMORY_SWITCH = (
     ("status", "查看当前范围是否启用长期记忆"),
     ("on", "启用当前范围长期记忆"),
@@ -62,7 +44,7 @@ BLOCKLIST = (
 )
 DESCRIPTIONS = {
     "help": "查看指令或指定类别的帮助", "role": "查看身份或管理权限",
-    "memory": "管理当前范围的记忆和卡片", "groupmemory": "管理本群共享记忆",
+    "memory": "管理当前范围的长期记忆", "groupmemory": "管理本群共享记忆",
     "confirm": "确认当前会话最新的待办", "cancel": "取消当前会话待办",
     "history": "查看近期操作", "undo": "撤销近期操作",
     "naturalcommand": "查看或切换自然语言指令", "websearch": "查看或切换联网搜索",
@@ -78,17 +60,9 @@ DESCRIPTIONS = {
 
 
 def platform_memory_help(*, private, preferences, can_change=True):
-    actions = MEMORY_PRIVATE if private else ()
-    if private or preferences:
-        actions += MEMORY_READ
-        if can_change:
-            actions += MEMORY_EDIT
-    if preferences:
-        actions += MEMORY_SWITCH if can_change else MEMORY_SWITCH[:1]
-        if can_change and not private:
-            actions += (("card-sharing [on|off]", "开启或关闭本群卡片向已授权的私聊投影"),)
+    actions = (MEMORY_SEARCH, MEMORY_UPDATE, MEMORY_SWITCH[0])
     if can_change:
-        actions += (MEMORY_RESET,)
+        actions += (MEMORY_DELETE, MEMORY_RESET) + MEMORY_SWITCH[1:]
     return render_help("memory", actions)
 
 

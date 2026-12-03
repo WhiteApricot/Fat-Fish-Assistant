@@ -1,6 +1,5 @@
 """AstrBot ingress for registered communication providers."""
 import asyncio
-import hashlib
 from dataclasses import replace
 from collections import OrderedDict, deque
 import json
@@ -16,6 +15,7 @@ from fat_fish.adapters.astrbot_communication import convert
 from fat_fish.adapters.group_media import GroupMedia
 from fat_fish.communication.model import Account, Capability, ChatKind, Conversation, MessageRetraction, NotSubmitted, ProviderId
 from fat_fish.communication.registry import ProviderContext, ProviderRegistry
+from fat_fish.communication.onebot_inbox import InboxAdmission, OneBotInbox
 from fat_fish.communication.runtime import CommunicationRuntime
 from fat_fish.core.identity import IdentityDirectory, Role
 from fat_fish.memory.experience import contains_secret, sensitive_information
@@ -26,9 +26,9 @@ from fat_fish.persona.persona_reply import management_reply, render, reply_segme
 from fat_fish.commands.confirmation import PendingActions
 from fat_fish.commands.agent_tool import ManagementTurn
 from fat_fish.commands.command_help import platform_help
-from fat_fish.commands.registry import ROUTES, Command, CommandRegistry
+from fat_fish.commands.registry import ROUTES, Command, CommandRegistry, is_lookup
 from fat_fish.reminders.dispatch import ReminderAccess
-from fat_fish.memory.gateway_bridge import GatewayMemory
+from fat_fish.memory.gateway_runtime import IDENTITY_DATABASE, Mem0GatewayMemory
 from fat_fish.gateway.media_ingress import UnsupportedMedia, prepare_media
 from fat_fish.integrations.text_files import release_attachments, upload_attachments
 from fat_fish.integrations.voice_input import VOICE_UNAVAILABLE
@@ -72,11 +72,14 @@ class PlatformGateway:
         self.path = Path(private) / "instance-runtime"
         self.context = None
         self.reminders = None
-        self.memory_bridge = GatewayMemory(self)
+        self.memory_bridge = Mem0GatewayMemory(self)
         self.chat_settings = ChatSettings(self.path.with_name("ffa-chat-settings.json"))
         self.runtime = None
         self.registry = ProviderRegistry(self.path.with_name("ffa-communication.json"))
         self._stopping = False
+        self._onebot_inbox = OneBotInbox(self.path.parent)
+        self._onebot_pending = set()
+        self._onebot_recovery = None
         self.participation = Participation()
         self.group_media = GroupMedia()
         self.participation.salt = secrets.token_hex(32)
@@ -146,12 +149,17 @@ class PlatformGateway:
         if len(self._command_receipts) > 512:
             self._command_receipts.popitem(last=False)
 
-    async def _participate(self, message, admission, event):
+    async def _participate(self, message, admission, event, *, context_only=False):
         room = message.conversation
         if room.kind != ChatKind.GROUP:
             return True
         directory = self.communication().identities
         signature = await asyncio.to_thread(directory.room_membership_signature, room)
+        if context_only:
+            runtime = self.communication()
+            current = await asyncio.to_thread(runtime.permissions.conversation, message.sender, room)
+            if current != admission or not runtime.accepts(message):
+                return False
         if self._room_signatures.get(room.storage_key) != signature:
             self.participation.rooms.pop((room.storage_key, 0), None)
             self._room_signatures[room.storage_key] = signature
@@ -365,7 +373,12 @@ class PlatformGateway:
                 return "当前会话权限不足。"
             if args == ["help"]:
                 return await self._help_command(runtime, message, current, ["/help", name], event)
-            return await self.commands.dispatch(Command(name, tuple(args)), current, allowed,
+            selected = Command(name, tuple(args))
+            token = event.get_extra("_ffa_inbox_token")
+            if token is not None and not is_lookup(selected):
+                await asyncio.to_thread(self._onebot_inbox.mark_mutation, *token)
+                event.set_extra("_ffa_mutating_tool_started", True)
+            return await self.commands.dispatch(selected, current, allowed,
                                                 builtin_args=(runtime, message, current, words, event))
         except PermissionError:
             return "当前会话权限不足。"
@@ -412,12 +425,6 @@ class PlatformGateway:
 
         async def execute(command, *, visible=True):
             selected = command
-            if command.name == "memory" and command.args[:1] == ("remember",):
-                from fat_fish.memory.service import normalize
-
-                body = command.args[1]
-                key = hashlib.sha256(normalize(body).encode()).hexdigest()[:20]
-                selected = Command(command.name, ("remember", f"note-{key} {body}"))
             if command.name in {"confirm", "cancel"} and pending is None:
                 receipt = "当前消息发出时没有待确认的操作。"
             else:
@@ -460,12 +467,7 @@ class PlatformGateway:
                 return self._memory_reset(event, message, admission, words)
             except PermissionError:
                 return "当前范围未启用记忆或权限不足。"
-        if not await self.memory_bridge.handle_preference(event):
-            if (not event.get_extra("_ffa_memory_receipt")
-                    or words[1:2] in (["search"], ["archive"], ["history"], ["card"], ["card-archive"])):
-                await self.memory_bridge.prepare(event)
-            await self.memory_bridge.handle_command(event)
-        return None
+        return await self.memory_bridge.command(event, message, admission, words)
 
     async def _role_command(self, runtime, message, admission, words, event):
         command, *args = words
@@ -604,13 +606,14 @@ class PlatformGateway:
             return "已解绑目标账号。"
         if pending[0] == "reset-memory":
             bridge = self.memory_bridge
-            access = bridge._access(event, message)
-            if (access.scope,) != pending[1]:
-                return "当前范围已变化，记忆未清除。"
-            try:
-                await asyncio.to_thread(bridge.memory().reset_scope, access)
-            except PermissionError:
+            scope = bridge.scope(message.conversation, admission.principal_id)
+            if (scope,) != pending[1] or bridge.runtime is None:
+                return "当前范围已变化或记忆不可用。"
+            if scope.kind == "group" and not admission.room_moderator:
                 return "当前权限不足，记忆未清除。"
+            await bridge.runtime.erase(scope)
+            if scope.kind == "private":
+                await bridge.runtime.erase(bridge.public_scope(admission.principal_id))
             return "已清除当前范围的长期记忆。"
         if message.conversation.provider.platform == "qq" and pending[0] in {"group-moderator", "scoped-moderator"}:
             return "QQ 群机器人管理资格随 QQ 或 FFA 全局管理身份更新。"
@@ -745,16 +748,17 @@ class PlatformGateway:
         if len(words) != 2 or (message.conversation.kind != ChatKind.PRIVATE and not admission.room_moderator):
             return "只能在已授权的当前记忆范围申请重置。"
         bridge = self.memory_bridge
-        access = bridge._access(event, message)
-        access.require(write=True, moderate=access.scope.kind == "group")
+        if bridge.runtime is None:
+            raise PermissionError("Memory unavailable")
+        scope = bridge.scope(message.conversation, admission.principal_id)
         actor = (admission.principal_id, message.sender.storage_key)
-        self.pending.issue(actor, message.conversation.storage_key, "reset-memory", (access.scope,))
+        self.pending.issue(actor, message.conversation.storage_key, "reset-memory", (scope,))
         return "请在 90 秒内发送 /confirm 清除当前范围的记忆，或使用 /cancel 取消。"
 
     def communication(self):
         if self.runtime is None:
             self.runtime = CommunicationRuntime(
-                IdentityDirectory(self.path.with_name("ffa-identities.sqlite3")),
+                IdentityDirectory(self.path.with_name(IDENTITY_DATABASE)),
                 self.path.with_name("ffa-communication.seen.db"),
                 on_delivery=self.memory_bridge.provider_sent,
                 on_retraction=self.memory_bridge.provider_retracted,
@@ -790,17 +794,26 @@ class PlatformGateway:
             configured = self.registry.configured()
             if configured:
                 runtime = self.communication()
+                await asyncio.to_thread(runtime.seen.open)
+                await runtime.recover_replies()
                 await asyncio.gather(*(self._configured_provider(runtime, address, instance[1])
                                        for address, instance in configured.items()
                                        if instance[0].provider_id != "astrbot"
                                        or self.context.get_platform_inst(address.instance) is not None))
+                if self._onebot_recovery is None and any(address.platform == "qq" for address in configured):
+                    self._onebot_recovery = asyncio.create_task(self._recover_onebot())
         except (AttributeError, KeyError, OSError, PermissionError, TypeError, ValueError, sqlite3.Error) as exc:
             logger.warning("FFA provider initialization skipped (%s)", type(exc).__name__)
 
     async def stop_configured(self):
         self._stopping = True
+        if self._onebot_recovery is not None:
+            self._onebot_recovery.cancel()
+            await asyncio.gather(self._onebot_recovery, return_exceptions=True)
+            self._onebot_recovery = None
         if self.runtime is not None:
             if await self.runtime.stop_all():
+                await asyncio.to_thread(self.runtime.seen.close)
                 self.runtime = None
 
     async def retract(self, provider, native_event):
@@ -940,7 +953,99 @@ class PlatformGateway:
         runtime.seen.finish_delivery("group-whitelist-command", message.event_id, "completed")
         return True
 
+    async def queue_onebot(self, adapter, payload):
+        arrived = time.monotonic()
+        address = ProviderId("qq", adapter.metadata.id)
+        bot = str(payload.get("self_id", ""))
+        configured = self.registry.configured().get(address)
+        if self._stopping or configured is None or configured[1] != bot:
+            return
+        peer = payload.get("group_id") if payload.get("message_type") == "group" else payload.get("user_id")
+        message_id = payload.get("message_id")
+        if peer is None or message_id is None:
+            logger.warning("OneBot inbox rejected an event without message or peer identity")
+            return
+        token = (address.instance, bot, json.dumps([payload["message_type"], str(peer), str(message_id)]))
+        if token in self._onebot_pending:
+            return
+        if len(self._onebot_pending) >= self._onebot_inbox.capacity:
+            logger.warning("OneBot inbox rejected an event because the dispatcher is full")
+            return
+        self._onebot_pending.add(token)
+        try:
+            admitted = await asyncio.to_thread(self._onebot_inbox.store, *token, payload)
+            if admitted is InboxAdmission.STORED:
+                if await self._dispatch_onebot(adapter, payload, token, arrived=arrived):
+                    return
+            elif admitted is not InboxAdmission.DUPLICATE:
+                logger.warning("OneBot inbox rejected an event (%s)", admitted.name)
+        except BaseException:
+            self._onebot_pending.discard(token)
+            raise
+        self._onebot_pending.discard(token)
+
+    async def _dispatch_onebot(self, adapter, payload, token, *, replay=False, arrived=None):
+        message = await adapter.convert_message(payload)
+        if message is None:
+            await asyncio.to_thread(self._onebot_inbox.finish, *token)
+            return False
+        if replay and type(payload.get("time")) is int and 0 <= payload["time"] < 2**63:
+            message.timestamp = payload["time"]
+        event = adapter.create_event(message)
+        if arrived is not None:
+            event.set_extra("_ffa_ingress_monotonic", arrived)
+        event.set_extra("_ffa_inbox_token", token)
+        event.set_extra("_ffa_inbox_replay", replay)
+        adapter.commit_event(event)
+        return True
+
+    async def _recover_onebot(self):
+        while True:
+            if self._onebot_inbox.path.exists():
+                from aiocqhttp import Event
+
+                for address, slot in tuple(self.communication().connections.items()):
+                    if address.platform != "qq" or not slot.enabled:
+                        continue
+                    try:
+                        if not await slot.provider.healthy():
+                            continue
+                        adapter = self.context.get_platform_inst(address.instance)
+                        rows = await asyncio.to_thread(self._onebot_inbox.pending, address.instance, slot.provider.bot)
+                    except (AttributeError, OSError, sqlite3.Error):
+                        logger.exception("OneBot inbox could not load pending events")
+                        continue
+                    for event_id, payload in rows:
+                        token = (address.instance, slot.provider.bot, event_id)
+                        if token in self._onebot_pending or self._stopping:
+                            continue
+                        self._onebot_pending.add(token)
+                        try:
+                            native = Event.from_payload(payload)
+                            if native is None:
+                                logger.error("OneBot inbox retained an invalid stored event")
+                            elif await self._dispatch_onebot(adapter, native, token, replay=True):
+                                continue
+                        except asyncio.CancelledError:
+                            self._onebot_pending.discard(token)
+                            raise
+                        except Exception as exc:
+                            logger.warning("OneBot inbox replay deferred (%s)", type(exc).__name__)
+                        self._onebot_pending.discard(token)
+            await asyncio.sleep(5)
+
     async def run(self, event, downstream):
+        token = event.get_extra("_ffa_inbox_token")
+        try:
+            result = await self._run_event(event, downstream)
+            if token is not None and not event.get_extra("_ffa_inbox_retry"):
+                await asyncio.to_thread(self._onebot_inbox.finish, *token)
+            return result
+        finally:
+            if token is not None:
+                self._onebot_pending.discard(token)
+
+    async def _run_event(self, event, downstream):
         arrived = event.get_extra("_ffa_ingress_monotonic")
         if arrived is None:
             arrived = asyncio.get_running_loop().time()
@@ -999,6 +1104,7 @@ class PlatformGateway:
 
     async def _run(self, event, downstream, message, arrived, item):
         if self._stopping:
+            event.set_extra("_ffa_inbox_retry", True)
             event.stop_event()
             return None
         admission = None
@@ -1009,6 +1115,28 @@ class PlatformGateway:
             runtime = self.communication()
             await self._configured_provider(runtime, message.conversation.provider, message.conversation.bot)
             slot = runtime.connections.get(message.conversation.provider)
+            if event.get_extra("_ffa_inbox_token") is not None and (slot is None or not slot.enabled):
+                event.set_extra("_ffa_inbox_retry", True)
+                event.stop_event()
+                return None
+            if event.get_extra("_ffa_inbox_replay"):
+                token = event.get_extra("_ffa_inbox_token")
+                if await asyncio.to_thread(self._onebot_inbox.mutation_started, *token):
+                    await runtime.finish_receive_async(message, "uncertain")
+                    logger.warning("OneBot inbox skipped replay of an interrupted management mutation")
+                    event.stop_event()
+                    return None
+                reply_state = await asyncio.to_thread(
+                    runtime.seen.delivery, "reply:" + message.conversation.storage_key, message.event_id + ":1",
+                )
+                if reply_state in {"submitted", "uncertain", "unknown"}:
+                    await runtime.finish_receive_async(
+                        message, "completed" if reply_state == "submitted" else "uncertain",
+                    )
+                    event.stop_event()
+                    return None
+                if await asyncio.to_thread(runtime.seen.delivery, "ingress", message.event_id) == "processing":
+                    await runtime.finish_receive_async(message, "retryable")
             observe_trace = getattr(slot.provider, "ingress_trace", None) if slot else None
             if observe_trace is not None:
                 timeline = observe_trace(event, arrived)
@@ -1018,6 +1146,8 @@ class PlatformGateway:
                 if message.conversation.kind is ChatKind.PRIVATE and friend is not True:
                     if friend is False:
                         await self._qq_friend_notice(runtime, event, message)
+                    else:
+                        event.set_extra("_ffa_inbox_retry", True)
                     event.stop_event()
                     return None
             if await self._identity_command(runtime, message, event):
@@ -1047,9 +1177,15 @@ class PlatformGateway:
                         timeline.category = "voice"
                         timeline.log()
                     return None
-            admission = await runtime.admit_async(message)
+            room = message.conversation
+            group_context = (
+                room.kind is ChatKind.GROUP and room.bot not in message.mentions
+                and item is not None and not message.media
+            )
+            admission_options = {"group_context": True} if group_context else {}
+            admission = await runtime.admit_async(message, **admission_options)
             if admission is None and await self._observe_new_account(runtime, message):
-                admission = await runtime.admit_async(message)
+                admission = await runtime.admit_async(message, **admission_options)
             if admission is not None:
                 slot = runtime.connections[message.conversation.provider]
                 observe = getattr(slot.provider, "observe", None)
@@ -1057,15 +1193,23 @@ class PlatformGateway:
                     observe(message.conversation, event.unified_msg_origin)
                 track = getattr(slot.provider, "track_inbound", None)
                 if track is not None and not await asyncio.to_thread(track, event, message):
-                    await asyncio.to_thread(runtime.finish_receive, message, "completed")
+                    await runtime.finish_receive_async(message, "completed")
                     admission = None
+            if admission is not None and group_context and admission.mode == "mention":
+                await self._participate(message, admission, event, context_only=True)
+                await runtime.finish_receive_async(message, "completed")
+                event.stop_event()
+                if timeline is not None:
+                    timeline.log()
+                return None
         except (AttributeError, KeyError, OSError, TypeError, ValueError, sqlite3.Error):
+            event.set_extra("_ffa_inbox_retry", True)
             if admission is not None:
-                await asyncio.to_thread(runtime.finish_receive, message, "retryable")
+                await runtime.finish_receive_async(message, "retryable")
             admission = None
         except asyncio.CancelledError:
             if admission is not None:
-                await asyncio.to_thread(runtime.finish_receive, message, "retryable")
+                await runtime.finish_receive_async(message, "retryable")
             raise
         if admission is None:
             event.stop_event()
@@ -1121,6 +1265,8 @@ class PlatformGateway:
         if filter_history is not None:
             def native_history(messages):
                 inputs = [item.message for item in turn.items] if turn else (source_message,)
+                if event.get_extra("_ffa_memory_injected", False):
+                    inputs = ()
                 return filter_history(source_message.conversation, inputs, messages)
 
             event.set_extra("_ffa_filter_recalled_history", native_history)
@@ -1130,8 +1276,26 @@ class PlatformGateway:
         sequence = 0
         turn = None
         schedule = None
-        memory_task = None
         persona_result = None
+
+        async def regenerate_without_memory():
+            if (submitted or event.get_extra("_ffa_memory_regenerated")
+                    or event.get_extra("_ffa_reply_is_command")
+                    or not await asyncio.to_thread(allowed)):
+                raise Superseded("FFA reply authorization changed")
+            event.set_extra("_ffa_memory_regenerated", True)
+            notes = effective_notes(await asyncio.to_thread(self.chat_settings.read), admission.principal_id,
+                                    "" if message.conversation.kind is ChatKind.PRIVATE
+                                    else message.conversation.storage_key)
+            platform = message.conversation.provider.platform
+            reply = await render(
+                self.context, event.unified_msg_origin, "aiocqhttp" if platform == "qq" else platform,
+                {"当前消息": message.text}, notes=notes,
+                instructions="只回答当前消息。没有可靠资料的部分请如实说明，不能猜测以前发生的事。",
+            )
+            if not await asyncio.to_thread(allowed):
+                raise Superseded("FFA reply authorization changed during regeneration")
+            return reply or "这次可用的记忆发生了变化，我暂时无法确认相关细节。"
 
         async def ready_to_submit():
             await turn.ready()
@@ -1163,9 +1327,7 @@ class PlatformGateway:
                 return None
             if event.get_extra("_ffa_management_done") and not (progress or receipt or persona or event.get_extra("_ffa_web_material")):
                 return None
-            if not (progress or receipt or persona):
-                await before_reply()
-            if event.get_extra("_ffa_reply_superseded", False):
+            if event.get_extra("_ffa_reply_superseded", False) or event.get_extra("_ffa_memory_regenerated"):
                 return None
             sequence += 1
 
@@ -1181,14 +1343,39 @@ class PlatformGateway:
                 if clean_message(result) and not result.chain:
                     return None
 
+            paced = not (progress or receipt or persona)
+
+            async def ready_for_reply():
+                if paced:
+                    await before_reply()
+                if turn is not None:
+                    await ready_to_submit()
+                if event.get_extra("_ffa_reply_superseded", False) or not current_context():
+                    raise Superseded("FFA reply source or memory authorization changed")
+
             async def send(_):
-                nonlocal submitted
+                nonlocal submitted, result
                 if not current_context():
-                    raise Superseded("FFA reply source changed")
+                    logger.info("FFA reply blocked before native send: source changed (event=%s)", source_message.event_id)
+                    raise Superseded("FFA reply source or memory authorization changed")
+                if not await self.memory_bridge.reply_valid(event):
+                    logger.info("FFA reply blocked before native send: memory evidence unavailable (event=%s)",
+                                source_message.event_id)
+                    result = event.plain_result(await regenerate_without_memory())
                 submitted = True
                 native_reply = getattr(slot.provider, "reply_native", None)
-                response = (await native_reply(event, message.conversation, result, original_send)
-                            if native_reply else await original_send(result))
+                try:
+                    response = (await native_reply(event, message.conversation, result, original_send)
+                                if native_reply else await original_send(result))
+                except (Exception, asyncio.CancelledError) as exc:
+                    logger.warning("FFA native reply failed (event=%s, error=%s)",
+                                   source_message.event_id, type(exc).__name__)
+                    raise
+                if response is not False:
+                    event.set_extra("_ffa_native_reply_complete", time.monotonic())
+                return response
+
+            async def after_submit(response):
                 if receipt:
                     event.set_extra("_ffa_management_receipt_acked", response is not False)
                 text = result.get_plain_text() if hasattr(result, "get_plain_text") else result
@@ -1196,16 +1383,16 @@ class PlatformGateway:
                     words = message.text.strip().split()
                     if words:
                         self._record_command(receipt_key, words, text.removeprefix("【系统】"))
-                if not (receipt or progress):
+                if response is not False and not (receipt or progress):
                     await self.memory_bridge.sent(event, result)
                     if event.get_extra("_ffa_original_input") is None:
                         self._record_group_reply(message, admission, event,
                                                  result.get_plain_text() if hasattr(result, "get_plain_text") else "")
-                return response
-
             return await runtime.reply(message, admission, sequence, send,
-                                       ready=ready_to_submit if turn else None,
-                                       commit=turn.commit if turn else None)
+                                       ready=ready_for_reply,
+                                       commit=turn.commit if turn else None,
+                                       after_submit=after_submit,
+                                       persistent=getattr(slot.provider, "native_platform", None) == "aiocqhttp")
 
         async def checked_stream(generator, *args, **kwargs):
             nonlocal sequence
@@ -1232,6 +1419,14 @@ class PlatformGateway:
                             continue
                         if not guard and not streamed:
                             await before_stream_reply()
+                        if not await self.memory_bridge.reply_valid(event):
+                            if streamed:
+                                raise Superseded("FFA stream memory authorization changed")
+                            replacement = await regenerate_without_memory()
+                            check_submission(not guard)
+                            preview = replacement
+                            yield replacement if isinstance(part, str) else event.plain_result(replacement)
+                            return
                         check_submission(not guard)
                         text = part if isinstance(part, str) else (
                             part.get_plain_text() if hasattr(part, "get_plain_text") else "")
@@ -1243,7 +1438,8 @@ class PlatformGateway:
 
                 with guard(event, check_submission) if guard else nullcontext():
                     result = await original_stream(guarded(), *args, **kwargs)
-                if streamed:
+                if streamed and result is not False:
+                    event.set_extra("_ffa_native_reply_complete", time.monotonic())
                     await self.memory_bridge.sent(event, streamed_text=preview)
                     if event.get_extra("_ffa_original_input") is None:
                         self._record_group_reply(message, admission, event, preview)
@@ -1341,8 +1537,6 @@ class PlatformGateway:
                     return None
             if timeline is not None:
                 timeline.mark("memory_start")
-            media_ready = asyncio.Event()
-            memory_task = asyncio.create_task(self.memory_bridge.prepare(event, media_ready=media_ready))
             media = getattr(slot.provider, "prepare_media", None)
             def author_allowed(subject):
                 if subject == message.conversation.bot:
@@ -1394,8 +1588,6 @@ class PlatformGateway:
             finally:
                 if timeline is not None:
                     timeline.mark("media_end")
-            media_ready.set()
-            await memory_task
             if timeline is not None:
                 timeline.mark("memory_end")
             if not await asyncio.to_thread(allowed) or not await self._participate(message, admission, event):
@@ -1465,9 +1657,6 @@ class PlatformGateway:
             raise
         finally:
             await release_attachments(event)
-            if memory_task is not None and not memory_task.done():
-                memory_task.cancel()
-                await asyncio.gather(memory_task, return_exceptions=True)
             if turn is not None:
                 self.chat_turns.finish(turn)
             event.set_extra("_ffa_platform_authorize", None)
@@ -1478,6 +1667,7 @@ class PlatformGateway:
                 event.send_streaming = original_stream
             state = ("completed" if completed else "unknown"
                      if submitted or event.get_extra("_ffa_mutating_tool_started") else "retryable")
-            await asyncio.to_thread(runtime.finish_receive, message, state)
+            await runtime.finish_receive_async(message, state)
+            event.set_extra("_ffa_inbox_retry", state == "retryable")
             if timeline is not None:
                 timeline.log()

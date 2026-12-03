@@ -308,8 +308,7 @@ def install(writer):
     from fat_fish.adapters.lark_retraction import LarkRetractions
     from fat_fish.gateway.chat_turn import ChatTurns, Turn
     from fat_fish.gateway.reply_schedule import ReplySchedule
-    from fat_fish.memory.gateway_bridge import GatewayMemory
-    from fat_fish.memory.service import MemoryService
+    from fat_fish.memory.gateway_runtime import Mem0GatewayMemory
     from fat_fish.commands.registry import CommandRegistry
     from fat_fish.integrations.deepseek_chatbot import DeepSeekChatBot
     from fat_fish.adapters.group_media import GroupMedia
@@ -341,9 +340,8 @@ def install(writer):
         (LarkRetractions, "reconcile", "T6", "retraction_reconciliation"),
         (ChatTurns, "admit", "T7", "turn_admission_and_batch"),
         (Turn, "ready", "T7", "turn_wait"),
-        (GatewayMemory, "prepare", "T8", "memory_prepare"),
-        (GatewayMemory, "augment", "T8", "memory_recall"),
-        (GatewayMemory, "sent", "T8", "memory_write"),
+        (Mem0GatewayMemory, "augment", "T8", "memory_recall"),
+        (Mem0GatewayMemory, "sent", "T8", "memory_write"),
         (LarkCommunication, "prepare_media", "T9", "media_prepare"),
         (GroupMedia, "transcribe", "T9", "voice_prepare"),
         (CommandRegistry, "dispatch", "T10", "command_dispatch"),
@@ -379,18 +377,6 @@ def install(writer):
                                offered=agent_tool.TOOL_NAME in event.get_extra("_ffa_native_tools", {}))
                 return result
             module.offer_management = offer_management
-
-    writer_lock = MemoryService._writer
-    @contextmanager
-    def acquire_lock(self, write, timeout):
-        if not write:
-            yield
-            return
-        with ExitStack() as stack:
-            with span("T8", "memory_writer_lock_wait"):
-                stack.enter_context(writer_lock(self, write, timeout))
-            yield
-    MemoryService._writer = acquire_lock
 
     sqlite_connect = sqlite3.connect
 

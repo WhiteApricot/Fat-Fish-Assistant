@@ -1,6 +1,8 @@
 """FFA ingress and outbound dispatch. Each registered connection owns its lifecycle."""
 import asyncio
+from functools import partial
 import logging
+import sqlite3
 import time
 from dataclasses import dataclass, field
 from typing import Protocol
@@ -8,7 +10,9 @@ from typing import Protocol
 from fat_fish.communication.model import (
     Account, AdapterManifest, Capability, ChatKind, Conversation, NotSubmitted, Outgoing, ProviderId, identifier,
 )
+from fat_fish.communication.reply_outbox import ReplyOutbox
 from fat_fish.gateway.dedup import SeenMessages
+from fat_fish.gateway.claim_checkpoint import ClaimLedgerBusy
 from fat_fish.permissions.service import PermissionService
 
 
@@ -44,10 +48,17 @@ class CommunicationRuntime:
         self.identities = identities
         self.permissions = PermissionService(identities)
         self.seen = SeenMessages(dedup_path)
+        self.reply_outbox = ReplyOutbox(dedup_path)
+        self._reply_recovery_lock = asyncio.Lock()
+        self._replies_recovered = False
+        self._active_native_replies = set()
         self.connections = {}
         self.on_delivery = on_delivery
         self.on_retraction = on_retraction
         self._inflight = set()
+        self._claim_slots = asyncio.Semaphore(32)
+        self._settlement_slots = asyncio.Semaphore(16)
+        self._outbox_slots = asyncio.Semaphore(16)
 
     def register(self, provider):
         if provider.address in self.connections:
@@ -165,20 +176,44 @@ class CommunicationRuntime:
             return None
         return self.permissions.conversation(event.sender, room, mentions=event.mentions)
 
-    def admit(self, event):
-        permission = self.authorize(event)
+    def admit(self, event, *, group_context=False):
+        if group_context and self.accepts(event) and event.conversation.kind is ChatKind.GROUP:
+            permission = self.permissions.conversation(event.sender, event.conversation)
+        else:
+            permission = self.authorize(event)
         if permission and self.seen.begin_delivery("ingress", event.event_id):
             return permission
         return None
 
-    async def admit_async(self, event):
-        claim = asyncio.create_task(asyncio.to_thread(self.admit, event))
+    async def admit_async(self, event, *, group_context=False):
+        operation = self.admit
+        if group_context:
+            operation = partial(operation, group_context=True)
+        claim = asyncio.create_task(self._ledger_retry(self._claim_slots, operation, event))
         try:
             return await asyncio.shield(claim)
         except asyncio.CancelledError:
             if await claim:
-                await asyncio.to_thread(self.finish_receive, event, "retryable")
+                await self.finish_receive_async(event, "retryable")
             raise
+
+    async def _ledger_retry(self, slots, operation, *args, **kwargs):
+        async with slots:
+            delay = .05
+            while True:
+                try:
+                    return await asyncio.to_thread(operation, *args, **kwargs)
+                except sqlite3.OperationalError as exc:
+                    code = getattr(exc, "sqlite_errorcode", 0)
+                    if not isinstance(exc, ClaimLedgerBusy) and (code & 255) not in {
+                        sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+                    }:
+                        raise
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, .5)
+
+    async def finish_receive_async(self, event, state):
+        return await self._ledger_retry(self._settlement_slots, self.finish_receive, event, state)
 
     def finish_receive(self, event, state):
         return self.seen.finish_delivery("ingress", event.event_id, state)
@@ -231,20 +266,82 @@ class CommunicationRuntime:
                 return None
             return await submit()
 
+    async def recover_replies(self):
+        async with self._reply_recovery_lock:
+            if not self._replies_recovered:
+                await self._recover_pending_replies()
+                self._replies_recovered = True
+
+    async def _recover_pending_replies(self):
+        for scope, operation, state, receipt in await asyncio.to_thread(self.reply_outbox.pending):
+            current = await asyncio.to_thread(self.seen.delivery, scope, operation)
+            if current is None and state == "retryable":
+                await asyncio.to_thread(self.reply_outbox.remove, scope, operation)
+                continue
+            if current is None:
+                await self._ledger_retry(self._claim_slots, self.seen.begin_delivery, scope, operation)
+            if current in {None, "processing"}:
+                settled = await self._ledger_retry(
+                    self._settlement_slots, self.seen.finish_delivery, scope, operation, state, receipt=receipt,
+                )
+                if not settled:
+                    logger.error("OneBot reply recovery could not settle a pending operation")
+                    continue
+                logger.info("Recovered OneBot reply settlement (%s)", state)
+            await asyncio.to_thread(self.reply_outbox.remove, scope, operation)
+
     async def reply(self, event, admission, sequence, submit, *, check_on_submit=False,
-                    ready=None, commit=None):
+                    ready=None, commit=None, after_submit=None, persistent=False):
         """Dispatch a native envelope without losing its media or quote information."""
+        scope = "reply:" + event.conversation.storage_key
+        operation = event.event_id + ":" + str(sequence)
+        if persistent:
+            await self.recover_replies()
+            key = (scope, operation)
+            if key in self._active_native_replies:
+                return None
+            self._active_native_replies.add(key)
+        try:
+            return await self._reply(event, admission, scope, operation, submit, check_on_submit=check_on_submit,
+                                     ready=ready, commit=commit, after_submit=after_submit, persistent=persistent)
+        finally:
+            if persistent:
+                self._active_native_replies.discard(key)
+
+    async def _reply(self, event, admission, scope, operation, submit, *, check_on_submit, ready, commit,
+                     after_submit, persistent):
         target = event.conversation
         slot = self.connections[target.provider]
-        scope = "reply:" + target.storage_key
-        operation = event.event_id + ":" + str(sequence)
-        claim = asyncio.create_task(asyncio.to_thread(self.seen.begin_delivery, scope, operation))
+        claim = asyncio.create_task(self._ledger_retry(
+            self._claim_slots, self.seen.begin_delivery, scope, operation,
+        ))
+        reserved = False
+
+        async def settle(state, *, receipt=None):
+            kwargs = {"receipt": receipt} if receipt is not None else {}
+
+            async def persist_and_settle():
+                if reserved:
+                    await self._ledger_retry(
+                        self._outbox_slots, self.reply_outbox.record, scope, operation, state, receipt,
+                    )
+                settled = await self._ledger_retry(
+                    self._settlement_slots, self.seen.finish_delivery, scope, operation, state, **kwargs,
+                )
+                if reserved and settled:
+                    await asyncio.to_thread(self.reply_outbox.remove, scope, operation)
+
+            await asyncio.shield(persist_and_settle())
         try:
             if not await asyncio.shield(claim):
+                if persistent and await asyncio.to_thread(self.seen.delivery, scope, operation) == "processing":
+                    # Earlier releases stored only the hashed key; this replay supplies its identity.
+                    if not await asyncio.to_thread(self.reply_outbox.contains, scope, operation):
+                        await settle("uncertain")
                 return None
         except asyncio.CancelledError:
             if await claim:
-                await asyncio.to_thread(self.seen.finish_delivery, scope, operation, "retryable")
+                await settle("retryable")
             raise
         submitted = False
 
@@ -259,6 +356,16 @@ class CommunicationRuntime:
                 submitted = True
 
         try:
+            if persistent:
+                reservation = asyncio.create_task(asyncio.to_thread(self.reply_outbox.reserve, scope, operation))
+                try:
+                    reserved = await asyncio.shield(reservation)
+                except asyncio.CancelledError:
+                    reserved = await reservation
+                    raise
+                if not reserved:
+                    await settle("retryable")
+                    return None
             if not check_on_submit:
                 while True:
                     if ready is not None:
@@ -269,11 +376,26 @@ class CommunicationRuntime:
                         break
             result = await submit(authorize)
         except BaseException:
-            await asyncio.to_thread(self.seen.finish_delivery, scope, operation, "unknown" if submitted else "retryable")
+            if reserved and submitted:
+                await settle("uncertain")
+            else:
+                await settle("unknown" if submitted else "retryable")
             if submitted:
                 slot.state = "unhealthy"
             raise
-        await asyncio.to_thread(self.seen.finish_delivery, scope, operation, "submitted" if submitted else "retryable")
+        receipt = None
+        if submitted and isinstance(result, dict):
+            data = result.get("data", result)
+            if isinstance(data, dict):
+                value = data.get("message_id")
+                if isinstance(value, (str, int)) and not isinstance(value, bool):
+                    receipt = str(value)[:128]
+        state = "retryable"
+        if submitted:
+            state = ("uncertain" if reserved else "unknown") if result is False else "submitted"
+        await settle(state, receipt=receipt)
+        if after_submit is not None:
+            await after_submit(result)
         return result
 
     async def send(self, actor: Account, target: Conversation, message: Outgoing, operation_id, *,

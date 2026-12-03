@@ -1,0 +1,4 @@
+mem0ai==2.2.1
+qdrant-client==1.20.0
+fastembed==0.9.1
+onnxruntime==1.32.0

@@ -1,13 +1,15 @@
 """Durable correlation of authenticated OneBot recalls with admitted QQ input."""
 import asyncio
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
 import logging
 import re
 import sqlite3
+from threading import Lock
 import time
 
 from fat_fish.communication.model import Account, ChatKind, Conversation, MessageRetraction, key
+from fat_fish.core.sqlite_batch import SQLiteWriteBatch
 
 
 logger = logging.getLogger(__name__)
@@ -31,7 +33,10 @@ class OneBotRetractions:
         self.path = context.private_dir / "ffa-qq-retractions.sqlite3"
         self.verified = set()
         self.detach = None
+        self._write_lock = Lock()
+        self._input_batch = SQLiteWriteBatch(self._input_transaction)
         with closing(self.connect()) as db, db:
+            db.execute("PRAGMA journal_mode=WAL")
             db.execute("""CREATE TABLE IF NOT EXISTS qq_retractions (
                 room TEXT NOT NULL, sender TEXT NOT NULL, message TEXT NOT NULL,
                 tracked INTEGER NOT NULL, recalled INTEGER NOT NULL, applied INTEGER NOT NULL,
@@ -40,6 +45,11 @@ class OneBotRetractions:
 
     def connect(self):
         return sqlite3.connect(self.path, timeout=3)
+
+    @contextmanager
+    def _input_transaction(self):
+        with self._write_lock, closing(self.connect()) as db, db:
+            yield db
 
     def attach(self, adapter):
         original = adapter.handle_msg
@@ -69,11 +79,12 @@ class OneBotRetractions:
         if signed_id(message.message_id) is None:
             return True
         keys = message.conversation.storage_key, message.sender.subject, message.message_id
-        with closing(self.connect()) as db, db:
+        def record(db):
             db.execute("""INSERT INTO qq_retractions(room,sender,message,tracked,recalled,applied,observed) VALUES (?,?,?,1,0,0,?)
                 ON CONFLICT(room,sender,message) DO UPDATE SET tracked=1""", (*keys, time.time()))
             return not db.execute("""SELECT recalled FROM qq_retractions
                 WHERE room=? AND sender=? AND message=?""", keys).fetchone()[0]
+        return self._input_batch.submit(record)
 
     @staticmethod
     def _context_digest(message):
@@ -85,13 +96,18 @@ class OneBotRetractions:
     def filter_history(self, room, inputs, messages):
         has_current = bool(messages and messages[-1].role == "user")
         current = messages[-1:] if has_current else []
-        digest = self._context_digest(current[0]) if current else None
-        with closing(self.connect()) as db, db:
+        digest = self._context_digest(current[0]) if current and inputs else None
+        def load_withdrawn(db):
             if digest:
                 db.executemany("""UPDATE qq_retractions SET context_digest=? WHERE room=? AND sender=? AND message=?""",
                                ((digest, room.storage_key, item.sender.subject, item.message_id) for item in inputs))
-            withdrawn = {row[0] for row in db.execute("""SELECT context_digest FROM qq_retractions
+            return {row[0] for row in db.execute("""SELECT context_digest FROM qq_retractions
                 WHERE room=? AND recalled=1 AND context_digest IS NOT NULL""", (room.storage_key,))}
+        if digest:
+            withdrawn = self._input_batch.submit(load_withdrawn)
+        else:
+            with closing(self.connect()) as db:
+                withdrawn = load_withdrawn(db)
         if not withdrawn:
             return messages
         history = []
@@ -110,7 +126,7 @@ class OneBotRetractions:
 
     def _mark(self, notice):
         keys = notice.conversation.storage_key, notice.actor.subject, notice.message_id
-        with closing(self.connect()) as db, db:
+        with self._write_lock, closing(self.connect()) as db, db:
             db.execute("""INSERT INTO qq_retractions(room,sender,message,tracked,recalled,applied,observed) VALUES (?,?,?,0,1,0,?)
                 ON CONFLICT(room,sender,message) DO UPDATE SET recalled=1""", (*keys, time.time()))
             tracked, applied = db.execute("""SELECT tracked,applied FROM qq_retractions
@@ -149,7 +165,7 @@ class OneBotRetractions:
             self.verified.discard(notice)
 
     def _finish(self, notice):
-        with closing(self.connect()) as db, db:
+        with self._write_lock, closing(self.connect()) as db, db:
             db.execute("""UPDATE qq_retractions SET applied=1 WHERE room=? AND sender=? AND message=?""",
                        (notice.conversation.storage_key, notice.actor.subject, notice.message_id))
 

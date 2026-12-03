@@ -5,5 +5,12 @@
   "url": "https://api.nuget.org/v3-flatcontainer/python/3.12.3/python.3.12.3.nupkg",
   "sha256": "03c935cd2f2eceb7de3cfb2eb98e163ab21eec12dce78eb833d15bc4dd3ecbf3",
   "source": "https://docs.python.org/3.12/using/windows.html#the-nuget-org-packages",
-  "license_source": "https://docs.python.org/3.12/license.html"
+  "license_source": "https://docs.python.org/3.12/license.html",
+  "sqlite": {
+    "version": "3.51.3",
+    "filename": "sqlite-dll-win-x64-3510300.zip",
+    "url": "https://www.sqlite.org/2026/sqlite-dll-win-x64-3510300.zip",
+    "sha256": "ea004f52ba873cc54d1cb908c2f7cf48c3064061d9ee3ded6a309284da5ff411",
+    "dll_sha256": "0f5f59edc42c2138249d0386b6417125e4e4dd31706c4f4636441de45cb7dfa1"
+  }
 }

@@ -20,7 +20,6 @@ import zipfile
 from pathlib import Path
 from fat_fish_management.lifecycle_lock import exclusive
 from fat_fish_management.dependencies import link_or_copy
-from fat_fish_management.data_integrity import historical_memory
 
 SCHEMA = 1
 DATA_SCHEMA = 2
@@ -48,11 +47,18 @@ def verify_release(release):
         p=(release/row['path']).resolve();p.relative_to(release.resolve())
         if digest(p)!=row['sha256']:raise ValueError('Release integrity mismatch; refusing activation')
 
+def legacy_data(name):
+    return (name.startswith(("data/plugin_data/astrbot_plugin_livingmemory/",
+                             "data/plugins/astrbot_plugin_livingmemory/",
+                             "private/ffa-identities.sqlite3", "private/ffa-memory.sqlite3"))
+            or name in {"private/ffa-memory.json", "data/config/astrbot_plugin_livingmemory_config.json"})
+
+
 def require_verified_instance(instance):
     private = instance / 'private'
     identity = json.loads((private / 'instance-identity.json').read_text(encoding='utf-8'))
     if (identity.get('schema') != 2 or identity.get('mode') != 'verified'
-            or not (private / 'ffa-identities.sqlite3').is_file()):
+            or not (private / 'ffa-mem0-identities.sqlite3').is_file()):
         raise ValueError('Invalid verified identity configuration')
 
 
@@ -114,14 +120,12 @@ def initialize(destination, release, seed_persona=True):
     link_or_copy(imageio_ffmpeg.get_ffmpeg_exe(),destination/'bin/ffmpeg.exe')
     private = destination / 'private'
     (private / 'instance-identity.json').write_text(json.dumps({'schema': 2, 'mode': 'verified'}))
-    for name in ('ffa-communication.json', 'ffa-memory.json'):
+    for name in ('ffa-communication.json', 'ffa-mem0.json'):
         shutil.copy2(PROJECT / 'examples/config' / name, private / name)
     sys.path.insert(0, str(PROJECT / 'src'))
     try:
         from fat_fish.core.identity import IdentityDirectory
-        from fat_fish.memory.service import MemoryService
-        IdentityDirectory(private / 'ffa-identities.sqlite3').owner_account()
-        MemoryService(private / 'ffa-memory.sqlite3').status()
+        IdentityDirectory(private / 'ffa-mem0-identities.sqlite3').owner_account()
     finally:
         sys.path.pop(0)
     (destination/'data/cmd_config.json').write_text(json.dumps({'dashboard':{'host':'127.0.0.1','port':6185},'platform':[],'provider':[],'admins_id':[],
@@ -189,7 +193,7 @@ def _backup_locked(instance, destination):
             path.resolve().relative_to(instance.resolve())
             target=destination/'payload'/rel
             target.parent.mkdir(parents=True,exist_ok=True)
-            if path.suffix.lower() in {'.db','.sqlite','.sqlite3'} and not historical_memory(path,instance):
+            if path.suffix.lower() in {'.db','.sqlite','.sqlite3'}:
                 with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)) as original, closing(sqlite3.connect(target)) as copy:
                     original.backup(copy)
                     if copy.execute('PRAGMA integrity_check').fetchone()[0]!='ok':raise ValueError('Invalid database')
@@ -201,6 +205,8 @@ def _backup_locked(instance, destination):
 
 def restore(snapshot,destination,release,installation_root=None,*,erasure_ledger=None):
     verify_release(release)
+    if erasure_ledger is not None:
+        raise ValueError("Legacy memory erasure ledgers are not accepted by Mem0 instances")
     if destination.exists():raise ValueError('Refusing to overwrite existing instance or newer chats')
     manifest=json.loads((snapshot/'manifest.json').read_text())
     if manifest['schema']!=DATA_SCHEMA:raise ValueError('Unsupported data schema; no writes performed')
@@ -214,16 +220,11 @@ def restore(snapshot,destination,release,installation_root=None,*,erasure_ledger
         seen.add(name.casefold())
         if name.casefold() in {'instance.json','private/running','private/dirty','private/stop','private/stopped','private/.instance-lock','private/.start-lock','private/migrated-out.json','private/upgrade-journal.json'}:
             raise ValueError('Snapshot contains forbidden runtime metadata')
+        if legacy_data(name):
+            raise ValueError("Snapshot contains legacy memory or identity data")
         path=(snapshot/'payload'/row['path']).resolve()
         path.relative_to((snapshot/'payload').resolve())
         if digest(path)!=row['sha256']:raise ValueError('Snapshot hash mismatch; no writes performed')
-        if row['path']=='data/plugin_data/astrbot_plugin_livingmemory/livingmemory.db':
-            tree=ast.parse((release/'plugins/astrbot_plugin_livingmemory/storage/db_migration.py').read_text(encoding='utf-8'))
-            declaration=next(node for node in tree.body if isinstance(node,ast.ClassDef) and node.name=='DBMigration')
-            expected=next(ast.literal_eval(node.value) for node in declaration.body if isinstance(node,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='CURRENT_VERSION' for t in node.targets))
-            with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)) as db:
-                actual=db.execute('SELECT MAX(version) FROM db_version').fetchone()[0]
-                if actual!=expected:raise ValueError('Unsupported native memory data version; no writes performed')
     stage=destination.with_name(destination.name+'.staging-'+secrets.token_hex(4))
     stage.mkdir(parents=True)
     protect_boundary(stage)
@@ -231,7 +232,7 @@ def restore(snapshot,destination,release,installation_root=None,*,erasure_ledger
     for row in manifest['files']:
         target=stage/row['path'];target.parent.mkdir(parents=True,exist_ok=True)
         shutil.copy2(snapshot/'payload'/row['path'],target)
-        if target.suffix.lower() in {'.db','.sqlite','.sqlite3'} and not historical_memory(target,stage):
+        if target.suffix.lower() in {'.db','.sqlite','.sqlite3'}:
             with closing(sqlite3.connect(target)) as db:
                 if db.execute('PRAGMA integrity_check').fetchone()[0]!='ok':raise ValueError('Restore database check failed; staging quarantined')
     import imageio_ffmpeg
@@ -249,22 +250,6 @@ def restore(snapshot,destination,release,installation_root=None,*,erasure_ledger
     from fat_fish_management.data_integrity import validate
     validate(stage,release)
     require_verified_instance(stage)
-    if erasure_ledger is not None:
-        data = json.loads(erasure_ledger.read_text(encoding="utf-8"))
-        sys.path.insert(0, str(PROJECT / 'src'))
-        try:
-            from fat_fish.memory.service import MemoryService
-            from fat_fish.core.identity import IdentityDirectory
-            directory = IdentityDirectory(stage / 'private/ffa-identities.sqlite3')
-            owner_account = directory.owner_account()
-            principal = directory.principal_id(owner_account) if owner_account else None
-            expected = {'schema': 2, 'owner_principal': principal}
-            if not isinstance(data, dict) or any(value is None or data.get(key) != value
-                                                for key, value in expected.items()):
-                raise ValueError("Memory erasure ledger belongs to a different owner or version")
-            MemoryService(stage/'private/ffa-memory.sqlite3').reapply_erasures(data.get("entries"))
-        finally:
-            sys.path.pop(0)
     verify_plugins(stage,release)
     stage.rename(destination)
 

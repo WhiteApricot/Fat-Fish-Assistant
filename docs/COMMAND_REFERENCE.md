@@ -19,10 +19,8 @@
 | 群准入 | 主人可在群内 @机器人并发送 `/whitelist add` 或 `/whitelist remove`。私聊也支持 `/whitelist list`、`/whitelist add 群号` 和 `/whitelist remove 群号`。 |
 | 群参与 | `/groupmode`，有权管理时可选择 `mention` 或 `smart` |
 | 确认 | 系统回执要求确认时，由同一账号在原会话发送 `/confirm` 或 `/cancel`。新请求替换此前的待确认操作。 |
-| 卡片和档案 | `/memory card [关键词]`、`/memory card-archive [关键词]`、私聊 `/memory history [关键词]` |
-| 编辑 | `/memory update 键 修订号 新内容` 或 `/memory rename 卡号 \| 标题` |
-| 管理 | `/memory pin 卡号`、`/memory unpin 卡号`、`/memory merge 卡号 卡号`、`/memory erase-card 卡号`、`/memory reset` |
-| 写入与查询 | `/memory remember 键 内容`、`/memory search 关键词`、`/memory delete 键 修订号` |
+| 查询与更正 | `/memory search 关键词`、`/memory update 编号 新内容` |
+| 删除 | `/memory delete 编号`、`/memory reset`（范围重置需再次确认） |
 | 开关 | `/memory status`、`/memory on`、`/memory off` |
 | 人格 | `/persona help`，私聊回复长度使用 `/personal 简短`、`/personal 标准` 或 `/personal 详细` |
 
@@ -36,6 +34,5 @@
 | 群参与冷却 | 群管理员可用 `/groupsettings cooldown 秒数` |
 | 群限制 | `/blacklist list`、`/blacklist add 账号`、`/blacklist remove 账号`。可用一条原生 @ 选取目标成员。 |
 | 提醒与回执 | `/remind help`、`/history`、`/undo` |
-| 群记忆共享 | 获授权的群管理员可用 `/memory card-sharing on` 或 `/memory card-sharing off` |
 
 联网搜索和链接阅读使用 DeepSeek ChatBot 原生工具，并优先复用当前会话的官方 DeepSeek 聊天凭据。联网与自然语言管理的开关独立设置。[DeepSeek Web Tools](https://api-docs.deepseek.com/guides/web_tools/)

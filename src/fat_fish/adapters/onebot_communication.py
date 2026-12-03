@@ -57,6 +57,31 @@ class OneBotCommunication(AstrBotCommunication):
     async def verify_retraction(self, notice):
         return bool(self.retractions and notice in self.retractions.verified and await self.healthy())
 
+    async def reply_native(self, event, target, result, original_send):
+        chain = getattr(result, "chain", None)
+        if (not chain or not hasattr(event, "_parse_onebot_json")
+                or any(type(part).__name__ not in {"Plain", "At", "Reply"} for part in chain)):
+            return await original_send(result)
+        from astrbot.core.platform.astr_message_event import AstrMessageEvent
+        from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import AiocqhttpMessageEvent
+
+        if not isinstance(event, AiocqhttpMessageEvent):
+            return await original_send(result)
+        group = event.get_group_id()
+        peer = str(group or event.get_sender_id())
+        if not peer.isascii() or not peer.isdecimal():
+            return await original_send(result)
+        segments = await event._parse_onebot_json(result)
+        if not segments:
+            return False
+        action = "send_group_msg" if group else "send_private_msg"
+        key = "group_id" if group else "user_id"
+        receipt = await event.bot.call_action(
+            action, **{key: int(peer)}, message=segments, self_id=int(self.bot),
+        )
+        await AstrMessageEvent.send(event, result)
+        return receipt
+
     async def send_friend_notice(self, event, message, text):
         raw = getattr(event.message_obj, "raw_message", None)
         args = {}

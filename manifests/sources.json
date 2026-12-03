@@ -3,7 +3,7 @@
     "name": "astrbot",
     "commit": "f61a7f42696da6df25dc7a249ec9b8d54ed9da18",
     "archive_sha256": "be20f687f9c0c5964bfaa806ed4ad6ec01c8db5d3f08f9c146d3fdd18839a33b",
-    "changes": 10,
+    "changes": 12,
     "repository": "https://github.com/AstrBotDevs/AstrBot",
     "url": "https://codeload.github.com/AstrBotDevs/AstrBot/zip/f61a7f42696da6df25dc7a249ec9b8d54ed9da18",
     "filename": "astrbot-f61a7f42696da6df25dc7a249ec9b8d54ed9da18.zip",
@@ -12,22 +12,7 @@
     "license_source": "https://github.com/AstrBotDevs/AstrBot/blob/f61a7f42696da6df25dc7a249ec9b8d54ed9da18/LICENSE",
     "strip_prefix": "AstrBot-f61a7f42696da6df25dc7a249ec9b8d54ed9da18/",
     "patches": "patches/astrbot/changes.json",
-    "patch_sha256": "78de5e8ddbe27e9bbf8efe1a5d080e5c2d4cf1d23ce44d62adee0a7dc65a6257"
-  },
-  {
-    "name": "astrbot_plugin_livingmemory",
-    "commit": "e95a5a9fa5f8a47f4d0b7274c1b646ea322b3d0b",
-    "archive_sha256": "343ca1c45bffa79c006096de966f0233a0368e36f76d060531c3501617d780e2",
-    "changes": 6,
-    "repository": "https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory",
-    "url": "https://codeload.github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory/zip/e95a5a9fa5f8a47f4d0b7274c1b646ea322b3d0b",
-    "filename": "astrbot_plugin_livingmemory-e95a5a9fa5f8a47f4d0b7274c1b646ea322b3d0b.zip",
-    "license": "AGPL-3.0",
-    "target": "plugins/astrbot_plugin_livingmemory",
-    "license_source": "https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory/blob/e95a5a9fa5f8a47f4d0b7274c1b646ea322b3d0b/LICENSE",
-    "strip_prefix": "astrbot_plugin_livingmemory-e95a5a9fa5f8a47f4d0b7274c1b646ea322b3d0b/",
-    "patches": "patches/astrbot_plugin_livingmemory/changes.json",
-    "patch_sha256": "85f5a4c731e31ee44c5e8f7434eafbf0c08570935c96a96bdddd2b09ebc6f4e1"
+    "patch_sha256": "4454c89c368762958e3238d9d46b41a995f6254777adbdf6db6cb0566dd3e7a2"
   },
   {
     "name": "astrbot_plugin_continuous_message",
