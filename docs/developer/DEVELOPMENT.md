@@ -12,7 +12,7 @@
 
 准备好安装依赖、平台接入配置与验收数据后，在当前源码工作区双击 `Start-FFA-Local.cmd`。入口使用源码目录旁的 `Fat-Fish-Assistant.local`，启动其中的 `active/ffa-n01-live/instance` 及 QQ 对应的 SnowLuma。已有的实例数据和凭据由实例自己管理。入口会显示控制台地址，日志位于该实例的 `logs/`。
 
-SnowLuma 启动后，如果 QQ 未接入，请在桌面 QQ 登录测试账号，再在 SnowLuma 控制台选择并注入该进程。入口仅启动服务，登录和注入仍由操作员执行。
+SnowLuma 启动后，如果 QQ 未接入，请在桌面 QQ 登录测试账号，再在 SnowLuma 控制台选择并注入该进程。默认浏览器为 Chrome 或 Edge 时，入口会在确认本机控制台地址后，自动填入由 Windows 当前用户加密保存的控制台凭据。首次保存或更换口令时，用 `-SaveSnowLumaCredential` 启动 PowerShell 脚本并在安全提示中输入控制台口令。QQ 登录和注入仍由操作员执行。
 
 - 正常停止 FFA 宿主，并保留 SnowLuma 会话。运行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\Start-FFA-Local.ps1 -Action stop`。
 - 从其他本地根目录启动时，用 `-LocalRoot` 指定部署根。使用显式 Strict 时，先停止宿主，再以 `-Durability strict` 启动。

@@ -1,8 +1,9 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [ValidateSet('start', 'stop')][string]$Action = 'start',
     [string]$LocalRoot,
-    [ValidateSet('balanced', 'strict')][string]$Durability = 'balanced'
+    [ValidateSet('balanced', 'strict')][string]$Durability = 'balanced',
+    [switch]$SaveSnowLumaCredential
 )
 $ErrorActionPreference = 'Stop'
 
@@ -16,6 +17,85 @@ function Get-HostProcess {
     $process = Get-CimInstance Win32_Process -Filter "ProcessId=$processId"
     $command = ([string]$process.CommandLine).Replace("/", [IO.Path]::DirectorySeparatorChar)
     if ($process -and $command -like "*$worker*" -and $command -like "*$instance*") { return $process }
+}
+
+function Save-ConsoleCredential([string]$Path) {
+    Add-Type -AssemblyName System.Security
+    $secure = Read-Host 'SnowLuma console credential' -AsSecureString
+    if (!$secure.Length) { throw 'SnowLuma console credential is empty.' }
+    $buffer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes([Runtime.InteropServices.Marshal]::PtrToStringBSTR($buffer))
+        $cipher = [Security.Cryptography.ProtectedData]::Protect(
+            $bytes, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser
+        )
+        [IO.File]::WriteAllText($Path, [Convert]::ToBase64String($cipher))
+    } finally {
+        if ($bytes) { [Array]::Clear($bytes, 0, $bytes.Length) }
+        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($buffer)
+        $secure.Dispose()
+    }
+}
+
+function Open-SnowConsole([int]$Port, [string]$CredentialFile) {
+    Start-Process "http://127.0.0.1:$Port/"
+    if (!(Test-Path -LiteralPath $CredentialFile -PathType Leaf)) {
+        Write-Host 'No Windows-encrypted SnowLuma credential is stored. Sign in in the browser.'
+        return
+    }
+    Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+    $scope = [Windows.Automation.TreeScope]::Descendants
+    $all = [Windows.Automation.Condition]::TrueCondition
+    $valuePattern = [Windows.Automation.ValuePattern]::Pattern
+    $loginName = '进入控制台'
+    $expected = "^(?:http://)?127[.]0[.]0[.]1:${Port}/?$"
+    for ($attempt = 0; $attempt -lt 10; $attempt++) {
+        foreach ($browser in (Get-Process chrome,msedge -ErrorAction SilentlyContinue |
+                Where-Object { $_.MainWindowHandle -and $_.MainWindowTitle -match 'SnowLuma' })) {
+            $window = [Windows.Automation.AutomationElement]::FromHandle($browser.MainWindowHandle)
+            $documents = $window.FindAll($scope, $all) | Where-Object {
+                $_.Current.ControlType -eq [Windows.Automation.ControlType]::Document -and !$_.Current.IsOffscreen
+            }
+            foreach ($document in $documents) {
+                $address = $null
+                if (!$document.TryGetCurrentPattern($valuePattern, [ref]$address) -or $address.Current.Value -notmatch $expected) { continue }
+                $fields = @($document.FindAll($scope, $all) | Where-Object { !$_.Current.IsOffscreen })
+                $secret = @($fields | Where-Object { $_.Current.IsPassword -and $_.Current.ControlType -eq [Windows.Automation.ControlType]::Edit })
+                $submit = @($fields | Where-Object {
+                    $_.Current.ControlType -eq [Windows.Automation.ControlType]::Button -and
+                    $_.Current.Name -in @($loginName, 'Enter Console', 'Enter console', 'Sign in')
+                })
+                if ($secret.Count -ne 1 -or $submit.Count -ne 1) { continue }
+                Add-Type -AssemblyName System.Security
+                $cipher = [Convert]::FromBase64String((Get-Content -LiteralPath $CredentialFile -Raw).Trim())
+                $secretBytes = [Security.Cryptography.ProtectedData]::Unprotect(
+                    $cipher, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser
+                )
+                try {
+                    $field = $secret[0].GetCurrentPattern($valuePattern)
+                    $field.SetValue([Text.Encoding]::UTF8.GetString($secretBytes))
+                    Start-Sleep -Milliseconds 250
+                    if (!$submit[0].Current.IsEnabled) {
+                        Add-Type -AssemblyName System.Windows.Forms
+                        $secret[0].SetFocus()
+                        [Windows.Forms.SendKeys]::SendWait('{END} {BACKSPACE}')
+                        Start-Sleep -Milliseconds 250
+                    }
+                    if ($submit[0].Current.IsEnabled) {
+                        $submit[0].GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+                        Write-Host 'SnowLuma console credential submitted in the browser.'
+                    } else {
+                        Write-Host 'SnowLuma credential filled. Submit it in the browser if prompted.'
+                    }
+                } finally {
+                    [Array]::Clear($secretBytes, 0, $secretBytes.Length)
+                }
+                return
+            }
+        }
+        Start-Sleep -Milliseconds 400
+    }
+    Write-Host 'SnowLuma opened. If the login page remains, use a visible Chrome or Edge window.'
 }
 
 function Wait-Condition([scriptblock]$Check, [int]$Seconds, [string]$Failure) {
@@ -160,6 +240,10 @@ for name in names:
         } 180 "FFA startup timed out. See $logs\ffa-$stamp.err.log"
     }
     Write-Host "FFA ready at http://127.0.0.1:$dashboardPort"
+    $credentialFile = Join-Path $private 'snowluma-webui.credential'
+    if ($SaveSnowLumaCredential) { Save-ConsoleCredential $credentialFile }
+    try { Open-SnowConsole $snowPort $credentialFile }
+    catch { Write-Warning ('Could not fill the SnowLuma credential in the browser ({0}, line {1}). FFA remains ready.' -f $_.Exception.GetType().Name, $_.InvocationInfo.ScriptLineNumber) }
     Write-Host "If QQ is offline, sign in to desktop QQ and inject it in SnowLuma."
 } catch {
     [Console]::Error.WriteLine("FFA local launcher: $($_.Exception.Message)")
