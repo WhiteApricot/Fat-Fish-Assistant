@@ -12,7 +12,14 @@ Windows 用户从源码根目录的 CMD 入口管理肥鱼助手。向导会识�
 | 飞书无回复 | 在开放平台核对已发布的事件订阅和凭证，再检查私聊或群准入。[飞书接入](LARK.md) |
 | 换机 | 使用 **Migrate-Fat-Fish-Assistant.cmd**。确认目标完成验证前，源实例保持暂停。[迁移](MIGRATION.md) |
 
-更新失败时先查看向导提示。回滚使用受管理发布入口，保留原聊天与记忆数据。日志保存在安装目录，分享前清除账号、令牌、消息与本机路径。[故障排查](TROUBLESHOOTING.md) · [数据与隐私](DATA_AND_PRIVACY.md)
+更新失败时先查看向导提示。若实例已有可用的上一版受管发布，可在源码根目录打开 Windows PowerShell。确认安装目录后，先停止 FFA，再运行回滚命令。将示例路径换成自己的安装根目录。
+
+```powershell
+.\Fat-Fish-Assistant.ps1 stop -Root 'C:\FFA'
+.\Fat-Fish-Assistant.ps1 rollback -Root 'C:\FFA'
+```
+
+两条命令应分别返回成功后再继续。回滚切换程序发布，聊天与记忆仍使用原实例数据。若没有上一版发布或命令报错，保留数据与日志。成功后用对应发布的启动入口重新启动，并发一条私聊消息验证收发。日志保存在安装目录，分享前清除账号、令牌、消息与本机路径。[故障排查](TROUBLESHOOTING.md) · [数据与隐私](DATA_AND_PRIVACY.md)
 
 ## 持久性设置
 

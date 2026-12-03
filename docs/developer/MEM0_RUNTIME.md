@@ -13,3 +13,12 @@ FFA 通过进程内的 Mem0 适配器调用 DeepSeek、CPU BGE 与持久化 Qdra
 ## 版本耦合
 
 Adapter 对 Mem0 2.2.1 的实体及消息存储行为有契约依赖。升级使用 `diagnostics/verify_mem0_storage.py` 覆盖 scope 隔离、模型等待时的检索、局部向量故障、近期消息恢复和 Qdrant 重开。该诊断使用真实 SDK、嵌入和向量库，本地注入模型结果以避免额外 API 调用。
+
+需要观察并发召回时，在源码根目录用安装了 [Mem0 依赖](../../manifests/mem0-requirements.txt)并准备好 BGE 缓存的测试解释器运行：
+
+```powershell
+$env:PYTHONPATH = 'src'
+python diagnostics/measure_mem0_recall.py
+```
+
+脚本使用临时目录和合成数据，在后台写入等待模型期间分别测量 5 和 10 个并发召回，输出样本数、p95 毫秒数、命中数和超过 250 毫秒的次数。比较结果时记录解释器、模型缓存状态和硬件。
