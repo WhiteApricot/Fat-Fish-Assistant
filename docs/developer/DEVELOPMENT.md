@@ -15,8 +15,8 @@
 - `scripts/` 提供正式入口调用的通用辅助脚本。 `tests/` 保存 CI 回归。 `diagnostics/` 保存开发者通用诊断工具，排除于发行归档。
 - 本机启动脚本、自用插件、配置、日志与验收记录保存在仓库旁的独立工作目录。提交前用 `git ls-files` 核对追踪范围。
 
-## 安装与迁移技术债
+## 维护事项
 
-Install 和 Migrate 的 CMD 入口及其桌面向导仍用于正式安装和换机。后续应梳理 CMD、PowerShell 和管理后端间的参数传递、错误返回与恢复协议，并覆盖中断续跑和兼容迁移。本轮保留原实现。
+安装、迁移、Windows 入口验收及独立工具的待办见[技术债](TECHNICAL_DEBT.md)。
 
 通用诊断入口包括 `diagnostics/latency_probe/README.md` 所述的飞书耗时探针（仅源码检出）、仓库中的 SQLite 与 Mem0 检查工具。发行业务启动与诊断的依赖互相独立。
