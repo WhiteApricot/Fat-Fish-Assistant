@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 
 logger = logging.getLogger(__name__)
 _PRAGMA = re.compile(
-    r"\s*pragma\s+(?:(?:main|temp)\s*\.\s*)?"
+    r'\s*pragma\s+(?P<schema>(?:"(?:[^"]|"")*"|\w+)\s*\.\s*)?'
     r"(journal_mode|synchronous|wal_autocheckpoint|wal_checkpoint)\s*(?:[=(]|$)", re.I,
 )
 _WRITE = re.compile(r"\s*(?:insert|update|delete|replace|create|drop|alter|vacuum|begin\s+(?:immediate|exclusive))\b", re.I)
@@ -95,19 +95,20 @@ def managed_sqlite():
         match = _PRAGMA.match(sql.rstrip("; \r\n\t"))
         if not match:
             return sql
-        setting = match.group(1).lower()
+        setting = match.group(2).lower()
         if setting == "wal_checkpoint" and balanced and not re.search(r"\(\s*PASSIVE\s*\)", sql, re.I):
             # Return status without issuing an inline checkpoint.
             return "SELECT 1, -1, -1"
         if sql[match.end() - 1:match.end()] not in {"=", "("}:
             return sql
         if setting in {"synchronous", "journal_mode"} or (balanced and setting == "wal_autocheckpoint"):
-            return "PRAGMA " + setting
+            return "PRAGMA " + (match.group("schema") or "") + setting
         return sql
 
     def check_pressure(db, sql):
-        state = db.checkpoint_state
-        if state is not None and state.backlog * state.page_size >= _HARD_LIMIT and _WRITE.match(sql):
+        if _WRITE.match(sql) and any(
+            state.backlog * state.page_size >= _HARD_LIMIT for state in db.checkpoint_states.values()
+        ):
             # Return a retryable lock condition; the coordinator never holds the
             # caller waiting for an external reader to release its snapshot.
             error = sqlite3.OperationalError("SQLite WAL backlog exceeds hard limit")
@@ -124,10 +125,14 @@ def managed_sqlite():
             return super().executemany(sql, parameters)
 
     def enforce(action, first, second, database, source):
+        pragma = str(first).lower()
         if action == sqlite3.SQLITE_ATTACH or (
             action == sqlite3.SQLITE_PRAGMA and second is not None
-            and (str(first).lower() in {"journal_mode", "synchronous"}
-                 or (balanced and str(first).lower() == "wal_autocheckpoint"))
+            and (pragma in {"journal_mode", "synchronous"}
+                 or (balanced and pragma == "wal_autocheckpoint"))
+        ) or (
+            action == sqlite3.SQLITE_PRAGMA and balanced and pragma == "wal_checkpoint"
+            and str(second).lower() != "passive"
         ):
             return sqlite3.SQLITE_DENY
         return sqlite3.SQLITE_OK
@@ -137,7 +142,6 @@ def managed_sqlite():
 
         class Connection(base):
             policy_enabled = False
-            checkpoint_state = None
 
             def cursor(self, factory=Cursor):
                 return super().cursor(factory)
@@ -154,6 +158,13 @@ def managed_sqlite():
                     return execute(sql, parameters)
                 check_pressure(self, sql)
                 command = sql.split(None, 1)[0].lower() if sql.strip() else ""
+                if command == "detach":
+                    result = execute(sql, parameters)
+                    active = {row[1] for row in super().execute("PRAGMA database_list")}
+                    self.checkpoint_states = {
+                        schema: state for schema, state in self.checkpoint_states.items() if schema in active
+                    }
+                    return result
                 if command not in {"attach", "vacuum"}:
                     return execute(policy_sql(sql), parameters)
                 if self.in_transaction:
@@ -168,7 +179,9 @@ def managed_sqlite():
                             if schema not in prior:
                                 try:
                                     configure(self, filename, schema=schema)
-                                    register(filename)
+                                    state = register(filename)
+                                    if state is not None:
+                                        self.checkpoint_states[schema] = state
                                 except BaseException:
                                     super().execute(f"DETACH DATABASE {_schema(schema)}")
                                     raise
@@ -178,21 +191,24 @@ def managed_sqlite():
                     self.set_authorizer(enforce)
 
         db = original(database, *args, factory=Connection, **kwargs)
+        db.checkpoint_states = {}
         try:
             filename = db.execute("PRAGMA database_list").fetchone()[2]
             name = os.fsdecode(database)
-            read_only = name.startswith("file:") and parse_qs(urlsplit(name).query).get("mode") == ["ro"]
+            options = parse_qs(urlsplit(name).query) if name.startswith("file:") else {}
+            read_only = options.get("mode") == ["ro"] or options.get("immutable") == ["1"]
             explicit_transaction = getattr(db, "autocommit", None) is False
             if explicit_transaction:
                 db.autocommit = True
             configure(db, filename, read_only=read_only)
             if explicit_transaction:
                 db.autocommit = False
-            if filename:
-                db.policy_enabled = True
-                db.set_authorizer(enforce)
+            db.policy_enabled = True
+            db.set_authorizer(enforce)
             if filename and not read_only:
-                db.checkpoint_state = register(filename)
+                state = register(filename)
+                if state is not None:
+                    db.checkpoint_states["main"] = state
             return db
         except BaseException:
             db.close()

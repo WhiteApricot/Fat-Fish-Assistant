@@ -29,6 +29,7 @@ class ManagedSQLiteTests(unittest.TestCase):
                         db.execute("INSERT INTO business VALUES (1)")
                         db.commit()
                         db.cursor().execute("ATTACH DATABASE ? AS auxiliary", (str(path.with_suffix(".aux")),))
+                        db.execute('PRAGMA "auxiliary".synchronous=OFF')
                         self.assertEqual(db.execute("PRAGMA auxiliary.journal_mode").fetchone(), ("wal",))
                         self.assertEqual(db.execute("PRAGMA auxiliary.synchronous").fetchone(), (expected,))
                         db.execute("CREATE TABLE IF NOT EXISTS auxiliary.business (value INTEGER)")
@@ -37,6 +38,10 @@ class ManagedSQLiteTests(unittest.TestCase):
                         db.execute("DETACH DATABASE auxiliary")
                 with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as reader:
                     self.assertEqual(reader.execute("SELECT count(*) FROM business").fetchone(), (2,))
+                with closing(sqlite3.connect(":memory:")) as db, db:
+                    db.execute("ATTACH DATABASE ? AS persistent", (str(path),))
+                    self.assertEqual(db.execute("PRAGMA persistent.journal_mode").fetchone(), ("wal",))
+                    self.assertEqual(db.execute("PRAGMA persistent.synchronous").fetchone(), (expected,))
             self.assertIs(sqlite3.connect, original)
 
     def test_strict_connections_use_full(self):
@@ -59,7 +64,8 @@ class ManagedSQLiteTests(unittest.TestCase):
                     with writer:
                         writer.execute("INSERT INTO business VALUES (zeroblob(65536))")
                     deadline = monotonic() + 10
-                    while writer.checkpoint_state.backlog * writer.checkpoint_state.page_size < 32768:
+                    checkpoint = writer.checkpoint_states["main"]
+                    while checkpoint.backlog * checkpoint.page_size < 32768:
                         self.assertLess(monotonic(), deadline)
                         sleep(.05)
                     with self.assertRaises(sqlite3.OperationalError) as error:
@@ -68,7 +74,7 @@ class ManagedSQLiteTests(unittest.TestCase):
                     self.assertEqual(reader.execute("SELECT count(*) FROM business").fetchone(), (0,))
                     reader.rollback()
                     deadline = monotonic() + 10
-                    while writer.checkpoint_state.backlog:
+                    while checkpoint.backlog:
                         self.assertLess(monotonic(), deadline)
                         sleep(.05)
                     with writer:

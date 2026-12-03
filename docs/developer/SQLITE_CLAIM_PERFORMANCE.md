@@ -23,7 +23,7 @@ Balanced 保留 Claim Ledger 的后台 Checkpoint，并由同一进程中的协�
 | 身份映射、权限与记忆任务 | `core/identity.py`、`memory/runtime.py` 的独立 SQLite 短连接 |
 | QQ、Lark 撤回映射及提醒 | `adapters/onebot_retraction.py`、`adapters/lark_retraction.py`、`reminders/reminders.py` |
 | AstrBot 核心存储、知识库、FAISS 文档索引及跟踪 | 原生 SQLAlchemy / aiosqlite、同步迁移、trace store |
-| Mem0 历史、LivingMemory 消息及图存储 | SDK 的 sqlite3、插件的 aiosqlite，以及重建时附加的 shadow graph |
+| Mem0 历史、Qdrant 本地集合、LivingMemory 消息及图存储 | SDK 的 sqlite3（`history.sqlite3` 和集合内的 `storage.sqlite`）、插件的 aiosqlite，以及重建时附加的 shadow graph |
 | 运维检查和备份文件 | `fat_fish_management/data_integrity.py`、`controller.py`、`instance.py`，由独立命令打开 |
 
 `fat_fish_management/run_chat.py` 在导入 AstrBot 前安装
@@ -32,6 +32,12 @@ Balanced 保留 Claim Ledger 的后台 Checkpoint，并由同一进程中的协�
 离线 `VACUUM INTO` 生成的导出副本将在作为业务库打开时配置。
 可设置 `FFA_SQLITE_AUDIT=1` 记录各连接的库名、schema 及实际 PRAGMA。
 独立工具及通过其他 SQLite 驱动直接打开数据库的扩展需纳入部署审计。
+
+| 连接 | 旧策略 | 当前 Strict | 当前 Balanced |
+| --- | --- | --- | --- |
+| Claim Ledger | WAL + FULL 或 NORMAL | WAL + FULL | WAL + NORMAL |
+| Inbox、Outbox | FULL，依各模块原有 journal 设置 | WAL + FULL | WAL + NORMAL |
+| 其他受管业务 SQLite | 依模块设置或 SQLite 缺省值 | WAL + FULL | WAL + NORMAL |
 
 Balanced 下协调线程按文件检查未 checkpoint 的页数及页大小，积压时退避，
 到达硬水位后的常规写入返回 `SQLITE_BUSY`。长读事务释放后恢复准入。
@@ -87,6 +93,76 @@ OneBot v11 的 `echo` 用于关联 WebSocket 请求与响应，`get_msg` 需要�
 以便在同一文件系统内发布，并避免覆盖已有备份。非 Windows 平台通过硬链接发布。
 
 基线为 `01d42f1`。探针使用生产 `SeenMessages`、真实 SQLite 和独立临时数据库。每轮同时释放 1、2、5 或 10 个已经启动的线程，每个场景分别使用不同 ID 和同一个 ID。每轮验证成功领取数分别为并发数和 1。每波使用新 ID，因此相同 ID 场景仍需要一次持久化写入。
+
+## 2026-12-03 全局策略 Windows HDD 对照
+
+两个隔离实例使用同一 HDD、同一初始数据、2 个物理 CPU 核、4 GiB、
+SQLite 3.51.3、AstrBot、DeepSeek、Mem0 和模拟 OneBot。Strict 提供
+本轮 WAL + FULL 基线。每个场景各一波，共 46 条消息／模式。计时截止于
+模拟 OneBot 完成发送。小样本的 P95 和 P99 通常等于最大值。
+
+| 场景 | Strict P50 / P95 / P99 / 最大，ms | Balanced P50 / P95 / P99 / 最大，ms |
+| --- | ---: | ---: |
+| 单人 | 6390 / 6390 / 6390 / 6390 | 4735 / 4735 / 4735 / 4735 |
+| 5 人／4 秒 | 5735 / 6297 / 6297 / 6297 | 5250 / 6156 / 6156 / 6156 |
+| 10 人／4 秒 | 6812 / 8891 / 8891 / 8891 | 6203 / 7407 / 7407 / 7407 |
+| 10 人／6.5 秒 | 5031 / 6422 / 6422 / 6422 | 4750 / 5922 / 5922 / 5922 |
+| 10 人／4 秒，重叠记忆写入 | 5344 / 6672 / 6672 / 6672 | 5828 / 6454 / 6454 / 6454 |
+| 10 人同时 | 4750 / 5968 / 5968 / 5968 | 5860 / 6531 / 6531 / 6531 |
+
+两种模式均收到全部有效回执，零丢失、零重复。后台任务确实与发送重叠，
+记忆任务观察到的完成耗时分别为 2329 ms 和 1672 ms。Balanced 的
+10 人／4 秒错峰超过 6.5 秒，不能据此放行生产。
+
+| 探针 | Strict 样本数，P50 / P95 / P99，ms | Balanced 样本数，P50 / P95 / P99，ms |
+| --- | ---: | ---: |
+| Inbox COMMIT | 75，177.34 / 571.40 / 1518.29 | 78，0.06 / 72.50 / 793.00 |
+| Ledger COMMIT | 166，70.54 / 423.14 / 749.90 | 171，0.05 / 64.30 / 384.43 |
+| Outbox COMMIT | 84，198.65 / 1115.99 / 1361.41 | 107，0.03 / 73.36 / 341.15 |
+| Memory governance COMMIT | 206，28.97 / 495.25 / 1176.97 | 285，0.02 / 44.16 / 106.30 |
+| Inbox 批处理及写线程等待 | 92，19.38 / 442.04 / 1300.72 | 92，34.00 / 75.16 / 635.94 |
+| Claim 批处理及写线程等待 | 92，17.36 / 125.45 / 574.36 | 92，15.41 / 28.33 / 225.21 |
+| Outbox 批处理及写线程等待 | 138，206.32 / 1192.18 / 1972.42 | 138，40.52 / 136.27 / 162.74 |
+| Claim 完整调用 | 92，73.26 / 274.79 / 1110.18 | 92，18.58 / 324.39 / 538.52 |
+| DeepSeek 前台请求 | 46，731.70 / 1128.72 / 1416.20 | 46，754.97 / 1191.89 / 1255.43 |
+| 模拟 OneBot 发送 | 46，1.10 / 7.79 / 74.65 | 46，0.94 / 1.78 / 3.19 |
+| Ledger 后台 PASSIVE | 无独立 Worker | 45，102.11 / 718.82 / 1565.27 |
+| 回复节奏等待 | 46，1751.92 / 3502.83 / 3650.99 | 46，3499.06 / 5202.57 / 5412.68 |
+
+COMMIT 统计只计数据库事务提交。写线程指标包含批处理等待，
+不含异步调用方尚未把工作提交给批处理器的耗时。Ledger COMMIT 同时覆盖
+准入和结算，Memory 样本来自 governance 数据库的事务。后台并发和批次
+合并使两种模式的事务数不同。单样本慢链路 7407 ms 中，入站 Claim
+539 ms、记忆增强 698 ms、DeepSeek 970 ms、OneBot 发送 3 ms。
+入站准入返回到记忆增强开始间有约 3.7 秒尚未被现有探针细分。
+该消息的发送前节奏等待为 0 ms。全样本中回复节奏等待本身仍可超过 5 秒。
+带网关与线程池时间点的 10 人／4 秒复测为 5641 / 6469 / 6469 / 6469 ms，
+原先的准入后停顿未复现。此次最慢消息耗时 6469 ms，其中回复节奏等待
+5144 ms、DeepSeek 625 ms、Outbox 业务调用 313 ms（其中 COMMIT
+0.06 ms）、模拟 OneBot 发送约 6 ms。这波权限和撤回登记线程池排队最大
+分别为 11.23 ms 和 3.81 ms。一次复测达标不足以消除原波次的超标记录。
+
+原始隔离实验目录为 `storage-chat-647c6ef77756492eb33356f457f1c508`
+和 `storage-chat-88e0c6b64e744183822e0d77b1953461`。
+实际 NVMe 连接审计观察到 AstrBot 核心／知识库、Inbox、Outbox、
+身份、QQ 撤回和 governance 连接均使用 WAL，Strict synchronous=2，
+Balanced synchronous=1。HDD 的长期 Claim 写连接另经探针直接核对。
+独立测试验证短连接、Cursor、附加库和长读事务释放后的 WAL 背压恢复。
+使用实际 Mem0 SDK、Qdrant 本地持久化和 aiosqlite 工作线程直接读回
+PRAGMA，三者在 Strict 为 WAL + FULL，在 Balanced 为 WAL + NORMAL。
+每种模式正常停机后发现的 10 个 SQLite 业务文件均为 WAL，
+`PRAGMA integrity_check` 全部返回 `ok`。
+
+Balanced 进程故障注入使用真实 AstrBot、DeepSeek 和模拟 OneBot。
+入站事件 `777001070` 在 Inbox COMMIT 后异常退出，重启后恢复并得到
+唯一回执 `1777001070`。事件 `777001071` 在 Outbox 保存回执
+`1777001071` 后、Claim 结算前异常退出，重启后只执行数据库对账。
+两个 Ledger 操作各有一条 `submitted` 回执，回执回放期间未增加前台
+DeepSeek 请求或 OneBot 重复发送。首次回执测试的模拟器先收到了发送动作，
+未等待进程随后断开，补跑使用原崩溃数据库和断点标记验证了重启行为。
+该测试只覆盖进程异常退出。
+SQLite、Claim、Inbox 和 Outbox 的 21 项回归与通信及 Mem0 网关的
+67 项回归通过。临时附加数据库对两种模式均有直接连接测试。
 
 ## 调用链
 
