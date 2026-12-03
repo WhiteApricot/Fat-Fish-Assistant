@@ -14,9 +14,9 @@
 ## 开发者文档
 
 - [当前架构与数据边界](developer/ARCHITECTURE.md)、[消息处理、权限与投递](developer/MESSAGE_FLOW.md)、[当前记忆系统](developer/MEMORY_ARCHITECTURE.md)。
-- [Provider 契约与生命周期](developer/PROVIDER.md)、[接口与扩展入口](developer/EXTENDING_FFA.md)。
+- [Provider 契约与生命周期](developer/PROVIDER.md)、[接口与扩展入口](developer/EXTENDING_FFA.md)、[插件兼容性](developer/PLUGINS.md)。
 - [SQLite 持久性与恢复](developer/SQLITE_CLAIM_PERFORMANCE.md)、[开发流程](developer/DEVELOPMENT.md)、[文档与工程治理规范](developer/DOCUMENTATION_GUIDELINES.md)。
 
-## 工程路线与历史
+## 工程路线与目录
 
-[后续工程路线图](ROADMAP.md)记录阶段编号、依赖和当前验收节点。历史规划、逐项验收和测试材料由本地工作区索引保管。
+[后续工程路线图](ROADMAP.md)记录阶段编号、依赖和当前验收节点。阶段性验收、性能记录和本机操作指南保存在仓库外。

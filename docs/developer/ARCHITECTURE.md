@@ -23,3 +23,5 @@
 - 当前统一 Task、Work、Worker 和正式插件兼容层仍在[路线图](../ROADMAP.md)中。现有提醒状态和 Agent 操作记录是两个各自的机制。
 
 [程序行为](MESSAGE_FLOW.md) · [Provider 契约](PROVIDER.md) · [数据与隐私](../DATA_AND_PRIVACY.md)
+
+[AstrBot 插件锁定与兼容性](PLUGINS.md)

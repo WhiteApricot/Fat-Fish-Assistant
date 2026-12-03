@@ -8,12 +8,15 @@
 
 离线回归在安装清单锁定的 `cryptography` 和 `psutil` 后执行。按终端设置 `PYTHONPATH=src`，运行 `python -m unittest discover -s tests -v`。[CI 工作流](../../.github/workflows/core-tests.yml) · [外部依赖](../DEPENDENCIES.md)
 
-## Windows 日常验收启动
+## 目录职责
 
-准备好安装依赖、平台接入配置与验收数据后，在当前源码工作区双击 `Start-FFA-Local.cmd`。入口使用源码目录旁的 `Fat-Fish-Assistant.local`，启动其中的 `active/ffa-n01-live/instance` 及 QQ 对应的 SnowLuma。已有的实例数据和凭据由实例自己管理。入口会显示控制台地址，日志位于该实例的 `logs/`。
+- 根目录 CMD 与 PowerShell 提供安装、日常启动、依赖配置和换机入口。管理后端在 `fat_fish_management/`。
+- `src/` 和 `plugins/` 保存正式程序及随产品交付的插件。外部依赖及补丁分别由 `manifests/` 和 `patches/` 管理。
+- `scripts/` 提供正式入口调用的通用辅助脚本。 `tests/` 保存 CI 回归。 `diagnostics/` 保存开发者通用诊断工具，排除于发行归档。
+- 本机启动脚本、自用插件、配置、日志与验收记录保存在仓库旁的独立工作目录。提交前用 `git ls-files` 核对追踪范围。
 
-SnowLuma 启动后，如果 QQ 未接入，请在桌面 QQ 登录测试账号，再在 SnowLuma 控制台选择并注入该进程。默认浏览器为 Chrome 或 Edge 时，入口会在确认本机控制台地址后，自动填入由 Windows 当前用户加密保存的控制台凭据。首次保存或更换口令时，用 `-SaveSnowLumaCredential` 启动 PowerShell 脚本并在安全提示中输入控制台口令。QQ 登录和注入仍由操作员执行。
+## 安装与迁移技术债
 
-- 正常停止 FFA 宿主，并保留 SnowLuma 会话。运行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\Start-FFA-Local.ps1 -Action stop`。
-- 从其他本地根目录启动时，用 `-LocalRoot` 指定部署根。使用显式 Strict 时，先停止宿主，再以 `-Durability strict` 启动。
-- 首次部署和正式实例继续使用 [日常运维](../OPERATIONS.md) 的入口。
+Install 和 Migrate 的 CMD 入口及其桌面向导仍用于正式安装和换机。后续应梳理 CMD、PowerShell 和管理后端间的参数传递、错误返回与恢复协议，并覆盖中断续跑和兼容迁移。本轮保留原实现。
+
+通用诊断入口包括 `diagnostics/latency_probe/README.md` 所述的飞书耗时探针（仅源码检出）、仓库中的 SQLite 与 Mem0 检查工具。发行业务启动与诊断的依赖互相独立。

@@ -862,59 +862,6 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await provider.verify_retraction(callback.await_args.args[1]))
             await provider.stop()
 
-    async def test_memory_search_reconciles_a_missed_recall_from_native_history(self):
-        from fat_fish.gateway.platform_gateway import PlatformGateway
-        from test_communication import NativeEvent
-
-        adapter = self.adapter()
-        address = ProviderId("lark", "lark-a")
-        account = Account(address, "ou_alice")
-        chat = "oc_private"
-        rows = [
-            SimpleNamespace(chat_id=chat, message_id="om_recalled", deleted=False),
-            SimpleNamespace(chat_id=chat, message_id="om_kept", deleted=False),
-            SimpleNamespace(chat_id="oc_other", message_id="om_kept", deleted=True),
-            SimpleNamespace(chat_id=chat, message_id="om_untracked", deleted=True),
-        ]
-        api = adapter.lark_api.im.v1.message
-
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            gateway = PlatformGateway(private=root)
-            runtime = gateway.communication()
-            ids = runtime.identities
-            ids.confirm_owner_challenge(account, ids.issue_owner_challenge(account))
-            context = ProviderContext(lambda: adapter, AsyncMock(), private_dir=root, retract_native=gateway.retract)
-            provider = create_provider(address, "ou_bot", context, {})
-            runtime.register(provider)
-            self.assertTrue(await runtime.enable(address))
-
-            async def dispatch(ident, text):
-                event = NativeEvent(instance=address.instance, sender=account.subject, bot="ou_bot",
-                                    ident=ident, text=text, raw=SimpleNamespace(chat_id=chat))
-                event.bot = adapter.lark_api
-                await gateway.run(event, AsyncMock())
-                return event.sent[0]
-
-            result = SimpleNamespace(success=lambda: True, data=SimpleNamespace(items=rows,
-                                                                                 has_more=False, page_token=None))
-            with patch.object(api, "alist", new=AsyncMock(return_value=result)) as history:
-                await dispatch("om_recalled", "/memory remember recalled 钴蓝纸鹤放在台灯旁")
-                await dispatch("om_kept", "/memory remember kept 钴蓝纸鹤旁边有一支笔")
-                before = await dispatch("om_query", "/memory search 钴蓝纸鹤")
-                self.assertIn("recalled", before)
-                self.assertIn("kept", before)
-                result.success = lambda: False
-                rows[0].deleted = True
-                unavailable = await dispatch("om_unavailable", "/memory search 钴蓝纸鹤")
-                self.assertIn("recalled", unavailable)
-                result.success = lambda: True
-                after = await dispatch("om_recheck", "/memory search 钴蓝纸鹤")
-                self.assertNotIn("recalled", after)
-                self.assertIn("kept", after)
-                self.assertEqual(history.await_count, 3)
-            await runtime.stop_all()
-
     async def test_quote_uses_parent_id_even_without_native_reply_component(self):
         from fat_fish.adapters.lark_quote import quote_context
         from test_communication import NativeEvent

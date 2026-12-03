@@ -33,11 +33,7 @@ Balanced 保留 Claim Ledger 的后台 Checkpoint，并由同一进程中的协�
 可设置 `FFA_SQLITE_AUDIT=1` 记录各连接的库名、schema 及实际 PRAGMA。
 独立工具及通过其他 SQLite 驱动直接打开数据库的扩展需纳入部署审计。
 
-| 连接 | 旧策略 | 当前 Strict | 当前 Balanced |
-| --- | --- | --- | --- |
-| Claim Ledger | WAL + FULL 或 NORMAL | WAL + FULL | WAL + NORMAL |
-| Inbox、Outbox | FULL，依各模块原有 journal 设置 | WAL + FULL | WAL + NORMAL |
-| 其他受管业务 SQLite | 依模块设置或 SQLite 缺省值 | WAL + FULL | WAL + NORMAL |
+默认 Balanced 与可选 Strict 使用同一受管连接入口。前者选择 NORMAL 与后台 Checkpoint，后者选择 FULL。
 
 Balanced 下协调线程按文件检查未 checkpoint 的页数及页大小，积压时退避，
 到达硬水位后的常规写入返回 `SQLITE_BUSY`。长读事务释放后恢复准入。
