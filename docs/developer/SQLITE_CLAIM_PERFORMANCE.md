@@ -2,11 +2,41 @@
 
 ## 持久性模式
 
-`FFA_CLAIM_DURABILITY=strict` 为默认值，使用 WAL + FULL。`balanced`
-要求 AstrBot 实际 Python 的 `sqlite3.sqlite_version_info >= (3, 51, 3)`，
-仅为 Claim Ledger 启用 NORMAL 和独立 PASSIVE Checkpoint。
-系统崩溃或突然断电可能丢失近期已提交的 Claim，已经发送的消息可能因此重放。
+`FFA_CLAIM_DURABILITY` 保留原配置名和默认值 `strict`。受管 AstrBot 进程统一对
+有文件的业务 SQLite 写连接启用 WAL。Strict 采用 FULL，Balanced 采用 NORMAL。
+Balanced 要求实际 Python 的 `sqlite3.sqlite_version_info >= (3, 51, 3)`。
+Balanced 保留 Claim Ledger 的后台 Checkpoint，并由同一进程中的协调线程处理
+其余 SQLite 文件的 PASSIVE Checkpoint。只读离线维护工具和内存临时数据库
+不在受管业务写连接范围内。
+系统崩溃或突然断电可能丢失近期已提交的 Inbox、Claim、Outbox、权限、
+撤回记录及记忆事务。如果发送意图和回执同时丢失，现有恢复机制无法从本地
+证明一次发送曾经发生。平台重投或重新提交事件时仍可能出现重复回复。
+对仍有发送意图、缺少回执的记录，恢复为 `uncertain`，禁止自动重发。
 进程异常退出恢复测试无法验证断电耐久性。
+
+### 连接入口清单
+
+| 数据库或组件 | 持久化入口 |
+| --- | --- |
+| Inbox、回复 Outbox | `communication/onebot_inbox.py`、`communication/reply_outbox.py` 的同步短连接及写批次 |
+| Claim Ledger、兼容 SeenMessages | `gateway/dedup.py` 的长期写连接及短查询连接，`gateway/claim_checkpoint.py` 的 PASSIVE 连接 |
+| 身份映射、权限与记忆任务 | `core/identity.py`、`memory/runtime.py` 的独立 SQLite 短连接 |
+| QQ、Lark 撤回映射及提醒 | `adapters/onebot_retraction.py`、`adapters/lark_retraction.py`、`reminders/reminders.py` |
+| AstrBot 核心存储、知识库、FAISS 文档索引及跟踪 | 原生 SQLAlchemy / aiosqlite、同步迁移、trace store |
+| Mem0 历史、LivingMemory 消息及图存储 | SDK 的 sqlite3、插件的 aiosqlite，以及重建时附加的 shadow graph |
+| 运维检查和备份文件 | `fat_fish_management/data_integrity.py`、`controller.py`、`instance.py`，由独立命令打开 |
+
+`fat_fish_management/run_chat.py` 在导入 AstrBot 前安装
+`fat_fish.core.sqlite_policy.managed_sqlite`。通过 sqlite3 或 dbapi2 打开的
+受管连接在首次业务事务前配置。通过同一入口执行的 ATTACH 会配置新 schema。
+离线 `VACUUM INTO` 生成的导出副本将在作为业务库打开时配置。
+可设置 `FFA_SQLITE_AUDIT=1` 记录各连接的库名、schema 及实际 PRAGMA。
+独立工具及通过其他 SQLite 驱动直接打开数据库的扩展需纳入部署审计。
+
+Balanced 下协调线程按文件检查未 checkpoint 的页数及页大小，积压时退避，
+到达硬水位后的常规写入返回 `SQLITE_BUSY`。长读事务释放后恢复准入。
+该机制使用 SQLite 自己的 PASSIVE 操作。图重建临时目录在维护完成后由
+LivingMemory 清理，协调线程不保留这类数据库的长期开启句柄。
 
 Ledger 的业务读取只有按主键读取发送状态。每次同步读取单行，立即关闭
 Cursor 和 Connection，读取期间无 await。慢查询输出事务生命周期告警。
@@ -29,10 +59,10 @@ Cursor 和 Connection，读取期间无 await。慢查询输出事务生命周�
 入站 Claim 结算为 `uncertain` 并告警，避免重复执行可能已生效的管理操作。
 Inbox 上限为 256 条，单条编码上限为 256 KiB。超限时记录告警并拒绝该事件。
 Inbox 的入队、结算清理和管理操作标记共享有界写批次，提交成功后调用方才继续。
-批次沿用 FULL 同步和原有状态转换。
+批次继承进程的同步模式和原有状态转换。
 OneBot v11 WebSocket 未规定逐事件确认和重投，所以在本地成功落盘前断开或
 达到容量上限仍可能丢入站事件。备份和恢复时须妥善保存 Inbox 中的原始消息。
-QQ 原生回复使用独立的 `*.reply-outbox` SQLite 文件，发送前以 FULL 写入意图，
+QQ 原生回复使用独立的 `*.reply-outbox` SQLite 文件，发送前提交意图，
 返回后先持久化回执，再写入 Claim Ledger。启动时有回执的待结算回复可恢复为
 `submitted`，仅有意图的回复进入 `uncertain`。恢复过程只操作数据库。
 最多允许 256 条待结算，达到上限后记录告警并拒绝新发送。旧 Ledger 仅保存

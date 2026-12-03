@@ -11,3 +11,11 @@ Linux 无界面实例应在 AstrBot 配置中设置 `dashboard.enable=false`。F
 5. 所有发布门槛通过后接管流量。记录从启动到 worker 就绪的时长、召回超时、后台积压和恢复情况。
 
 如需回滚，先停止实例，关闭 `enabled` 并保留新目录供对账。重新启动可恢复无长期记忆的聊天。涉及宿主版本、适配器或登录状态的故障，恢复停机前的应用及配置，使用各自独立的数据目录。恢复前确认实例互斥，避免两个进程连接同一平台入口或向量目录。
+# 受管 SQLite 持久性
+
+生产启动环境使用 `FFA_CLAIM_DURABILITY` 选择 SQLite 持久性策略，
+默认 `strict` 为 WAL + FULL。`balanced` 为 WAL + NORMAL，覆盖
+受管 AstrBot、FFA 业务和记忆任务的 SQLite 文件连接，要求实际运行时
+SQLite 至少为 3.51.3。操作系统崩溃或突然断电可能丢失近期已提交的事务。
+切换前备份及验证恢复，回退时保留数据库及 WAL 文件。
+详见 [SQLite 持久性与 Checkpoint](developer/SQLITE_CLAIM_PERFORMANCE.md)。
