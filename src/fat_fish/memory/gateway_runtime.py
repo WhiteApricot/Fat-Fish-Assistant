@@ -95,6 +95,9 @@ class Mem0GatewayMemory:
         return Scope("local", self.settings.get("bot_namespace", "ffa"),
                      "private" if private else "group", principal if private else room.storage_key)
 
+    def public_scope(self, principal):
+        return Scope("local", self.settings.get("bot_namespace", "ffa"), "public", principal)
+
     @staticmethod
     def source_id(room, event_id):
         return hashlib.sha256(key(room.storage_key, event_id).encode()).hexdigest()
@@ -129,6 +132,23 @@ class Mem0GatewayMemory:
         try:
             turn_message, admission, allowed = self._turn(event)
             scope = self.scope(turn_message.conversation, admission.principal_id)
+            pages = event.get_extra("_ffa_verified_public_pages")
+            if pages and scope.kind == "private":
+                if await asyncio.to_thread(allowed) and await runtime.enabled(scope):
+                    public = self.public_scope(admission.principal_id)
+                    text = "\n".join(f"已阅读公开网页：{title + ' ' if title else ''}{url}" for url, title in pages)
+                    status = await runtime.submit(SourceEvent(
+                        self.source_id(turn_message.conversation, turn_message.event_id), public, text,
+                        admission.principal_id, source_kind="public_activity", role="confirmed",
+                        occurred_at=turn_message.timestamp, source_ref=pages[0][0],
+                        delivery_ref=turn_message.event_id, authorization_ref=self.authorization_ref(turn_message),
+                    ))
+                    if status in {"accepted", "duplicate"} and await asyncio.to_thread(allowed):
+                        await runtime.set_grant(
+                            public, admission.principal_id, admission.principal_id, allowed=True,
+                            authorize=lambda actor, target: actor == target.owner and allowed(),
+                        )
+                return
             turn = event.get_extra("_ffa_chat_turn")
             original = event.get_extra("_ffa_original_input") or turn_message
             messages = [item.message for item in turn.items] if turn else [original]
@@ -156,21 +176,37 @@ class Mem0GatewayMemory:
 
     async def augment(self, event, request):
         runtime = self.runtime
-        if runtime is None or event.get_extra("_ffa_memory_request") is request:
+        if (event.get_extra("_ffa_memory_request") is request
+                or event.get_extra("_ffa_memory_regenerated")):
             return
         try:
             message, admission, allowed = self._turn(event)
-            if not message.text.strip() or sensitive_information(message.text):
+            if not await asyncio.to_thread(allowed):
                 return
             scope = self.scope(message.conversation, admission.principal_id)
-            if not await asyncio.to_thread(allowed) or not await runtime.enabled(scope):
+            event.set_extra("_ffa_memory_request", request)
+            prompt = request.system_prompt or ""
+            # Existing seeded personas can still describe the retired memory tool.
+            request.system_prompt = "\n".join(
+                line for line in prompt.split("\n")
+                if not (line.startswith("跨会话记忆写入：") and "memorize_long_term_memory" in line)
+            )
+            if runtime is None or not await runtime.enabled(scope):
+                request.system_prompt = (request.system_prompt or "") + "\n当前会话的长期记忆不可用或已暂停。"
+                return
+            request.system_prompt = (request.system_prompt or "") + (
+                "\n本会话由 FFA 在回复确认送达后自动筛选合格事实并异步写入长期记忆。"
+                "如果用户问是否必须明确要求才会记，直接回答「不用」。"
+                "不要要求用户再发一遍或主动提出代为写入；本轮是否已经写入可用 /memory search 关键词核对。"
+                "只在用户询问记忆状态时解释此流程。"
+            )
+            if not message.text.strip() or sensitive_information(message.text):
                 return
             grants = ({"principal": admission.principal_id, "purpose": "private_chat"}
                       if scope.kind == "private" else {})
             evidence = await runtime.recall(message.text, (scope,), **grants)
             if not evidence or not await asyncio.to_thread(allowed) or not await runtime.evidence_active(evidence):
                 return
-            event.set_extra("_ffa_memory_request", request)
             previous = event.get_extra("_ffa_memory_evidence", ())
             event.set_extra("_ffa_memory_evidence", tuple(dict.fromkeys((*previous, *evidence))))
             event.set_extra("_ffa_memory_injected", True)
@@ -191,9 +227,11 @@ class Mem0GatewayMemory:
         if not evidence:
             return True
         try:
-            _, _, allowed = self._turn(event)
-            return (self.runtime is not None and await asyncio.to_thread(allowed)
-                    and await self.runtime.evidence_active(evidence))
+            message, admission, allowed = self._turn(event)
+            runtime = self.runtime
+            return (runtime is not None and await asyncio.to_thread(allowed)
+                    and await runtime.enabled(self.scope(message.conversation, admission.principal_id))
+                    and await runtime.evidence_active(evidence))
         except Exception as exc:
             logger.warning("FFA reply memory evidence check failed (%s, sqlite_code=%s)",
                            type(exc).__name__, getattr(exc, "sqlite_errorname", None))
@@ -203,10 +241,11 @@ class Mem0GatewayMemory:
         if self.runtime is None:
             return False
         principal = await asyncio.to_thread(self.gateway.communication().identities.principal_id, notice.actor)
-        return bool(principal and await self.runtime.owns_event(
-            self.scope(notice.conversation, principal),
-            self.source_id(notice.conversation, notice.event_id), principal,
-        ))
+        if not principal:
+            return False
+        source = self.source_id(notice.conversation, notice.event_id)
+        return (await self.runtime.owns_event(self.scope(notice.conversation, principal), source, principal)
+                or await self.runtime.owns_event(self.public_scope(principal), source, principal))
 
     async def provider_retracted(self, notice, principal, allowed):
         runtime = self.runtime
@@ -214,13 +253,19 @@ class Mem0GatewayMemory:
             return False
         scope = self.scope(notice.conversation, principal)
         event_id = self.source_id(notice.conversation, notice.event_id)
-        return await runtime.erase(scope, event_id=event_id) == "blocked"
+        result = await runtime.erase(scope, event_id=event_id)
+        if scope.kind == "private":
+            await runtime.erase(self.public_scope(principal), event_id=event_id)
+        return result == "blocked"
 
     def erase_private_principal(self, principal, message):
         runtime = self.runtime
         if runtime is not None:
             scope = self.scope(message.conversation, principal)
-            asyncio.run_coroutine_threadsafe(runtime.erase(scope), self.loop).result()
+            async def erase():
+                await runtime.erase(scope)
+                await runtime.erase(self.public_scope(principal))
+            asyncio.run_coroutine_threadsafe(erase(), self.loop).result()
 
     async def command(self, event, message, admission, words):
         runtime = self.runtime
@@ -240,7 +285,11 @@ class Mem0GatewayMemory:
             if action == "status":
                 return "长期记忆已开启。" if await runtime.enabled(scope) else "长期记忆已暂停。"
             if action == "search" and len(words) > 2 and await runtime.enabled(scope):
-                evidence = await runtime.recall(" ".join(words[2:]), (scope,))
+                grants = ({"principal": admission.principal_id, "purpose": "private_chat"}
+                          if scope.kind == "private" else {})
+                evidence = await runtime.recall(
+                    " ".join(words[2:]), (scope,), require_keywords=True, **grants,
+                )
                 if not await asyncio.to_thread(allowed) or not await runtime.evidence_active(evidence):
                     raise PermissionError
                 event.set_extra("_ffa_memory_evidence", evidence)
@@ -259,6 +308,8 @@ class Mem0GatewayMemory:
                 return "暂未受理更正，请检查记忆编号、权限和后台状态。"
             if action == "delete" and len(words) == 3:
                 await runtime.erase(scope, memory_id=words[2])
+                if scope.kind == "private":
+                    await runtime.erase(self.public_scope(admission.principal_id), memory_id=words[2])
                 return "已提交删除，目标记忆已停止召回。"
             return "支持 /memory status、on、off、search 关键词、update 编号 新内容、delete 编号、reset。"
         except PermissionError:

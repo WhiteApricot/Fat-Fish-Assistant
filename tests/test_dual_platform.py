@@ -157,6 +157,7 @@ class DualPlatformTests(unittest.IsolatedAsyncioTestCase):
                 private = Path(self.tmp.name) / '-'.join(order)
                 private.mkdir()
                 gateway = PlatformGateway(private=private)
+                self.addAsyncCleanup(gateway.stop_configured)
                 natives = {'office': self.native, QQ.instance: SimpleNamespace(meta=lambda: SimpleNamespace(name='aiocqhttp'))}
                 gateway.context = SimpleNamespace(get_platform_inst=natives.get, send_message=AsyncMock(return_value=True))
                 # Retraction listeners have separate focused coverage. No private
@@ -185,7 +186,6 @@ class DualPlatformTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await runtime.health_snapshot(QQ))['start_attempts'],1)
                 await runtime.enable(self.lark)
                 self.assertEqual((await runtime.health_snapshot(self.lark))['restart_attempts'],1)
-                await runtime.stop_all()
 
     async def test_offline_reminder_survives_ticks_and_other_provider_delivers(self):
         from fat_fish.reminders.dispatch import ReminderAccess, ReminderDispatch

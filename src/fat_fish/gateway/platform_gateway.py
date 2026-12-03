@@ -149,12 +149,17 @@ class PlatformGateway:
         if len(self._command_receipts) > 512:
             self._command_receipts.popitem(last=False)
 
-    async def _participate(self, message, admission, event):
+    async def _participate(self, message, admission, event, *, context_only=False):
         room = message.conversation
         if room.kind != ChatKind.GROUP:
             return True
         directory = self.communication().identities
         signature = await asyncio.to_thread(directory.room_membership_signature, room)
+        if context_only:
+            runtime = self.communication()
+            current = await asyncio.to_thread(runtime.permissions.conversation, message.sender, room)
+            if current != admission or not runtime.accepts(message):
+                return False
         if self._room_signatures.get(room.storage_key) != signature:
             self.participation.rooms.pop((room.storage_key, 0), None)
             self._room_signatures[room.storage_key] = signature
@@ -607,6 +612,8 @@ class PlatformGateway:
             if scope.kind == "group" and not admission.room_moderator:
                 return "当前权限不足，记忆未清除。"
             await bridge.runtime.erase(scope)
+            if scope.kind == "private":
+                await bridge.runtime.erase(bridge.public_scope(admission.principal_id))
             return "已清除当前范围的长期记忆。"
         if message.conversation.provider.platform == "qq" and pending[0] in {"group-moderator", "scoped-moderator"}:
             return "QQ 群机器人管理资格随 QQ 或 FFA 全局管理身份更新。"
@@ -1170,9 +1177,15 @@ class PlatformGateway:
                         timeline.category = "voice"
                         timeline.log()
                     return None
-            admission = await runtime.admit_async(message)
+            room = message.conversation
+            group_context = (
+                room.kind is ChatKind.GROUP and room.bot not in message.mentions
+                and item is not None and not message.media
+            )
+            admission_options = {"group_context": True} if group_context else {}
+            admission = await runtime.admit_async(message, **admission_options)
             if admission is None and await self._observe_new_account(runtime, message):
-                admission = await runtime.admit_async(message)
+                admission = await runtime.admit_async(message, **admission_options)
             if admission is not None:
                 slot = runtime.connections[message.conversation.provider]
                 observe = getattr(slot.provider, "observe", None)
@@ -1182,6 +1195,13 @@ class PlatformGateway:
                 if track is not None and not await asyncio.to_thread(track, event, message):
                     await runtime.finish_receive_async(message, "completed")
                     admission = None
+            if admission is not None and group_context and admission.mode == "mention":
+                await self._participate(message, admission, event, context_only=True)
+                await runtime.finish_receive_async(message, "completed")
+                event.stop_event()
+                if timeline is not None:
+                    timeline.log()
+                return None
         except (AttributeError, KeyError, OSError, TypeError, ValueError, sqlite3.Error):
             event.set_extra("_ffa_inbox_retry", True)
             if admission is not None:
@@ -1258,6 +1278,25 @@ class PlatformGateway:
         schedule = None
         persona_result = None
 
+        async def regenerate_without_memory():
+            if (submitted or event.get_extra("_ffa_memory_regenerated")
+                    or event.get_extra("_ffa_reply_is_command")
+                    or not await asyncio.to_thread(allowed)):
+                raise Superseded("FFA reply authorization changed")
+            event.set_extra("_ffa_memory_regenerated", True)
+            notes = effective_notes(await asyncio.to_thread(self.chat_settings.read), admission.principal_id,
+                                    "" if message.conversation.kind is ChatKind.PRIVATE
+                                    else message.conversation.storage_key)
+            platform = message.conversation.provider.platform
+            reply = await render(
+                self.context, event.unified_msg_origin, "aiocqhttp" if platform == "qq" else platform,
+                {"当前消息": message.text}, notes=notes,
+                instructions="只回答当前消息。没有可靠资料的部分请如实说明，不能猜测以前发生的事。",
+            )
+            if not await asyncio.to_thread(allowed):
+                raise Superseded("FFA reply authorization changed during regeneration")
+            return reply or "这次可用的记忆发生了变化，我暂时无法确认相关细节。"
+
         async def ready_to_submit():
             await turn.ready()
             if recalled_inputs:
@@ -1288,7 +1327,7 @@ class PlatformGateway:
                 return None
             if event.get_extra("_ffa_management_done") and not (progress or receipt or persona or event.get_extra("_ffa_web_material")):
                 return None
-            if event.get_extra("_ffa_reply_superseded", False):
+            if event.get_extra("_ffa_reply_superseded", False) or event.get_extra("_ffa_memory_regenerated"):
                 return None
             sequence += 1
 
@@ -1315,14 +1354,14 @@ class PlatformGateway:
                     raise Superseded("FFA reply source or memory authorization changed")
 
             async def send(_):
-                nonlocal submitted
+                nonlocal submitted, result
                 if not current_context():
                     logger.info("FFA reply blocked before native send: source changed (event=%s)", source_message.event_id)
                     raise Superseded("FFA reply source or memory authorization changed")
                 if not await self.memory_bridge.reply_valid(event):
                     logger.info("FFA reply blocked before native send: memory evidence unavailable (event=%s)",
                                 source_message.event_id)
-                    raise Superseded("FFA reply source or memory authorization changed")
+                    result = event.plain_result(await regenerate_without_memory())
                 submitted = True
                 native_reply = getattr(slot.provider, "reply_native", None)
                 try:
@@ -1381,7 +1420,13 @@ class PlatformGateway:
                         if not guard and not streamed:
                             await before_stream_reply()
                         if not await self.memory_bridge.reply_valid(event):
-                            raise Superseded("FFA stream memory authorization changed")
+                            if streamed:
+                                raise Superseded("FFA stream memory authorization changed")
+                            replacement = await regenerate_without_memory()
+                            check_submission(not guard)
+                            preview = replacement
+                            yield replacement if isinstance(part, str) else event.plain_result(replacement)
+                            return
                         check_submission(not guard)
                         text = part if isinstance(part, str) else (
                             part.get_plain_text() if hasattr(part, "get_plain_text") else "")

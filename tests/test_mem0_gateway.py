@@ -81,6 +81,14 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(scopes[0], scopes[1])
         self.assertNotEqual(scopes[0], scopes[2])
 
+    async def test_legacy_persona_uses_actual_automatic_capture_policy(self):
+        event = self.event("我需要另外请你记住吗")
+        request = SimpleNamespace(system_prompt="保留人格。\n跨会话记忆写入：调用memorize_long_term_memory。")
+        await self.bridge.augment(event, request)
+        self.assertIn("保留人格", request.system_prompt)
+        self.assertNotIn("memorize_long_term_memory", request.system_prompt)
+        self.assertIn("自动筛选合格事实", request.system_prompt)
+
     async def test_revoked_evidence_blocks_later_send(self):
         event = self.event("我喜欢什么")
         request = SimpleNamespace(system_prompt="")

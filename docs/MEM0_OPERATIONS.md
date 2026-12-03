@@ -15,8 +15,8 @@ Linux 无界面实例应在 AstrBot 配置中设置 `dashboard.enable=false`。F
 ## 受管 SQLite 持久性
 
 生产启动环境使用 `FFA_CLAIM_DURABILITY` 选择 SQLite 持久性策略，
-默认 `strict` 为 WAL + FULL。`balanced` 为 WAL + NORMAL，覆盖
+默认 `balanced` 为 WAL + NORMAL。显式设置 `FFA_CLAIM_DURABILITY=strict` 可选择 WAL + FULL。策略覆盖
 受管 AstrBot、FFA 业务和记忆任务的 SQLite 文件连接，要求实际运行时
-SQLite 至少为 3.51.3。操作系统崩溃或突然断电可能丢失近期已提交的事务。
+SQLite 至少为 3.51.3。Windows 安装入口为受管 Python 安装固定版本的 SQLite。升级前先停止实例，使用自备解释器时核对其实际加载的 SQLite 版本。操作系统崩溃或突然断电可能丢失近期已提交的事务。
 切换前备份及验证恢复，回退时保留数据库及 WAL 文件。
 详见 [SQLite 持久性与 Checkpoint](developer/SQLITE_CLAIM_PERFORMANCE.md)。

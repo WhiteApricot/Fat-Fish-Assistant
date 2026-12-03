@@ -22,7 +22,7 @@ _HARD_LIMIT = 32 * 2**20
 
 
 def durability():
-    mode = os.environ.get("FFA_CLAIM_DURABILITY", "strict")
+    mode = os.environ.get("FFA_CLAIM_DURABILITY", "balanced")
     if mode not in {"strict", "balanced"}:
         raise ValueError("Invalid FFA SQLite durability mode")
     return mode
@@ -240,9 +240,17 @@ def managed_sqlite():
     if balanced:
         worker.start()
     sqlite3.connect = sqlite3.dbapi2.connect = connect
+    # The Claim Ledger also runs independently of the managed host. Publish
+    # the selected policy for components created during the host lifecycle.
+    previous_mode = os.environ.get("FFA_CLAIM_DURABILITY")
+    os.environ["FFA_CLAIM_DURABILITY"] = mode
     try:
         yield
     finally:
+        if previous_mode is None:
+            os.environ.pop("FFA_CLAIM_DURABILITY", None)
+        else:
+            os.environ["FFA_CLAIM_DURABILITY"] = previous_mode
         sqlite3.connect, sqlite3.dbapi2.connect = original, original_dbapi
         stop.set()
         if balanced:

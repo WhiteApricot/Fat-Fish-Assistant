@@ -1,5 +1,6 @@
 """FFA ingress and outbound dispatch. Each registered connection owns its lifecycle."""
 import asyncio
+from functools import partial
 import logging
 import sqlite3
 import time
@@ -175,14 +176,20 @@ class CommunicationRuntime:
             return None
         return self.permissions.conversation(event.sender, room, mentions=event.mentions)
 
-    def admit(self, event):
-        permission = self.authorize(event)
+    def admit(self, event, *, group_context=False):
+        if group_context and self.accepts(event) and event.conversation.kind is ChatKind.GROUP:
+            permission = self.permissions.conversation(event.sender, event.conversation)
+        else:
+            permission = self.authorize(event)
         if permission and self.seen.begin_delivery("ingress", event.event_id):
             return permission
         return None
 
-    async def admit_async(self, event):
-        claim = asyncio.create_task(self._ledger_retry(self._claim_slots, self.admit, event))
+    async def admit_async(self, event, *, group_context=False):
+        operation = self.admit
+        if group_context:
+            operation = partial(operation, group_context=True)
+        claim = asyncio.create_task(self._ledger_retry(self._claim_slots, operation, event))
         try:
             return await asyncio.shield(claim)
         except asyncio.CancelledError:

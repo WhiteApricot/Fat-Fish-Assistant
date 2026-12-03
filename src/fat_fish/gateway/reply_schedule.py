@@ -3,7 +3,7 @@ import asyncio
 import random
 
 
-DEFAULT_REPLY_WINDOW = (4.0, 6.5)
+DEFAULT_REPLY_WINDOW = (3.0, 5.0)
 WEB_PROGRESS_TYPE = "ffa_web_progress"
 
 

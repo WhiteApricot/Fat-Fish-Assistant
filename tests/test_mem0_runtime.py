@@ -77,6 +77,15 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(.025)
         self.fail(f"Memory not published: {text}")
 
+    async def test_keyword_search_excludes_irrelevant_vector_hits(self):
+        text = "已阅读公开网页：IANA 保留域名"
+        self.assertEqual(await self.runtime.submit(
+            SourceEvent("keyword", self.scope, text, "principal")), "accepted")
+        await self.evidence(text)
+        matches = await self.runtime.recall("iana 域名", (self.scope,), require_keywords=True)
+        self.assertEqual([item.text for item in matches], [text])
+        self.assertEqual(await self.runtime.recall("聪明", (self.scope,), require_keywords=True), [])
+
     async def test_partial_recovery_and_event_idempotency(self):
         event = SourceEvent("event", self.scope, "partial", "principal")
         self.assertEqual(await self.runtime.submit(event), "accepted")

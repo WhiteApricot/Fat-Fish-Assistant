@@ -13,7 +13,11 @@ from fat_fish.core.sqlite_policy import managed_sqlite
 class ManagedSQLiteTests(unittest.TestCase):
     def assert_mode(self, mode, expected):
         original = sqlite3.connect
-        with TemporaryDirectory() as temporary, patch.dict(os.environ, {"FFA_CLAIM_DURABILITY": mode}):
+        with TemporaryDirectory() as temporary, patch.dict(os.environ):
+            if mode is None:
+                os.environ.pop("FFA_CLAIM_DURABILITY", None)
+            else:
+                os.environ["FFA_CLAIM_DURABILITY"] = mode
             path = Path(temporary) / "business.db"
             with managed_sqlite():
                 for connect in (sqlite3.connect, sqlite3.dbapi2.connect):
@@ -23,7 +27,7 @@ class ManagedSQLiteTests(unittest.TestCase):
                         db.execute("PRAGMA journal_mode=DELETE")
                         self.assertEqual(db.execute("PRAGMA synchronous").fetchone(), (expected,))
                         self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("wal",))
-                        if mode == "balanced":
+                        if expected == 1:
                             db.cursor().execute("PRAGMA wal_autocheckpoint=128")
                             self.assertEqual(db.execute("PRAGMA wal_autocheckpoint").fetchone(), (0,))
                         db.execute("INSERT INTO business VALUES (1)")
@@ -43,6 +47,10 @@ class ManagedSQLiteTests(unittest.TestCase):
                     self.assertEqual(db.execute("PRAGMA persistent.journal_mode").fetchone(), ("wal",))
                     self.assertEqual(db.execute("PRAGMA persistent.synchronous").fetchone(), (expected,))
             self.assertIs(sqlite3.connect, original)
+
+    @unittest.skipIf(sqlite3.sqlite_version_info < (3, 51, 3), "requires SQLite WAL-reset fix")
+    def test_default_connections_use_normal(self):
+        self.assert_mode(None, 1)
 
     def test_strict_connections_use_full(self):
         self.assert_mode("strict", 2)

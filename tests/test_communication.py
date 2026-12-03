@@ -213,6 +213,58 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         await self.gateway.run(event, downstream)
         return event
 
+    async def test_revoked_memory_regenerates_once_without_stale_reply(self):
+        from unittest.mock import AsyncMock
+
+        owner = Account(QQ, "31")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        event = NativeEvent("aiocqhttp", QQ.instance, sender=owner.subject, text="我刚才说过什么")
+        bridge = self.gateway.memory_bridge
+
+        async def downstream():
+            event.set_extra("_ffa_memory_evidence", ("revoked",))
+            await event.send("失效记忆内容")
+            await event.send("另一条失效记忆内容")
+
+        with patch.object(bridge, "reply_valid", new=AsyncMock(return_value=False)), patch(
+            "fat_fish.gateway.platform_gateway.render", new=AsyncMock(return_value="我暂时无法确认"),
+        ) as regenerate:
+            await self.gateway.run(event, downstream)
+        regenerate.assert_awaited_once()
+        self.assertEqual(regenerate.await_args.args[3], {"当前消息": "我刚才说过什么"})
+        self.assertEqual(event.sent, ["我暂时无法确认"])
+
+    async def test_confirmed_web_read_is_available_only_to_linked_private_identity(self):
+        owner = Account(QQ, "31")
+        lark = Account(self.providers[0], "32")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        principal = self.ids.principal_id(owner)
+        event = NativeEvent("aiocqhttp", QQ.instance, sender=owner.subject, text="私下请帮我查阅这一页")
+        url = "https://example.org/reference"
+
+        async def downstream():
+            event.set_extra("_ffa_verified_public_pages", ((url, "示例参考页"),))
+            await event.send("已经阅读")
+
+        await self.gateway.run(event, downstream)
+        bridge = self.gateway.memory_bridge
+        private = bridge.scope(Conversation(lark.provider, "900", ChatKind.PRIVATE, lark.subject, lark.subject),
+                               principal)
+        for _ in range(60):
+            evidence = await bridge.runtime.recall("示例参考页", (private,), principal=principal,
+                                                   purpose="private_chat")
+            if evidence:
+                break
+            await asyncio.sleep(.025)
+        item, = evidence
+        self.assertEqual(item.source_kind, "public_activity")
+        self.assertEqual(item.source_ref, url)
+        self.assertNotIn("私下请帮我", item.text)
+        unrelated = bridge.scope(Conversation(lark.provider, "900", ChatKind.PRIVATE, lark.subject, lark.subject),
+                                 "other")
+        self.assertEqual(await bridge.runtime.recall("示例参考页", (unrelated,), principal="other",
+                                                     purpose="private_chat"), [])
+
     async def test_command_receipts_reach_later_chat(self):
         owner = Account(self.providers[0], "31")
         self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
@@ -308,18 +360,18 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         from fat_fish.gateway.reply_schedule import DEFAULT_REPLY_WINDOW, ReplySchedule
 
         self.assertFalse(hasattr(LarkCommunication, "reply_window"))
-        self.assertEqual(DEFAULT_REPLY_WINDOW, (4.0, 6.5))
+        self.assertEqual(DEFAULT_REPLY_WINDOW, (3.0, 5.0))
         schedule = ReplySchedule(10, sample=min)
-        self.assertEqual(schedule.deadline, 14)
-        self.assertEqual(ReplySchedule(10, sample=max).deadline, 16.5)
+        self.assertEqual(schedule.deadline, 13)
+        self.assertEqual(ReplySchedule(10, sample=max).deadline, 15)
         with patch("fat_fish.gateway.reply_schedule.asyncio.get_running_loop") as loop, \
              patch("fat_fish.gateway.reply_schedule.asyncio.sleep", new_callable=unittest.mock.AsyncMock) as sleep:
-            # Generation has already consumed three seconds of the ingress window.
-            loop.return_value.time.return_value = 13
+            # Generation has already consumed two seconds of the ingress window.
+            loop.return_value.time.return_value = 12
             await schedule.wait()
             sleep.assert_awaited_once_with(1)
             sleep.reset_mock()
-            loop.return_value.time.return_value = 15
+            loop.return_value.time.return_value = 14
             await schedule.wait()
             sleep.assert_not_awaited()
 
@@ -677,6 +729,20 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(menu, (await self.event(owner, f"/{command} help")).sent)
             self.assertTrue(all(" — " in line for line in menu[0].splitlines()))
 
+    async def test_mention_room_keeps_unmentioned_text_without_replying(self):
+        owner = Account(self.providers[0], "31")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        room = Conversation(owner.provider, "900", ChatKind.GROUP, "123", "123")
+        self.ids.set_room(owner, room, "mention", [owner])
+        first = await self.event(owner, "群聊验收代号是青松七号", group=room.peer, message_id="321")
+        duplicate = await self.event(owner, "群聊验收代号是青松七号", group=room.peer, message_id="321")
+        self.assertEqual(first.sent, [])
+        self.assertEqual(duplicate.sent, [])
+        reply = await self.event(owner, "刚才的代号是什么", group=room.peer, mentions=(room.bot,))
+        self.assertEqual(reply.sent, ["response"])
+        context = reply.get_extra("_ffa_canonical_group_context")
+        self.assertEqual(context.count("青松七号"), 1)
+
     async def test_owner_opens_mention_room_and_confirms_member_grant(self):
         owner = Account(self.providers[0], "31")
         member = Account(owner.provider, "35")
@@ -797,7 +863,7 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         await self.event(owner, "我最喜欢观赏鲸鱼")
         self.assertIn("已暂停", (await self.event(qq, "/memory off")).sent[0])
         paused = await self.event(owner, "观赏鲸鱼")
-        self.assertEqual(paused.recalled, "")
+        self.assertIn("长期记忆不可用或已暂停", paused.recalled)
         self.assertIn("已暂停", (await self.event(owner, "/memory status")).sent[0])
         room = Conversation(qq.provider, "900", ChatKind.GROUP, "123", "123")
         member = Account(QQ, "43")
@@ -1609,7 +1675,7 @@ class CommunicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(person, self.provision(second_user, Role.MEMBER))
         group = NativeEvent(group="17", parts=[At("900")])
         self.ids.set_room(self.owner, convert(group).conversation, "mention", (lark_user,))
-        unmentioned = NativeEvent(group="17")
+        unmentioned = NativeEvent(group="17", ident="unmentioned-17")
         unrelated = NativeEvent("synthetic", "other", group="17", parts=[At("900")])
         for event in (unmentioned, unrelated, group):
             await self.deliver(event)

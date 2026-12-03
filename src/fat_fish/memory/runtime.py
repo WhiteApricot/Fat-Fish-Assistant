@@ -429,7 +429,7 @@ class MemoryRuntime:
         if speaker:
             body = json.dumps({"speaker": speaker, "statement": body}, ensure_ascii=False)
         messages = [{"role": "user", "content": body}]
-        if row["replaces"] is not None:
+        if row["replaces"] is not None or row["kind"] == "public_activity":
             result = self.backend.add(messages, scope, operation, infer=False)
         else:
             result = self.backend.add(messages, scope, operation)
@@ -510,7 +510,7 @@ class MemoryRuntime:
             except TimeoutError:
                 continue
 
-    def _read(self, query, direct_scopes, principal, purpose, tenant, bot, deadline):
+    def _read(self, query, direct_scopes, principal, purpose, tenant, bot, deadline, keywords):
         with self._db() as db:
             shared = db.execute("""SELECT scope FROM scope_grant WHERE recipient=? AND purpose=? AND tenant=? AND bot=?
                 ORDER BY scope LIMIT ?""", (principal, purpose, tenant, bot, self.scope_limit)).fetchall()
@@ -536,6 +536,7 @@ class MemoryRuntime:
                         (scope, str(item["id"]), policy["revision"])).fetchone()
                     value = item.get("memory", "")
                     if (not row or not value or len(value.encode()) > remaining
+                            or any(word not in value.casefold() for word in keywords)
                             or not self._source_allowed(row["authorization_ref"], row["principal"])):
                         continue
                     evidence.append(Evidence(str(item["id"]), value, row["event"], row["kind"], row["occurred"],
@@ -551,7 +552,7 @@ class MemoryRuntime:
         return db.execute("SELECT 1 FROM scope_grant WHERE scope=? AND recipient=? AND purpose=?",
                           (scope, recipient, purpose)).fetchone() is not None
 
-    async def recall(self, query, scopes, *, principal=None, purpose=None):
+    async def recall(self, query, scopes, *, principal=None, purpose=None, require_keywords=False):
         if self.backend is None or self.stopping or not query or len(self.readers) >= self.recall_parallel:
             return []
         direct_scopes = tuple(dict.fromkeys(scopes))[:self.scope_limit]
@@ -561,8 +562,10 @@ class MemoryRuntime:
         tenant = private_scope.tenant if private_scope and purpose == "private_chat" else None
         bot = private_scope.bot if tenant is not None else None
         deadline = time.monotonic() + self.recall_timeout
+        query = query[:6000]
+        keywords = tuple(query.casefold().split()) if require_keywords else ()
         task = asyncio.create_task(asyncio.to_thread(
-            self._read, query[:6000], keys, principal, purpose, tenant, bot, deadline))
+            self._read, query, keys, principal, purpose, tenant, bot, deadline, keywords))
         self.readers.add(task)
         task.add_done_callback(self._finish_read)
         try:

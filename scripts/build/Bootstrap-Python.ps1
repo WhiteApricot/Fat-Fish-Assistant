@@ -10,16 +10,50 @@ $ProgressPreference='SilentlyContinue'
 if(-not $Manifest){$Manifest=Join-Path $PSScriptRoot '..\..\manifests\python-runtime.json'}
 $spec=Get-Content -Raw -Encoding UTF8 -LiteralPath $Manifest|ConvertFrom-Json
 $target=[IO.Path]::GetFullPath($Destination)
+$cacheRoot=[IO.Path]::GetFullPath($Cache)
+function InstallPinnedSQLite([string]$Python) {
+ $sqlite=$spec.sqlite
+ if(-not $sqlite){throw 'Pinned SQLite manifest entry is missing'}
+ $dll=Join-Path (Split-Path -Parent $Python) 'DLLs\sqlite3.dll'
+ if((Test-Path -LiteralPath $dll) -and (Get-FileHash -LiteralPath $dll).Hash -eq $sqlite.dll_sha256){return}
+ New-Item -ItemType Directory -Path $cacheRoot -Force|Out-Null
+ $archive=Join-Path $cacheRoot $sqlite.filename
+ if(-not(Test-Path -LiteralPath $archive)){
+  $partial=$archive+'.part-'+[guid]::NewGuid().ToString('N')
+  try{
+   ReceiveDownload $sqlite.url $partial $sqlite.filename
+   if((Get-FileHash -LiteralPath $partial).Hash -ne $sqlite.sha256){throw 'Downloaded SQLite archive hash mismatch'}
+   Move-Item -LiteralPath $partial -Destination $archive
+  }finally{if(Test-Path -LiteralPath $partial){Remove-Item -LiteralPath $partial}}
+ }
+ if((Get-FileHash -LiteralPath $archive).Hash -ne $sqlite.sha256){throw 'SQLite archive hash mismatch'}
+ Add-Type -AssemblyName System.IO.Compression.FileSystem
+ $zip=[IO.Compression.ZipFile]::OpenRead($archive)
+ $staged=$dll+'.staging-'+[guid]::NewGuid().ToString('N')
+ try{
+  $entry=$zip.GetEntry('sqlite3.dll')
+  if($null -eq $entry){throw 'Pinned SQLite archive lacks sqlite3.dll'}
+  [IO.Compression.ZipFileExtensions]::ExtractToFile($entry,$staged)
+  if((Get-FileHash -LiteralPath $staged).Hash -ne $sqlite.dll_sha256){throw 'SQLite DLL hash mismatch'}
+  if(Test-Path -LiteralPath $dll){
+   $backup=$dll+'.before-'+[guid]::NewGuid().ToString('N')
+   [IO.File]::Replace($staged,$dll,$backup)
+  }else{Move-Item -LiteralPath $staged -Destination $dll}
+ }finally{
+  $zip.Dispose()
+  if(Test-Path -LiteralPath $staged){Remove-Item -LiteralPath $staged}
+ }
+}
 if(Test-Path -LiteralPath $target){
  $receipt=Join-Path $target 'ffa-bootstrap.json'
  $existingPython=Join-Path $target 'tools\python.exe'
  if(-not(Test-Path -LiteralPath $receipt) -or (Get-Content -Raw -Encoding UTF8 -LiteralPath $receipt|ConvertFrom-Json).sha256 -ne $spec.sha256){throw 'Existing Python target is unmanaged or incompatible; no overwrite'}
- & $existingPython -I -c "import sys,venv,ensurepip,ssl,sqlite3; assert sys.version_info[:3]==(3,12,3)"
+ InstallPinnedSQLite $existingPython
+ & $existingPython -I -c "import sys,venv,ensurepip,ssl,sqlite3; assert sys.version_info[:3]==(3,12,3); assert sqlite3.sqlite_version_info >= (3,51,3)"
  if($LASTEXITCODE -ne 0){throw 'Existing managed interpreter failed validation'}
  $existingPython
  exit 0
 }
-$cacheRoot=[IO.Path]::GetFullPath($Cache)
 New-Item -ItemType Directory -Path $cacheRoot -Force|Out-Null
 $archive=Join-Path $cacheRoot $spec.filename
 if(-not(Test-Path -LiteralPath $archive)){
@@ -60,7 +94,8 @@ try{
 $stage=$target+'.staging-'+[guid]::NewGuid().ToString('N')
 [IO.Compression.ZipFile]::ExtractToDirectory($archive,$stage)
 $python=Join-Path $stage 'tools\python.exe'
-& $python -I -c "import sys,venv,ensurepip,ssl,sqlite3; assert sys.version_info[:3]==(3,12,3); print('Independent CPython 3.12.3 runtime verified')"
+InstallPinnedSQLite $python
+& $python -I -c "import sys,venv,ensurepip,ssl,sqlite3; assert sys.version_info[:3]==(3,12,3); assert sqlite3.sqlite_version_info >= (3,51,3); print('Independent CPython 3.12.3 runtime verified')"
 if($LASTEXITCODE -ne 0){throw 'Python runtime probe failed'}
 @{schema_version=1;sha256=$spec.sha256;version=$spec.version}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $stage 'ffa-bootstrap.json') -Encoding UTF8
 Move-Item -LiteralPath $stage -Destination $target

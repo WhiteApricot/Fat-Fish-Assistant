@@ -56,7 +56,14 @@ class SQLiteClaimTests(unittest.TestCase):
                 if monotonic() >= deadline:
                     raise
                 sleep(.1)
-        self.assertFalse(ledger.begin_delivery("reply", "blocked"))
+        while True:
+            try:
+                self.assertFalse(ledger.begin_delivery("reply", "blocked"))
+                break
+            except ClaimLedgerBusy:
+                if monotonic() >= deadline:
+                    raise
+                sleep(.1)
         self.assertEqual(ledger._writer.execute("PRAGMA integrity_check").fetchone(), ("ok",))
         ledger.close()
         self.assertFalse(worker.worker.is_alive())

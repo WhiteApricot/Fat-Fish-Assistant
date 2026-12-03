@@ -240,7 +240,11 @@ class FatFishGuard(Star):
         denied = event.get_extra("_ffa_persona_denied")
         source_recalled = event.get_extra("_ffa_source_recalled")
         withdrawn = event.get_extra("_ffa_reply_superseded") or (source_recalled and await asyncio.to_thread(source_recalled))
-        if history is not None and (denied or withdrawn or event.get_extra("_ffa_original_input") is not None):
+        memory_invalid = (event.get_extra("_ffa_memory_regenerated")
+                          or (event.get_extra("_ffa_memory_evidence")
+                              and not await self.memory_bridge.reply_valid(event)))
+        if history is not None and (denied or withdrawn or memory_invalid
+                                    or event.get_extra("_ffa_original_input") is not None):
             # A denied persona request must not seed future model behavior.
             # Merged sources are persisted independently by FFA.
             run_context.messages[:] = history

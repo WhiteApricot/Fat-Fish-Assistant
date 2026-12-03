@@ -15,7 +15,7 @@
 
 - [当前架构与数据边界](developer/ARCHITECTURE.md)、[消息处理、权限与投递](developer/MESSAGE_FLOW.md)、[当前记忆系统](developer/MEMORY_ARCHITECTURE.md)。
 - [Provider 契约与生命周期](developer/PROVIDER.md)、[接口与扩展入口](developer/EXTENDING_FFA.md)。
-- [开发流程](developer/DEVELOPMENT.md)、[文档与工程治理规范](developer/DOCUMENTATION_GUIDELINES.md)。
+- [SQLite 持久性与恢复](developer/SQLITE_CLAIM_PERFORMANCE.md)、[开发流程](developer/DEVELOPMENT.md)、[文档与工程治理规范](developer/DOCUMENTATION_GUIDELINES.md)。
 
 ## 工程路线与历史
 
