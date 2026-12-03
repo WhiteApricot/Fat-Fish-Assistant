@@ -1,5 +1,3 @@
 * -text
 /diagnostics export-ignore
 /diagnostics/** export-ignore
-/Start-FFA-Local.cmd export-ignore
-/Start-FFA-Local.ps1 export-ignore

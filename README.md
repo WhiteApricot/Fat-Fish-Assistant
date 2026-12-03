@@ -2,6 +2,8 @@
 
 肥鱼助手通过 AstrBot 提供私聊和群聊，可按会话设置人格、使用长期记忆和提醒、处理引用和媒体，以及在授权范围内调用管理和联网搜索工具。
 
+想先用起来，可以从快速开始选择 QQ 或飞书，完成接入后在机器人私聊发送 `/help`。
+
 支持 Windows 10/11 x64。飞书使用 AstrBot 内置 Lark 适配器长连接。Windows QQ 通过 SnowLuma 与 OneBot 接入。QQ 与飞书可在同一实例中并行运行。
 
 - [快速开始](docs/QUICK_START.md) · [Windows QQ 接入](docs/SNOWLUMA_WINDOWS.md) · [飞书接入](docs/LARK.md) · [双平台运行](docs/DUAL_PLATFORM.md) · [外部依赖](docs/DEPENDENCIES.md)

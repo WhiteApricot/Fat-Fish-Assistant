@@ -14,4 +14,6 @@ Windows 用户从源码根目录的 CMD 入口管理肥鱼助手。向导会识�
 
 更新失败时先查看向导提示。回滚使用受管理发布入口，保留原聊天与记忆数据。日志保存在安装目录，分享前清除账号、令牌、消息与本机路径。[故障排查](TROUBLESHOOTING.md) · [数据与隐私](DATA_AND_PRIVACY.md)
 
-[维护者可查阅 Provider 生命周期](developer/PROVIDER.md)。
+## 持久性设置
+
+默认使用 Balanced，兼顾写入速度与持久性。操作系统崩溃或断电时，近期已提交的数据可能丢失。需要更强的持久性时，可在启动宿主的环境设置 `FFA_CLAIM_DURABILITY=strict`，然后正常重启。切换前先做备份。 [配置与恢复](MEM0_OPERATIONS.md)

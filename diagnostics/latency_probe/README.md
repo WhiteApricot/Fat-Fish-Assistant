@@ -14,7 +14,7 @@
     New-Item -ItemType File (Join-Path $instance 'private/ffa-lark-latency') -Force
     & $testPython (Join-Path $probe 'launch.py') --worker $worker --instance $instance --local-root $localRoot
 
-启动器检查测试根目录、opt-in 标记和固定宿主提交，再进入受管理实例的生命周期流程。单独创建标记不会在普通启动中启用探针。在测试应用内完成主人初始化和测试群准入，使用合成附件及公开 URL。见 [飞书验收清单](FEISHU_TEST_MATRIX.md)。
+启动器检查测试根目录、opt-in 标记和固定宿主提交，再进入受管理实例的生命周期流程。单独创建标记不会在普通启动中启用探针。在测试应用内完成主人初始化和测试群准入，使用合成附件及公开 URL。使用自己的独立验收记录，保存到仓库外。
 
 另开终端启动计时器。每个输入轮次使用唯一的合成编号，例如 CHAT-01。
 

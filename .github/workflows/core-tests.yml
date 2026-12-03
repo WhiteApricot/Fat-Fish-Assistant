@@ -28,7 +28,22 @@ jobs:
       - name: Check Python syntax
         run: python -c "import ast,pathlib; [ast.parse(p.read_bytes(),filename=str(p)) for d in ('src','plugins','fat_fish_management','tests','diagnostics') for p in pathlib.Path(d).rglob('*.py')]"
       - name: Check distribution source archive
-        run: python -c "import io,subprocess,tarfile; a=tarfile.open(fileobj=io.BytesIO(subprocess.check_output(['git','archive','HEAD']))); assert 'Install-Fat-Fish-Assistant.cmd' in a.getnames(); assert all(n != 'diagnostics' and not n.startswith('diagnostics/') for n in a.getnames())"
+        shell: python
+        run: |
+          import io
+          import subprocess
+          import tarfile
+
+          tracked = subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0")
+          local_launchers = {"Start-FFA-Local.cmd", "Start-FFA-Local.ps1"}
+          assert not local_launchers.intersection(tracked)
+          assert not any(p.startswith(("local/", "Fat-Fish-Assistant.local/")) for p in tracked)
+          with tarfile.open(fileobj=io.BytesIO(subprocess.check_output(["git", "archive", "HEAD"]))) as archive:
+              names = set(archive.getnames())
+          assert {"Install-Fat-Fish-Assistant.cmd", "Migrate-Fat-Fish-Assistant.cmd",
+                  "Start-Fat-Fish-Assistant.cmd"} <= names
+          assert not any(p == "diagnostics" or p.startswith("diagnostics/") for p in names)
+          assert not local_launchers.intersection(names)
       - name: Install offline test dependencies
         run: |
           import json

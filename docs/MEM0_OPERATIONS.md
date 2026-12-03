@@ -1,6 +1,6 @@
 # Mem0 记忆启用与回滚
 
-Mem0 由 AstrBot 插件进程托管。正式启用前核对 QQ 与飞书账号状态、模型配额、BGE 冷启动和持久 Qdrant 目录权限。在线数据目录由一个进程持有。部署从全新的 Principal、授权及记忆数据库开始，按现有身份绑定流程重新登记账号。
+Mem0 与 QQ、飞书连接由同一个 AstrBot 进程管理。正式启用前核对 QQ 与飞书账号状态、模型配额、BGE 冷启动和持久 Qdrant 目录权限。在线数据目录由一个进程持有。部署从全新的 Principal、授权及记忆数据库开始，按现有身份绑定流程重新登记账号。
 
 Linux 无界面实例应在 AstrBot 配置中设置 `dashboard.enable=false`。FFA 受管 Dashboard 的本地密码保存使用 Windows DPAPI。
 
