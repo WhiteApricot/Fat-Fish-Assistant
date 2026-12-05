@@ -159,7 +159,7 @@ class FatFishGuard(Star):
         if management is not None and management.explicit_reminder:
             return
         from fat_fish.integrations.deepseek_chatbot import session_application_key
-        from fat_fish.integrations.web_search import offer_search
+        from fat_fish.integrations.web_search import offer_search, read_requested_page
         settings = self.context.get_config(umo=event.unified_msg_origin).get('provider_settings', {})
         webresearch = event.get_extra('_ffa_webresearch')
 
@@ -173,8 +173,9 @@ class FatFishGuard(Star):
             async def on_read(url, title, summary, excerpts, verify):
                 await self.memory_bridge.read_completed(event, url, title, summary, excerpts, verify)
 
-        offer_search(event, request, settings, enabled=enabled and may_search(),
-                     may_search=may_search, resolved_key=key, on_read=on_read)
+        read_tool = offer_search(event, request, settings, enabled=enabled and may_search(),
+                                 may_search=may_search, resolved_key=key, on_read=on_read)
+        await read_requested_page(event, request, read_tool)
 
     @filter.on_using_llm_tool(priority=-100000)
     async def mark_web_material(self,event,tool,_args):

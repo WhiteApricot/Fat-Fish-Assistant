@@ -447,7 +447,7 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(native.await_count, 2)
 
     async def test_card_callback_requires_explicit_successful_read(self):
-        from fat_fish.integrations.web_search import offer_search
+        from fat_fish.integrations.web_search import offer_search, read_requested_page
         from test_communication import NativeEvent
 
         url = "https://example.org/research"
@@ -456,12 +456,17 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
                   "server_tool_calls": [{"calls": [{"kind": "read_link", "status": "completed",
                                                    "page": {"url": url, "title": "Fixture"}}]}]}
 
-        async def call(text, name):
+        async def call(text, name, *, proactive=False):
             event = NativeEvent(text=text)
             event.set_extra("_ffa_platform_admission", SimpleNamespace(principal_id="fixture"))
             event.set_extra("_ffa_message_event", convert(event))
             request = SimpleNamespace(func_tool=None, system_prompt="")
-            offer_search(event, request, {}, may_search=lambda: True, resolved_key="fixture", on_read=callback)
+            tool = offer_search(event, request, {}, may_search=lambda: True, resolved_key="fixture",
+                                on_read=callback)
+            if proactive:
+                await read_requested_page(event, request, tool)
+                await read_requested_page(event, request, tool)
+                return request.system_prompt
             context = SimpleNamespace(context=SimpleNamespace(event=event))
             return await request.func_tool.get_tool(name).call(context, query="research topic")
 
@@ -490,6 +495,10 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
             page_call["signature"] = "signed-read-fixture"
             reply = await call(question, "ffa_read_url")
             self.assertEqual(json.loads(reply)["资料"], "Yes")
+            self.assertEqual(callback.await_args.args[:4], (url, "Fixture", "Source-grounded summary", ()))
+            callback.reset_mock()
+            self.assertIn("Yes", await call(question, "ffa_read_url", proactive=True))
+            callback.assert_awaited_once()
             self.assertEqual(callback.await_args.args[:4], (url, "Fixture", "Source-grounded summary", ()))
             result["content"] = json.dumps({"answer": "No usable body", "source_summary": None})
             await call(question, "ffa_read_url")
