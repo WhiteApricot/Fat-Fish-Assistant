@@ -480,6 +480,21 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
             reply = await call("Please read " + url, "ffa_read_url")
             self.assertEqual(json.loads(reply)["资料"], "Answer from the web tool")
             self.assertEqual(callback.await_args.args[:4], (url, "Fixture", "Verified summary", ()))
+            callback.side_effect = None
+            page_call = result["server_tool_calls"][0]["calls"][0]
+            del page_call["page"]["summary"]
+            result["content"] = json.dumps({"answer": "Yes", "source_summary": "Source-grounded summary"})
+            question = url + " Does this page describe the research?"
+            await call(question, "ffa_read_url")
+            self.assertEqual(callback.await_args.args[:4], (url, "Fixture", None, ()))
+            page_call["signature"] = "signed-read-fixture"
+            reply = await call(question, "ffa_read_url")
+            self.assertEqual(json.loads(reply)["资料"], "Yes")
+            self.assertEqual(callback.await_args.args[:4], (url, "Fixture", "Source-grounded summary", ()))
+            result["content"] = json.dumps({"answer": "No usable body", "source_summary": None})
+            await call(question, "ffa_read_url")
+            self.assertEqual(callback.await_args.args[:4], (url, "Fixture", None, ()))
+
 
     async def test_native_web_failure_is_reported_without_repeat(self):
         from fat_fish.integrations.deepseek_chatbot import DeepSeekError

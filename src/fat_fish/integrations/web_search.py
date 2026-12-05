@@ -16,7 +16,10 @@ from fat_fish.commands.agent_tool import bind_native_tool
 URL = re.compile(r'https?://[^\s<>"，。！？、；）\])]+', re.I)
 _READ_INTENT = re.compile(
     r"请(?:帮我)?(?:阅读|读一下|读一读|打开|总结|概括)|(?:阅读|总结|概括)(?:这|下|一下)|"
-    r"\b(?:read|summari[sz]e|open)\s+(?:this|the|https?://)", re.I,
+    r"\b(?:read|summari[sz]e|open)\s+(?:this|the|https?://)|"
+    r"(?:页面|网页|文章|栏目|链接|正文).{0,24}(?:有没有|是否|介绍|提到|说了|回答)|"
+    r"(?:根据|依据|核对).{0,12}(?:页面|网页|文章|正文)|"
+    r"\b(?:this|the) (?:page|article|link)\b", re.I,
 )
 _SEARCH_INTENT = re.compile(r"搜索|搜一下|检索|查找|\b(?:search|find|look up)\b", re.I)
 
@@ -25,6 +28,23 @@ def explicit_link_read(text):
     if _SEARCH_INTENT.search(URL.sub("", text)):
         return False
     return bool(URL.search(text) and _READ_INTENT.search(text))
+
+
+def read_answer(content):
+    """Decode the dedicated summary independently of the user-facing answer."""
+    cleaned = clean_reply(content)
+    try:
+        fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", cleaned, re.I | re.S)
+        value = json.loads(fenced[1] if fenced else cleaned)
+    except (TypeError, ValueError):
+        return cleaned, None
+    if not isinstance(value, dict) or not isinstance(value.get("answer"), str):
+        return cleaned, None
+    summary = value.get("source_summary")
+    if (not isinstance(summary, str) or not summary.strip() or len(summary.encode()) > 480
+            or contains_secret(summary)):
+        summary = None
+    return clean_reply(value["answer"]), summary
 
 
 _history = {}
@@ -142,10 +162,18 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
             event.set_extra("_ffa_web_native_called", True)
             event.set_extra("_ffa_search_result_seen", True)
             targets = [url for url in urls if read_url and (not query_urls or url in query_urls)]
+            capture = on_read is not None and len(targets) == 1 and explicit_link_read(current_text)
             if targets:
                 question = URL.sub("", query).strip() or URL.sub("", current_text).strip()[:1000]
                 prompt = ("请打开并读取以下公开网页，仅依据实际正文回答。\n" + "\n".join(targets)
                           + "\n" + (question or "请概括网页的主要内容。"))
+                if capture:
+                    prompt += (
+                        '\n返回 JSON，包含 answer 和 source_summary。answer 回答用户当前问题。'
+                        'source_summary 用正文原语言自行概述页面主题，最多 120 字，禁止复制原文。'
+                        '仅在真实读到正文并能确认页面主题时填写，若只得到标题或读取失败则设为 null。'
+                        '不包含用户要求、账号、私聊内容或凭据。'
+                    )
             elif previous:
                 prompt = "请根据已读取的网页正文回答追问。\n" + query
             else:
@@ -169,6 +197,11 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
                        and call.get("kind") == ("read_link" if read_url else "search")]
             if not success and not previous:
                 return "没有取得可用网页内容。" if read_url else "没有取得可用搜索结果。"
+            answer, derived_summary = (read_answer(reply["content"]) if capture
+                                       else (clean_reply(reply["content"]), None))
+            signed_target = (capture and len(success) == 1 and isinstance(success[0].get("signature"), str)
+                             and bool(success[0]["signature"])
+                             and (success[0].get("page") or {}).get("url") == targets[0])
             citations = {}
             for annotation in reply.get("annotations") or ():
                 citation = annotation.get("url_citation") or {}
@@ -208,11 +241,14 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
                     for call in success:
                         page = call.get("page") or {}
                         url = page.get("url")
-                        if url not in selected or url in emitted or not allowed():
+                        if not isinstance(url, str) or url not in selected or url in emitted or not allowed():
                             continue
                         emitted.add(url)
                         summary = page.get("summary")
-                        # Accept provider-attributed summaries only, never the chat answer or source body.
+                        # Direct page metadata takes precedence. Only a signed, exact,
+                        # single-page receipt can authorize the dedicated generated summary.
+                        if summary is None and signed_target:
+                            summary = derived_summary
                         if (not isinstance(summary, str) or not summary.strip()
                                 or len(summary.encode()) > 1024 or contains_secret(summary)
                                 or summary.strip() == str(page.get("content", "")).strip()):
@@ -240,7 +276,7 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
             # separately validated page fields above may be stored as a card.
             if not allowed():
                 return "联网权限已变化，本次未能使用联网结果。"
-            return json.dumps({"资料": clean_reply(reply["content"]),
+            return json.dumps({"资料": answer,
                                "来源": list(citations.values())[:10]}, ensure_ascii=False)
 
     if request.func_tool is None:
