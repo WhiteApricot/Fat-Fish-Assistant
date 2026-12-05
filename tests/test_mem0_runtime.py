@@ -139,6 +139,19 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(explicit_link_read("Search for pages related to " + url))
         self.assertFalse(explicit_link_read("Search for more and read " + url))
 
+    async def test_automatic_recall_rejects_low_and_missing_cosine(self):
+        await self.runtime.submit(SourceEvent("one", self.scope, "unrelated", "principal"))
+        await self.runtime.submit(SourceEvent("two", self.scope, "related", "principal"))
+        await self.evidence("related")
+        points = self.backend.scan(self.scope.namespace)
+        points[0].update(score=.99, score_details={"semantic_score": .36})
+        points[1].update(score=.24, score_details={"semantic_score": .55})
+        hit, = await self.runtime.recall("query", (self.scope,), automatic=True)
+        self.assertEqual((hit.text, hit.score, hit.semantic_score), ("related", .24, .55))
+        del points[1]["score_details"]
+        self.assertEqual(await self.runtime.recall("query", (self.scope,), automatic=True), [])
+        self.assertEqual(len(await self.runtime.recall("query", (self.scope,))), 2)
+
     async def test_keyword_search_excludes_irrelevant_vector_hits(self):
         text = "已阅读公开网页：IANA 保留域名"
         self.assertEqual(await self.runtime.submit(

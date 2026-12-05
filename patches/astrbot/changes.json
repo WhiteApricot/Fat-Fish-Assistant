@@ -266,32 +266,6 @@
     ]
   },
   {
-    "path": "astrbot/core/pipeline/process_stage/method/agent_sub_stages/internal.py",
-    "before": "dbe18dec7382d788432e089b513c009dda038a9fc0225ca1fc1e2b2b8c8bd8dd",
-    "after": "4d6447905c681be82389e26993b8c3df08ec5f2f318f9cd2cbf86c1d78878309",
-    "edits": [
-      {
-        "start": 0,
-        "end": 0,
-        "old": [],
-        "new": [
-          "# Modified for Fat-Fish-Assistant integration on 2026-10-29; see vendor-lock changes.json and THIRD_PARTY_NOTICES.md.\n"
-        ]
-      },
-      {
-        "start": 512,
-        "end": 512,
-        "old": [],
-        "new": [
-          "        # A reply or tool trace may contain scoped evidence from this turn.\n",
-          "        if event.get_extra(\"_ffa_memory_injected\", False):\n",
-          "            return\n",
-          "\n"
-        ]
-      }
-    ]
-  },
-  {
     "path": "astrbot/core/provider/sources/openai_source.py",
     "before": "73c4f3675d5cbb1d448a13c8b43a12fe251aafdd60858066d32bae563a2d96f1",
     "after": "623cf6ea1887bf46e870190ba1c35a9b06068d0525ae7e034e51406b9d15f0ee",

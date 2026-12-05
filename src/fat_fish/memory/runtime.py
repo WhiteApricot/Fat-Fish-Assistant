@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 import json
 import logging
+import math
 from pathlib import Path
 import sqlite3
 from threading import Lock
@@ -18,6 +19,9 @@ from typing import Protocol
 from fat_fish.memory.backend import MemoryBackend
 
 log = logging.getLogger(__name__)
+
+# Raw Qdrant cosine, calibrated separately from the Mem0 hybrid ranking score.
+AUTO_RECALL_MIN_COSINE = 0.45
 
 
 def _key(*values):
@@ -81,6 +85,8 @@ class Evidence:
     purpose: str | None = None
     card_id: str | None = None
     card_version: int | None = None
+    score: float | None = None
+    semantic_score: float | None = None
 
 
 @dataclass(frozen=True)
@@ -668,16 +674,18 @@ class MemoryRuntime:
             except TimeoutError:
                 continue
 
-    def _read(self, query, direct_scopes, principal, purpose, tenant, bot, deadline, keywords):
+    def _read(self, query, direct_scopes, principal, purpose, tenant, bot, deadline, keywords, automatic):
         with self._db() as db:
             shared = db.execute("""SELECT scope FROM scope_grant WHERE recipient=? AND purpose=? AND tenant=? AND bot=?
                 ORDER BY scope LIMIT ?""", (principal, purpose, tenant, bot, self.scope_limit)).fetchall()
         scopes = tuple(dict.fromkeys((*direct_scopes, *(row["scope"] for row in shared))))[:self.scope_limit]
         evidence = []
+        counts = dict(candidates=0, low_relevance=0, unavailable=0)
+        scores = []
         # A UTF-8 byte is a conservative upper bound for text tokens. Hosts also budget prompt markup.
         remaining = self.token_budget
         for scope in scopes:
-            if time.monotonic() >= deadline:
+            if time.monotonic() >= deadline or len(evidence) >= self.top_k:
                 break
             policy = self._policy(scope)
             if not policy or not policy["enabled"]:
@@ -688,6 +696,14 @@ class MemoryRuntime:
                 if recipient is not None and not self._granted(db, scope, recipient, purpose):
                     continue
                 for item in points:
+                    counts["candidates"] += 1
+                    score = item.get("score")
+                    semantic = (item.get("score_details") or {}).get("semantic_score")
+                    finite = type(semantic) in (int, float) and math.isfinite(semantic) and -1 <= semantic <= 1
+                    scores.append(round(semantic, 3) if finite else None)
+                    if automatic and (not finite or semantic < AUTO_RECALL_MIN_COSINE):
+                        counts["low_relevance"] += 1
+                        continue
                     row = db.execute("""SELECT j.event,j.kind,j.occurred,j.scope,j.scope_kind,j.principal,j.source_ref,j.authorization_ref,p.operation,p.direct,s.revision FROM publication p
                         JOIN job j USING (operation) JOIN policy s ON s.scope=p.scope
                         WHERE p.scope=? AND p.memory=? AND p.visible=1 AND s.enabled=1 AND s.revision=?""",
@@ -721,10 +737,15 @@ class MemoryRuntime:
                                              bool(row["direct"]), scope, row["revision"],
                                              self._speaker(row) if card is None else None, row["source_ref"],
                                              recipient, purpose if recipient else None,
-                                             card["id"] if card else None, card["version"] if card else None))
+                                             card["id"] if card else None, card["version"] if card else None,
+                                             score if type(score) in (int, float) and math.isfinite(score) else None,
+                                             semantic if finite else None))
                     remaining -= len(value.encode())
                     if len(evidence) >= self.top_k:
-                        return evidence
+                        break
+        counts["unavailable"] = counts["candidates"] - counts["low_relevance"] - len(evidence)
+        log.debug("Memory recall automatic=%s counts=%s cosine=%s eligible=%d",
+                  automatic, counts, scores, len(evidence))
         return evidence
 
     @staticmethod
@@ -732,7 +753,7 @@ class MemoryRuntime:
         return db.execute("SELECT 1 FROM scope_grant WHERE scope=? AND recipient=? AND purpose=?",
                           (scope, recipient, purpose)).fetchone() is not None
 
-    async def recall(self, query, scopes, *, principal=None, purpose=None, require_keywords=False):
+    async def recall(self, query, scopes, *, principal=None, purpose=None, require_keywords=False, automatic=False):
         if self.backend is None or self.stopping or not query or len(self.readers) >= self.recall_parallel:
             return []
         direct_scopes = tuple(dict.fromkeys(scopes))[:self.scope_limit]
@@ -745,7 +766,7 @@ class MemoryRuntime:
         query = query[:6000]
         keywords = tuple(query.casefold().split()) if require_keywords else ()
         task = asyncio.create_task(asyncio.to_thread(
-            self._read, query, keys, principal, purpose, tenant, bot, deadline, keywords))
+            self._read, query, keys, principal, purpose, tenant, bot, deadline, keywords, automatic))
         self.readers.add(task)
         task.add_done_callback(self._finish_read)
         try:

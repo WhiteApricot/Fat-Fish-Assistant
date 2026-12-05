@@ -37,6 +37,7 @@ models/
 !/tests/test_sqlite_claim.py
 !/tests/test_mem0_gateway.py
 !/tests/test_native_media.py
+!/tests/test_native_memory_history.py
 !/tests/test_native_lark.py
 !/tests/test_dual_platform.py
 .pytest_cache/

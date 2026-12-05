@@ -158,7 +158,7 @@ class Mem0Adapter:
         if local is not None:
             local.foreground = True
         try:
-            return self.sdk.search(query, filters={"user_id": namespace}, top_k=limit)["results"]
+            return self.sdk.search(query, filters={"user_id": namespace}, top_k=limit, explain=True)["results"]
         finally:
             if local is not None:
                 local.foreground = False

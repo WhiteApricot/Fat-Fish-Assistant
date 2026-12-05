@@ -278,6 +278,19 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("简短", receipts[0])
         self.assertIn("标准", receipts[1])
 
+    async def test_memory_search_receipt_only_reaches_relevant_followup(self):
+        owner = Account(self.providers[0], "31")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        await self.event(owner, "/memory search sleep")
+        ordinary = await self.event(owner, "舞萌有哪些14.9")
+        self.assertEqual(ordinary.get_extra("_ffa_recent_command_receipts"), [])
+        unrelated = await self.event(owner, "刚才那张谱面好玩吗")
+        self.assertEqual(unrelated.get_extra("_ffa_recent_command_receipts"), [])
+        followup = await self.event(owner, "刚才的记忆搜索结果是什么")
+        receipt, = followup.get_extra("_ffa_recent_command_receipts")
+        self.assertTrue(receipt.startswith("memory search"))
+        self.assertNotIn("sleep", receipt)
+
     async def test_reply_claim_precedes_pace_and_cancel_releases_it(self):
         owner = Account(self.providers[0], "31")
         self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
@@ -820,8 +833,12 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("未完成", (await self.event(third, "/link " + token)).sent[0])
         for account in (owner, qq, third):
             self.assertEqual(self.ids.resolve(account), (principal, Role.OWNER))
-        await self.event(owner, "我最喜欢观赏鲸鱼")
+        captured = await self.event(owner, "我最喜欢观赏鲸鱼")
         await self.wait_for_memory(owner, "观赏鲸鱼")
+        scope = self.gateway.memory_bridge.scope(convert(captured).conversation, principal)
+        point, = [item for item in self.gateway.memory_bridge.runtime.backend.scan(scope.namespace)
+                  if "观赏鲸鱼" in item["memory"]]
+        point.update(score=.80, score_details={"semantic_score": .80})
         self.assertIn("观赏鲸鱼", (await self.event(qq, "鲸鱼")).recalled)
         room = Conversation(qq.provider, "900", ChatKind.GROUP, "123", "123")
         self.ids.set_room(owner, room, "open", [qq])

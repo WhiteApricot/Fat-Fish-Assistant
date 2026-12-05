@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from tempfile import TemporaryDirectory
 
 from fat_fish.memory.mem0_adapter import Mem0Adapter
+from fat_fish.memory.runtime import AUTO_RECALL_MIN_COSINE
 
 
 def verify(directory):
@@ -150,6 +151,40 @@ def verify_card_contract(directory):
         adapter.close()
 
 
+def verify_recall_relevance(directory):
+    scope = "relevance-contract"
+    memories = (
+        "用户不喜欢被催睡觉，请不要催促其去睡觉。",
+        "User dislikes being prompted to go to sleep and asked the assistant to stop urging them to sleep.",
+        "用户偏好喝无糖乌龙茶。",
+        "用户周六复习线性代数。",
+    )
+    queries = {
+        "舞萌最难的谱面是什么": set(),
+        "舞萌有哪些14.9": set(),
+        "那都有哪些14.9": set(),
+        "如何导出照片": set(),
+        "最近总是睡得太晚": {0, 1},
+        "请以后不要催我睡觉": {0, 1},
+        "睡眠提醒怎么调整": {0, 1},
+        "我平常喝什么茶": {2},
+        "这周怎么复习": {3},
+        "What is my usual bedtime?": {1},
+    }
+    adapter = Mem0Adapter(directory, api_key="offline-probe")
+    try:
+        for index, text in enumerate(memories):
+            adapter.add([{"role": "user", "content": text}], scope, str(index),
+                        infer=False, metadata={"fixture": index})
+        for index, (query, expected) in enumerate(queries.items()):
+            scores = {item["metadata"]["fixture"]: item["score_details"]["semantic_score"]
+                      for item in adapter.search(query, scope, limit=len(memories))}
+            print(json.dumps({"fixture": index, "cosine": scores}))
+            assert {key for key, score in scores.items() if score >= AUTO_RECALL_MIN_COSINE} == expected, index
+    finally:
+        adapter.close()
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "crash":
         crashed = Mem0Adapter(sys.argv[2], api_key="offline-probe")
@@ -162,4 +197,5 @@ if __name__ == "__main__":
     with TemporaryDirectory() as directory:
         verify(directory)
         verify_card_contract(directory)
+        verify_recall_relevance(directory)
     print("PASS: persistent SDK storage, rollback, scope isolation and recall during model wait")
