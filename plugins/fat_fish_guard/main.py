@@ -168,7 +168,13 @@ class FatFishGuard(Star):
 
         enabled = may_search()
         key = await session_application_key(self.context, event.unified_msg_origin, settings) if enabled else ""
-        offer_search(event, request, settings, enabled=enabled and may_search(), may_search=may_search, resolved_key=key)
+        on_read = None
+        if self.memory_bridge.settings.get("content_cards") is True:
+            async def on_read(url, title, summary, excerpts, verify):
+                await self.memory_bridge.read_completed(event, url, title, summary, excerpts, verify)
+
+        offer_search(event, request, settings, enabled=enabled and may_search(),
+                     may_search=may_search, resolved_key=key, on_read=on_read)
 
     @filter.on_using_llm_tool(priority=-100000)
     async def mark_web_material(self,event,tool,_args):

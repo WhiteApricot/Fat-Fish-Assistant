@@ -446,6 +446,35 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("请发送", await read("more?"))
             self.assertEqual(native.await_count, 2)
 
+    async def test_card_callback_requires_explicit_successful_read(self):
+        from fat_fish.integrations.web_search import offer_search
+        from test_communication import NativeEvent
+
+        url = "https://example.org/research"
+        callback = AsyncMock()
+        result = {"content": "raw sentinel must not reach the host",
+                  "server_tool_calls": [{"calls": [{"kind": "read_link", "status": "completed",
+                                                   "page": {"url": url, "summary": "Verified summary"}}]}]}
+
+        async def call(text, name):
+            event = NativeEvent(text=text)
+            event.set_extra("_ffa_platform_admission", SimpleNamespace(principal_id="fixture"))
+            event.set_extra("_ffa_message_event", convert(event))
+            request = SimpleNamespace(func_tool=None, system_prompt="")
+            offer_search(event, request, {}, may_search=lambda: True, resolved_key="fixture", on_read=callback)
+            context = SimpleNamespace(context=SimpleNamespace(event=event))
+            return await request.func_tool.get_tool(name).call(context, query="research topic")
+
+        with patch("fat_fish.integrations.web_search.DeepSeekChatBot.web", new=AsyncMock(return_value=result)):
+            await call("Search for papers related to " + url, "ffa_web_search")
+            await call("Search for papers related to " + url, "ffa_read_url")
+            await call(url, "ffa_read_url")
+            callback.assert_not_awaited()
+            reply = await call("Please read " + url, "ffa_read_url")
+            callback.assert_awaited_once()
+            self.assertNotIn("raw sentinel", reply)
+            self.assertEqual(json.loads(reply)["\u8d44\u6599"][0]["summary"], "Verified summary")
+
     async def test_native_web_failure_is_reported_without_repeat(self):
         from fat_fish.integrations.deepseek_chatbot import DeepSeekError
         from fat_fish.integrations.web_search import offer_search

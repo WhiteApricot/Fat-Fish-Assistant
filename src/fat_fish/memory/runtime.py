@@ -12,6 +12,7 @@ from pathlib import Path
 import sqlite3
 from threading import Lock
 import time
+from datetime import date, datetime, timezone
 from typing import Protocol
 
 from fat_fish.memory.backend import MemoryBackend
@@ -40,6 +41,15 @@ class Scope:
 
 
 @dataclass(frozen=True)
+class ContentCard:
+    title: str
+    summary: str
+    url: str
+    expires: str | None = None
+    excerpts: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class SourceEvent:
     event_id: str
     scope: Scope
@@ -52,6 +62,7 @@ class SourceEvent:
     source_ref: str | None = None
     delivery_ref: str | None = None
     authorization_ref: str | None = None
+    card: ContentCard | None = None
 
 
 @dataclass(frozen=True)
@@ -68,6 +79,8 @@ class Evidence:
     source_ref: str | None = None
     recipient: str | None = None
     purpose: str | None = None
+    card_id: str | None = None
+    card_version: int | None = None
 
 
 @dataclass(frozen=True)
@@ -122,6 +135,12 @@ CREATE TABLE IF NOT EXISTS scope_grant (
     PRIMARY KEY(scope,recipient,purpose)
 );
 CREATE INDEX IF NOT EXISTS scope_grant_recipient ON scope_grant(recipient,purpose);
+CREATE TABLE IF NOT EXISTS content_card (
+    id TEXT PRIMARY KEY, scope TEXT NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL,
+    summary TEXT NOT NULL, expires TEXT, version INTEGER NOT NULL,
+    operation TEXT NOT NULL UNIQUE, created REAL NOT NULL, updated REAL NOT NULL,
+    excerpts TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS tombstone (
     scope TEXT NOT NULL, event TEXT NOT NULL, PRIMARY KEY(scope,event)
 );
@@ -131,7 +150,7 @@ CREATE TABLE IF NOT EXISTS tombstone (
 class MemoryRuntime:
     def __init__(self, path, backend_factory: Callable[[], MemoryBackend], *, recall_timeout=.25, top_k=5,
                  scope_limit=3, token_budget=600, queue_limit=256, recall_parallel=10,
-                 authorize_source: Callable[[str, str], bool] | None = None):
+                 authorize_source: Callable[[str, str], bool] | None = None, allow_cards=True):
         if min(top_k, scope_limit, token_budget, queue_limit, recall_parallel) < 1 or recall_timeout <= 0:
             raise ValueError("Invalid memory runtime limits")
         self.path = Path(path)
@@ -143,12 +162,14 @@ class MemoryRuntime:
         self.queue_limit = queue_limit
         self.recall_parallel = recall_parallel
         self.authorize_source = authorize_source
+        self.allow_cards = allow_cards
         self.backend: MemoryBackend | None = None
         self.worker = None
         self.readers = set()
         self.wake = asyncio.Event()
         self.stopping = False
         self._write_lock = Lock()
+        self.card_repairs = set()
 
     @contextmanager
     def _db(self, write=False):
@@ -205,7 +226,7 @@ class MemoryRuntime:
     async def _offer(self, event, replaces):
         if self.backend is None or self.stopping:
             return "busy"
-        if (event.schema_version != 1 or event.source_kind not in {"chat", "public_activity", "work"}
+        if (event.schema_version != 1 or event.source_kind not in {"chat", "public_activity", "work", "content_read"}
                 or event.role not in {"user", "confirmed"}
                 or not all((event.event_id, event.principal, event.text.strip()))
                 or len(event.text) > 6000
@@ -214,7 +235,26 @@ class MemoryRuntime:
                 or (event.source_kind == "chat" and event.scope.kind not in {"private", "group"})
                 or (event.scope.kind == "private" and event.scope.owner != event.principal)
                 or (event.source_kind == "public_activity" and event.scope.kind != "public")
+                or (event.source_kind == "content_read" and event.scope.kind not in {"private", "group", "public"})
                 or (event.source_kind == "work" and event.scope.kind != "work")):
+            return "denied"
+        if event.card is not None:
+            from fat_fish.integrations.web_search import public_url
+            from fat_fish.memory.experience import contains_secret
+            from urllib.parse import urlsplit
+
+            card = event.card
+            if (not self.allow_cards or event.role != "confirmed" or event.source_kind != "content_read"
+                    or not event.delivery_ref or event.source_ref != card.url
+                    or not event.authorization_ref or not public_url(card.url)
+                    or urlsplit(card.url).query or urlsplit(card.url).fragment
+                    or len(card.url) > 500 or len(card.title.encode()) > 640 or len(card.summary.encode()) > 1024
+                    or event.text != card.summary or not card.summary.strip()
+                    or len(card.excerpts) > 3 or sum(len(item.encode()) for item in card.excerpts) > 512
+                    or contains_secret([card.title, card.summary, *card.excerpts])
+                    or not self._unexpired(card.expires)):
+                return "denied"
+        elif event.source_kind == "content_read":
             return "denied"
         receipt = await asyncio.to_thread(self._submit, event, replaces)
         self.wake.set()
@@ -222,14 +262,17 @@ class MemoryRuntime:
 
     def _submit(self, event, replaces=None):
         scope = event.scope.namespace
-        digest = _key(event.text, event.principal, event.source_kind, event.role, event.source_ref, event.authorization_ref, replaces)
+        digest = _key(event.text, event.principal, event.source_kind, event.role, event.source_ref, event.authorization_ref, replaces, vars(event.card) if event.card else None)
+        if event.card is None:
+            digest = _key(event.text, event.principal, event.source_kind, event.role,
+                          event.source_ref, event.authorization_ref, replaces)
         if not self._source_allowed(event.authorization_ref, event.principal):
             return "denied"
         with self._db(True) as db:
             db.execute("INSERT OR IGNORE INTO policy(scope,enabled) VALUES (?,?)", (scope, event.scope.kind != "group"))
             policy = db.execute("SELECT * FROM policy WHERE scope=?", (scope,)).fetchone()
             if not policy["enabled"] or db.execute(
-                "SELECT 1 FROM tombstone WHERE scope=? AND event=?", (scope, event.event_id)
+                "SELECT 1 FROM tombstone WHERE scope=? AND event IN (?,?)", (scope, event.event_id, event.delivery_ref)
             ).fetchone():
                 return "denied"
             row = db.execute("SELECT digest FROM job WHERE scope=? AND event=?", (scope, event.event_id)).fetchone()
@@ -239,8 +282,31 @@ class MemoryRuntime:
                 return "denied"
             if db.execute("SELECT count(*) FROM job WHERE state IN ('pending','applying','receipt')").fetchone()[0] >= self.queue_limit:
                 return "busy"
+            operation = _key(scope, event.event_id)
+            if event.card is not None:
+                card = event.card
+                card_id = _key(scope, "web", card.url)
+                excerpts = json.dumps(card.excerpts, ensure_ascii=False)
+                previous = db.execute("SELECT * FROM content_card WHERE id=?", (card_id,)).fetchone()
+                if previous:
+                    committed = db.execute("""SELECT 1 FROM publication WHERE
+                        operation=? AND visible=1""", (previous["operation"],)).fetchone()
+                    if committed and (previous["title"], previous["summary"], previous["expires"],
+                                      previous["excerpts"]) == (card.title, card.summary, card.expires, excerpts):
+                        return "duplicate"
+                    if db.execute("SELECT 1 FROM job WHERE operation=? AND state IN ('applying','receipt')",
+                                  (previous["operation"],)).fetchone():
+                        return "busy"
+                    db.execute("UPDATE publication SET visible=0 WHERE operation=?", (previous["operation"],))
+                    db.execute("UPDATE policy SET clean=0,retry_at=0 WHERE scope=?", (scope,))
+                now = time.time()
+                db.execute("""INSERT INTO content_card VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(id) DO UPDATE SET title=excluded.title,summary=excluded.summary,
+                    expires=excluded.expires,version=excluded.version,operation=excluded.operation,
+                    updated=excluded.updated,excerpts=excluded.excerpts""", (card_id, scope, card.url, card.title, card.summary,
+                    card.expires, previous["version"] + 1 if previous else 1, operation, now, now, excerpts))
             db.execute("""INSERT INTO job(operation,scope,event,principal,scope_kind,kind,occurred,source_ref,delivery_ref,authorization_ref,body,digest,revision,replaces)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (_key(scope, event.event_id), scope, event.event_id,
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (operation, scope, event.event_id,
                 event.principal, event.scope.kind, event.source_kind, event.occurred_at, event.source_ref,
                 event.delivery_ref, event.authorization_ref, event.text,
                 digest, policy["revision"], replaces))
@@ -249,7 +315,7 @@ class MemoryRuntime:
     @staticmethod
     def _can_correct(db, scope, memory, principal):
         return db.execute("""SELECT 1 FROM publication p JOIN job j USING(operation)
-            WHERE p.scope=? AND p.memory=? AND p.visible=1 AND j.principal=?""",
+            WHERE p.scope=? AND p.memory=? AND p.visible=1 AND j.principal=? AND j.kind!='content_read'""",
                           (scope, memory, principal)).fetchone() is not None
 
     def _policy(self, scope):
@@ -288,8 +354,8 @@ class MemoryRuntime:
     async def owns_event(self, scope, event_id, principal):
         def check():
             with self._db() as db:
-                return db.execute("SELECT 1 FROM job WHERE scope=? AND event=? AND principal=?",
-                                  (scope.namespace, event_id, principal)).fetchone() is not None
+                return db.execute("SELECT 1 FROM job WHERE scope=? AND (event=? OR delivery_ref=?) AND principal=?",
+                                  (scope.namespace, event_id, event_id, principal)).fetchone() is not None
         return self.backend is not None and await asyncio.to_thread(check)
 
     async def erase(self, scope, event_id=None, memory_id=None):
@@ -302,6 +368,9 @@ class MemoryRuntime:
     def _block(self, target, event_id, memory_id, enabled):
         scope = target.namespace
         with self._db(True) as db:
+            if event_id is not None:
+                db.execute("INSERT OR IGNORE INTO tombstone SELECT scope,event FROM job "
+                           "WHERE scope=? AND delivery_ref=?", (scope, event_id))
             if event_id is not None and not db.execute(
                 "INSERT OR IGNORE INTO tombstone VALUES (?,?)", (scope, event_id),
             ).rowcount:
@@ -313,13 +382,19 @@ class MemoryRuntime:
                 return
             if memory_id is not None:
                 db.execute("UPDATE publication SET visible=0 WHERE scope=? AND memory=?", (scope, memory_id))
+                db.execute("DELETE FROM content_card WHERE scope=? AND operation IN "
+                           "(SELECT operation FROM publication WHERE scope=? AND memory=?)",
+                           (scope, scope, memory_id))
                 return
             if event_id is None:
                 db.execute("INSERT OR IGNORE INTO tombstone SELECT scope,event FROM job WHERE scope=?", (scope,))
             db.execute("""UPDATE publication SET visible=0 WHERE scope=? AND operation IN
-                       (SELECT operation FROM job WHERE scope=? AND (? IS NULL OR event=?))""",
-                       (scope, scope, event_id, event_id))
-            db.execute("UPDATE job SET body='' WHERE scope=? AND (? IS NULL OR event=?)", (scope, event_id, event_id))
+                       (SELECT operation FROM job WHERE scope=? AND (? IS NULL OR event=? OR delivery_ref=?))""",
+                       (scope, scope, event_id, event_id, event_id))
+            db.execute("DELETE FROM content_card WHERE scope=? AND operation IN "
+                       "(SELECT operation FROM job WHERE scope=? AND (? IS NULL OR event=? OR delivery_ref=?))",
+                       (scope, scope, event_id, event_id, event_id))
+            db.execute("UPDATE job SET body='' WHERE scope=? AND (? IS NULL OR event=? OR delivery_ref=?)", (scope, event_id, event_id, event_id))
 
     def _next(self):
         with self._db(True) as db:
@@ -333,10 +408,11 @@ class MemoryRuntime:
             db.execute("""UPDATE job SET state='failed',body='' WHERE state='pending' AND EXISTS
                 (SELECT 1 FROM policy p WHERE p.scope=job.scope AND (p.revision!=job.revision OR p.enabled=0))""")
             row = db.execute("""SELECT * FROM job AS candidate WHERE state='pending' AND available<=?
+                AND (? OR candidate.kind!='content_read')
                 AND EXISTS (SELECT 1 FROM policy WHERE scope=candidate.scope AND clean=1)
                 AND NOT EXISTS (SELECT 1 FROM job running WHERE running.scope=candidate.scope
                                 AND running.state IN ('applying','receipt'))
-                ORDER BY rowid LIMIT 1""", (time.time(),)).fetchone()
+                ORDER BY rowid LIMIT 1""", (time.time(), self.allow_cards)).fetchone()
             return ("write", row) if row else (None, None)
 
     def _persist(self, row, checkpoint):
@@ -361,7 +437,25 @@ class MemoryRuntime:
             log.warning("Memory source authorization failed: %s", type(exc).__name__)
             return False
 
+    @staticmethod
+    def _unexpired(value):
+        if value is None:
+            return True
+        try:
+            parsed = date.fromisoformat(value)
+            return parsed.isoformat() == value and parsed >= datetime.now(timezone.utc).date()
+        except (TypeError, ValueError):
+            return False
+
+    def _card(self, db, operation):
+        card = db.execute("SELECT * FROM content_card WHERE operation=?", (operation,)).fetchone()
+        return card if card and self._unexpired(card["expires"]) else None
+
     def _allowed(self, row):
+        if row["kind"] == "content_read":
+            with self._db() as db:
+                if self._card(db, row["operation"]) is None:
+                    return False
         policy = self._policy(row["scope"])
         return (policy["enabled"] and policy["revision"] == row["revision"]
                 and self._source_allowed(row["authorization_ref"], row["principal"], strict=True))
@@ -372,6 +466,8 @@ class MemoryRuntime:
         with self._db(True) as db:
             policy = db.execute("SELECT * FROM policy WHERE scope=?", (row["scope"],)).fetchone()
             if not policy["enabled"] or policy["revision"] != row["revision"]:
+                return False
+            if row["kind"] == "content_read" and (len(ids) != 1 or not self._card(db, row["operation"])):
                 return False
             if row["replaces"] is not None:
                 if not ids or not self._can_correct(db, row["scope"], row["replaces"], row["principal"]):
@@ -407,6 +503,9 @@ class MemoryRuntime:
                 db.execute("""UPDATE publication SET visible=0 WHERE scope=? AND operation IN
                     (SELECT operation FROM job WHERE scope=? AND authorization_ref=? AND principal=?)""",
                            (scope, *key))
+                db.execute("""DELETE FROM content_card WHERE scope=? AND operation IN
+                    (SELECT operation FROM job WHERE scope=? AND authorization_ref=? AND principal=?)""",
+                           (scope, *key))
                 db.execute("""UPDATE job SET state='revoked'
                     WHERE scope=? AND authorization_ref=? AND principal=? AND state='committed'""", key)
             db.execute("UPDATE policy SET clean=0,retry_at=0 WHERE scope=?", (scope,))
@@ -429,7 +528,22 @@ class MemoryRuntime:
         if speaker:
             body = json.dumps({"speaker": speaker, "statement": body}, ensure_ascii=False)
         messages = [{"role": "user", "content": body}]
-        if row["replaces"] is not None or row["kind"] == "public_activity":
+        if row["kind"] == "content_read":
+            with self._db() as db:
+                card = self._card(db, operation)
+            if card is None:
+                return
+            metadata = {"card_id": card["id"], "card_version": card["version"]}
+            result = self.backend.add([{"role": "user", "content": card["summary"]}],
+                                      scope, operation, infer=False, metadata=metadata,
+                                      expiration_date=card["expires"])
+            points = self.backend.scan(scope, operation)
+            if len(points) != 1 or any(
+                point.get("metadata", {}).get(key) != value
+                for point in points for key, value in metadata.items()
+            ) or points[0].get("expiration_date") != card["expires"]:
+                raise RuntimeError("Invalid content publication")
+        elif row["replaces"] is not None or row["kind"] == "public_activity":
             result = self.backend.add(messages, scope, operation, infer=False)
         else:
             result = self.backend.add(messages, scope, operation)
@@ -484,6 +598,46 @@ class MemoryRuntime:
             db.execute("UPDATE policy SET retry_at=? WHERE scope=? AND revision=?",
                        (time.time() + 5, policy["scope"], policy["revision"]))
 
+    def request_card_repair(self, scope, card_id):
+        if not self.ready or not self.allow_cards or self.stopping or len(self.card_repairs) >= 16:
+            return False
+        self.card_repairs.add((scope.namespace, card_id))
+        self.wake.set()
+        return True
+
+    def _repair_card(self, scope, card_id):
+        with self._db() as db:
+            row = db.execute("""SELECT j.* FROM content_card c JOIN job j USING(operation)
+                WHERE c.scope=? AND c.id=? AND j.state IN ('committed','failed')""",
+                             (scope, card_id)).fetchone()
+            card = self._card(db, row["operation"]) if row else None
+            published = db.execute("SELECT memory FROM publication WHERE operation=? AND visible=1",
+                                   (row["operation"],)).fetchone() if row else None
+        if not card or not self._source_allowed(row["authorization_ref"], row["principal"]):
+            return
+        points = self.backend.scan(scope, row["operation"])
+        if published and len(points) == 1:
+            point = points[0]
+            metadata = point.get("metadata") or {}
+            if (str(point["id"]) == published["memory"] and metadata.get("card_id") == card_id
+                    and metadata.get("card_version") == card["version"]
+                    and point.get("expiration_date") == card["expires"]):
+                return
+        with self._db(True) as db:
+            policy = db.execute("SELECT * FROM policy WHERE scope=?", (scope,)).fetchone()
+            if (not policy["enabled"] or not self._card(db, row["operation"])
+                    or db.execute("SELECT 1 FROM tombstone WHERE scope=? AND event IN (?,?)",
+                                  (scope, row["event"], row["delivery_ref"])).fetchone()):
+                return
+            for point in points:
+                db.execute("INSERT OR IGNORE INTO publication(scope,memory,operation,direct,visible)"
+                           " VALUES (?,?,?,0,0)", (scope, str(point["id"]), row["operation"]))
+            db.execute("UPDATE publication SET visible=0 WHERE operation=?", (row["operation"],))
+            db.execute("UPDATE policy SET clean=0,retry_at=0 WHERE scope=?", (scope,))
+            db.execute("""UPDATE job SET state='pending', body=?, revision=?, attempt=0, available=0
+                WHERE operation=? AND state IN ('committed','failed')""",
+                       (card["summary"], policy["revision"], row["operation"]))
+
     async def _work(self):
         actions = {"write": self._write, "recover": self._recover, "clean": self._clean}
         while not self.stopping:
@@ -493,6 +647,10 @@ class MemoryRuntime:
                 action, row = await asyncio.to_thread(self._next)
                 if action:
                     await asyncio.to_thread(actions[action], row)
+                    continue
+                if self.card_repairs:
+                    scope, card_id = self.card_repairs.pop()
+                    await asyncio.to_thread(self._repair_card, scope, card_id)
                     continue
             except Exception as exc:
                 log.warning("Memory worker error: %s", type(exc).__name__)
@@ -530,18 +688,40 @@ class MemoryRuntime:
                 if recipient is not None and not self._granted(db, scope, recipient, purpose):
                     continue
                 for item in points:
-                    row = db.execute("""SELECT j.event,j.kind,j.occurred,j.scope,j.scope_kind,j.principal,j.source_ref,j.authorization_ref,p.direct,s.revision FROM publication p
+                    row = db.execute("""SELECT j.event,j.kind,j.occurred,j.scope,j.scope_kind,j.principal,j.source_ref,j.authorization_ref,p.operation,p.direct,s.revision FROM publication p
                         JOIN job j USING (operation) JOIN policy s ON s.scope=p.scope
                         WHERE p.scope=? AND p.memory=? AND p.visible=1 AND s.enabled=1 AND s.revision=?""",
                         (scope, str(item["id"]), policy["revision"])).fetchone()
                     value = item.get("memory", "")
-                    if (not row or not value or len(value.encode()) > remaining
-                            or any(word not in value.casefold() for word in keywords)
+                    if (not row or not value or (row["kind"] != "content_read" and len(value.encode()) > remaining)
+                            or (row["kind"] != "content_read" and any(word not in value.casefold() for word in keywords))
                             or not self._source_allowed(row["authorization_ref"], row["principal"])):
                         continue
+                    card = None
+                    if row["kind"] == "content_read":
+                        if not self.allow_cards:
+                            continue
+                        card = self._card(db, row["operation"])
+                        metadata = item.get("metadata") or {}
+                        if (not card or metadata.get("card_id") != card["id"]
+                                or metadata.get("card_version") != card["version"]
+                                or item.get("expiration_date") != card["expires"]):
+                            continue
+                        value = f'{card["title"]}\n{card["summary"]}\n{card["url"]}'.strip()
+                        if len(value.encode()) > remaining:
+                            value = card["summary"].encode()[:remaining].decode(errors="ignore")
+                        excerpt = next((part for part in json.loads(card["excerpts"])
+                                        if any(term in part.casefold() for term in query.casefold().split())), "")
+                        if excerpt and len((value + "\n" + excerpt).encode()) <= remaining:
+                            value += "\n" + excerpt
+                        if (not value or len(value.encode()) > remaining or time.monotonic() >= deadline
+                                or any(word not in value.casefold() for word in keywords)):
+                            continue
                     evidence.append(Evidence(str(item["id"]), value, row["event"], row["kind"], row["occurred"],
                                              bool(row["direct"]), scope, row["revision"],
-                                             self._speaker(row), row["source_ref"], recipient, purpose if recipient else None))
+                                             self._speaker(row) if card is None else None, row["source_ref"],
+                                             recipient, purpose if recipient else None,
+                                             card["id"] if card else None, card["version"] if card else None))
                     remaining -= len(value.encode())
                     if len(evidence) >= self.top_k:
                         return evidence
@@ -584,11 +764,17 @@ class MemoryRuntime:
                 for entry in evidence:
                     if entry.recipient is not None and not self._granted(db, entry.scope, entry.recipient, entry.purpose):
                         return False
-                    row = db.execute("""SELECT j.authorization_ref,j.principal FROM publication p
+                    row = db.execute("""SELECT j.authorization_ref,j.principal,j.kind,p.operation FROM publication p
                         JOIN policy s USING(scope) JOIN job j USING(operation)
                         WHERE p.scope=? AND p.memory=? AND p.visible=1 AND s.enabled=1 AND s.revision=?""",
                         (entry.scope, entry.memory_id, entry.revision)).fetchone()
                     if not row or not self._source_allowed(row["authorization_ref"], row["principal"]):
                         return False
+                    if row["kind"] == "content_read":
+                        if not self.allow_cards:
+                            return False
+                        card = self._card(db, row["operation"])
+                        if not card or (card["id"], card["version"]) != (entry.card_id, entry.card_version):
+                            return False
                 return True
         return await asyncio.to_thread(check)

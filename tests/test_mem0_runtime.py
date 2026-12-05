@@ -1,11 +1,12 @@
 import asyncio
+from unittest.mock import patch
 import json
 from pathlib import Path
 import tempfile
 import threading
 import unittest
 
-from fat_fish.memory.runtime import MemoryRuntime, Scope, SourceEvent
+from fat_fish.memory.runtime import ContentCard, MemoryRuntime, Scope, SourceEvent
 
 
 class FaultBackend:
@@ -20,11 +21,13 @@ class FaultBackend:
     def checkpoint(self, namespace):
         return list(self.messages.get(namespace, []))
 
-    def add(self, messages, namespace, operation_id, *, infer=True):
+    def add(self, messages, namespace, operation_id, *, infer=True, metadata=None, expiration_date=None):
         text = messages[0]["content"]
         self.calls.append(operation_id)
         self.messages.setdefault(namespace, []).append(text)
         point = {"id": operation_id, "memory": text}
+        if metadata is not None:
+            point.update(metadata=metadata, expiration_date=expiration_date)
         self.points[operation_id] = (namespace, point)
         if text == "partial" and not self.failed_once:
             self.failed_once = True
@@ -76,6 +79,65 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
                 return rows
             await asyncio.sleep(.025)
         self.fail(f"Memory not published: {text}")
+
+    def content_event(self, event, summary, origin="original", expires=None):
+        url = "https://example.org/article"
+        return SourceEvent(event, self.scope, summary, "principal", source_kind="content_read",
+                           role="confirmed", source_ref=url, delivery_ref=origin,
+                           authorization_ref="verified", card=ContentCard("Article", summary, url, expires))
+
+    async def test_card_waits_for_index_and_retracts_with_source(self):
+        self.runtime.authorize_source = lambda ref, principal: True
+        self.assertEqual(await self.runtime.submit(self.content_event("read", "slow")), "accepted")
+        self.assertTrue(await asyncio.to_thread(self.backend.extracting.wait, 2))
+        self.assertEqual(await self.runtime.recall("query", (self.scope,)), [])
+        self.backend.resume.set()
+        hits = await self.evidence("Article\nslow\nhttps://example.org/article")
+        self.assertEqual(hits[0].card_version, 1)
+        await self.runtime.erase(self.scope, event_id="original")
+        self.assertFalse(await self.runtime.evidence_active(hits))
+        self.assertEqual(await self.runtime.recall("query", (self.scope,)), [])
+        self.assertEqual(await self.runtime.submit(self.content_event("retry", "slow")), "denied")
+
+    async def test_card_retries_partial_write_and_expires_before_send(self):
+        self.runtime.authorize_source = lambda ref, principal: True
+        event = self.content_event("read", "partial", expires="2099-01-01")
+        self.assertEqual(await self.runtime.submit(event), "accepted")
+        hits = await self.evidence("Article\npartial\nhttps://example.org/article")
+        self.assertTrue(self.backend.failed_once)
+        with patch.object(self.runtime, "_unexpired", return_value=False):
+            self.assertFalse(await self.runtime.evidence_active(hits))
+            self.assertEqual(await self.runtime.recall("query", (self.scope,)), [])
+
+    async def test_card_update_invalidates_old_evidence(self):
+        self.runtime.authorize_source = lambda ref, principal: True
+        await self.runtime.submit(self.content_event("read", "first"))
+        first = await self.evidence("Article\nfirst\nhttps://example.org/article")
+        await self.runtime.submit(self.content_event("reread", "second", origin="next"))
+        self.assertFalse(await self.runtime.evidence_active(first))
+        second = await self.evidence("Article\nsecond\nhttps://example.org/article")
+        self.assertEqual(second[0].card_id, first[0].card_id)
+        self.assertEqual(second[0].card_version, 2)
+
+    async def test_repair_missing_card_point(self):
+        self.runtime.authorize_source = lambda ref, principal: True
+        await self.runtime.submit(self.content_event("original-read", "first"))
+        first = await self.evidence("Article\nfirst\nhttps://example.org/article")
+        self.backend.delete(first[0].memory_id, self.scope.namespace)
+        self.assertEqual(await self.runtime.recall("query", (self.scope,)), [])
+        self.assertTrue(self.runtime.request_card_repair(self.scope, first[0].card_id))
+        repaired = await self.evidence("Article\nfirst\nhttps://example.org/article")
+        self.assertEqual(repaired[0].card_id, first[0].card_id)
+
+    def test_card_intent_requires_link_and_excludes_search(self):
+        from fat_fish.integrations.web_search import explicit_link_read
+
+        url = "https://example.org/article"
+        self.assertTrue(explicit_link_read("Please read " + url))
+        self.assertTrue(explicit_link_read("\u8bf7\u9605\u8bfb " + url))
+        self.assertFalse(explicit_link_read(url))
+        self.assertFalse(explicit_link_read("Search for pages related to " + url))
+        self.assertFalse(explicit_link_read("Search for more and read " + url))
 
     async def test_keyword_search_excludes_irrelevant_vector_hits(self):
         text = "已阅读公开网页：IANA 保留域名"

@@ -124,6 +124,32 @@ def verify(directory):
         recovered.close()
 
 
+def verify_card_contract(directory):
+    scope = "card-contract"
+    summary = [{"role": "user", "content": "Query and passage encoding use different inputs."}]
+    adapter = Mem0Adapter(directory, api_key="offline-probe")
+    try:
+        for card_id, expires in (("first", "2099-01-01"), ("second", "2000-01-01")):
+            adapter.add(summary, scope, card_id, infer=False, expiration_date=expires,
+                        metadata={"card_id": card_id, "card_version": 1})
+        ids = {card_id: adapter.scan(scope, card_id)[0]["id"] for card_id in ("first", "second")}
+        assert len(set(ids.values())) == 2
+    finally:
+        adapter.close()
+    adapter = Mem0Adapter(directory, api_key="offline-probe")
+    try:
+        for card_id, memory_id in ids.items():
+            point, = adapter.scan(scope, card_id)
+            assert point["id"] == memory_id and point["metadata"]["card_id"] == card_id
+        hits = adapter.search("Query and passage encoding", scope)
+        assert ids["first"] in {item["id"] for item in hits}
+        assert ids["second"] not in {item["id"] for item in hits}
+        assert adapter.delete(ids["second"], scope)
+        assert not adapter.scan(scope, "second")
+    finally:
+        adapter.close()
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "crash":
         crashed = Mem0Adapter(sys.argv[2], api_key="offline-probe")
@@ -135,4 +161,5 @@ if __name__ == "__main__":
         os._exit(42)
     with TemporaryDirectory() as directory:
         verify(directory)
+        verify_card_contract(directory)
     print("PASS: persistent SDK storage, rollback, scope isolation and recall during model wait")

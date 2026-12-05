@@ -5,7 +5,8 @@ from typing import Protocol
 
 class MemoryBackend(Protocol):
     def add(self, messages: list[dict], namespace: str, operation_id: str,
-            *, infer: bool = True) -> list[dict]: ...
+            *, infer: bool = True, metadata: dict | None = None,
+            expiration_date: str | None = None) -> list[dict]: ...
 
     def search(self, query: str, namespace: str, limit: int = 5) -> list[dict]: ...
 
