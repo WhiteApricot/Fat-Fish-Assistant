@@ -187,7 +187,6 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
                         page = call.get("page") or {}
                         if call.get("signature") and public_url(page.get("url") or ""):
                             citations.setdefault(page["url"], {"title": page.get("title"), "url": page["url"]})
-            bounded_results = []
             if read_url and targets and allowed():
                 pages = []
                 for call in success:
@@ -227,8 +226,6 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
                                     and excerpt in body and not contains_secret(excerpt)):
                                 excerpts = (excerpt,)
                             await on_read(url, selected[url], summary, excerpts, allowed)
-                            if summary:
-                                bounded_results.append({"url": url, "summary": summary})
                         except Exception as exc:
                             logger.warning("FFA content receipt handoff failed (%s)", type(exc).__name__)
             if (on_read is None and read_url and scope and revision == _history_revision
@@ -239,11 +236,10 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
                 _history[scope] = (cached[0] if previous else now, credential, history[:2] + history[2:][-2:])
                 while len(_history) > 128:
                     _history.pop(next(iter(_history)))
-            if on_read is not None and read_url:
-                if not allowed():
-                    return "联网权限已变化，本次未能使用联网结果。"
-                return json.dumps({"资料": bounded_results or "本次没有取得可保留的来源摘要。",
-                                   "来源": list(citations.values())[:10]}, ensure_ascii=False)
+            # The provider's answer is for the current conversation. Only the
+            # separately validated page fields above may be stored as a card.
+            if not allowed():
+                return "联网权限已变化，本次未能使用联网结果。"
             return json.dumps({"资料": clean_reply(reply["content"]),
                                "来源": list(citations.values())[:10]}, ensure_ascii=False)
 

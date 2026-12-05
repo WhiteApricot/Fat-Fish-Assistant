@@ -452,9 +452,9 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
 
         url = "https://example.org/research"
         callback = AsyncMock()
-        result = {"content": "raw sentinel must not reach the host",
+        result = {"content": "Answer from the web tool",
                   "server_tool_calls": [{"calls": [{"kind": "read_link", "status": "completed",
-                                                   "page": {"url": url, "summary": "Verified summary"}}]}]}
+                                                   "page": {"url": url, "title": "Fixture"}}]}]}
 
         async def call(text, name):
             event = NativeEvent(text=text)
@@ -472,8 +472,14 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
             callback.assert_not_awaited()
             reply = await call("Please read " + url, "ffa_read_url")
             callback.assert_awaited_once()
-            self.assertNotIn("raw sentinel", reply)
-            self.assertEqual(json.loads(reply)["\u8d44\u6599"][0]["summary"], "Verified summary")
+            self.assertEqual(json.loads(reply)["资料"], "Answer from the web tool")
+            self.assertEqual(callback.await_args.args[:4], (url, "Fixture", None, ()))
+
+            result["server_tool_calls"][0]["calls"][0]["page"]["summary"] = "Verified summary"
+            callback.side_effect = RuntimeError("fixture card write failure")
+            reply = await call("Please read " + url, "ffa_read_url")
+            self.assertEqual(json.loads(reply)["资料"], "Answer from the web tool")
+            self.assertEqual(callback.await_args.args[:4], (url, "Fixture", "Verified summary", ()))
 
     async def test_native_web_failure_is_reported_without_repeat(self):
         from fat_fish.integrations.deepseek_chatbot import DeepSeekError
