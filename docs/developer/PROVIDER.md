@@ -12,7 +12,7 @@
 
 Runtime 先检查目标地址、权限和声明能力，并按操作 ID 去重。`send` 对已领取的操作返回 `False`，新提交成功返回 `True`。权限缺失、能力不足或 Provider 不可用按错误类型反馈，发送异常按是否已提交维护账本。回复走 `reply`，直接复用当前原生事件的发送入口并复核授权。
 
-启动和停止失败记录为 `start_failed` 或 `stop_failed`。失败隔离到对应实例。启动失败可重试，停止失败应先完成清理；QQ 与飞书的原生重连还需由 AstrBot 或平台 SDK 执行。FFA 的 enable/disable 操作包装层，宿主退出会停止两端。
+启动和停止失败记录为 `start_failed` 或 `stop_failed`。失败隔离到对应实例。启动失败可重试，停止失败应先完成清理；QQ 与飞书的原生重连还需由 AstrBot 或平台 SDK 执行。FFA 的 enable/disable 操作包装层，宿主退出先停止接收新任务，给已进入的原生消息管线最多 20 秒完成，随后取消剩余管线并保留可恢复入站，再停止两端及关闭回复账本。
 
 [接口实现](../../src/fat_fish/communication/runtime.py) · [定义与配置](../../src/fat_fish/communication/registry.py) · [配置示例](../../examples/config/ffa-communication.json) · [双平台运维](../DUAL_PLATFORM.md)
 

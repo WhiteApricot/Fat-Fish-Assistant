@@ -1593,6 +1593,40 @@ class ProviderRegistryTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(platform_gateway.runtime)
 
 
+class GatewayShutdownTests(unittest.IsolatedAsyncioTestCase):
+    async def test_active_native_pipeline_finishes_before_ledger_close(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gateway = PlatformGateway(private=Path(tmp))
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            actions = []
+
+            async def process(event, downstream):
+                entered.set()
+                await release.wait()
+                actions.append("pipeline finished")
+
+            async def stop_providers():
+                actions.append("providers stopped")
+                return True
+
+            gateway._run_event = process
+            gateway.runtime = SimpleNamespace(stop_all=stop_providers, seen=SimpleNamespace(
+                close=lambda: actions.append("ledger closed")))
+            event = NativeEvent()
+            pipeline = asyncio.create_task(gateway.run(event, None))
+            await entered.wait()
+            shutting_down = asyncio.create_task(gateway.stop_configured())
+            await asyncio.sleep(0)
+            late = NativeEvent()
+            await gateway.run(late, None)
+            self.assertTrue(late.get_extra("_ffa_inbox_retry"))
+            self.assertEqual(actions, [])
+            release.set()
+            await asyncio.gather(pipeline, shutting_down)
+            self.assertEqual(actions, ["pipeline finished", "providers stopped", "ledger closed"])
+
+
 class CommunicationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         tmp = tempfile.TemporaryDirectory()

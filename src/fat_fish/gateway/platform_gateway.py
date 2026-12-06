@@ -78,6 +78,7 @@ class PlatformGateway:
         self.runtime = None
         self.registry = ProviderRegistry(self.path.with_name("ffa-communication.json"))
         self._stopping = False
+        self._native_pipelines = set()
         self._onebot_inbox = OneBotInbox(self.path.parent)
         self._onebot_pending = set()
         self._onebot_recovery = None
@@ -1660,6 +1661,12 @@ class PlatformGateway:
             self._onebot_recovery.cancel()
             await asyncio.gather(self._onebot_recovery, return_exceptions=True)
             self._onebot_recovery = None
+        pipelines = self._native_pipelines - {asyncio.current_task()}
+        if pipelines:
+            _, pending = await asyncio.wait(pipelines, timeout=20)
+            for pipeline in pending:
+                pipeline.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
         if self.runtime is not None:
             if await self.runtime.stop_all():
                 await asyncio.to_thread(self.runtime.seen.close)
@@ -1889,12 +1896,19 @@ class PlatformGateway:
 
     async def run(self, event, downstream):
         token = event.get_extra("_ffa_inbox_token")
+        task = asyncio.current_task()
         try:
+            if self._stopping:
+                event.set_extra("_ffa_inbox_retry", True)
+                event.stop_event()
+                return None
+            self._native_pipelines.add(task)
             result = await self._run_event(event, downstream)
             if token is not None and not event.get_extra("_ffa_inbox_retry"):
                 await asyncio.to_thread(self._onebot_inbox.finish, *token)
             return result
         finally:
+            self._native_pipelines.discard(task)
             if token is not None:
                 self._onebot_pending.discard(token)
 
