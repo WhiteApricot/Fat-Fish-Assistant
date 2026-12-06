@@ -99,6 +99,14 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
         self.bridge.runtime.active = False
         self.assertFalse(await self.bridge.reply_valid(event))
 
+    async def test_fresh_card_read_does_not_bind_reply_to_previous_card_version(self):
+        self.bridge.settings["content_cards"] = True
+        event = self.event("Please read https://example.org/article")
+        request = SimpleNamespace(system_prompt="")
+        await self.bridge.augment(event, request)
+        self.assertFalse(event.get_extra("_ffa_memory_evidence"))
+        self.assertTrue(await self.bridge.reply_valid(event))
+
     async def test_auth_change_skips_capture(self):
         event = self.event("我喜欢桂花茶")
         event.set_extra("_ffa_platform_authorize", lambda: False)

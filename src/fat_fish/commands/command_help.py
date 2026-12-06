@@ -82,6 +82,8 @@ def platform_help(private, admission, args, *, reminders, registry, global_featu
             actions = (("", "查看当前会话的功能状态"),)
             if private or moderator:
                 actions += (("[on|off]", "开启或关闭当前会话的功能，需要先开启全局功能"),)
+            if name == "websearch" and (private or moderator):
+                actions += (("sources [on|off]", "查看或切换当前会话的网页检索来源显示"),)
             if admin:
                 actions += (("global", "查看全局状态"), ("global [on|off]", "开启或关闭全局功能"))
             menus[name] = actions

@@ -131,6 +131,20 @@ class PlatformGateway:
         cutoff = time.monotonic() - 1800
         return [receipt for recorded, receipt in self._command_receipts.get(key, ()) if recorded > cutoff]
 
+    def _followup_receipts(self, key, text):
+        text = text.casefold()
+        if not re.search(r"刚才|上一条|上一次|此前|之前|刚刚|\blast\b|\bprevious\b|\bjust now\b", text):
+            return []
+        receipts = self._recent_commands(key)
+        if not receipts:
+            return []
+        if re.search(r"记忆.*(?:搜索|查询|查找)|(?:搜索|查询|查找).*记忆|\bmemory search\b", text):
+            return [item for item in receipts if item.startswith("memory search：")][-1:]
+        if re.search(r"改了什么|执行了什么|操作回执|指令回执|what (?:did|changed)|command result", text):
+            family = receipts[-1].split("：", 1)[0].split()[0]
+            return [item for item in receipts if item.split("：", 1)[0].split()[0] == family][-2:]
+        return []
+
     def _record_command(self, key, words, result):
         name = words[0].removeprefix("/")
         if name in {"history", "help"}:
@@ -217,7 +231,7 @@ class PlatformGateway:
     async def _settings_command(self, runtime, message, admission, words, event):
         reply = self.chat_settings.command(event, message, admission, runtime.permissions,
                                            event.get_extra("_ffa_platform_authorize"))
-        if words[0] in {"/websearch", "/webresearch"} and reply and "开启" in reply and "已关闭" not in reply:
+        if words[0] in {"/websearch", "/webresearch"} and words[1:2] != ["sources"] and reply and "开启" in reply and "已关闭" not in reply:
             from fat_fish.integrations.deepseek_chatbot import session_application_key
 
             get_config = getattr(self.context, "get_config", None)
@@ -1265,8 +1279,6 @@ class PlatformGateway:
         if filter_history is not None:
             def native_history(messages):
                 inputs = [item.message for item in turn.items] if turn else (source_message,)
-                if event.get_extra("_ffa_memory_injected", False):
-                    inputs = ()
                 return filter_history(source_message.conversation, inputs, messages)
 
             event.set_extra("_ffa_filter_recalled_history", native_history)
@@ -1612,7 +1624,7 @@ class PlatformGateway:
                 completed = True
                 return None
             await asyncio.to_thread(self.chat_settings.prepare, event, message, admission)
-            event.set_extra("_ffa_recent_command_receipts", self._recent_commands(receipt_key))
+            event.set_extra("_ffa_recent_command_receipts", self._followup_receipts(receipt_key, message.text))
             self._bind_management(runtime, message, admission, event, allowed, explicit_reminder, pending)
             try:
                 await upload_attachments(event, self.context, allowed)

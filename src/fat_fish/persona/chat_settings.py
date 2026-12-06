@@ -40,7 +40,7 @@ class ChatSettings:
     def erase_principal(self, principal):
         with self.lock:
             config = self.read()
-            for field in ("preferences", "webresearch", "naturalcommand", "private_persona_notes"):
+            for field in ("preferences", "webresearch", "websearch_sources", "naturalcommand", "private_persona_notes"):
                 config.get(field, {}).pop(principal, None)
             for revisions in config.get("preference_revisions", {}).values():
                 revisions.pop(principal, None)
@@ -60,6 +60,7 @@ class ChatSettings:
         event.set_extra("_ffa_persona_notes", effective_notes(config, subject, group))
         if private:
             event.set_extra("_ffa_preference", config.get("preferences", {}).get(subject, "标准"))
+        event.set_extra("_ffa_websearch_show_sources", config.get("websearch_sources", {}).get(group or subject, True))
         event.set_extra("_ffa_webresearch", lambda: feature_enabled(self.read(), "webresearch", group or subject))
 
     def latest_persona_undo(self, principal, room):
@@ -135,6 +136,19 @@ class ChatSettings:
             if not allowed():
                 return "当前会话授权已变化。"
             config = self.read()
+            if name == "webresearch" and payload.split()[:1] == ["sources"]:
+                args = payload.split()[1:]
+                values = config.setdefault("websearch_sources", {})
+                key = actor if private else group
+                if not args:
+                    state = "开启" if values.get(key, True) else "关闭"
+                    return f"当前会话网页检索来源显示：{state}。"
+                if args not in (["on"], ["off"]):
+                    return "用法：/websearch sources [on|off]"
+                values[key] = args == ["on"]
+                self.save(config)
+                state = "开启" if values[key] else "关闭"
+                return f"当前会话网页检索来源显示已{state}。"
             if name == "personal":
                 values = config.setdefault("preferences", {})
                 field, key = "preferences", actor

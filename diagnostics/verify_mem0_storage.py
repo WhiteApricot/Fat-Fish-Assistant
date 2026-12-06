@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from tempfile import TemporaryDirectory
 
 from fat_fish.memory.mem0_adapter import Mem0Adapter
+from fat_fish.memory.runtime import AUTO_RECALL_MIN_COSINE
 
 
 def verify(directory):
@@ -124,6 +125,66 @@ def verify(directory):
         recovered.close()
 
 
+def verify_card_contract(directory):
+    scope = "card-contract"
+    summary = [{"role": "user", "content": "Query and passage encoding use different inputs."}]
+    adapter = Mem0Adapter(directory, api_key="offline-probe")
+    try:
+        for card_id, expires in (("first", "2099-01-01"), ("second", "2000-01-01")):
+            adapter.add(summary, scope, card_id, infer=False, expiration_date=expires,
+                        metadata={"card_id": card_id, "card_version": 1})
+        ids = {card_id: adapter.scan(scope, card_id)[0]["id"] for card_id in ("first", "second")}
+        assert len(set(ids.values())) == 2
+    finally:
+        adapter.close()
+    adapter = Mem0Adapter(directory, api_key="offline-probe")
+    try:
+        for card_id, memory_id in ids.items():
+            point, = adapter.scan(scope, card_id)
+            assert point["id"] == memory_id and point["metadata"]["card_id"] == card_id
+        hits = adapter.search("Query and passage encoding", scope)
+        assert ids["first"] in {item["id"] for item in hits}
+        assert ids["second"] not in {item["id"] for item in hits}
+        assert adapter.delete(ids["second"], scope)
+        assert not adapter.scan(scope, "second")
+    finally:
+        adapter.close()
+
+
+def verify_recall_relevance(directory):
+    scope = "relevance-contract"
+    memories = (
+        "用户不喜欢被催睡觉，请不要催促其去睡觉。",
+        "User dislikes being prompted to go to sleep and asked the assistant to stop urging them to sleep.",
+        "用户偏好喝无糖乌龙茶。",
+        "用户周六复习线性代数。",
+    )
+    queries = {
+        "舞萌最难的谱面是什么": set(),
+        "舞萌有哪些14.9": set(),
+        "那都有哪些14.9": set(),
+        "如何导出照片": set(),
+        "最近总是睡得太晚": {0, 1},
+        "请以后不要催我睡觉": {0, 1},
+        "睡眠提醒怎么调整": {0, 1},
+        "我平常喝什么茶": {2},
+        "这周怎么复习": {3},
+        "What is my usual bedtime?": {1},
+    }
+    adapter = Mem0Adapter(directory, api_key="offline-probe")
+    try:
+        for index, text in enumerate(memories):
+            adapter.add([{"role": "user", "content": text}], scope, str(index),
+                        infer=False, metadata={"fixture": index})
+        for index, (query, expected) in enumerate(queries.items()):
+            scores = {item["metadata"]["fixture"]: item["score_details"]["semantic_score"]
+                      for item in adapter.search(query, scope, limit=len(memories))}
+            print(json.dumps({"fixture": index, "cosine": scores}))
+            assert {key for key, score in scores.items() if score >= AUTO_RECALL_MIN_COSINE} == expected, index
+    finally:
+        adapter.close()
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "crash":
         crashed = Mem0Adapter(sys.argv[2], api_key="offline-probe")
@@ -135,4 +196,6 @@ if __name__ == "__main__":
         os._exit(42)
     with TemporaryDirectory() as directory:
         verify(directory)
+        verify_card_contract(directory)
+        verify_recall_relevance(directory)
     print("PASS: persistent SDK storage, rollback, scope isolation and recall during model wait")

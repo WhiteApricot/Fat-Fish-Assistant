@@ -4,6 +4,8 @@
 
 全局及当前会话的联网开关都开启，并有可用的 DeepSeek 凭据。用 `/websearch` 查看会话状态。可要求查公开资料，或提交一个 DeepSeek 能访问的公开 HTTP(S) 链接。
 
+使用 `/websearch sources` 查看当前会话的来源显示，使用 `/websearch sources off` 隐藏网页检索来源，`/websearch sources on` 恢复。这个开关只控制回答中的来源显示，搜索、阅读和记忆的来源校验仍按原规则运行。
+
 ## 文件
 
 PDF、Word、PowerPoint、Excel、EPUB 和 MOBI 使用 DeepSeek 官方 `deepseek-flash` 解析。纯文本和 HTML 可在获得读取权限后直接解码。文档解析失败时也会尝试文本读取。每轮最多 3 份、合计 8 MiB，纯文本合计限 64 KiB。再次核对原文时可以重发附件。

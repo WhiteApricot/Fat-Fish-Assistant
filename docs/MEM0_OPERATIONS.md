@@ -20,3 +20,7 @@ Linux 无界面实例应在 AstrBot 配置中设置 `dashboard.enable=false`。F
 SQLite 至少为 3.51.3。Windows 安装入口为受管 Python 安装固定版本的 SQLite。升级前先停止实例，使用自备解释器时核对其实际加载的 SQLite 版本。操作系统崩溃或突然断电可能丢失近期已提交的事务。
 切换前备份及验证恢复，回退时保留数据库及 WAL 文件。
 详见 [SQLite 持久性与 Checkpoint](developer/SQLITE_CLAIM_PERFORMANCE.md)。
+
+## 内容卡验收与回退
+
+先在隔离实例验证 `content_cards: true`。已有治理库增量创建卡片表，保持原记忆目录。回退时停服备份，再将该开关设为 `false` 并重启同版程序。待发布卡片停止领取，已经发布的卡片停止注入。保留治理库与向量目录以便对账；回退操作无需删除索引或清空既有数据。旧二进制兼容性需单独核验。

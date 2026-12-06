@@ -131,13 +131,13 @@ class Mem0Adapter:
             self.client.close()
             raise
 
-    def add(self, messages, namespace, operation_id, *, infer=True):
+    def add(self, messages, namespace, operation_id, *, infer=True, metadata=None, expiration_date=None):
         self._writes.attempted = set()
         self._writes.embedding_failures = set()
         try:
             results = self.sdk.add(messages, user_id=namespace, infer=infer, metadata={
-                "ffa_operation_id": operation_id, "ffa_scope_id": namespace,
-            })["results"]
+                **(metadata or {}), "ffa_operation_id": operation_id, "ffa_scope_id": namespace,
+            }, expiration_date=expiration_date)["results"]
             if (self._writes.embedding_failures
                     or self._writes.attempted != {str(item["id"]) for item in results}):
                 raise RuntimeError("Mem0 reported a partial vector write")
@@ -158,7 +158,7 @@ class Mem0Adapter:
         if local is not None:
             local.foreground = True
         try:
-            return self.sdk.search(query, filters={"user_id": namespace}, top_k=limit)["results"]
+            return self.sdk.search(query, filters={"user_id": namespace}, top_k=limit, explain=True)["results"]
         finally:
             if local is not None:
                 local.foreground = False

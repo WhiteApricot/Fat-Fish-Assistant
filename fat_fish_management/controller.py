@@ -55,6 +55,7 @@ P3_PATCH_TRANSITIONS = {
         'dd56fd48672960996e2354068f9bc1b18cf19b251051bad21c74039607e853cf': 10,
         '4ceaa69c97a195cd093de050e9b247025672d45197aad61d7f523add71773183': 11,
         '4af65c9b77e2bd124bdfdf46d5934a287f2e14aa5a5bc1d16058eef4917fcdc6': 11,
+        '4454c89c368762958e3238d9d46b41a995f6254777adbdf6db6cb0566dd3e7a2': 12,
     },
     'astrbot_plugin_continuous_message': {
         '58c96c43504a68b4a7da54a8c3b6db8aea11730fb88964244e6f97f1ef5d4957': 4,

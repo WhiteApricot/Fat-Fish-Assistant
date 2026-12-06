@@ -33,6 +33,7 @@
 | 人格条目 | `/persona list`、`/persona add 内容`。全局设置见 `/globalpersona help`。 |
 | 新建对话 | 私聊 `/new` |
 | 联网与自然语言操作 | 主人或全局管理员用 `/websearch global on\|off` 和 `/naturalcommand global on\|off` 管理全局开关，省略 `on` 或 `off` 查看状态。全局默认关闭。全局开启后，普通成员可在本人私聊、群管理员可在获准群内用对应的 `/websearch on\|off` 或 `/naturalcommand on\|off` 管理当前会话。 |
+| 网页来源显示 | `/websearch sources` 查看，`/websearch sources on\|off` 切换当前会话的搜索及网页阅读来源显示，默认开启。普通成员可设置本人私聊，群管理员可设置本群。 |
 | 群参与冷却 | 群管理员可用 `/groupsettings cooldown 秒数` |
 | 群限制 | `/blacklist list`、`/blacklist add 账号`、`/blacklist remove 账号`。可用一条原生 @ 选取目标成员。 |
 | 提醒与回执 | `/remind help`、`/history`、`/undo` |

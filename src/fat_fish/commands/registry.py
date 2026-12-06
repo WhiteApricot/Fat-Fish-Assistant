@@ -18,7 +18,7 @@ ROUTES = {
     'undo': {'': {0}, '*': {1}},
     'new': {'': {0}},
     'naturalcommand': {'': {0}, 'on': {1}, 'off': {1}, 'global': {1, 2}},
-    'websearch': {'': {0}, 'on': {1}, 'off': {1}, 'global': {1, 2}},
+    'websearch': {'': {0}, 'on': {1}, 'off': {1}, 'global': {1, 2}, 'sources': {1, 2}},
     'memory': {'': {0}, 'help': {1}, 'reset': {1}, 'search': {2}, 'update': {3}, 'delete': {2},
                'status': {1}, 'on': {1}, 'off': {1}},
     'groupmemory': {'': {0}, 'help': {1}, 'reset': {1}, 'search': {2}, 'update': {3}, 'delete': {2},
@@ -52,6 +52,8 @@ def is_lookup(command):
     if command.name not in ROUTES:
         return False
     if command.args == ("help",) or command.name == "help":
+        return True
+    if command.name == "websearch" and command.args == ("sources",):
         return True
     if command.name in {"naturalcommand", "websearch"} and command.args == ("global",):
         return True

@@ -1,5 +1,6 @@
 {
   "enabled": false,
+  "content_cards": false,
   "model": "deepseek-flash",
   "bot_namespace": "ffa",
   "top_k": 5,
