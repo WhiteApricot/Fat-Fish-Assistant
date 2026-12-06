@@ -151,6 +151,13 @@ def dynamic_evidence(reference, response):
     dynamic = mapping(modules, "module_dynamic")
     major = mapping(dynamic, "major")
     opus = mapping(major, "opus")
+    basic = mapping(item, "basic")
+    comment_oid = basic.get("comment_id_str")
+    comment_type = basic.get("comment_type")
+    comment_target = None
+    if (isinstance(comment_oid, str) and re.fullmatch(r"[1-9][0-9]{0,23}", comment_oid)
+            and type(comment_type) is int and comment_type in {11, 17}):
+        comment_target = {"oid": comment_oid, "type": comment_type}
     body = mapping(dynamic, "desc").get("text")
     body_field = "desc.text" if isinstance(body, str) and body.strip() else None
     if body_field is None:
@@ -169,6 +176,7 @@ def dynamic_evidence(reference, response):
             "type": item.get("type"), "author": author.get("name"), "author_id": str(author.get("mid") or "") or None,
             "published": author.get("pub_time"), "published_at": dynamic_timestamp(author.get("pub_ts")),
             "media_type": major.get("type"),
+            "comment_target": comment_target,
         },
         "text": body[:12000],
         "body_available": bool(body),
@@ -350,7 +358,8 @@ def bot_session_matches(cli, home, expected_uid):
 
 def project_comment_page(raw, reference, aid, *, page, sort):
     """Project bounded, explicitly sampled comments without exposing author identifiers."""
-    if (not isinstance(raw, dict) or raw.get("ok") is not True or raw.get("bvid") != reference.native_id
+    key = "dynamic_id" if reference.kind == "dynamic" else "bvid"
+    if (not isinstance(raw, dict) or raw.get("ok") is not True or raw.get(key) != reference.native_id
             or str(raw.get("aid")) != aid or raw.get("page") != page or raw.get("sort") != sort
             or not isinstance(raw.get("items"), list) or len(raw["items"]) > 24
             or type(raw.get("total")) is not int or raw["total"] < 0):
@@ -395,6 +404,26 @@ def verified_video_tool(reference, cli):
             or not bot_session_matches(tool, home, os.getenv("FFA_BILI_BOT_UID"))):
         return None
     return tool, home
+
+
+async def read_dynamic_comments(reference, tool, target):
+    from fat_fish.external_platform.bili_dynamic_detail import whale_public_environment
+
+    def read_page():
+        bridge = Path(__file__).parent.parent / "external_platform" / "bili_dynamic_comments.mjs"
+        with tool_scratch("ffa-bili-dynamic-comments-") as home:
+            result = _run_read_process(["node", str(bridge), str(tool.parent), reference.native_id,
+                                        target["oid"], str(target["type"])],
+                                       cwd=home, env=whale_public_environment(home))
+        if result.returncode or len(result.stdout) > 64000:
+            return None
+        return project_comment_page(json.loads(result.stdout), reference, target["oid"], page=1, sort="hot")
+
+    try:
+        evidence = await _finish_blocking_read(read_page)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        evidence = None
+    return evidence or {"status": "unavailable", "reason": "无法核验动态的公开评论页"}
 
 
 async def read_target_comments(target, aid, *, page, sort):
@@ -653,6 +682,7 @@ async def read(reference, *, include_comments=False, owner_dynamic=False):
                 reader = WhalePublicDynamicReader(cli.parent)
                 detail = await reader.read(reference.native_id)
                 result = dynamic_evidence(reference, detail)
+                public_comment_target = result.get("metadata", {}).get("comment_target")
                 account, profile = os.getenv("FFA_BILI_BOT_UID"), os.getenv("FFA_BILI_WHALE_PROFILE_DIR")
                 if owner_dynamic and account and profile and result["status"] == "partial" and not result["body_available"]:
                     try:
@@ -668,6 +698,9 @@ async def read(reference, *, include_comments=False, owner_dynamic=False):
                         result["authenticated_read_status"] = (
                             "body_missing" if authenticated["status"] == "partial" else "unavailable"
                         )
+                if include_comments and result["status"] in {"partial", "complete"}:
+                    result["comments"] = (await read_dynamic_comments(reference, cli, public_comment_target)
+                                          if public_comment_target else {"status": "target_unverified"})
         elif reference.kind == "video":
             result = await _finish_blocking_read(read_whale, reference, os.getenv("FFA_BILI_WHALE_CLI"), include_comments)
         else:

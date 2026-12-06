@@ -48,6 +48,23 @@ class BilibiliReadTests(unittest.TestCase):
         item["id_str"] = "9999"
         self.assertEqual(dynamic_evidence(reference, output)["status"], "unavailable")
 
+    def test_dynamic_comments_bind_exact_unsigned_object_id_and_type(self):
+        from fat_fish.integrations.bilibili_read import project_comment_page
+
+        ref = resolve("https://www.bilibili.com/opus/1234")
+        item = {"id_str": "1234", "basic": {"comment_id_str": "9051", "comment_type": 11}}
+        evidence = dynamic_evidence(ref, {"code": 0, "data": {"item": item}})
+        coords = evidence["metadata"]["comment_target"]
+        self.assertEqual(coords, {"oid": "9051", "type": 11})
+        raw = {"ok": True, "dynamic_id": "1234", "aid": "9051", "page": 1, "sort": "hot", "total": 1,
+               "items": [{"rpid": "73", "text": "fixture", "replies": 0}]}
+        self.assertEqual(project_comment_page(raw, ref, coords["oid"], page=1, sort="hot")["status"], "sampled")
+        self.assertIsNone(project_comment_page({**raw, "dynamic_id": "2"}, ref, coords["oid"], page=1, sort="hot"))
+        self.assertIsNone(project_comment_page({**raw, "aid": "1234"}, ref, coords["oid"], page=1, sort="hot"))
+        item["basic"]["comment_type"] = 1
+        evidence = dynamic_evidence(ref, {"code": 0, "data": {"item": item}})
+        self.assertIsNone(evidence["metadata"]["comment_target"])
+
     def test_missing_dynamic_description_and_photo_count_are_unknown(self):
         reference = resolve("https://www.bilibili.com/opus/1234")
         dynamic = {"desc": None, "major": {"type": "MAJOR_TYPE_DRAW", "draw": {"items": []}}}
