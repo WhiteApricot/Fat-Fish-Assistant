@@ -49,6 +49,12 @@ class ReadTurnReceipt:
                     raise DshProtocolError("Unexpected DSH turn start")
                 turn = number
             elif event_type == "user/message":
+                source = data.get("source")
+                if (turn is not None and reply is None and data.get("id") != self.message_id
+                        and isinstance(source, dict) and source.get("kind") == "runtime-context"
+                        and source.get("form") == "snapshot"):
+                    # rc.5 records its own per-turn context as a user-role message.
+                    continue
                 if turn is None or prompt_seen or data.get("id") != self.message_id:
                     raise DshProtocolError("DSH prompt does not match turn")
                 prompt_seen = True

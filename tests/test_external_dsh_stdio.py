@@ -106,10 +106,17 @@ class DshSessionTests(unittest.IsolatedAsyncioTestCase):
             "content": [{"type": "text", "text": "Evidence summary"}],
         })
         end = event("turn/end", turn=3, reason={"kind": "completed"})
-        receipt = ReadTurnReceipt("test", "msg", (start, prompt, answer, end))
-        self.assertEqual(receipt.assistant_text(), "Evidence summary")
+        context = event("user/message", id="runtime-context-message",
+                        source={"kind": "runtime-context", "form": "snapshot"})
+        for events in ((start, prompt, answer, end),
+                       (start, context, prompt, answer, end),
+                       (start, prompt, context, answer, end)):
+            receipt = ReadTurnReceipt("test", "msg", events)
+            self.assertEqual(receipt.assistant_text(), "Evidence summary")
         for events in (
             (start, prompt, answer),
+            (start, context, answer, end),
+            (start, prompt, event("user/message", id="other", source={"kind": "user"}), answer, end),
             (start, prompt, answer, event("turn/end", turn=3, reason={"kind": "aborted"})),
             (start, event("user/message", id="other"), answer, end),
             (start, prompt, answer, answer, end),
