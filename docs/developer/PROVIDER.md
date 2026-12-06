@@ -99,7 +99,7 @@ B 站私信只有在已核验对端和当前会话授权有效时才建立本平
 
 主人用 `/bili schedule on <IANA 时区> <开始 HH:MM> <结束 HH:MM> <带时区到期时间>` 设置当日内的探索窗口，用 `/bili schedule off` 撤销。计划固定启用时的 Bot 兴趣修订，需要可用的 DSH 装配。窗口内原子入队每天最多一次，跨重启及同日改计划去重。已触发时可通过 schedule 查看最新任务 ID 并使用 status 读取。窗口外跳过错过的执行。
 
-Linux 宿主可配置 FFA_DSH_READONLY_LAUNCHER 与 FFA_DSH_READONLY_LAUNCHER_SHA256，Core 每次校验启动器并传入一次性目录、只读配置和作用域 ID。仅专用 FFA_DSH_MODEL_API_KEY 可进入子进程，平台凭据与宿主环境不继承。示例 examples/config/dsh-readonly-bwrap.sh 用于无网络隔离探测；生产模型调用须提供经验证的仅模型出站通道。默认不启用。
+Linux 宿主可配置 FFA_DSH_READONLY_LAUNCHER 与 FFA_DSH_READONLY_LAUNCHER_SHA256，Core 每次校验启动器并传入实例私有目录内的一次性目录、只读配置和作用域 ID。示例会替换沙箱中的 /tmp，因此工作区的绑定源需位于该临时挂载之外。仅专用 FFA_DSH_MODEL_API_KEY 可进入子进程，平台凭据与宿主环境不继承。示例 examples/config/dsh-readonly-bwrap.sh 用于无网络隔离探测；生产模型调用须提供经验证的仅模型出站通道。默认不启用。
 
 探索只在 Provider 声明完整阅读时，将证据交给另一个持久切片复用 N01 Content Card 与关联记忆。卡片主体是从 Bot 命名空间及执行账号派生的独立 UUID，来源授权复验主人身份及当前 Bot。未自动授予任何聊天会话召回权。当前指定视频属于部分材料，不产生 Bot 经历卡。
 

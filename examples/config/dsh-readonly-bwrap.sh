@@ -3,7 +3,8 @@
 set -eu
 scratch=$1
 patch=$2
-case "$scratch" in /*/ffa-dsh-*) ;; *) exit 2 ;; esac
+# bwrap replaces /tmp. The bind source must live in the instance private directory.
+case "$scratch" in /tmp/*|/var/tmp/*) exit 2 ;; /*/ffa-dsh-*) ;; *) exit 2 ;; esac
 test -d "$scratch/work" && test -d "$scratch/home" && test -f "$patch"
 test -x /usr/bin/bwrap && test -x /opt/deepseek-harness/bin/dsh
 # Only the scratch volume is writable. The model key is deliberately absent in this offline profile.

@@ -245,7 +245,7 @@ class PlatformGateway:
             summarizer = self._external_summarizer
             if summarizer is None:
                 try:
-                    summarizer = configured_dsh()
+                    summarizer = configured_dsh(scratch_root=self.path.parent.resolve())
                 except ValueError:
                     logger.warning("FFA DSH launcher configuration is invalid")
             self._external_reads = OwnerReadTasks(self.path.with_name("ffa-external-reads.db"),

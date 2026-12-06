@@ -216,11 +216,12 @@ class DshLauncherTests(unittest.IsolatedAsyncioTestCase):
             path = Path(root) / "launcher"
             path.write_bytes(b"trusted launcher")
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
-            launcher = DshLauncher(path, digest, model_key="fixture-model-only")
+            launcher = DshLauncher(path, digest, model_key="fixture-model-only", scratch_root=Path(root))
             scope = SessionScope("runtime", "principal", "room", "task")
             with patch("fat_fish.external_platform.dsh_launcher.DshStdio", Transport):
                 async with launcher.open(scope) as (_, cwd):
                     self.assertTrue(cwd.is_dir())
+                    self.assertEqual(cwd.parent.parent, Path(root))
                     self.assertTrue(Path(seen["env"]["DSH_HOME"]).is_dir())
                     self.assertEqual(seen["env"]["DEEPSEEK_API_KEY"], "fixture-model-only")
                     self.assertNotIn("USERPROFILE", seen["env"])
