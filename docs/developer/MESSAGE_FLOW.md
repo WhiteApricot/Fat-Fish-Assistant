@@ -27,3 +27,5 @@ QQ 消息由 SnowLuma 经反向 OneBot WebSocket 送到 AstrBot。飞书消息�
 撤回由原生适配器核验来源，Runtime 再核对当前授权。Gateway 按原会话、作者和消息标识取消相关待发回复，交给记忆桥清理可追溯的活动、派生记录与上下文。清理能覆盖的范围取决于原消息证据和平台通知。
 
 AstrBot 调度器触发提醒检查，FFA 保存在提醒记录中的完整会话键决定投递目标。依赖原生连接的权限刷新遇到离线时延后，无须占用授权失败重试次数。已知授权撤销会终止投递，状态未知的发送按账本核验。[提醒分派](../../src/fat_fish/reminders/dispatch.py) · [提醒存储](../../src/fat_fish/reminders/reminders.py)
+
+网页搜索和阅读在工具边界验证当前会话授权。`/websearch sources` 管理响应的来源显示偏好，按私聊 Principal 或群 Scope 持久保存。关闭时工具不给模型附来源列表，卡片仍使用已校验的内部回执和 URL。

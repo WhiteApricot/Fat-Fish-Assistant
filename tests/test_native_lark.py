@@ -456,8 +456,9 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
                   "server_tool_calls": [{"calls": [{"kind": "read_link", "status": "completed",
                                                    "page": {"url": url, "title": "Fixture"}}]}]}
 
-        async def call(text, name, *, proactive=False):
+        async def call(text, name, *, proactive=False, sources=True):
             event = NativeEvent(text=text)
+            event.set_extra("_ffa_websearch_show_sources", sources)
             event.set_extra("_ffa_platform_admission", SimpleNamespace(principal_id="fixture"))
             event.set_extra("_ffa_message_event", convert(event))
             request = SimpleNamespace(func_tool=None, system_prompt="")
@@ -496,6 +497,14 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
             reply = await call(question, "ffa_read_url")
             self.assertEqual(json.loads(reply)["资料"], "Yes")
             self.assertEqual(callback.await_args.args[:4], (url, "Fixture", "Source-grounded summary", ()))
+            result["content"] = json.dumps({"answer": f"Yes [source]({url})",
+                                            "source_summary": "Source-grounded summary"})
+            hidden = json.loads(await call(question, "ffa_read_url", sources=False))
+            self.assertNotIn("来源", hidden)
+            self.assertNotIn(url, hidden["资料"])
+            self.assertEqual(callback.await_args.args[:4], (url, "Fixture", "Source-grounded summary", ()))
+
+            result["content"] = json.dumps({"answer": "Yes", "source_summary": "Source-grounded summary"})
             callback.reset_mock()
             self.assertIn("Yes", await call(question, "ffa_read_url", proactive=True))
             callback.assert_awaited_once()

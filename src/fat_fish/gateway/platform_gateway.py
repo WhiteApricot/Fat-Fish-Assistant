@@ -231,7 +231,7 @@ class PlatformGateway:
     async def _settings_command(self, runtime, message, admission, words, event):
         reply = self.chat_settings.command(event, message, admission, runtime.permissions,
                                            event.get_extra("_ffa_platform_authorize"))
-        if words[0] in {"/websearch", "/webresearch"} and reply and "开启" in reply and "已关闭" not in reply:
+        if words[0] in {"/websearch", "/webresearch"} and words[1:2] != ["sources"] and reply and "开启" in reply and "已关闭" not in reply:
             from fat_fish.integrations.deepseek_chatbot import session_application_key
 
             get_config = getattr(self.context, "get_config", None)

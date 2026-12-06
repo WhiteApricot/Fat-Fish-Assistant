@@ -278,6 +278,15 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("简短", receipts[0])
         self.assertIn("标准", receipts[1])
 
+    async def test_websearch_sources_is_scoped_and_defaults_to_visible(self):
+        owner = Account(self.providers[0], "31")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        self.assertIn("开启", (await self.event(owner, "/websearch sources")).sent[0])
+        self.assertIn("关闭", (await self.event(owner, "/websearch sources off")).sent[0])
+        self.assertIs((await self.event(owner, "普通消息")).get_extra("_ffa_websearch_show_sources"), False)
+        self.assertIn("开启", (await self.event(owner, "/websearch sources on")).sent[0])
+        self.assertIs((await self.event(owner, "普通消息")).get_extra("_ffa_websearch_show_sources"), True)
+
     async def test_memory_search_receipt_only_reaches_relevant_followup(self):
         owner = Account(self.providers[0], "31")
         self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
