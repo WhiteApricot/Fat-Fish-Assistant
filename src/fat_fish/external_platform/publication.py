@@ -51,6 +51,10 @@ class PublicationStore:
                 CREATE TABLE IF NOT EXISTS publication_experience (
                     id TEXT PRIMARY KEY, ready REAL NOT NULL, expires REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS publication_autonomous_comment (
+                    id TEXT PRIMARY KEY, account TEXT NOT NULL, target TEXT NOT NULL,
+                    revision INTEGER NOT NULL, reserved REAL NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS publication_approval_event (
                     event TEXT PRIMARY KEY
                 );
@@ -148,6 +152,46 @@ class PublicationStore:
             """, (operation, owner, version, digest, self.clock())).fetchone()
             return json.loads(row["body"]) if row else None
 
+
+    def claim_autonomous_comment(self, owner, operation, payload, *, revision, authorize):
+        """Reserve one externally authorized public comment under the single Bot's rolling quota."""
+        if (type(revision) is not int or revision < 1 or payload.get("kind") != "bilibili_comment"
+                or payload.get("root") is not None or payload.get("parent") is not None):
+            raise ValueError("Invalid autonomous comment policy claim")
+        body, digest = self._encode_payload(owner, operation, payload)
+        account, target = payload["account"], payload["target"]
+        with self._transaction() as db:
+            if not authorize() or self._unknown_comments(db, account):
+                return None
+            now = self.clock()
+            if db.execute("""
+                SELECT 1 FROM publication_autonomous_comment c JOIN publication p USING(id)
+                WHERE c.account=? AND p.state!='not_submitted'
+                AND (c.reserved>? OR (c.target=? AND c.reserved>?))
+                LIMIT 1
+            """, (account, now - 86_400, target, now - 30 * 86_400)).fetchone():
+                return None
+            if not db.execute("""
+                INSERT OR IGNORE INTO publication VALUES (?, ?, 1, ?, ?, 'unknown', NULL, NULL, NULL)
+            """, (operation, owner, body, digest)).rowcount:
+                return None
+            db.execute("INSERT INTO publication_version VALUES (?, 1, ?, ?)", (operation, body, digest))
+            db.execute("INSERT INTO publication_autonomous_comment VALUES (?, ?, ?, ?, ?)",
+                       (operation, account, target, revision, now))
+        return 1, digest
+
+    @staticmethod
+    def _unknown_comments(db, account):
+        return db.execute("""
+            SELECT 1 FROM publication
+            WHERE state='unknown' AND json_extract(body, '$.kind')='bilibili_comment'
+              AND json_extract(body, '$.account')=?
+            LIMIT 1
+        """, (account,)).fetchone() is not None
+
+    def has_unresolved_comments(self, account):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            return self._unknown_comments(db, account)
 
     def operation_state(self, owner, operation, version, digest, *, require_live_manual=False):
         with closing(sqlite3.connect(self.path, timeout=5)) as db:

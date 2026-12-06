@@ -240,7 +240,9 @@ class PlatformGateway:
         if self._stopping:
             raise PermissionError("Gateway is stopping")
         if self._external_reads is None:
+            from fat_fish.external_platform.autonomous_comments import AutonomousComments
             from fat_fish.external_platform.dsh_launcher import configured_dsh
+            from fat_fish.external_platform.interaction_settings import InteractionSettings
 
             summarizer = self._external_summarizer
             if summarizer is None:
@@ -252,11 +254,13 @@ class PlatformGateway:
             async def publication_experiences():
                 await self.memory_bridge.flush_publication_experiences(self.path.with_name("ffa-external-operations.db"))
 
+            comments = AutonomousComments(self.path.with_name("ffa-external-operations.db"),
+                                          InteractionSettings(self.path.with_name("ffa-external-policy.db")))
             self._external_reads = OwnerReadTasks(self.path.with_name("ffa-external-reads.db"),
                                                   self.communication, self.chat_settings.read,
                                                   summarizer=summarizer,
                                                   memory_handoff=self.memory_bridge.exploration_completed,
-                                                  maintenance=publication_experiences)
+                                                  maintenance=publication_experiences, autonomous_comments=comments)
             self._external_reads.daily_summary = self._daily_summaries(self._external_reads)
         self._external_reads.scheduler.start()
         return self._external_reads

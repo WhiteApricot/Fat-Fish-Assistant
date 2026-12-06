@@ -82,6 +82,34 @@ class CommentPublicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reopened.due_experiences(), [])
         self.publisher.submit.assert_awaited_once()
 
+    async def test_autonomous_comment_reserves_policy_quota_and_stops_after_unknown(self):
+        intent = CommentIntent(self.intent.target, self.intent.oid, self.intent.comment_type, "public fixture")
+        row = {**self.row, "root": "0", "parent": "0", "body": intent.body}
+
+        async def submit(proposed, check):
+            self.assertEqual(proposed, intent)
+            await asyncio.to_thread(check, "42")
+            return "60"
+
+        self.publisher.submit.side_effect = submit
+        self.publisher.read_public.return_value = None
+
+        async def send(operation, allowed):
+            return await self.service.dispatch_autonomous("owner", operation, intent, revision=3,
+                                                          experience_origin="origin", authorize=lambda: allowed)
+
+        self.assertEqual(await send("disabled", False), {"state": "not_claimed"})
+        result = await send("automatic", True)
+        self.assertEqual(result["state"], "unknown")
+        self.timeline[0] += 31 * 86400
+        self.assertEqual(await send("other", True), {"state": "not_claimed"})
+        self.publisher.submit.assert_awaited_once()
+        self.publisher.read_public.return_value = row
+        proof = await self.service.reconcile("owner", result["operation"], result["version"], result["fingerprint"],
+                                             authorize=lambda: True)
+        self.assertEqual(proof, "succeeded")
+        self.assertEqual(self.ledger.due_experiences()[0][0], "automatic")
+
     async def test_missing_tool_credentials_do_not_consume_dispatch_again(self):
         self.approve()
         self.publisher.submit.side_effect = NotSubmitted("profile_of_tool")

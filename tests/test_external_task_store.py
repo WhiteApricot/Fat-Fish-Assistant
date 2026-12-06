@@ -580,6 +580,54 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("experience", tasks.status(event, "owner", partial)["result"])
             memory.assert_awaited_once()
 
+    async def test_autonomous_comment_separates_proposal_from_write_and_rechecks_policy(self):
+        from dataclasses import replace
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
+        from fat_fish.core.identity import Role
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        address = ProviderId("qq", "fixture")
+        room = Conversation(address, "bot", ChatKind.PRIVATE, "owner", "default")
+        message = MessageEvent(room, Account(address, "owner"), "autonomy", 0, "/bili explore")
+        runtime = SimpleNamespace(authorize=lambda _: SimpleNamespace(role=Role.OWNER, principal_id="owner-id"))
+        url = "https://www.bilibili.com/opus/1234"
+        config = {"global_features": {"webresearch": True},
+                  "external_interests": {"bot": {"42": {"enabled": True, "revision": 1, "topics": {"铁路": {}}}}}}
+        proposed = AsyncMock(return_value="这个描述细节很清楚")
+        agent = SimpleNamespace(choose=AsyncMock(), summarize=AsyncMock(return_value={"status": "generated"}),
+                                suggest_comment=proposed)
+        revision = [7]
+        submit = AsyncMock(return_value={"state": "succeeded"})
+        operator = SimpleNamespace(revision=lambda: revision[0], submit=submit)
+        result = json.dumps({"status": "complete", "authentication": "anonymous", "text": "人工材料",
+                             "source": {"kind": "dynamic", "native_id": "1234", "url": url}})
+        with tempfile.TemporaryDirectory() as root, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}):
+            tasks = OwnerReadTasks(Path(root) / "queue.db", lambda: runtime, lambda: config,
+                                   summarizer=agent, autonomous_comments=operator)
+            job = tasks.submit_exploration(message, "owner-id", url)
+            with patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", AsyncMock(return_value=result)):
+                for _ in range(3):
+                    self.assertTrue(await tasks.scheduler.executor.run_once())
+                proposed.assert_not_awaited()
+                submit.assert_not_awaited()
+                revision[0] = 8
+                self.assertTrue(await tasks.scheduler.executor.run_once())
+            self.assertEqual(tasks.status(message, "owner-id", job)["result"]["interaction"]["state"], "revoked")
+            proposed.assert_not_awaited()
+            submit.assert_not_awaited()
+            fresh = tasks.submit_exploration(replace(message, message_id="fresh-autonomy"), "owner-id", url)
+            with patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", AsyncMock(return_value=result)):
+                for _ in range(4):
+                    self.assertTrue(await tasks.scheduler.executor.run_once())
+                proposed.assert_awaited_once()
+                submit.assert_not_awaited()
+                self.assertTrue(await tasks.scheduler.executor.run_once())
+            submit.assert_awaited_once()
+            self.assertEqual(tasks.status(message, "owner-id", fresh)["result"]["interaction"]["state"], "succeeded")
+
     async def test_scheduled_exploration_is_once_per_day_and_revision_bound(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch

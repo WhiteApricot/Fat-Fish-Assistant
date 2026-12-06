@@ -48,13 +48,26 @@ class CommentPublication:
         payload = await asyncio.to_thread(self.ledger.claim, owner, operation, version, digest, authorize=authorize)
         if payload is None or (intent := self._intent(payload)) is None:
             return "not_claimed"
+        return await self._dispatch(owner, operation, version, digest, intent, authorize=authorize, manual=True)
+
+    async def dispatch_autonomous(self, owner, operation, intent, *, revision, experience_origin, authorize):
+        payload = comment_document(intent, self.publisher.account, experience_origin=experience_origin)
+        claim = await asyncio.to_thread(self.ledger.claim_autonomous_comment, owner, operation, payload,
+                                        revision=revision, authorize=authorize)
+        if claim is None:
+            return {"state": "not_claimed"}
+        version, digest = claim
+        status = await self._dispatch(owner, operation, version, digest, intent, authorize=authorize, manual=False)
+        return {"state": status, "operation": operation, "version": version, "fingerprint": digest}
+
+    async def _dispatch(self, owner, operation, version, digest, intent, *, authorize, manual):
         submitted_at = None
 
         def check(account):
             nonlocal submitted_at
             if (submitted_at is not None or account != self.publisher.account or not authorize()
                     or self.ledger.operation_state(owner, operation, version, digest,
-                                                   require_live_manual=True) != "unknown"):
+                                                   require_live_manual=manual) != "unknown"):
                 raise PermissionError("Comment authorization revoked")
             submitted_at = self.ledger.clock()
 
@@ -75,7 +88,12 @@ class CommentPublication:
                                         native_id=reply, account=self.publisher.account, submitted_at=submitted_at)
         if not saved:
             return "unknown"
-        return await self.reconcile(owner, operation, version, digest, authorize=authorize)
+        try:
+            return await self.reconcile(owner, operation, version, digest, authorize=authorize)
+        except PermissionError:
+            if manual:
+                raise
+            return "unknown"
 
     async def reconcile(self, owner, operation, version, digest, *, authorize):
         if not await asyncio.to_thread(authorize):

@@ -19,13 +19,14 @@ from fat_fish.tasks.store import TaskStore
 
 
 class OwnerReadTasks:
-    def __init__(self, path, runtime, settings, *, summarizer=None, memory_handoff=None, maintenance=None):
+    def __init__(self, path, runtime, settings, *, summarizer=None, memory_handoff=None, maintenance=None, autonomous_comments=None):
         self.store = TaskStore(path)
         self.runtime = runtime
         self.settings = settings
         self.summarizer = summarizer
         self.memory_handoff = memory_handoff
         self.daily_summary = None
+        self.autonomous_comments = autonomous_comments
         self.scheduler = ReadScheduler(ReadExecutor(self.store, self._slice, timeout=45),
                                        enqueue_due=self.enqueue_due, maintenance=maintenance)
 
@@ -290,25 +291,54 @@ class OwnerReadTasks:
         address = room.provider
         plan = seed.get("exploration")
 
-        async def can_read():
-            def check():
-                return (self._account_current(seed)
-                        and self.authorized(message, seed["principal"])
-                        and (not plan or self._exploration_live(plan)))
+        def read_granted():
+            return (self._account_current(seed) and self.authorized(message, seed["principal"])
+                    and (not plan or self._exploration_live(plan)))
 
-            return await asyncio.to_thread(check)
+        async def can_read():
+            return await asyncio.to_thread(read_granted)
 
         if not await can_read():
             raise PermissionError("Owner external read grant changed")
         session_scope = SessionScope(key(address.platform, address.instance, self._platform_account()), seed["principal"],
                                      room.storage_key, lease.task_id)
+        if lease.checkpoint and "comment_proposal" in lease.checkpoint:
+            checkpoint = lease.checkpoint
+            interaction = (await self.autonomous_comments.submit(
+                message, seed["principal"], lease.task_id, checkpoint["evidence"],
+                checkpoint["comment_proposal"], checkpoint["revision"], read_granted,
+            ) if self.autonomous_comments is not None else {"state": "disabled"})
+            return ReadSlice({**checkpoint["evidence"], "interaction": interaction})
+        if lease.checkpoint and "suggest_comment" in lease.checkpoint:
+            checkpoint = lease.checkpoint
+            evidence = checkpoint["suggest_comment"]
+            run = getattr(self.summarizer, "suggest_comment", None)
+
+            async def may_comment():
+                return (self.autonomous_comments is not None and await can_read() and
+                        await asyncio.to_thread(self.autonomous_comments.revision) == checkpoint["revision"])
+
+            if not callable(run) or not await may_comment():
+                return ReadSlice({**evidence, "interaction": {"state": "revoked"}})
+            scope = SessionScope(session_scope.instance, session_scope.principal, session_scope.conversation,
+                                 lease.task_id + ":comment")
+            proposal = await run(scope, evidence, may_comment)
+            if not proposal or not await may_comment():
+                return ReadSlice({**evidence, "interaction": {"state": "skipped"}})
+            return ReadSlice({"evidence": evidence, "comment_proposal": proposal,
+                              "revision": checkpoint["revision"]}, resume_after=0)
         if lease.checkpoint and "experience_evidence" in lease.checkpoint:
             evidence = lease.checkpoint["experience_evidence"]
             outcome = (await self.memory_handoff(message, seed["principal"], lease.task_id, evidence, can_read)
                        if self.memory_handoff is not None else "disabled")
             if not await can_read():
                 raise PermissionError("Exploration memory grant changed")
-            return ReadSlice({**evidence, "experience": outcome})
+            evidence = {**evidence, "experience": outcome}
+            if self.autonomous_comments is not None and evidence.get("authentication") == "anonymous":
+                revision = await asyncio.to_thread(self.autonomous_comments.revision)
+                if revision is not None:
+                    return ReadSlice({"suggest_comment": evidence, "revision": revision}, resume_after=0)
+            return ReadSlice(evidence)
         if lease.checkpoint and "summary_evidence" in lease.checkpoint:
             result = lease.checkpoint["summary_evidence"]
             scope = SessionScope(session_scope.instance, session_scope.principal, session_scope.conversation,
@@ -318,7 +348,8 @@ class OwnerReadTasks:
             if not await can_read():
                 raise PermissionError("Owner external read grant changed")
             evidence = {**result, "summary": summary}
-            if plan and evidence.get("status") == "complete" and self.memory_handoff is not None:
+            if (plan and evidence.get("status") == "complete"
+                    and (self.memory_handoff is not None or self.autonomous_comments is not None)):
                 return ReadSlice({"experience_evidence": evidence}, resume_after=0)
             return ReadSlice(evidence)
         if plan:
