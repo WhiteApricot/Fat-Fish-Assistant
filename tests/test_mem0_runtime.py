@@ -180,8 +180,9 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
         await self.runtime.erase(self.scope, "second")
         self.assertFalse(await self.runtime.evidence_active(known))
         self.backend.resume.set()
-        await asyncio.sleep(.1)
-        self.assertEqual([item.text for item in await self.runtime.recall("query", (self.scope,))], ["normal"])
+        # Wait for the worker's visibility fence to clear after rollback.
+        restored = await self.evidence("normal")
+        self.assertEqual([item.text for item in restored], ["normal"])
         self.assertEqual(await self.runtime.submit(SourceEvent("second", self.scope, "slow", "principal")), "denied")
 
     async def test_restart_republishes_durable_receipt_without_reextracting(self):
