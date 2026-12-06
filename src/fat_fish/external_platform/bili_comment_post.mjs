@@ -81,12 +81,18 @@ const finish = code => {
   const result = submitted ? { id: reply } : { status: 'not_submitted', reason: code === 3 ? 'profile_of_tool' : 'preflight' }
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }) + '\n', () => exit(0))
 }
-process.exit = finish
+class ToolExit extends Error {
+  constructor(code) {
+    super('Fixed comment command exited')
+    this.code = code
+  }
+}
+process.exit = code => { throw new ToolExit(code) }
 console.log = () => {}
 console.error = () => {}
 try {
   await import(pathToFileURL(script).href)
   finish(0)
-} catch {
-  finish(1)
+} catch (error) {
+  finish(error instanceof ToolExit ? error.code : 1)
 }

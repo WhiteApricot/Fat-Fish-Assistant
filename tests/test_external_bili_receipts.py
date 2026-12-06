@@ -20,6 +20,47 @@ class BiliWhaleReceiptTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 comment_result(response, **args, verified_reply={**evidence, field: mismatch})
 
+    def test_fixed_tool_exit_cannot_continue_to_downstream_code(self):
+        import json
+        import os
+        from pathlib import Path
+        import shutil
+        import subprocess
+        import tempfile
+
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("Node is unavailable")
+        bridge_root = Path(__file__).resolve().parents[1] / "src/fat_fish/external_platform"
+        for kind, envelope in (
+            ("dynamic", {"method": "publication/submit", "params": {"body": "fixtures only"}}),
+            ("comment", {"method": "comment/submit", "params": {"target": "https://www.bilibili.com/opus/55",
+                          "oid": "88", "type": 11, "body": "fixtures only", "root": None, "parent": None}}),
+        ):
+            with self.subTest(tool=kind), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                script = root / "commands" / (kind + ".mjs")
+                script.parent.mkdir()
+                marker = root / "after-exit"
+                script.write_text(
+                    "import { writeFileSync } from 'node:fs'\nprocess.exit(3)\n"
+                    "writeFileSync(" + json.dumps(str(marker)) + ", 'continued')\n",
+                    encoding="utf-8",
+                )
+                (root / "lib").mkdir()
+                (root / "lib" / "json-exact.mjs").write_text("export const exactJson = r => r.json()\n")
+                payload = {"jsonrpc": "2.0", "id": 1, **envelope}
+                result = subprocess.run(
+                    [node, str(bridge_root / f"bili_{kind}_post.mjs"), str(root), "42"],
+                    input=json.dumps(payload) + "\n", text=True, capture_output=True, timeout=10,
+                    env={name: val for name, val in os.environ.items()
+                         if name.upper() in {"PATH", "SYSTEMROOT", "WINDIR"}},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["result"],
+                                 {"status": "not_submitted", "reason": "profile_of_tool"})
+                self.assertFalse(marker.exists())
+
     def test_code_zero_without_read_back_remains_unconfirmed(self):
         with self.assertRaises(ValueError):
             comment_result({"code": 0, "data": {"rpid_str": "1002"}}, go=True, exit_code=0,

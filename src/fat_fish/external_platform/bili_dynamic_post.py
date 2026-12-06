@@ -23,6 +23,21 @@ class WhaleTextPublisher:
         if not text.strip() or text.startswith("--") or len(text.encode("utf-8")) > 1500:
             raise NotSubmitted("invalid_text")
         bridge = Path(__file__).with_name("bili_dynamic_post.mjs")
+        result = await self._request(bridge, "publication/submit", {"body": text}, authorize)
+        return result.get("id") if result is not None else None
+
+    async def edit(self, payload, authorize):
+        from fat_fish.external_platform.tool_scratch import tool_scratch
+
+        if not (self.tools / "commands" / "edit-dynamic.mjs").is_file():
+            raise NotSubmitted("preflight")
+        bridge = Path(__file__).with_name("bili_dynamic_edit.mjs")
+        params = {"target": payload["target"], "body": payload["body"],
+                  "previous": payload["previous_body"], "published": payload["published_at"]}
+        with tool_scratch("ffa-bili-edit-") as directory:
+            await self._request(bridge, "publication/edit", params, authorize, directory)
+
+    async def _request(self, bridge, method, params, authorize, *args):
         if not (self.profile / ".bili-ai" / "credentials.json").is_file():
             raise NotSubmitted("profile_of_tool")
         checked = False
@@ -40,13 +55,13 @@ class WhaleTextPublisher:
             return True
 
         try:
-            async with DshStdio(["node", str(bridge), str(self.tools), self.account],
+            async with DshStdio(["node", str(bridge), str(self.tools), self.account, *args],
                                  cwd=self.tools, env=whale_tool_environment(self.profile),
                                  timeout=25, reverse=before_post) as transport:
-                result = await transport.call("publication/submit", {"body": text})
+                result = await transport.call(method, params)
         except DshProtocolError:
             raise OSError("Publication receipt unavailable") from None
         if isinstance(result, dict) and result.get("status") == "not_submitted" and not checked:
             reason = result.get("reason")
             raise NotSubmitted(reason if reason in ("profile_of_tool", "preflight") else "preflight")
-        return result.get("id") if checked and isinstance(result, dict) else None
+        return result if checked and isinstance(result, dict) else None

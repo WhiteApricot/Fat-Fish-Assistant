@@ -59,16 +59,23 @@ const finish = result => {
   input.close()
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }) + '\n', () => exit(0))
 }
-process.exit = code => {
+const finishTool = code => {
   if (code === 0 && resultId) return finish({ id: resultId })
   if (!submitted) return finish({ status: 'not_submitted', reason: code === 3 ? 'profile_of_tool' : 'preflight' })
   exit(code === 0 ? 3 : code)
 }
+class ToolExit extends Error {
+  constructor(code) {
+    super('Fixed publication command exited')
+    this.code = code
+  }
+}
+process.exit = code => { throw new ToolExit(code) }
 console.log = () => {}
 console.error = () => {}
 try {
   await import(pathToFileURL(script).href)
-} catch {
-  if (!submitted) finish({ status: 'not_submitted', reason: 'preflight' })
-  else exit(3)
+  finishTool(0)
+} catch (error) {
+  finishTool(error instanceof ToolExit ? error.code : 1)
 }
