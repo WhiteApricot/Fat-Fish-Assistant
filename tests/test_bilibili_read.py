@@ -97,6 +97,34 @@ class BilibiliReadTests(unittest.TestCase):
         self.assertEqual(result["images_seen"], 1)
 
 
+    def test_article_preserves_inline_image_order_and_bounds_the_projection(self):
+        html = (
+            '<meta property="og:title" content="真实标题"><div id="read-article-holder">'
+            '<p>段落一</p><figure><img src="https://example.invalid/a"><figcaption>图注</figcaption></figure>'
+            '<p>段落二</p><img alt="有 替代文本">' + '<img>' * 22 + '</div>'
+            '<meta property="og:title" content="页脚广告">'
+        )
+        result = article_evidence(html)
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["metadata"]["og:title"], "真实标题")
+        self.assertIn("段落一\n[图片 1 未读取]\n图注\n段落二", result["text"])
+        self.assertNotIn("example.invalid", result["text"])
+        self.assertEqual(result["image_entries"][:2], [
+            {"index": 1, "alt": None}, {"index": 2, "alt": "有 替代文本"},
+        ])
+        self.assertEqual(result["images_seen"], 24)
+        self.assertEqual(len(result["image_entries"]), 20)
+        self.assertTrue(result["image_entries_truncated"])
+
+    def test_article_does_not_accept_multiple_body_containers(self):
+        first = '<div id="read-article-holder">第一页</div>'
+        second = '<div id="read-article-holder">另一个正文</div>'
+        self.assertEqual(article_evidence(first + second)["status"], "unavailable")
+        incomplete = article_evidence('<div id="read-article-holder"><p>仅局部正文</p>')
+        self.assertEqual(incomplete["status"], "partial")
+        self.assertFalse(incomplete["body_container_closed"])
+
+
     def test_dynamic_source_requires_matching_id_and_preserves_limits(self):
         reference = resolve("https://t.bilibili.com/1234")
         self.assertEqual(reference, resolve("https://www.bilibili.com/opus/1234"))

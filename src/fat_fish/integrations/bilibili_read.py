@@ -76,13 +76,18 @@ class Article(HTMLParser):
         self.fields = {}
         self.blocks = []
         self.images = 0
+        self.image_entries = []
+        self.duplicate_body = False
 
     def handle_starttag(self, tag, attrs):
         fields = dict(attrs)
-        if tag == "meta":
+        if tag == "meta" and not self.body and not self.closed:
             key = fields.get("property") or fields.get("name")
             if key in {"og:title", "author", "article:published_time"} and fields.get("content"):
                 self.fields[key] = fields["content"][:400]
+        if self.closed:
+            self.duplicate_body |= tag == "div" and fields.get("id") == "read-article-holder"
+            return
         if tag == "div" and (self.body or fields.get("id") == "read-article-holder"):
             self.body = True
             self.divs += 1
@@ -91,10 +96,13 @@ class Article(HTMLParser):
                 self.ignored += 1
             elif tag == "img" and not self.ignored:
                 self.images += 1
-                alt = fields.get("alt")
-                if alt:
-                    self.blocks.append(f"\n[图片替代文本] {alt[:200]}\n")
-            elif tag in {"p", "br", "li", "blockquote", "h1", "h2", "h3"} and not self.ignored:
+                if len(self.image_entries) < 20:
+                    alt = " ".join((fields.get("alt") or "").split())[:200]
+                    self.image_entries.append({"index": self.images, "alt": alt or None})
+                    # Keep a placeholder in source order even when there is no alternative text.
+                    label = f"图片 {self.images}" + (f" 替代文本：{alt}" if alt else " 未读取")
+                    self.blocks.append(f"\n[{label}]\n")
+            elif tag in {"p", "br", "li", "blockquote", "h1", "h2", "h3", "figcaption"} and not self.ignored:
                 self.blocks.append("\n")
 
     def handle_endtag(self, tag):
@@ -117,6 +125,8 @@ def article_evidence(html):
     article.close()
     lines = [" ".join(line.split()) for line in "".join(article.blocks).splitlines()]
     body = "\n".join(filter(None, lines))
+    if article.duplicate_body:
+        return {"status": "unavailable", "reason": "专栏页面包含多个正文容器，无法确定原文"}
     if not body:
         return {"status": "unavailable", "reason": "未识别到专栏正文，可能是新版页面或访问受限"}
     return {
@@ -126,6 +136,8 @@ def article_evidence(html):
         "body_container_closed": article.closed,
         "truncated": len(body) > 12000,
         "images_seen": article.images,
+        "image_entries": article.image_entries,
+        "image_entries_truncated": article.images > len(article.image_entries),
         "coverage": "仅 HTML 正文提取，未验证原文完整性、分页或图片内容",
     }
 
