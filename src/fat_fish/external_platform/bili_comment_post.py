@@ -106,7 +106,6 @@ class WhaleCommentPublisher:
         return await _finish_blocking_read(read)
 
     async def read_public(self, intent: CommentIntent, reply: str):
-        from fat_fish.external_platform.bili_dynamic_detail import whale_public_environment
         from fat_fish.external_platform.tool_scratch import tool_scratch
         if not isinstance(intent, CommentIntent) or not CommentIntent._id(reply):
             raise ValueError("Invalid comment receipt coordinates")
@@ -117,7 +116,7 @@ class WhaleCommentPublisher:
                 result = _run_read_process(
                     ["node", str(bridge), str(self.tools), intent.target, intent.oid,
                      str(intent.comment_type), reply, intent.root or ""],
-                    cwd=home, env=whale_public_environment(home),
+                    cwd=home, env=whale_tool_environment(home),
                 )
             if result.returncode or not 0 < len(result.stdout) < 16384:
                 raise OSError("Anonymous comment receipt unavailable")

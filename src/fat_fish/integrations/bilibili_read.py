@@ -415,14 +415,13 @@ def verified_video_tool(reference, cli):
 
 
 async def read_dynamic_comments(reference, tool, target):
-    from fat_fish.external_platform.bili_dynamic_detail import whale_public_environment
 
     def read_page():
         bridge = Path(__file__).parent.parent / "external_platform" / "bili_dynamic_comments.mjs"
         with tool_scratch("ffa-bili-dynamic-comments-") as home:
             result = _run_read_process(["node", str(bridge), str(tool.parent), reference.native_id,
                                         target["oid"], str(target["type"])],
-                                       cwd=home, env=whale_public_environment(home))
+                                       cwd=home, env=whale_tool_environment(home))
         if result.returncode or len(result.stdout) > 64000:
             return None
         return project_comment_page(json.loads(result.stdout), reference, target["oid"], page=1, sort="hot")
@@ -465,7 +464,6 @@ async def read_target_thread(target, aid, root, *, page, comment_type=1):
         raise ValueError("Invalid Bilibili thread target")
 
     def read_page():
-        from fat_fish.external_platform.bili_dynamic_detail import whale_public_environment
 
         cli = Path(os.getenv("FFA_BILI_WHALE_CLI", ""))
         if not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
@@ -474,7 +472,7 @@ async def read_target_thread(target, aid, root, *, page, comment_type=1):
         with tool_scratch("ffa-bili-thread-") as home:
             result = _run_read_process(["node", str(bridge), str(cli.parent), aid, reference.native_id,
                                         root, str(page), str(comment_type)], cwd=home,
-                                       env=whale_public_environment(home))
+                                       env=whale_tool_environment(home))
         if result.returncode or len(result.stdout) > 256000:
             return None
         return project_thread_page(json.loads(result.stdout), aid, root, page, comment_type=comment_type)

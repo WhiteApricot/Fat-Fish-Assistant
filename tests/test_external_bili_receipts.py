@@ -186,6 +186,33 @@ class BiliWhaleReceiptTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     asyncio.run(reader.read("42&other=1"))
 
+    def test_public_comment_reader_uses_fresh_tool_environment(self):
+        import asyncio
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from fat_fish.external_platform.bili_comment_post import CommentIntent, WhaleCommentPublisher
+
+        with tempfile.TemporaryDirectory() as root:
+            tools = Path(root) / "tools"
+            script = tools / "commands" / "comment.mjs"
+            script.parent.mkdir(parents=True)
+            script.touch()
+            profile = Path(root) / "bot"
+            publisher = WhaleCommentPublisher(tools, profile, "42")
+            intent = CommentIntent("https://www.bilibili.com/opus/1234", "9051", 11, "test")
+
+            def run(argv, *, cwd, env):
+                self.assertEqual(argv[-5:], [intent.target, "9051", "11", "99", ""])
+                self.assertNotEqual(Path(cwd), profile)
+                self.assertEqual(env["HOME"], str(cwd))
+                self.assertNotIn("DEEPSEEK_API_KEY", env)
+                return SimpleNamespace(returncode=0, stdout=b"null")
+
+            with patch("fat_fish.external_platform.bili_comment_post._run_read_process", side_effect=run):
+                self.assertIsNone(asyncio.run(publisher.read_public(intent, "99")))
+
     def test_owner_dynamic_fallback_never_upgrades_private_body_to_public_evidence(self):
         import asyncio
         import json
