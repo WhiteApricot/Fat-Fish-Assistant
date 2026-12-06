@@ -878,7 +878,8 @@ class PlatformGateway:
         version, digest = draft["version"], draft["digest"]
         receipt = (f"B 站动态完整文本预览（公开，纯文本）\n草稿 {operation} · 版本 {version}\n"
                    f"{document['body']}\n\n确认命令：/bili publish approve {operation} {version} {digest}")
-        if await self._send_command_receipt(event, None, receipt, management=True) != "submitted":
+        if await self._send_command_receipt(
+                event, None, receipt, management=True, authorized=lambda: asyncio.to_thread(is_owner)) != "submitted":
             return f"未确认完整预览送达。请使用 /bili publish preview {operation} 重试。"
         if await asyncio.to_thread(is_owner):
             await asyncio.to_thread(ledger.previewed, principal, operation, version, digest)

@@ -153,6 +153,17 @@ class DailyPolicyCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("第一行\n第二行", preview)
             original = re.search(r"/bili publish approve .*", preview).group()
             self.assertIn("尚未完成预览", await command(original, "approval-1"))
+
+            async def owner_revoked_at_delivery(event, command, text, *, management, authorized):
+                runtime.authorize = lambda _: None
+                self.assertFalse(await authorized())
+                return "not_submitted"
+
+            gateway._send_command_receipt.side_effect = owner_revoked_at_delivery
+            self.assertIn("未确认完整预览送达", await command("/bili publish preview draft-1", "revoked"))
+            runtime.authorize = lambda _: owner
+            gateway._send_command_receipt.side_effect = None
+            self.assertIn("尚未完成预览", await command(original, "approval-after-revocation"))
             gateway._send_command_receipt.return_value = "submitted"
             self.assertIsNone(await command("/bili publish preview draft-1", "preview-1"))
             self.assertIn("已记录", await command(original, "approval-2"))
