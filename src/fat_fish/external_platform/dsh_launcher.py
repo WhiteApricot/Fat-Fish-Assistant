@@ -1,6 +1,6 @@
 """Opt-in boundary for a pinned, externally isolated DSH launcher."""
 
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 import hashlib
 import hmac
 import os
@@ -10,6 +10,7 @@ import sys
 import tempfile
 
 from fat_fish.external_platform.dsh_evidence import DshEvidenceSummarizer
+from fat_fish.external_platform.dsh_evidence_broker import write_tool_overlay
 from fat_fish.external_platform.dsh_stdio import DshStdio
 
 
@@ -26,7 +27,7 @@ class DshLauncher:
             raise ValueError("DSH launcher requires an absolute path and pinned SHA256")
 
     @asynccontextmanager
-    async def open(self, scope):
+    async def open(self, scope, *, evidence=None):
         path = self.executable.resolve(strict=True)
         with path.open("rb") as stream:
             actual = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -42,8 +43,14 @@ class DshLauncher:
             env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "DSH_HOME": str(home), "LANG": "C.UTF-8"}
             if self.model_key:
                 env["DEEPSEEK_API_KEY"] = self.model_key
-            argv = [str(path), str(root), str(patch), scope.session_id]
-            async with DshStdio(argv, cwd=cwd, env=env) as transport:
+            async with AsyncExitStack() as stack:
+                reverse = None
+                if evidence is not None:
+                    socket_path = await stack.enter_async_context(evidence.open(root))
+                    patch = write_tool_overlay(patch, root, socket_path)
+                    reverse = lambda frame: evidence.approve(frame, scope)
+                argv = [str(path), str(root), str(patch), scope.session_id]
+                transport = await stack.enter_async_context(DshStdio(argv, cwd=cwd, env=env, reverse=reverse))
                 yield transport, cwd
 
 
@@ -62,4 +69,7 @@ def configured_dsh(*, scratch_root):
         raise ValueError("Invalid DSH model identifier")
     key = os.getenv("FFA_DSH_MODEL_API_KEY")
     runtime = DshLauncher(launcher, digest, model_key=key, scratch_root=scratch_root)
-    return DshEvidenceSummarizer(runtime.open, model=model)
+    scoped = os.getenv("FFA_DSH_SCOPED_EVIDENCE", "0")
+    if scoped not in {"0", "1"}:
+        raise ValueError("Invalid DSH scoped evidence setting")
+    return DshEvidenceSummarizer(runtime.open, model=model, scoped_evidence=scoped == "1")

@@ -30,16 +30,19 @@ class ReadTurnReceipt:
     message_id: str
     events: tuple[dict, ...]
 
-    def assistant_text(self):
+    def assistant_text(self, *, required_tool=None):
         """Project a single committed reply correlated to the queued prompt."""
         turn = None
         prompt_seen = False
         completed = False
         reply = None
+        requested_call = None
+        call_step = None
+        tool_result_seen = False
         for event in self.events:
             event_type = event.get("type")
             data = event.get("data")
-            if event_type not in {"turn/start", "user/message", "assistant/message", "turn/end"}:
+            if event_type not in {"turn/start", "user/message", "assistant/message", "tool/call", "tool/result", "turn/end"}:
                 continue
             if not isinstance(data, dict) or completed:
                 raise DshProtocolError("Unexpected DSH turn event")
@@ -65,12 +68,44 @@ class ReadTurnReceipt:
                 blocks = message.get("content") if isinstance(message, dict) else None
                 if not isinstance(blocks, list) or any(not isinstance(block, dict) for block in blocks):
                     raise DshProtocolError("Invalid DSH content blocks")
-                if any(block.get("type") not in {"text", "thinking"} for block in blocks):
+                tool_calls = [block for block in blocks if block.get("type") == "tool-call"]
+                if tool_calls:
+                    step = data.get("step")
+                    if len(tool_calls) != 1:
+                        raise DshProtocolError("Expected one DSH tool request")
+                    call = tool_calls[0]
+                    if (required_tool is None or requested_call is not None
+                            or type(step) is not int or step < 1
+                            or any(block.get("type") not in {"tool-call", "thinking"} for block in blocks)
+                            or call.get("name") != required_tool[0] or not isinstance(call.get("id"), str)
+                            or not call["id"] or not _empty_arguments(call.get("arguments"))):
+                        raise DshProtocolError("Unexpected DSH tool request")
+                    requested_call = call["id"], step
+                    continue
+                if (required_tool is not None and (not tool_result_seen or type(data.get("step")) is not int
+                                                   or data["step"] <= call_step)
+                        or any(block.get("type") not in {"text", "thinking"} for block in blocks)):
                     raise DshProtocolError("Unexpected DSH output content")
                 parts = [block.get("text") for block in blocks if block.get("type") == "text"]
                 if any(not isinstance(part, str) for part in parts):
                     raise DshProtocolError("Invalid DSH output text")
                 reply = "\n".join(parts).strip()
+            elif event_type == "tool/call":
+                if (required_tool is None or requested_call is None or call_step is not None
+                        or reply is not None or data.get("turn") != turn
+                        or (data.get("callId"), data.get("step")) != requested_call
+                        or data.get("name") != required_tool[0] or not _empty_arguments(data.get("arguments"))):
+                    raise DshProtocolError("Unexpected DSH tool execution")
+                call_step = requested_call[1]
+            elif event_type == "tool/result":
+                message = data.get("message")
+                if (required_tool is None or call_step is None or tool_result_seen or reply is not None
+                        or data.get("turn") != turn or data.get("step") != call_step
+                        or not isinstance(message, dict) or message.get("role") != "tool"
+                        or message.get("toolCallId") != requested_call[0] or message.get("isError") is not False
+                        or message.get("content") != [{"type": "text", "text": required_tool[1]}]):
+                    raise DshProtocolError("Unexpected DSH tool result")
+                tool_result_seen = True
             else:
                 if not prompt_seen or data.get("turn") != turn or data.get("reason") != {"kind": "completed"}:
                     raise DshProtocolError("DSH turn did not complete")
@@ -78,6 +113,15 @@ class ReadTurnReceipt:
         if not completed or not reply or len(reply) > 16000:
             raise DshProtocolError("DSH turn has no usable committed reply")
         return reply
+
+
+def _empty_arguments(arguments):
+    if not isinstance(arguments, str) or len(arguments) > 64:
+        return False
+    try:
+        return json.loads(arguments) == {}
+    except ValueError:
+        return False
 
 
 class DshReadSessions:

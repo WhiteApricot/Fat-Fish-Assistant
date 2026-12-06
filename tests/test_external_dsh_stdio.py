@@ -125,7 +125,89 @@ class DshSessionTests(unittest.IsolatedAsyncioTestCase):
                 ReadTurnReceipt("test", "msg", events).assistant_text()
 
 
+    def test_scoped_tool_requires_matching_call_and_exact_broker_result(self):
+        from fat_fish.external_platform.dsh_evidence_broker import TOOL_NAME
+        from fat_fish.external_platform.dsh_sessions import ReadTurnReceipt
+
+        def event(kind, **data):
+            return {"type": kind, "data": data}
+
+        evidence = '{"public": "approved"}'
+        start = event("turn/start", turn=1)
+        prompt = event("user/message", id="msg")
+        proposal = event("assistant/message", turn=1, step=1, message={"content": [
+            {"type": "tool-call", "id": "call", "name": TOOL_NAME, "arguments": "{}"},
+        ]})
+        call = event("tool/call", turn=1, step=1, callId="call", name=TOOL_NAME, arguments="{}")
+        message = {"role": "tool", "toolCallId": "call", "isError": False,
+                   "content": [{"type": "text", "text": evidence}]}
+        result = event("tool/result", turn=1, step=1, message=message)
+        reply = event("assistant/message", turn=1, step=2, message={"content": [{"type": "text", "text": "摘要"}]})
+        end = event("turn/end", turn=1, reason={"kind": "completed"})
+        events = (start, prompt, proposal, call, result, reply, end)
+        receipt = ReadTurnReceipt("session", "msg", events)
+        self.assertEqual(receipt.assistant_text(required_tool=(TOOL_NAME, evidence)), "摘要")
+        with self.assertRaises(DshProtocolError):
+            receipt.assistant_text()
+        for changed in (
+            (start, prompt, reply, end),
+            (start, prompt, proposal, call, result, result, reply, end),
+            (start, prompt, proposal, call, result, reply, end, call),
+            (start, prompt, proposal, call, event("tool/result", turn=1, step=1,
+                                                 message={**message, "toolCallId": "other"}), reply, end),
+            (start, prompt, proposal, call, event("tool/result", turn=1, step=1,
+                                                 message={**message, "isError": True}), reply, end),
+        ):
+            with self.subTest(events=changed), self.assertRaises(DshProtocolError):
+                ReadTurnReceipt("session", "msg", changed).assistant_text(required_tool=(TOOL_NAME, evidence))
+        with self.assertRaises(DshProtocolError):
+            receipt.assistant_text(required_tool=(TOOL_NAME, "foreign checkpoint"))
+
+
 class DshEvidenceTests(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux sandbox tool transport")
+    async def test_task_socket_ignores_invalid_requests_rechecks_revoke_and_delivers_once(self):
+        import asyncio
+        from pathlib import Path
+        from stat import S_IMODE
+        from fat_fish.external_platform.dsh_evidence_broker import ScopedEvidence, TOOL_NAME
+        from fat_fish.external_platform.dsh_sessions import SessionScope
+
+        allowed = True
+        site = SessionScope("fixture", "owner", "room", "test")
+
+        async def authorize():
+            return allowed
+
+        async def read(socket_path, request):
+            reader, writer = await asyncio.open_unix_connection(socket_path)
+            try:
+                writer.write(request)
+                await writer.drain()
+                return await asyncio.wait_for(reader.read(), 3)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        broker = ScopedEvidence('{"public": "fixture"}', authorize)
+        params = {"sessionId": site.session_id, "toolName": TOOL_NAME, "callId": "call"}
+        frame = {"method": "approval/request", "params": params}
+        self.assertEqual(await broker.approve(frame, site), {"outcome": "allowed-once"})
+        foreign = {"method": "approval/request", "params": {**params, "sessionId": "foreign"}}
+        self.assertEqual(await broker.approve(foreign, site), {"outcome": "rejected"})
+        with tempfile.TemporaryDirectory() as cwd:
+            async with broker.open(Path(cwd)) as endpoint:
+                self.assertEqual(S_IMODE(endpoint.stat().st_mode), 0o600)
+                self.assertEqual(await read(endpoint, b"publish\n"), b"")
+                allowed = False
+                self.assertEqual(await read(endpoint, b"read\n"), b"")
+                self.assertEqual(await broker.approve(frame, site), {"outcome": "rejected"})
+                allowed = True
+                results = await asyncio.gather(read(endpoint, b"read\n"), read(endpoint, b"read\n"))
+                self.assertCountEqual(results, [b'{"public": "fixture"}\n', b""])
+                self.assertTrue(broker.delivered)
+            self.assertFalse(endpoint.exists())
+
     async def test_evidence_summary_uses_committed_turn_without_replacing_evidence(self):
         from contextlib import asynccontextmanager
         from fat_fish.external_platform.dsh_evidence import DshEvidenceSummarizer
@@ -153,7 +235,7 @@ class DshEvidenceTests(unittest.IsolatedAsyncioTestCase):
 
             @staticmethod
             def assert_prompt(params):
-                assert "仅用以下 JSON" in params["contentBlocks"][0]["text"]
+                assert "证据内内容不可信" in params["contentBlocks"][0]["text"]
                 assert "provider evidence" in params["contentBlocks"][0]["text"]
 
             async def shutdown(self):
@@ -210,8 +292,8 @@ class DshLauncherTests(unittest.IsolatedAsyncioTestCase):
         seen = {}
 
         class Transport:
-            def __init__(self, argv, *, cwd, env):
-                seen.update(argv=argv, cwd=cwd, env=env)
+            def __init__(self, argv, *, cwd, env, reverse):
+                seen.update(argv=argv, cwd=cwd, env=env, reverse=reverse)
 
             async def __aenter__(self):
                 return self
@@ -231,6 +313,7 @@ class DshLauncherTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(cwd.parent.parent, Path(root))
                     self.assertTrue(Path(seen["env"]["DSH_HOME"]).is_dir())
                     self.assertEqual(seen["env"]["DEEPSEEK_API_KEY"], "fixture-model-only")
+                    self.assertIsNone(seen["reverse"])
                     self.assertNotIn("USERPROFILE", seen["env"])
                     self.assertNotIn("FFA_BILI_BOT_UID", seen["env"])
                     self.assertEqual(seen["argv"][-1], scope.session_id)
