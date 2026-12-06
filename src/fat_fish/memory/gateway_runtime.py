@@ -232,6 +232,13 @@ class Mem0GatewayMemory:
                 "不要要求用户再发一遍或主动提出代为写入；本轮是否已经写入可用 /memory search 关键词核对。"
                 "只在用户询问记忆状态时解释此流程。"
             )
+            if self.settings.get("content_cards") is True:
+                from fat_fish.integrations.web_search import explicit_link_read
+
+                # The fresh read can replace the same card before reply submission.
+                # A source-bound question uses the current page, without stale memory evidence.
+                if explicit_link_read(message.text):
+                    return
             if not message.text.strip() or sensitive_information(message.text):
                 return
             grants = ({"principal": admission.principal_id, "purpose": "private_chat"}
