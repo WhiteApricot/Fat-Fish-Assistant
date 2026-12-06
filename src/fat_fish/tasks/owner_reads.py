@@ -117,6 +117,16 @@ class OwnerReadTasks:
                              subtitles={"part": part, "cid": cid, "language": language})
 
 
+    def submit_creator_activity(self, message, principal, parent):
+        status = self.status(message, principal, parent)
+        result = status["result"] if status and status["state"] == "succeeded" else None
+        source = result.get("source", {}) if result else {}
+        creator = result.get("metadata", {}).get("author_id") if result else None
+        if (source.get("kind") not in {"video", "dynamic"} or not isinstance(creator, str)
+                or not re.fullmatch(r"[1-9][0-9]{0,23}", creator)):
+            raise ValueError("Creator activity requires verified creator metadata")
+        return self._enqueue(message, principal, source["url"], creator=creator)
+
     def submit_frames(self, message, principal, parent, *, include_audio=False):
         from fat_fish.external_platform.bili_media import media_tools_configured
 
@@ -362,6 +372,10 @@ class OwnerReadTasks:
             result = await bilibili_read.read_target_thread(seed["target"], **thread)
         elif comments := seed.get("comments"):
             result = await bilibili_read.read_target_comments(seed["target"], **comments)
+        elif creator := seed.get("creator"):
+            from fat_fish.external_platform.bili_creator_activity import read_creator_activity
+
+            result = await read_creator_activity(creator)
         elif frames := seed.get("frames"):
             from fat_fish.external_platform.bili_media import read_video_frames
 
@@ -372,7 +386,7 @@ class OwnerReadTasks:
             result = json.loads(await bilibili_read.read_target(seed["target"], include_comments=True, **options))
         if not await can_read():
             raise PermissionError("Owner external read grant changed")
-        if (self.summarizer is not None and not any(key in seed for key in ("comments", "thread", "subtitles", "search", "frames"))
+        if (self.summarizer is not None and not any(key in seed for key in ("comments", "thread", "subtitles", "search", "frames", "creator"))
                 and result.get("status") in {"partial", "complete"}
                 and result.get("authentication") != "verified_bot"):
             return ReadSlice({"summary_evidence": result}, resume_after=0)

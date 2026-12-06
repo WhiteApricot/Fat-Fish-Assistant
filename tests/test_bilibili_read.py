@@ -262,6 +262,25 @@ class BilibiliChatRoutingTests(unittest.IsolatedAsyncioTestCase):
     async def test_search_with_link_never_creates_card_even_with_full_result(self):
         await self.check_dynamic_route(revoke=False, complete=True, search=True)
 
+    async def test_creator_activity_is_bound_to_creator_and_only_provides_references(self):
+        from unittest.mock import patch
+        from fat_fish.external_platform.bili_creator_activity import read_creator_activity
+
+        activity = {"creator": "42", "rows": [
+            {"id": "150", "published_at": 100, "type": 4},
+            {"id": "150", "published_at": 100, "type": 4},
+            {"id": "151?private=true", "published_at": 101, "type": 2},
+        ]}
+        with patch("fat_fish.external_platform.bili_creator_activity._read", return_value=activity) as read:
+            result = await read_creator_activity("42")
+        read.assert_called_once_with("42")
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["creator"]["url"], "https://space.bilibili.com/42")
+        self.assertEqual(result["items"], [
+            {"url": "https://www.bilibili.com/opus/150", "published_at": 100, "platform_type": 4},
+        ])
+        self.assertNotIn("text", result)
+
     async def test_platform_read_works_without_a_generic_web_key(self):
         await self.check_dynamic_route(revoke=False, web_key="")
 

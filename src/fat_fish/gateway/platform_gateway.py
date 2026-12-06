@@ -370,6 +370,14 @@ class PlatformGateway:
                 return "请提供不含链接或敏感内容的公开搜索关键词。"
             tasks.scheduler.notify()
             return f"搜索已入队：{task}。使用 /bili status {task} 查看候选。"
+        if len(args) == 2 and args[0] == "creator":
+            tasks = self._start_external_reads()
+            try:
+                task = await asyncio.to_thread(tasks.submit_creator_activity, message, admission.principal_id, args[1])
+            except ValueError:
+                return "请提供当前私聊已核验创作者的视频或动态任务 ID。"
+            tasks.scheduler.notify()
+            return f"创作者公开活动读取已入队：{task}。使用 /bili status {task} 查看。"
         if len(args) == 2 and args[0] in {"frames", "media"}:
             tasks = self._start_external_reads()
             try:
@@ -426,7 +434,7 @@ class PlatformGateway:
             return f"任务状态：{status['state']}。\n{data[:1600]}{suffix}"
 
         if args not in {(), ("interact",), ("interact", "on"), ("interact", "off")}:
-            return "用法：/bili interact [on|off]、/bili read <链接>、/bili search <公开关键词>、/bili comments <视频任务 ID> <页码> [hot|time]、/bili thread <样本任务 ID> <根评论 ID> <页码>、/bili subtitles <视频任务 ID> <分 P> <语言>、/bili <frames|media> <视频任务 ID>、/bili status <任务 ID>、/bili cancel <任务 ID>、/bili feedback <B 站链接> <评价>、/bili policy"
+            return "用法：/bili interact [on|off]、/bili read <链接>、/bili search <公开关键词>、/bili comments <视频任务 ID> <页码> [hot|time]、/bili thread <样本任务 ID> <根评论 ID> <页码>、/bili subtitles <视频任务 ID> <分 P> <语言>、/bili creator <任务 ID>、/bili <frames|media> <视频任务 ID>、/bili status <任务 ID>、/bili cancel <任务 ID>、/bili feedback <B 站链接> <评价>、/bili policy"
         enabled = args[-1] == "on" if len(args) == 2 else None
 
         def apply():
