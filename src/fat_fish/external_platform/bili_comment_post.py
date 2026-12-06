@@ -1,7 +1,7 @@
 """Dispatch one exact comment through the pinned BiliWhale command."""
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 import re
@@ -55,6 +55,8 @@ class WhaleCommentPublisher:
             raise ValueError("Comment intent required")
         if not (self.profile / ".bili-ai" / "credentials.json").is_file():
             raise NotSubmitted("profile_of_tool")
+        if intent.parent is not None:
+            await self._require_public_parent(intent)
         bridge = Path(__file__).with_name("bili_comment_post.mjs")
         params = {"target": intent.target, "oid": intent.oid, "type": intent.comment_type,
                   "body": intent.body, "root": intent.root, "parent": intent.parent}
@@ -86,6 +88,23 @@ class WhaleCommentPublisher:
             raise NotSubmitted(reason if reason in {"preflight", "profile_of_tool"} else "preflight")
         reply = result.get("id")
         return reply if checked and CommentIntent._id(reply) else None
+
+    async def _require_public_parent(self, intent):
+        # The receipt bridge queries roots and nested replies through different routes.
+        top_level = intent.root == intent.parent
+        lookup = replace(intent, root=None, parent=None) if top_level else intent
+        try:
+            row = await self.read_public(lookup, intent.parent)
+        except (OSError, ValueError):
+            raise NotSubmitted("preflight") from None
+        if (not isinstance(row, dict) or row.get("oid") != intent.oid
+                or type(row.get("type")) is not int or row["type"] != intent.comment_type
+                or row.get("reply") != intent.parent or row.get("root") != ("0" if top_level else intent.root)
+                or type(row.get("visibility")) is not int or row["visibility"] != 0
+                or not CommentIntent._id(row.get("author"))
+                or (top_level and row.get("parent") != "0")
+                or (not top_level and not CommentIntent._id(row.get("parent")))):
+            raise NotSubmitted("preflight")
 
     async def mention_name(self, peer):
         if not CommentIntent._id(peer) or peer == self.account:

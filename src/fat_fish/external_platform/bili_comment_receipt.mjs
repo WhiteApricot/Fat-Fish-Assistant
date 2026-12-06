@@ -32,7 +32,7 @@ for (let pn = 1; pn <= 3 && !found; pn += 1) {
   const endpoint = root ? '/x/v2/reply/reply' : '/x/v2/reply'
   const raw = await read(endpoint, args)
   if (raw.code !== 0 || !raw.data || (root && (getId(raw.data.root) !== root ||
-      String(raw.data.root.oid) !== oid || String(raw.data.root.type) !== type))) process.exit(3)
+      String(raw.data.root.oid) !== oid || String(raw.data.root.type) !== type || raw.data.root.state !== 0))) process.exit(3)
   const rows = raw.data.replies
   if (!Array.isArray(rows) || rows.length === 0) break
   found = rows.find(item => getId(item) === reply)

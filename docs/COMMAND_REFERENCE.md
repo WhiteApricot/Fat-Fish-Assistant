@@ -37,7 +37,7 @@
 | 探索 | 配置隔离 DSH 后使用 `/bili explore`，也可提供一个已授权探索的公开视频或动态链接。 `/bili schedule on <IANA 时区> <开始 HH:MM> <结束 HH:MM> <带时区的到期时间>` 设置日内窗口，`/bili schedule off` 关闭。 |
 | 自主日总结 | `/bili policy` 查看策略，`/bili policy off` 撤销。`/bili policy on <IANA 时区> <有时区的到期时间> <范围> [每日额度] [开始HH:MM 结束HH:MM]` 配置；范围为 summary、highlight 或 both。默认每日一篇，默认时段为授权时区 21:00 至当天结束。 |
 | 纯文本动态 | `/bili publish draft <正文>` 生成公开纯文本预览，`/bili publish edit <草稿 ID> <当前版本> <正文>` 产生新版。按预览提示确认精确版本。启用平台发送后可用 `/bili publish send <草稿 ID> <版本> <指纹>`，结果待核验时用同参数的 `reconcile`。 |
-| B 站评论与回复 | 主人使用 `/bili comment draft <已读任务ID> <正文>` 或 `/bili comment reply <评论样本任务ID> <评论ID> <正文>`。使用 `/bili comment edit <ID> <当前版本> <正文>` 修订正文，按预览提示确认新版。开启评论提交后可用 `/bili comment send <ID> <版本> <指纹>`，结果未知时以同参数运行 `reconcile`。 |
+| B 站评论与回复 | 主人使用 `/bili comment draft <已读任务ID> <正文>` 或 `/bili comment reply <评论样本任务ID> <评论ID> <正文>`。使用 `/bili comment edit <ID> <当前版本> <正文>` 修订正文，按预览提示确认新版。开启评论提交后可用 `/bili comment send <ID> <版本> <指纹>`，回复发送前会重新核对公开父链。目标已不可见或归属不符时不会提交。结果未知时以同参数运行 `reconcile`。 |
 
 搜索仅返回候选。视频、图文动态及专栏可能只取得部分证据，具体范围以任务回执为准。动态发送和 B 站私信需要独立的 Bot 登录与相应能力配置，真实发布成功以平台回读为准。[Provider 配置与验收边界](developer/PROVIDER.md)
 

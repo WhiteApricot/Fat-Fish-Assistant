@@ -3,12 +3,49 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from fat_fish.communication.model import NotSubmitted
-from fat_fish.external_platform.bili_comment_post import CommentIntent
+from fat_fish.external_platform.bili_comment_post import CommentIntent, WhaleCommentPublisher
 from fat_fish.external_platform.comment_publication import CommentPublication, comment_document
 from fat_fish.external_platform.publication import PublicationStore
+
+
+class WhaleReplyPreflightTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        base = Path(folder.name)
+        (base / "commands").mkdir()
+        (base / "commands" / "comment.mjs").touch()
+        (base / ".bili-ai").mkdir()
+        (base / ".bili-ai" / "credentials.json").touch()
+        self.publisher = WhaleCommentPublisher(base, base, "42")
+        self.intent = CommentIntent("https://www.bilibili.com/opus/1234", "5678", 11, "fixture", "28", "29")
+        self.row = {"oid": "5678", "type": 11, "reply": "29", "root": "28", "parent": "28",
+                    "author": "43", "visibility": 0}
+
+    async def test_deleted_restricted_or_mismatched_parent_never_reaches_submit_bridge(self):
+        for row in (None, {**self.row, "oid": "4"}, {**self.row, "root": "20"},
+                    {**self.row, "visibility": 17}, {**self.row, "reply": "60"},
+                    {**self.row, "type": 17}, {**self.row, "author": ""}):
+            with self.subTest(row=row), patch.object(self.publisher, "read_public", AsyncMock(return_value=row)), patch(
+                "fat_fish.external_platform.bili_comment_post.DshStdio"
+            ) as bridge:
+                with self.assertRaisesRegex(NotSubmitted, "preflight"):
+                    await self.publisher.submit(self.intent, lambda _: self.fail("Unexpected authorization"))
+                bridge.assert_not_called()
+
+    async def test_verified_root_and_nested_parent_use_separate_receipt_coordinates(self):
+        from dataclasses import replace
+
+        root = replace(self.intent, parent="28")
+        root_row = {**self.row, "reply": "28", "root": "0", "parent": "0"}
+        with patch.object(self.publisher, "read_public", AsyncMock(side_effect=[root_row, self.row])) as read:
+            await self.publisher._require_public_parent(root)
+            read.assert_awaited_once_with(replace(root, root=None, parent=None), "28")
+            await self.publisher._require_public_parent(self.intent)
+            self.assertEqual(read.await_args.args, (self.intent, "29"))
 
 
 class CommentPublicationTests(unittest.IsolatedAsyncioTestCase):
