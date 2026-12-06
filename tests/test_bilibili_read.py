@@ -54,6 +54,25 @@ class BilibiliReadTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     whale_public_tool_environment(root / "third")
 
+    def test_audio_sample_reports_only_bounded_signal_evidence(self):
+        from struct import pack
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+        from fat_fish.external_platform.bili_media import _sample_audio
+
+        with TemporaryDirectory() as directory:
+            sample_root = Path(directory)
+            self.assertEqual(_sample_audio(Path("sandbox"), sample_root, {})["status"], "unavailable")
+            (sample_root / "first.mp4").touch()
+            pulse = pack("<hhh", 0, 1000, -1000)
+            with patch("fat_fish.external_platform.bili_media._run_read_process",
+                       return_value=SimpleNamespace(returncode=0, stdout=pulse)):
+                evidence = _sample_audio(Path("sandbox"), sample_root, {})
+            self.assertEqual(evidence["status"], "sampled")
+            self.assertEqual(evidence["covered_seconds"], 3 / 16_000)
+            self.assertLess(evidence["rms_dbfs"], 0)
+            self.assertIn("未转写", evidence["coverage"])
+
     def test_only_known_hosts_and_paths(self):
         self.assertEqual(resolve("https://www.bilibili.com/video/BV1xx411c7mD?x=1").native_id, "BV1xx411c7mD")
         self.assertEqual(resolve("https://www.bilibili.com/read/cv123").kind, "article")

@@ -116,7 +116,7 @@ class OwnerReadTasks:
                              subtitles={"part": part, "cid": cid, "language": language})
 
 
-    def submit_frames(self, message, principal, parent):
+    def submit_frames(self, message, principal, parent, *, include_audio=False):
         from fat_fish.external_platform.bili_media import media_tools_configured
 
         status = self.status(message, principal, parent)
@@ -130,7 +130,10 @@ class OwnerReadTasks:
                 or not 1 <= duration <= 90 or not isinstance(pages[0], dict)
                 or pages[0].get("number") != 1 or not pages[0].get("cid")):
             raise ValueError("Frames need a verified short, single-part video and admitted media tools")
-        return self._enqueue(message, principal, source["url"], frames={"cid": pages[0]["cid"], "duration": duration})
+        frames = {"cid": pages[0]["cid"], "duration": duration}
+        if include_audio:
+            frames["include_audio"] = True
+        return self._enqueue(message, principal, source["url"], frames=frames)
 
     def submit_exploration(self, message, principal, target=None):
         if not self.authorized(message, principal):

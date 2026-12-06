@@ -3,9 +3,11 @@
 import hashlib
 import hmac
 import json
+from math import log10, sqrt
 import os
 from pathlib import Path
 import re
+from struct import iter_unpack
 import subprocess
 import sys
 
@@ -36,19 +38,19 @@ def _pinned_path(name):
     return executable
 
 
-async def read_video_frames(target, *, cid, duration):
+async def read_video_frames(target, *, cid, duration, include_audio=False):
     reference = resolve(target)
     if (not media_tools_configured() or reference is None or reference.kind != "video"
             or not reference.native_id.startswith("BV") or not isinstance(cid, str)
             or not re.fullmatch(r"[1-9][0-9]{0,23}", cid) or type(duration) is not int or not 1 <= duration <= 90):
         return {"status": "unavailable", "reason": "不支持当前视频、分 P 或安全媒体配置"}
     try:
-        return await _finish_blocking_read(_capture, reference, cid, duration)
+        return await _finish_blocking_read(_capture, reference, cid, duration, include_audio)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return {"status": "unavailable", "reason": "未取得预算内的视频画面样本"}
 
 
-def _capture(reference, cid, duration):
+def _capture(reference, cid, duration, include_audio):
     cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
     profile = Path(os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "")
     uid = os.getenv("FFA_BILI_BOT_UID") or ""
@@ -72,6 +74,14 @@ def _capture(reference, cid, duration):
             ["node", str(bridge), str(cli.parent), reference.native_id, cid, str(duration), scratch],
             cwd=scratch, env=env, timeout=34,
         )
+        evidence = _project_frames(result, reference, cid, duration)
+        if include_audio:
+            evidence["audio"] = _sample_audio(launcher, scratch, env)
+            evidence["coverage"] = "受限画面与音频样本。未理解画面内容、转写音频或验证完整阅读。"
+    return evidence
+
+
+def _project_frames(result, reference, cid, duration):
     if result.returncode or not 0 < len(result.stdout) < 8192:
         raise OSError("Media tool did not return verified sample metadata")
     data = json.loads(result.stdout)
@@ -94,4 +104,30 @@ def _capture(reference, cid, duration):
         "media_bytes": data["bytes"],
         "sample_sheet_bytes": data["sheet_bytes"],
         "coverage": "已生成受限画面样本。时间表示抽帧请求，未核验画面含义、音频或完整阅读。",
+    }
+
+
+def _sample_audio(launcher, scratch, env):
+    files = list(Path(scratch).glob("*.mp4"))
+    if len(files) != 1:
+        return {"status": "unavailable", "reason": "未取得可核验的音频容器"}
+    try:
+        sample = _run_read_process(
+            [str(launcher), "-loglevel", "error", "-i", str(files[0]), "-map", "0:a:0",
+             "-t", "12", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"],
+            cwd=scratch, env=env, timeout=6,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {"status": "unavailable", "reason": "未在预算内完成音频采样"}
+    if sample.returncode or not 0 < len(sample.stdout) <= 384_000 or len(sample.stdout) % 2:
+        return {"status": "unavailable", "reason": "音轨或音频采样不可用"}
+    count = len(sample.stdout) // 2
+    rms = sqrt(sum(value * value for (value,) in iter_unpack("<h", sample.stdout)) / count)
+    return {
+        "status": "sampled",
+        "sample_rate_hz": 16_000,
+        "channel_count": 1,
+        "covered_seconds": count / 16_000,
+        "rms_dbfs": round(20 * log10(rms / 32768), 2) if rms else None,
+        "coverage": "零点开始的受限音频信号测量。未转写或识别声音含义。",
     }
