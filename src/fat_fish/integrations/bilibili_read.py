@@ -654,12 +654,10 @@ async def read_target_subtitles(target, *, part, cid, language):
 
 
 def whale_tool_environment(home):
-    # The fixed scripts use USERPROFILE for traffic state and their own login file.
-    env = dict(os.environ, USERPROFILE=str(home), DSH_HOME=str(home / "dsh"))
-    for name in ("BILI_WHALE_CONFIG", "BILI_TRAFFIC_TEST", "NODE_TEST_CONTEXT", "NODE_OPTIONS", "BILI_NO_CACHE"):
-        env.pop(name, None)
-
-    return env
+    # Use only the platform runtime environment and this tool's independent profile.
+    inherited = {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "LANG"}
+    env = {name: value for name, value in os.environ.items() if name.upper() in inherited}
+    return dict(env, USERPROFILE=str(home), HOME=str(home), DSH_HOME=str(Path(home) / "dsh"))
 
 
 def run_whale(cli, command, native_id, home, *options):

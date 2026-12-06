@@ -1,9 +1,28 @@
+import os
+from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from fat_fish.integrations.bilibili_read import article_evidence, claims, dynamic_evidence, resolve, video_evidence
 
 
 class BilibiliReadTests(unittest.TestCase):
+    def test_whale_subprocess_only_inherits_platform_runtime_environment(self):
+        from fat_fish.integrations.bilibili_read import whale_tool_environment
+
+        home = Path("isolated") / "bot"
+        parent = {
+            "PATH": "trusted-node", "SYSTEMROOT": "system", "HOME": "operator-profile",
+            "USERPROFILE": "operator-profile", "DSH_HOME": "operator-agent-data",
+            "DEEPSEEK_API_KEY": "unrelated-model-secret", "BILI_ME_MID": "999",
+            "NODE_OPTIONS": "--require operator-script",
+        }
+        with patch.dict(os.environ, parent, clear=True):
+            child = whale_tool_environment(home)
+        self.assertEqual(child, {"PATH": "trusted-node", "SYSTEMROOT": "system", "HOME": str(home),
+                                 "USERPROFILE": str(home), "DSH_HOME": str(home / "dsh")})
+
+
     def test_only_known_hosts_and_paths(self):
         self.assertEqual(resolve("https://www.bilibili.com/video/BV1xx411c7mD?x=1").native_id, "BV1xx411c7mD")
         self.assertEqual(resolve("https://www.bilibili.com/read/cv123").kind, "article")
