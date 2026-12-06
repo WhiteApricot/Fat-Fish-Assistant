@@ -41,6 +41,14 @@ class CommentIntent:
         return isinstance(value, str) and _ID.fullmatch(value) is not None
 
 
+def public_comment_point(row, intent, reply, root):
+    return (isinstance(row, dict) and row.get("oid") == intent.oid and type(row.get("type")) is int
+            and row["type"] == intent.comment_type and row.get("reply") == reply and row.get("root") == root
+            and type(row.get("visibility")) is int and row["visibility"] == 0
+            and CommentIntent._id(row.get("author"))
+            and (row.get("parent") == "0" if root == "0" else CommentIntent._id(row.get("parent"))))
+
+
 class WhaleCommentPublisher:
     def __init__(self, tools, profile, account):
         self.tools = Path(tools)
@@ -97,13 +105,7 @@ class WhaleCommentPublisher:
             row = await self.read_public(lookup, intent.parent)
         except (OSError, ValueError):
             raise NotSubmitted("preflight") from None
-        if (not isinstance(row, dict) or row.get("oid") != intent.oid
-                or type(row.get("type")) is not int or row["type"] != intent.comment_type
-                or row.get("reply") != intent.parent or row.get("root") != ("0" if top_level else intent.root)
-                or type(row.get("visibility")) is not int or row["visibility"] != 0
-                or not CommentIntent._id(row.get("author"))
-                or (top_level and row.get("parent") != "0")
-                or (not top_level and not CommentIntent._id(row.get("parent")))):
+        if not public_comment_point(row, intent, intent.parent, "0" if top_level else intent.root):
             raise NotSubmitted("preflight")
 
     async def mention_name(self, peer):

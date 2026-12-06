@@ -102,6 +102,19 @@ class OwnerReadTasks:
         return self._enqueue(message, principal, result["source"]["url"],
                              thread={"aid": aid, "root": root, "page": page, **options})
 
+    def submit_reply_candidates(self, message, principal, parent):
+        from fat_fish.external_platform.bili_comment_post import CommentIntent
+
+        status = self.status(message, principal, parent)
+        result = status["result"] if status and status["state"] == "succeeded" else None
+        source = result.get("source", {}) if result else {}
+        metadata = result.get("metadata", {}) if result else {}
+        coords = ({"oid": metadata.get("aid"), "type": 1} if source.get("kind") == "video"
+                  else metadata.get("comment_target") or {})
+        intent = CommentIntent(source.get("url"), coords.get("oid"), coords.get("type"), "read-only")
+        return self._enqueue(message, principal, intent.target,
+                             reply_candidates={"oid": intent.oid, "comment_type": intent.comment_type})
+
     def submit_subtitles(self, message, principal, parent, *, part, language):
         if type(part) is not int or not 1 <= part <= 100 or not re.fullmatch(r"[A-Za-z0-9-]{1,24}", language):
             raise ValueError("Unsupported subtitle track")
@@ -372,6 +385,10 @@ class OwnerReadTasks:
             result = await bilibili_read.read_target_thread(seed["target"], **thread)
         elif comments := seed.get("comments"):
             result = await bilibili_read.read_target_comments(seed["target"], **comments)
+        elif candidates := seed.get("reply_candidates"):
+            from fat_fish.external_platform.bili_reply_candidates import read_reply_candidates
+
+            result = await read_reply_candidates(seed["target"], **candidates)
         elif creator := seed.get("creator"):
             from fat_fish.external_platform.bili_creator_activity import read_creator_activity
 
@@ -386,7 +403,7 @@ class OwnerReadTasks:
             result = json.loads(await bilibili_read.read_target(seed["target"], include_comments=True, **options))
         if not await can_read():
             raise PermissionError("Owner external read grant changed")
-        if (self.summarizer is not None and not any(key in seed for key in ("comments", "thread", "subtitles", "search", "frames", "creator"))
+        if (self.summarizer is not None and not any(key in seed for key in ("comments", "thread", "subtitles", "search", "frames", "creator", "reply_candidates"))
                 and result.get("status") in {"partial", "complete"}
                 and result.get("authentication") != "verified_bot"):
             return ReadSlice({"summary_evidence": result}, resume_after=0)

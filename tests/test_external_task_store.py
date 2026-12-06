@@ -422,6 +422,16 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             reply.assert_awaited_once_with(url, aid="42", root="201", page=1)
             self.assertEqual(tasks.status(message, "owner-id", thread)["result"]["status"], "empty_page")
 
+            candidate_message = replace(message, message_id="candidates")
+            with self.assertRaises(ValueError):
+                tasks.submit_reply_candidates(replace(candidate_message, conversation=other_room), "owner-id", parent)
+            candidates = tasks.submit_reply_candidates(candidate_message, "owner-id", parent)
+            candidate_read = AsyncMock(return_value={"status": "sampled", "items": [{"comment_id": "29"}]})
+            with patch("fat_fish.external_platform.bili_reply_candidates.read_reply_candidates", candidate_read):
+                self.assertTrue(await tasks.scheduler.executor.run_once())
+            candidate_read.assert_awaited_once_with(url, oid="42", comment_type=1)
+            self.assertEqual(tasks.status(message, "owner-id", candidates)["result"], candidate_read.return_value)
+
 
     async def test_bot_authenticated_dynamic_stays_out_of_dsh(self):
         from types import SimpleNamespace

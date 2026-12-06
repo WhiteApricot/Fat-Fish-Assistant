@@ -48,6 +48,41 @@ class WhaleReplyPreflightTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(read.await_args.args, (self.intent, "29"))
 
 
+class ReplyCandidateEvidenceTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.intent = CommentIntent("https://www.bilibili.com/opus/1234", "5678", 11, "read-only")
+        self.notice = {"reply": "29", "root": "28", "author": "44", "time": 99, "title": "old notification"}
+        self.public = {"oid": "5678", "type": 11, "reply": "29", "root": "28", "parent": "28",
+                       "author": "44", "visibility": 0, "body": "verified body", "created": 98}
+        self.parent = {**self.public, "reply": "28", "root": "0", "parent": "0", "author": "42"}
+        self.publisher = SimpleNamespace(account="42", read_public=AsyncMock())
+
+    async def test_direct_reply_requires_independent_public_parent_owned_by_bot(self):
+        from fat_fish.external_platform.bili_reply_candidates import _verified_candidate
+
+        self.publisher.read_public.side_effect = [self.public, self.parent]
+        row = await _verified_candidate(self.publisher, self.intent, self.notice, 100)
+        self.assertEqual(row, {"comment_id": "29", "thread_root": "28", "trigger": "direct_reply",
+                               "text": "verified body", "truncated": False})
+        self.assertEqual(self.publisher.read_public.await_args.args, (self.intent, "28"))
+        self.publisher.read_public.side_effect = [self.public, {**self.parent, "author": "43"}]
+        self.assertIsNone(await _verified_candidate(self.publisher, self.intent, self.notice, 100))
+
+    async def test_mentions_need_exact_public_mid_and_unrelated_rows_are_rejected(self):
+        from fat_fish.external_platform.bili_reply_candidates import _verified_candidate
+
+        notice = {**self.notice, "root": "0"}
+        top = {**self.public, "root": "0", "parent": "0", "body": "@bot typed by anyone"}
+        for row in (None, top, {**top, "mentions": ["420"]}, {**top, "mentions": ["42"], "author": "43"},
+                    {**top, "mentions": ["42"], "oid": "59"}, {**top, "mentions": ["42"], "visibility": 17}):
+            self.publisher.read_public.return_value = row
+            self.assertIsNone(await _verified_candidate(self.publisher, self.intent, notice, 100))
+        self.publisher.read_public.return_value = {**top, "mentions": ["42"]}
+        hit = await _verified_candidate(self.publisher, self.intent, notice, 100)
+        self.assertEqual(hit["trigger"], "verified_mention")
+        self.assertEqual(hit["thread_root"], "29")
+
+
 class CommentPublicationTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         folder = TemporaryDirectory()
