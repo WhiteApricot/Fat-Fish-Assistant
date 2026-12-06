@@ -781,20 +781,30 @@ class MemoryRuntime:
             task.exception()
 
 
+    def _public_card_snapshot(self, query, parameters):
+        for delay in (.05, .10, None):
+            try:
+                with self._db() as db:
+                    return db.execute(query, parameters).fetchall()
+            except sqlite3.OperationalError as error:
+                code = getattr(error, "sqlite_errorcode", 0)
+                if delay is None or (code & 0xff) not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+                    raise
+                time.sleep(delay)
+
     async def recommendable_cards(self, scope, topics):
         """Rank existing public cards locally without exporting recommendation interests."""
         if not self.ready or not self.allow_cards or scope.kind != "public" or not topics:
             return ()
 
         def read():
-            with self._db() as db:
-                rows = db.execute("""
-                    SELECT c.*, p.memory, j.event, j.occurred, j.authorization_ref, j.principal, s.revision
-                    FROM content_card c JOIN publication p USING(operation,scope)
-                    JOIN job j USING(operation) JOIN policy s ON s.scope=c.scope
-                    WHERE c.scope=? AND p.visible=1 AND s.enabled=1
-                    ORDER BY c.updated DESC LIMIT 100
-                """, (scope.namespace,)).fetchall()
+            rows = self._public_card_snapshot("""
+                SELECT c.*, p.memory, j.event, j.occurred, j.authorization_ref, j.principal, s.revision
+                FROM content_card c JOIN publication p USING(operation,scope)
+                JOIN job j USING(operation) JOIN policy s ON s.scope=c.scope
+                WHERE c.scope=? AND p.visible=1 AND s.enabled=1
+                ORDER BY c.updated DESC LIMIT 100
+            """, (scope.namespace,))
 
             ranked = []
             for row in rows:
@@ -830,15 +840,14 @@ class MemoryRuntime:
             return ()
 
         def read():
-            with self._db() as db:
-                rows = db.execute("""
-                    SELECT c.*, p.memory, j.event, j.occurred, j.authorization_ref, j.principal, s.revision
-                    FROM content_card c JOIN publication p USING(operation,scope)
-                    JOIN job j USING(operation) JOIN policy s ON s.scope=c.scope
-                    WHERE c.scope=? AND p.visible=1 AND s.enabled=1 AND j.principal=?
-                      AND j.kind='content_read' AND j.occurred>=? AND j.occurred<?
-                    ORDER BY j.occurred DESC, c.id LIMIT 12
-                """, (scope.namespace, scope.owner, start, end)).fetchall()
+            rows = self._public_card_snapshot("""
+                SELECT c.*, p.memory, j.event, j.occurred, j.authorization_ref, j.principal, s.revision
+                FROM content_card c JOIN publication p USING(operation,scope)
+                JOIN job j USING(operation) JOIN policy s ON s.scope=c.scope
+                WHERE c.scope=? AND p.visible=1 AND s.enabled=1 AND j.principal=?
+                  AND j.kind='content_read' AND j.occurred>=? AND j.occurred<?
+                ORDER BY j.occurred DESC, c.id LIMIT 12
+            """, (scope.namespace, scope.owner, start, end))
             hits = []
             for row in rows:
                 if (self._unexpired(row["expires"]) and self._source_allowed(row["authorization_ref"], row["principal"])

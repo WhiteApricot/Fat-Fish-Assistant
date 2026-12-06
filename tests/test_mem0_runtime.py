@@ -3,6 +3,7 @@ from unittest.mock import patch
 import json
 from pathlib import Path
 import tempfile
+import sqlite3
 import threading
 import unittest
 
@@ -71,6 +72,41 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.backend.resume.set()
         await self.runtime.close()
         self.temp.cleanup()
+
+    async def test_public_card_snapshot_retries_only_sqlite_locks(self):
+        from contextlib import contextmanager
+
+        scope = Scope("tenant", "bot", "public", "public-bot")
+        runtime = MemoryRuntime(Path(self.temp.name) / "snapshot.sqlite", lambda: self.backend)
+        runtime._init()
+        runtime.backend = self.backend
+        original = runtime._db
+        failures = iter((sqlite3.SQLITE_BUSY_RECOVERY, sqlite3.SQLITE_LOCKED))
+
+        @contextmanager
+        def transient():
+            failure = next(failures, None)
+            if failure is not None:
+                error = sqlite3.OperationalError("injected contention")
+                error.sqlite_errorcode = failure
+                raise error
+            with original() as db:
+                yield db
+
+        with patch.object(runtime, "_db", transient):
+            self.assertEqual(await runtime.daily_read_cards(scope, 1, 2), ())
+        self.assertEqual(await runtime.recommendable_cards(scope, ("topic",)), ())
+
+        @contextmanager
+        def broken():
+            error = sqlite3.OperationalError("storage I/O failed")
+            error.sqlite_errorcode = sqlite3.SQLITE_IOERR
+            raise error
+            yield
+
+        with patch.object(runtime, "_db", broken):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "storage I/O failed"):
+                await runtime.recommendable_cards(scope, ("topic",))
 
     async def evidence(self, text):
         for _ in range(100):
