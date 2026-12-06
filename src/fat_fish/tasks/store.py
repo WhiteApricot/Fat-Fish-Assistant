@@ -339,16 +339,18 @@ class TaskStore:
                 (lease.task_id, lease.token),
             ).fetchone() is not None
 
-    def status(self, namespace, task_id):
+    def status(self, namespace, task_id, *, account_current=None):
         now = self.clock()
         with closing(sqlite3.connect(self.path, timeout=5)) as db:
             db.row_factory = sqlite3.Row
             row = db.execute("""
-                SELECT state,result,lease_until FROM external_read_task WHERE namespace=? AND id=?
+                SELECT state,result,lease_until,payload FROM external_read_task WHERE namespace=? AND id=?
                 AND (expires>? OR state IN ('leased','cancelling'))
             """, (namespace, task_id, now)).fetchone()
         if row is None:
             return None
+        if account_current is not None and not account_current(json.loads(row["payload"])):
+            return {"state": "expired", "result": {"reason": "platform_account_changed"}}
         if row["state"] in {"leased", "cancelling"} and row["lease_until"] <= now:
             return {"state": row["state"], "result": {"reason": "waiting_for_verified_teardown"}}
         return {"state": row["state"], "result": json.loads(row["result"]) if row["result"] else None}

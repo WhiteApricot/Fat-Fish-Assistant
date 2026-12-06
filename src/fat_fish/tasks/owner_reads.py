@@ -33,6 +33,19 @@ class OwnerReadTasks:
     def namespace(message, principal):
         return key(message.conversation.storage_key, principal)
 
+    @staticmethod
+    def _platform_account():
+        return key("bilibili", os.getenv("FFA_BILI_BOT_UID") or "")
+
+    def _account_current(self, seed):
+        expected = seed.get("platform_account")
+        if expected is None:
+            # Older exploration and daily publications already persisted their Bot UID.
+            old_bot = seed.get("exploration", {}).get("bot") or seed.get("daily_summary", {}).get("account")
+            if isinstance(old_bot, str) and old_bot:
+                expected = key("bilibili", old_bot)
+        return expected is not None and expected == self._platform_account()
+
     def authorized(self, message, principal, *, require_web=True):
         current = self.runtime().authorize(message)
         return (message.conversation.kind is ChatKind.PRIVATE and current is not None
@@ -178,6 +191,7 @@ class OwnerReadTasks:
         topic = public_query(topics[date.toordinal() % len(topics)])
         seed = {"room": config["room"], "sender": config["sender"], "principal": config["principal"],
                 "message": f"exploration-{bot}-{date}", "target": None,
+                "platform_account": self._platform_account(),
                 "exploration": {"bot": bot, "revision": revision, "topic": topic, "schedule": plan["revision"]}}
         message = self._source_message(seed)
         if not self.authorized(message, config["principal"]):
@@ -241,7 +255,8 @@ class OwnerReadTasks:
         return self.store.submit(
             self.namespace(message, principal), message.event_id,
             {"room": message.conversation.storage_key, "sender": message.sender.subject,
-             "message": message.message_id, "principal": principal, "target": target, **options},
+             "message": message.message_id, "principal": principal, "target": target,
+             "platform_account": self._platform_account(), **options},
             priority=priority, expires=self.store.clock() + 1800,
         )
 
@@ -258,13 +273,15 @@ class OwnerReadTasks:
 
         async def can_read():
             def check():
-                return self.authorized(message, seed["principal"]) and (not plan or self._exploration_live(plan))
+                return (self._account_current(seed)
+                        and self.authorized(message, seed["principal"])
+                        and (not plan or self._exploration_live(plan)))
 
             return await asyncio.to_thread(check)
 
         if not await can_read():
             raise PermissionError("Owner external read grant changed")
-        session_scope = SessionScope(key(address.platform, address.instance), seed["principal"],
+        session_scope = SessionScope(key(address.platform, address.instance, self._platform_account()), seed["principal"],
                                      room.storage_key, lease.task_id)
         if lease.checkpoint and "experience_evidence" in lease.checkpoint:
             evidence = lease.checkpoint["experience_evidence"]
@@ -310,7 +327,7 @@ class OwnerReadTasks:
     def status(self, message, principal, task_id):
         if not self.authorized(message, principal):
             raise PermissionError("Owner external reading is disabled")
-        return self.store.status(self.namespace(message, principal), task_id)
+        return self.store.status(self.namespace(message, principal), task_id, account_current=self._account_current)
 
 
     def cancel(self, message, principal, task_id):

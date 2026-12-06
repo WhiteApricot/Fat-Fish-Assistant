@@ -298,6 +298,43 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
 
 
 
+    async def test_rebinding_fences_queued_and_completed_reads(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
+        from fat_fish.core.identity import Role
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        address = ProviderId("qq", "fixture")
+        room = Conversation(address, "bot", ChatKind.PRIVATE, "owner", "default")
+        message = MessageEvent(room, Account(address, "owner"), "1", 0, "/bili read")
+        runtime = SimpleNamespace(authorize=lambda _: SimpleNamespace(role=Role.OWNER, principal_id="owner-id"))
+        url = "https://www.bilibili.com/opus/1234"
+        with tempfile.TemporaryDirectory() as root, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}):
+            tasks = OwnerReadTasks(Path(root) / "queue.db", lambda: runtime,
+                                   lambda: {"global_features": {"webresearch": True}})
+            existing = tasks.submit(message, "owner-id", url)
+            lease = tasks.store.claim(15)
+            tasks.store.finish(lease, state="succeeded", document={"text": "former account evidence"})
+            queued = tasks.submit(replace(message, message_id="2"), "owner-id", url)
+            self.assertEqual(tasks.status(message, "owner-id", existing)["state"], "succeeded")
+            mock = AsyncMock(return_value='{"status":"partial","text":"current account evidence"}')
+            with patch.dict("os.environ", {"FFA_BILI_BOT_UID": "43"}):
+                for stale in (existing, queued):
+                    self.assertEqual(tasks.status(message, "owner-id", stale),
+                                     {"state": "expired", "result": {"reason": "platform_account_changed"}})
+                self.assertTrue(tasks._account_current({"daily_summary": {"account": "43"}}))
+                self.assertTrue(tasks._account_current({"exploration": {"bot": "43"}}))
+                self.assertFalse(tasks._account_current({}))
+                with patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", mock):
+                    self.assertTrue(await tasks.scheduler.executor.run_once())
+                    mock.assert_not_awaited()
+                    fresh = tasks.submit(replace(message, message_id="3"), "owner-id", url)
+                    self.assertTrue(await tasks.scheduler.executor.run_once())
+                self.assertEqual(tasks.status(message, "owner-id", fresh)["result"]["text"],
+                                 "current account evidence")
+
     async def test_comment_task_reuses_verified_parent_and_rejects_other_scope(self):
         from dataclasses import replace
         from types import SimpleNamespace

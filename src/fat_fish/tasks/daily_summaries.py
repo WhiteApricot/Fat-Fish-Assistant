@@ -54,6 +54,7 @@ class DailySummaries:
         namespace = key(policy["schedule"]["room"], owner)
         dedupe = key("bili-daily-summary", bot, day.isoformat(), policy["revision"])
         self.tasks.submit(namespace, dedupe, {
+            "platform_account": key("bilibili", bot),
             "daily_summary": {"owner": owner, "account": bot, "day": day.isoformat(), "revision": policy["revision"]},
         }, priority=3, expires=stops)
         return True
