@@ -122,7 +122,8 @@ class TextPublication:
         return "succeeded" if settled else "unknown"
 
     def _public_text(self, payload):
-        if (set(payload) in ({"body", "audience", "media"}, {"body", "audience", "media", "account"})
+        keys = set(payload) - {"account", "daily_sources"}
+        if (keys == {"body", "audience", "media"}
                 and payload.get("account", self.account) == self.account and payload["audience"] == "public"
                 and payload["media"] == [] and isinstance(payload["body"], str) and payload["body"].strip()):
             return payload["body"]

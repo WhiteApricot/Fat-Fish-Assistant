@@ -376,6 +376,43 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
 
 
 
+
+    async def test_curated_public_dynamic_joins_autonomous_evidence_only_after_complete_read(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
+        from fat_fish.core.identity import Role
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        address = ProviderId("qq", "fixture")
+        room = Conversation(address, "bot", ChatKind.PRIVATE, "owner", "default")
+        event = MessageEvent(room, Account(address, "owner"), "start", 0, "")
+        runtime = SimpleNamespace(authorize=lambda _: SimpleNamespace(role=Role.OWNER, principal_id="owner"))
+        config = {"global_features": {"webresearch": True}, "external_interests": {
+            "bot": {"42": {"enabled": True, "revision": 1, "topics": {"Public": {}}}},
+        }}
+        model = SimpleNamespace(choose=AsyncMock(), summarize=AsyncMock(return_value={"status": "generated"}))
+        memory = AsyncMock(return_value="accepted")
+        url = "https://www.bilibili.com/opus/1234"
+        read = AsyncMock(return_value='{"status":"complete","authentication":"anonymous","text":"public"}')
+        with tempfile.TemporaryDirectory() as root, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}), \
+                patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", read):
+            tasks = OwnerReadTasks(Path(root) / "tasks.db", lambda: runtime, lambda: config,
+                                   summarizer=model, memory_handoff=memory)
+            task = tasks.submit_exploration(event, "owner", url)
+            for _ in range(3):
+                self.assertTrue(await tasks.scheduler.executor.run_once())
+            self.assertEqual(tasks.status(event, "owner", task)["result"]["experience"], "accepted")
+            read.assert_awaited_once_with(url, include_comments=True)
+            memory.assert_awaited_once()
+            read.return_value = '{"status":"partial","authentication":"anonymous"}'
+            partial = tasks.submit_exploration(replace(event, message_id="partial"), "owner", url)
+            for _ in range(2):
+                self.assertTrue(await tasks.scheduler.executor.run_once())
+            self.assertNotIn("experience", tasks.status(event, "owner", partial)["result"])
+            memory.assert_awaited_once()
+
     async def test_scheduled_exploration_is_once_per_day_and_revision_bound(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch

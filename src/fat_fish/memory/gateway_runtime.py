@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import time
 from uuid import NAMESPACE_URL, uuid5
 
 from fat_fish.communication.model import Account, ChatKind, Conversation, ProviderId, key
@@ -162,6 +163,19 @@ class Mem0GatewayMemory:
                     unique.setdefault(reference.url, (title, entry))
         return tuple((url, title, entry) for url, (title, entry) in unique.items())
 
+    async def daily_bot_readings(self, bot, start, end):
+        runtime = self.runtime
+        if runtime is None or bot != os.getenv("FFA_BILI_BOT_UID"):
+            return ()
+        return await runtime.daily_read_cards(self.public_scope(self.bot_experience_subject(bot)), start, end)
+
+    def daily_readings_active(self, bot, evidence):
+        runtime = self.runtime
+        if runtime is None or bot != os.getenv("FFA_BILI_BOT_UID") or not evidence:
+            return False
+        scope = self.public_scope(self.bot_experience_subject(bot))
+        return all(entry.scope == scope.namespace for entry in evidence) and runtime.evidence_active_now(evidence)
+
     async def exploration_completed(self, message, principal, task, result, authorize):
         """Submit only complete autonomous reading to an independent N01 scope."""
         from fat_fish.integrations.bilibili_read import resolve
@@ -170,7 +184,8 @@ class Mem0GatewayMemory:
         bot = os.getenv("FFA_BILI_BOT_UID")
         if runtime is None or self.settings.get("content_cards") is not True or not bot:
             return "disabled"
-        if result.get("origin") != "bot_exploration" or result.get("status") != "complete":
+        if (result.get("origin") != "bot_exploration" or result.get("status") != "complete"
+                or result.get("authentication") == "verified_bot"):
             return "insufficient_evidence"
         metadata, source = result.get("metadata", {}), result.get("source", {})
         reference = resolve(source.get("url", ""))
@@ -182,15 +197,19 @@ class Mem0GatewayMemory:
         scope = self.public_scope(subject)
         if not await runtime.enabled(scope):
             return "disabled"
-        label = metadata.get("title") or "B 站公开内容"
-        if not isinstance(label, str) or len(label.encode()) > 400 or contains_secret(label):
+        label = metadata.get("title")
+        if not label and reference.kind == "dynamic" and result.get("authentication") == "anonymous":
+            content = result.get("text")
+            if isinstance(content, str) and not sensitive_information(content):
+                label = next((line.strip()[:100] for line in content.splitlines() if line.strip()), None)
+        if not isinstance(label, str) or len(label.encode()) > 400 or sensitive_information(label):
             label = "B 站公开内容"
         summary = f"FFA 完成自主阅读《{label}》。来源：{reference.url}"
         receipt = hashlib.sha256(key("bot-exploration", task, reference.url).encode()).hexdigest()
         auth_ref = key("bot-exploration", bot, principal, message.conversation.storage_key, message.sender.subject)
         return await runtime.submit(SourceEvent(
             receipt, scope, summary, subject, source_kind="content_read", role="confirmed",
-            source_ref=reference.url, delivery_ref=receipt, authorization_ref=auth_ref,
+            occurred_at=time.time(), source_ref=reference.url, delivery_ref=receipt, authorization_ref=auth_ref,
             card=ContentCard(label, summary, reference.url),
         ))
 

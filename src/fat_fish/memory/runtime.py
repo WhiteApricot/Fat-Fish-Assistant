@@ -804,15 +804,45 @@ class MemoryRuntime:
                     ranked.append((score, row))
             hits = []
             for _, row in sorted(ranked, key=lambda x: -x[0])[:self.top_k]:
-                points = self.backend.scan(scope.namespace, row["operation"])
-                if not any(str(point.get("id")) == row["memory"]
-                           and (point.get("metadata") or {}).get("card_version") == row["version"]
-                           and (point.get("metadata") or {}).get("card_id") == row["id"]
-                           and point.get("expiration_date") == row["expires"] for point in points):
-                    continue
-                hits.append(Evidence(row["memory"], row["title"], row["event"], "content_read", row["occurred"],
-                                     True, scope.namespace, row["revision"], source_ref=row["url"],
-                                     card_id=row["id"], card_version=row["version"]))
+                hit = self._public_card_evidence(scope, row)
+                if hit is not None:
+                    hits.append(hit)
+            return tuple(hits)
+
+        return await asyncio.to_thread(read)
+
+    def _public_card_evidence(self, scope, row):
+        points = self.backend.scan(scope.namespace, row["operation"])
+        if not any(str(point.get("id")) == row["memory"]
+                   and (point.get("metadata") or {}).get("card_version") == row["version"]
+                   and (point.get("metadata") or {}).get("card_id") == row["id"]
+                   and point.get("expiration_date") == row["expires"] for point in points):
+            return None
+        return Evidence(row["memory"], row["title"], row["event"], "content_read", row["occurred"],
+                        True, scope.namespace, row["revision"], source_ref=row["url"],
+                        card_id=row["id"], card_version=row["version"])
+
+    async def daily_read_cards(self, scope, start, end):
+        """Read bounded, indexed public experiences within the given local-day interval."""
+        if (not self.ready or not self.allow_cards or scope.kind != "public"
+                or not 0 <= start < end or end - start > 26 * 3600):
+            return ()
+
+        def read():
+            with self._db() as db:
+                rows = db.execute("""
+                    SELECT c.*, p.memory, j.event, j.occurred, j.authorization_ref, j.principal, s.revision
+                    FROM content_card c JOIN publication p USING(operation,scope)
+                    JOIN job j USING(operation) JOIN policy s ON s.scope=c.scope
+                    WHERE c.scope=? AND p.visible=1 AND s.enabled=1 AND j.principal=?
+                      AND j.kind='content_read' AND j.occurred>=? AND j.occurred<?
+                    ORDER BY j.occurred DESC, c.id LIMIT 12
+                """, (scope.namespace, scope.owner, start, end)).fetchall()
+            hits = []
+            for row in rows:
+                if (self._unexpired(row["expires"]) and self._source_allowed(row["authorization_ref"], row["principal"])
+                        and (hit := self._public_card_evidence(scope, row)) is not None):
+                    hits.append(hit)
             return tuple(hits)
 
         return await asyncio.to_thread(read)

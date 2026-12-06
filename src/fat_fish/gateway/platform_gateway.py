@@ -251,8 +251,31 @@ class PlatformGateway:
                                                   self.communication, self.chat_settings.read,
                                                   summarizer=summarizer,
                                                   memory_handoff=self.memory_bridge.exploration_completed)
+            self._external_reads.daily_summary = self._daily_summaries(self._external_reads)
         self._external_reads.scheduler.start()
         return self._external_reads
+
+    def _daily_summaries(self, tasks):
+        from fat_fish.external_platform.publication import PublicationStore
+        from fat_fish.tasks.daily_summaries import DailySummaries
+
+        if os.getenv("FFA_BILI_ENABLE_TEXT_PUBLICATION") != "1":
+            return None
+        ledger = PublicationStore(self.path.with_name("ffa-external-operations.db"))
+
+        def owner():
+            directory = self.communication().identities
+            account = directory.owner_account()
+            return directory.principal_id(account) if account is not None else None
+
+        def authorized(principal, schedule):
+            seed = {"room": schedule["room"], "sender": schedule["sender"], "message": "daily-summary"}
+            return (not self._stopping and tasks.authorized(tasks._source_message(seed), principal, require_web=False)
+                    and os.getenv("FFA_BILI_ENABLE_TEXT_PUBLICATION") == "1")
+
+        return DailySummaries(tasks.store, ledger, bot=lambda: os.getenv("FFA_BILI_BOT_UID"),
+                              owner=owner, authorize=authorized, memory=self.memory_bridge,
+                              publication=lambda: self._bili_text_publication(ledger, for_send=True))
 
     async def _bili_command(self, runtime, message, admission, words, event):
         from fat_fish.external_platform.interaction_settings import InteractionSettings
@@ -278,8 +301,10 @@ class PlatformGateway:
         if args[:1] == ("publish",):
             return await self._bili_publication_command(runtime, message, admission, args[1:], event)
         if args[:1] == ("policy",):
-            return await asyncio.to_thread(self._bili_daily_policy, runtime, message,
-                                           admission.principal_id, args[1:])
+            result = await asyncio.to_thread(self._bili_daily_policy, runtime, message, admission.principal_id, args[1:])
+            if args[1:2] == ("on",) and getattr(self, "context", None) is not None:
+                self._start_external_reads().scheduler.notify()
+            return result
         if args[:1] == ("schedule",):
             from zoneinfo import ZoneInfoNotFoundError
 
@@ -294,12 +319,13 @@ class PlatformGateway:
             return (f"B 站定时探索修订 {plan['revision']}，每日 {config['starts']}–{config['stops']} "
                     f"（{config['timezone']}），窗口内最多入队一次。"
                     + (f"本轮任务 {plan['latest'][0]}（{plan['latest'][1]}）。" if plan["latest"] else ""))
-        if args == ("explore",):
+        if args[:1] == ("explore",) and len(args) <= 2:
             tasks = self._start_external_reads()
             try:
-                task = await asyncio.to_thread(tasks.submit_exploration, message, admission.principal_id)
+                target = args[1] if len(args) == 2 else None
+                task = await asyncio.to_thread(tasks.submit_exploration, message, admission.principal_id, target)
             except ValueError:
-                return "探索需要启用 FFA 兴趣，并装配经过验收的 DSH。"
+                return "探索需要启用 FFA 兴趣和 DSH。可附一个已授权探索的 B 站公开视频或动态链接。"
             tasks.scheduler.notify()
             return f"探索已入队：{task}。使用 /bili status {task} 查看。"
         if len(args) >= 2 and args[0] == "search":
@@ -878,7 +904,7 @@ class PlatformGateway:
             return None
 
     def _bili_daily_policy(self, runtime, message, principal, args):
-        from datetime import datetime, timezone
+        from datetime import datetime, time as daytime, timezone
         from zoneinfo import ZoneInfoNotFoundError
         from fat_fish.external_platform.publication import PublicationStore
 
@@ -890,19 +916,27 @@ class PlatformGateway:
             raise PermissionError("Owner admission changed")
         ledger = PublicationStore(self.path.with_name("ffa-external-operations.db"))
         usage = ("用法：/bili policy [off|on <IANA 时区> <带时区的 ISO 到期时间> "
-                 "<summary|highlight|both> [每日额度]]")
+                 "<summary|highlight|both> [每日额度] [开始HH:MM 结束HH:MM]]")
         if args == ("off",):
             revision = ledger.configure_daily(principal, authorize_owner=is_owner)
             return f"B 站自主日总结授权已关闭（修订 {revision}）。"
-        if len(args) in {4, 5} and args[0] == "on":
+        if len(args) in {4, 5, 6, 7} and args[0] == "on":
             modes = {"summary": ("summary",), "highlight": ("highlight",), "both": ("summary", "highlight")}
             try:
                 expiry = datetime.fromisoformat(args[2])
                 if expiry.tzinfo is None:
                     return usage
-                ledger.configure_daily(principal, authorize_owner=is_owner, timezone=args[1],
-                                       expires=expiry.timestamp(), scopes=modes[args[3]],
-                                       quota=int(args[4]) if len(args) == 5 else 1)
+                optional = args[4:]
+                quota = int(optional[0]) if len(optional) in {1, 3} else 1
+                starts, stops = optional[-2:] if len(optional) >= 2 else ("21:00", "")
+                if stops and (any(not re.fullmatch(r"[0-9]{2}:[0-9]{2}", value) for value in (starts, stops))
+                              or daytime.fromisoformat(starts) >= daytime.fromisoformat(stops)):
+                    return usage
+                bot = os.getenv("FFA_BILI_BOT_UID")
+                schedule = {"account": bot, "room": message.conversation.storage_key, "sender": message.sender.subject,
+                            "starts": starts, "stops": stops} if bot else None
+                ledger.configure_daily(principal, authorize_owner=is_owner, timezone=args[1], expires=expiry.timestamp(),
+                                       scopes=modes[args[3]], quota=quota, schedule=schedule)
             except (KeyError, ZoneInfoNotFoundError, ValueError, OverflowError, OSError):
                 return usage
         elif args:
@@ -912,9 +946,14 @@ class PlatformGateway:
             return "B 站自主日总结授权：关闭或已过期。"
         expires = datetime.fromtimestamp(state["expires"], timezone.utc).isoformat()
         scopes = "、".join(state["scopes"])
+        schedule = state["schedule"]
+        window = f"时段 {schedule['starts']}–{schedule['stops'] or '24:00'}。" if schedule else "尚未绑定可运行的账号时段。"
+        bot = os.getenv("FFA_BILI_BOT_UID")
+        pending = ledger.unresolved_daily(principal, bot) if bot else None
+        waiting = (f" 待对账操作 {pending['id']}。使用 /bili publish reconcile "
+                   f"{pending['id']} {pending['version']} {pending['digest']}。" if pending else "")
         return (f"B 站自主日总结授权：已配置（修订 {state['revision']}），范围 {scopes}，"
-                f"时区 {state['timezone']}，到期 {expires}，每日额度 {state['quota']}。"
-                "日总结调度与平台发送尚未接入。")
+                f"时区 {state['timezone']}，到期 {expires}，每日额度 {state['quota']}。{window}{waiting}")
 
     async def _settings_command(self, runtime, message, admission, words, event):
         reply = self.chat_settings.command(event, message, admission, runtime.permissions,
@@ -1595,7 +1634,9 @@ class PlatformGateway:
                                        or self.context.get_platform_inst(address.instance) is not None))
                 if self._onebot_recovery is None and any(address.platform == "qq" for address in configured):
                     self._onebot_recovery = asyncio.create_task(self._recover_onebot())
-            if configured and self.path.with_name("ffa-external-reads.db").exists():
+            if configured and (self.path.with_name("ffa-external-reads.db").exists()
+                               or (os.getenv("FFA_BILI_ENABLE_TEXT_PUBLICATION") == "1"
+                                   and self.path.with_name("ffa-external-operations.db").exists())):
                 self._start_external_reads()
             if self._external_dm is None:
                 try:

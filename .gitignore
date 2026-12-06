@@ -68,6 +68,7 @@ models/
 !/tests/test_bilibili_read.py
 
 !/tests/test_external_task_store.py
+!/tests/test_n02_daily_summaries.py
 !/tests/test_external_platform_policy.py
 !/tests/test_external_dsh_stdio.py
 !/tests/test_external_bili_receipts.py

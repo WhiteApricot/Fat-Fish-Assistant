@@ -59,7 +59,7 @@ DSH 0.2.2-rc.5 候选只读运行使用 sdk-minimal 与 dsh_readonly.patch.yml�
 
 手动动态的 PublicationStore 保留每版正文及指纹，预览与审批必须命中当前版本。领取执行资格后即登记为 unknown，重启后只能凭 Core 独立核验的证据对账。主人在已认证私聊使用 `/bili publish draft <正文>`、`/bili publish edit <ID> <当前版本> <正文>` 或 `/bili publish preview <ID>`。现有入口仅接受公开纯文本，完整预览收到宿主提交回执后才允许使用预览内的 `/bili publish approve <ID> <版本> <指纹>`。素材附件和 Word/PDF 预览仍待接入。
 
-自主日总结复用 PublicationStore。默认无许可，主人配置内容范围、时区、有效期和每日额度（默认一篇），配置修订会使旧任务失效。Core 提供可信证据和账号状态复核，SQLite 原子预留当日额度和唯一执行资格；待核验结果会暂停后续自主发布，即使跨日。主人主动发布使用独立审批记录。主人在已认证私聊中使用 `/bili policy` 查询、`/bili policy off` 撤销，或用 `/bili policy on UTC 2027-01-01T00:00:00+00:00 summary 1` 配置。内容范围可选 `summary`（当日总结）、`highlight`（当日印象最深的一条）或 `both`，省略最后一个参数时每日额度为一篇。日总结候选生成和生产调度仍待接入。
+自主日总结复用 PublicationStore 并通过外部任务持久队列调度，默认关闭。主人在认证私聊用 `/bili policy on <IANA 时区> <有时区的到期时间> <summary|highlight|both> [每日额度] [开始HH:MM 结束HH:MM]` 授权。每日额度默认一篇，省略时段时在授权时区 21:00 至当日结束运行。配置与当前 Bot UID、主人 Principal、来源私聊及修订绑定。发送能力仍由 `FFA_BILI_ENABLE_TEXT_PUBLICATION=1` 显式启用。无运行绑定的旧策略需要重新配置才能排队。Core 仅从当日 Bot 公开范围的完整阅读卡片生成带来源的文字，卡和索引须有效。缺证据时延期，不发布；启停、重绑、证据失效及跨日都在实际提交前再次复核。未知回执占额度，并暂停跨日的后续发布。已保存原生 ID 后最多进行三轮持久化只读对账，超限使用 `/bili policy` 显示的核验命令。主人主动发布仍使用独立逐次审批。
 
 固定版 BiliWhale 的 dynamic.mjs 支持文字发布并返回动态 ID，check 只输出部分人读字段。Core 的纯文本动态核验要求独立匿名详情 JSON 严格匹配动态 ID、Bot UID、精确正文、纯文字类型和发布时间窗。无法确认的结果保留在待对账状态。此规则已通过离线夹具，字段和可见性仍需在授权样本上联验。
 

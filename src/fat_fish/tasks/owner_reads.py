@@ -25,8 +25,9 @@ class OwnerReadTasks:
         self.settings = settings
         self.summarizer = summarizer
         self.memory_handoff = memory_handoff
+        self.daily_summary = None
         self.scheduler = ReadScheduler(ReadExecutor(self.store, self._slice, timeout=45),
-                                       enqueue_due=self.enqueue_due_exploration)
+                                       enqueue_due=self.enqueue_due)
 
     @staticmethod
     def namespace(message, principal):
@@ -102,7 +103,7 @@ class OwnerReadTasks:
                              subtitles={"part": part, "cid": cid, "language": language})
 
 
-    def submit_exploration(self, message, principal):
+    def submit_exploration(self, message, principal, target=None):
         if not self.authorized(message, principal):
             raise PermissionError("Owner external reading is disabled")
         bot = os.getenv("FFA_BILI_BOT_UID")
@@ -110,8 +111,13 @@ class OwnerReadTasks:
         if not bot or not topics or not callable(getattr(self.summarizer, "choose", None)):
             raise ValueError("Bot exploration needs explicitly enabled topics and DSH")
         topic = public_query(topics[int(message.event_id[:8], 16) % len(topics)])
-        return self._enqueue(message, principal, None, priority=3,
-                             exploration={"bot": bot, "revision": revision, "topic": topic})
+        exploration = {"bot": bot, "revision": revision, "topic": topic}
+        if target is not None:
+            ref = bilibili_read.resolve(target)
+            if ref is None or ref.kind not in {"dynamic", "video"}:
+                raise ValueError("Unsupported public exploration seed")
+            exploration["seed"] = ref.url
+        return self._enqueue(message, principal, None, priority=3, exploration=exploration)
 
 
     def configure_schedule(self, message, principal, args):
@@ -147,6 +153,11 @@ class OwnerReadTasks:
                   "starts": starts, "stops": stops, "expires": expires.timestamp()}
         self.store.save_plan(bot, config, authorize=authorize)
         return self.store.plan(bot)
+
+    def enqueue_due(self):
+        self.enqueue_due_exploration()
+        if self.daily_summary is not None:
+            self.daily_summary.enqueue()
 
     def enqueue_due_exploration(self):
         bot = os.getenv("FFA_BILI_BOT_UID")
@@ -198,14 +209,15 @@ class OwnerReadTasks:
         checkpoint = lease.checkpoint or {}
         if not await authorize():
             raise PermissionError("Exploration grant changed")
-        if "selection" in checkpoint:
-            reference = bilibili_read.resolve(checkpoint["selection"])
-            if reference is None or reference.kind != "video":
+        selection = checkpoint.get("selection") or plan.get("seed")
+        if selection:
+            reference = bilibili_read.resolve(selection)
+            if reference is None or reference.kind not in {"video", "dynamic"}:
                 raise ValueError("Invalid selected candidate")
             evidence = json.loads(await bilibili_read.read_target(reference.url, include_comments=True))
             if not await authorize():
                 raise PermissionError("Exploration grant changed")
-            if evidence.get("status") in {"partial", "complete"}:
+            if evidence.get("status") in {"partial", "complete"} and evidence.get("authentication") != "verified_bot":
                 return ReadSlice({"summary_evidence": {**evidence, "origin": "bot_exploration"}}, resume_after=0)
             return ReadSlice(evidence, failed=True)
         if "candidates" in checkpoint:
@@ -235,6 +247,10 @@ class OwnerReadTasks:
 
     async def _slice(self, lease):
         seed = lease.payload
+        if "daily_summary" in seed:
+            if self.daily_summary is None:
+                return ReadSlice({"status": "paused", "reason": "daily_publication_unavailable"})
+            return await self.daily_summary.run(lease)
         message = self._source_message(seed)
         room = message.conversation
         address = room.provider

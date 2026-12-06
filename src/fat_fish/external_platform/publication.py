@@ -30,8 +30,14 @@ class PublicationStore:
                     owner TEXT PRIMARY KEY, revision INTEGER NOT NULL, timezone TEXT,
                     scopes TEXT NOT NULL, expires REAL, quota INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS publication_daily_schedule (
+                    owner TEXT PRIMARY KEY, revision INTEGER NOT NULL, config TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS publication_daily_claim (
                     id TEXT PRIMARY KEY, claimed REAL NOT NULL, revision INTEGER NOT NULL, scope TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS publication_daily_recheck (
+                    id TEXT PRIMARY KEY, checks INTEGER NOT NULL, ready REAL NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS publication_submission (
                     id TEXT PRIMARY KEY, version INTEGER NOT NULL, dynamic_id TEXT NOT NULL,
@@ -178,19 +184,23 @@ class PublicationStore:
     def daily_policy(self, owner):
         with closing(sqlite3.connect(self.path, timeout=5)) as db:
             db.row_factory = sqlite3.Row
-            row = db.execute("SELECT * FROM publication_daily_policy WHERE owner=?", (owner,)).fetchone()
+            row = db.execute("""
+                SELECT publication_daily_policy.*, config FROM publication_daily_policy
+                LEFT JOIN publication_daily_schedule USING(owner, revision) WHERE owner=?
+            """, (owner,)).fetchone()
         if row is None:
             return None
         return {"revision": row["revision"], "timezone": row["timezone"],
                 "expires": row["expires"], "quota": row["quota"], "scopes": json.loads(row["scopes"]),
-                "enabled": row["timezone"] is not None and row["expires"] > self.clock()}
+                "enabled": row["timezone"] is not None and row["expires"] > self.clock(),
+                "schedule": json.loads(row["config"]) if row["config"] else None}
 
-    def configure_daily(self, owner, *, authorize_owner, scopes=(), timezone=None, expires=None, quota=1):
+    def configure_daily(self, owner, *, authorize_owner, scopes=(), timezone=None, expires=None, quota=1, schedule=None):
         """An absent timezone disables the grant and invalidates queued revisions."""
         if not owner or not authorize_owner():
             raise PermissionError("Daily publication policy requires owner authorization")
         if timezone is None:
-            if scopes or expires is not None:
+            if scopes or expires is not None or schedule is not None:
                 raise ValueError("Disabled policies cannot carry a grant")
         else:
             ZoneInfo(timezone)
@@ -198,13 +208,66 @@ class PublicationStore:
                     or not isinstance(expires, (int, float)) or not math.isfinite(expires)
                     or expires <= self.clock() or type(quota) is not int or quota < 1):
                 raise ValueError("Invalid daily publication grant")
+        config = json.dumps(schedule, sort_keys=True, allow_nan=False) if schedule is not None else None
         with self._transaction() as db:
-            return db.execute("""
+            if not authorize_owner():
+                raise PermissionError("Daily publication authorization changed")
+            revision = db.execute("""
                 INSERT INTO publication_daily_policy VALUES (?, 1, ?, ?, ?, ?)
                 ON CONFLICT(owner) DO UPDATE SET revision=revision+1, timezone=excluded.timezone,
                     scopes=excluded.scopes, expires=excluded.expires, quota=excluded.quota
                 RETURNING revision
             """, (owner, timezone, json.dumps(sorted(set(scopes))), expires, quota)).fetchone()[0]
+            db.execute("DELETE FROM publication_daily_schedule WHERE owner=?", (owner,))
+            if config is not None:
+                db.execute("INSERT INTO publication_daily_schedule VALUES (?, ?, ?)", (owner, revision, config))
+        return revision
+
+    def daily_attempts(self, owner, prefix):
+        """Read only the immutable candidate versions allocated to this day."""
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            rows = db.execute("""
+                SELECT publication.id, version, digest, body, state FROM publication
+                JOIN publication_daily_claim USING(id) WHERE owner=? AND publication.id LIKE ?
+                ORDER BY claimed,id
+            """, (owner, prefix + "%")).fetchall()
+        return tuple({"id": ident, "version": version, "digest": digest, "payload": json.loads(body), "state": state}
+                     for ident, version, digest, body, state in rows)
+
+    def unresolved_daily(self, owner, account):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            rows = db.execute("""
+                SELECT publication.id, publication.version, digest, body, submission.dynamic_id
+                FROM publication JOIN publication_daily_claim USING(id)
+                LEFT JOIN publication_submission AS submission USING(id)
+                WHERE owner=? AND publication.state='unknown'
+                ORDER BY claimed,id LIMIT 10
+            """, (owner,)).fetchall()
+        for ident, version, digest, body, receipt in rows:
+            if json.loads(body).get("account") == account:
+                return {"id": ident, "version": version, "digest": digest, "receipt": receipt}
+        return None
+
+    def reserve_daily_recheck(self, operation):
+        now = self.clock()
+        with self._transaction() as db:
+            if not db.execute("""
+                SELECT 1 FROM publication JOIN publication_daily_claim USING(id)
+                JOIN publication_submission USING(id,version)
+                WHERE publication.id=? AND state='unknown'
+            """, (operation,)).fetchone():
+                return None
+            row = db.execute("SELECT checks, ready FROM publication_daily_recheck WHERE id=?", (operation,)).fetchone()
+            checks = row["checks"] if row else 0
+            if checks >= 3:
+                return None
+            if row and row["ready"] > now:
+                return False
+            db.execute("""
+                INSERT INTO publication_daily_recheck VALUES (?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET checks=excluded.checks, ready=excluded.ready
+            """, (operation, checks + 1, now + 90 * (checks + 1)))
+            return checks + 1
 
     def claim_daily(self, owner, operation, payload, *, revision, scope, verify):
         """Authorize current evidence and reserve an autonomous dispatch in one transaction.

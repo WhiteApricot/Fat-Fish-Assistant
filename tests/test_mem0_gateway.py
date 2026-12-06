@@ -153,6 +153,11 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
                         break
                     await asyncio.sleep(.02)
                 self.assertTrue(hits and hits[0].card_id)
+                completed = hits[0].occurred_at
+                today = await self.bridge.daily_bot_readings("42", completed - 120, completed + 120)
+                previous_day = await self.bridge.daily_bot_readings("42", completed - 240, completed - 120)
+                self.assertEqual([row.card_id for row in today], [hits[0].card_id])
+                self.assertEqual(previous_day, ())
                 fit = await self.bridge.recommend_read_experiences("42", ("公开素材",))
                 self.assertEqual(fit[0][0], doc["source"]["url"])
                 self.assertEqual(await self.bridge.recommend_read_experiences("42", ("其他主题",)), ())
