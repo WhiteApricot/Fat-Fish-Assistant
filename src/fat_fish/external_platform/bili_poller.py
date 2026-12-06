@@ -184,16 +184,18 @@ class WhalePrivateReader:
 
         return await _finish_blocking_read(self._fetch, peer, cursor)
 
-    async def refresh_relationship(self, access, *, peer):
+    async def refresh_relationship(self, access, *, peer, authorize=None):
         from fat_fish.integrations.bilibili_read import _finish_blocking_read
 
         if access.bot != self.bot:
             raise PermissionError("Relationship store belongs to another Bot")
+        if authorize is not None and not await asyncio.to_thread(authorize):
+            raise PermissionError("Relationship observation revoked")
         revision = await asyncio.to_thread(access.revision, peer)
         data = await _finish_blocking_read(self._request, peer, "", "relationship")
         return await asyncio.to_thread(access.observe_relationship, peer, authenticated_bot=self.bot,
                                        bot_follows=data.get("bot_follows"), peer_follows=data.get("peer_follows"),
-                                       revision=revision)
+                                       revision=revision, authorize=authorize)
 
     async def verify_reply(self, peer, ident, body, timestamp):
         import hashlib
@@ -208,18 +210,22 @@ class WhalePrivateReader:
     def _request(self, peer, cursor, mode):
         import json
         from pathlib import Path
+        from subprocess import TimeoutExpired
 
         from fat_fish.integrations.bilibili_read import _run_read_process, whale_tool_environment
 
         bridge = Path(__file__).with_name("bili_dm_history.mjs")
-        result = _run_read_process(
-            ["node", str(bridge), str(self.tools), self.bot, peer, cursor or "", mode],
-            cwd=self.tools, env=whale_tool_environment(self.profile),
-        )
+        try:
+            result = _run_read_process(
+                ["node", str(bridge), str(self.tools), self.bot, peer, cursor or "", mode],
+                cwd=self.tools, env=whale_tool_environment(self.profile),
+            )
+        except TimeoutExpired:
+            raise OSError("Bilibili DM bridge timed out") from None
         if result.returncode or len(result.stdout) > 2_000_000:
             raise OSError("Bilibili DM history unavailable")
         payload = json.loads(result.stdout)
-        if payload.get("bot") != self.bot or payload.get("peer") != peer:
+        if not isinstance(payload, dict) or payload.get("bot") != self.bot or payload.get("peer") != peer:
             raise PermissionError("Bilibili DM evidence accounts do not match")
         return payload
 

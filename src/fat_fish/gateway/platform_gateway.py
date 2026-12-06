@@ -295,8 +295,7 @@ class PlatformGateway:
             return await asyncio.to_thread(self._bili_interest_command, runtime, message,
                                            admission.principal_id, args[1:])
         if args[:1] == ("access",) and len(args) in {2, 3}:
-            return await asyncio.to_thread(self._bili_access_command, runtime, message,
-                                           admission.principal_id, args[1:])
+            return await self._bili_access_command(runtime, message, admission.principal_id, args[1:])
         if args[:1] == ("comment",):
             return await self._bili_comment_command(runtime, message, admission, args[1:], event)
         if args[:1] == ("publish",):
@@ -661,32 +660,50 @@ class PlatformGateway:
         topics = "、".join(state["topics"])[:850] or "暂无"
         return f"{label}（{enabled}，修订 {state['revision']}）：{topics}。"
 
-    def _bili_access_command(self, runtime, message, principal, args):
+    async def _bili_access_command(self, runtime, message, principal, args):
         from fat_fish.external_platform.bili_access import BiliAccessStore
+        from fat_fish.external_platform.bili_poller import WhalePrivateReader
 
         def authorize():
             current = runtime.authorize(message)
             return current is not None and current.role == Role.OWNER and current.principal_id == principal
 
-        if not authorize():
+        if not await asyncio.to_thread(authorize):
             raise PermissionError("Owner admission changed")
         uid = os.getenv("FFA_BILI_BOT_UID")
         if not uid:
             return "此实例尚未绑定 B 站 Bot UID。"
-        access = BiliAccessStore(self.path.with_name("ffa-external-policy.db"), uid)
-        peer = args[0]
+        access = await asyncio.to_thread(BiliAccessStore, self.path.with_name("ffa-external-policy.db"), uid)
+        peer, *options = args
         try:
-            if len(args) == 2:
-                revision = access.change(peer, args[1], authorize_owner=authorize)
+            if options == ["refresh"]:
+                cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
+                if not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
+                    return "尚未配置固定版 BiliWhale，无法验证互关。"
+
+                def still_authorized():
+                    return authorize() and os.getenv("FFA_BILI_BOT_UID") == uid
+
+                reader = WhalePrivateReader(tools=cli.parent, profile=os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "", bot=uid)
+                try:
+                    observed = await reader.refresh_relationship(access, peer=peer, authorize=still_authorized)
+                except OSError:
+                    return "未取得当前 Bot 的关注关系证据。"
+                if not observed:
+                    return "对端已撤权或策略版本已变化，本次关系结果未采用。"
+            elif options:
+                action = options[0]
+                revision = await asyncio.to_thread(access.change, peer, action, authorize_owner=authorize)
                 service = getattr(self, "_external_dm", None)
-                if args[1] == "revoke" and service is not None and service.access.bot == uid:
-                    service.discard_closed(peer)
+                if action == "revoke" and service is not None and service.access.bot == uid:
+                    await asyncio.to_thread(service.discard_closed, peer)
                 return f"已记录 B 站对端授权策略（修订 {revision}）。"
-            state = access.resolve(peer, authenticated=True)
+            state = await asyncio.to_thread(access.resolve, peer, authenticated=True)
         except ValueError:
-            return "用法：/bili access <对端 UID> [grant-read|grant-dm|revoke]"
+            return "用法：/bili access <对端 UID> [refresh|grant-read|grant-dm|revoke]"
         return (f"B 站对端策略（修订 {state['revision']}）"
-                f"：业务读取 {'允许' if state['may_read'] else '关闭'}，"
+                f"：{'已验证互关' if state['verified_mutual'] else '暂无有效互关证据'}，"
+                f"业务读取 {'允许' if state['may_read'] else '关闭'}，"
                 f"私信会话 {'已授权，仍需核验可达性' if state['dm_granted'] else '未授权'}。")
 
     async def _bili_comment_command(self, runtime, message, admission, args, event):

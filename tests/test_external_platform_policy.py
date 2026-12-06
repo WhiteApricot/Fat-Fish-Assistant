@@ -298,6 +298,59 @@ class DailyPolicyCommandTests(unittest.IsolatedAsyncioTestCase):
 
 
 class BiliAccessTests(unittest.IsolatedAsyncioTestCase):
+    async def test_owner_refreshes_mutual_status_without_granting_dm_or_binding(self):
+        from os import environ
+        from pathlib import Path
+        from subprocess import TimeoutExpired
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from fat_fish.communication.model import ChatKind
+        from fat_fish.core.identity import Role as CoreRole
+        from fat_fish.external_platform.bili_access import BiliAccessStore
+        from fat_fish.gateway.platform_gateway import PlatformGateway
+
+        with tempfile.TemporaryDirectory() as root:
+            gateway = PlatformGateway(private=Path(root))
+            owner = SimpleNamespace(role=CoreRole.OWNER, principal_id="owner")
+            runtime = SimpleNamespace(authorize=lambda _: owner)
+            message = SimpleNamespace(conversation=SimpleNamespace(kind=ChatKind.PRIVATE))
+            cli = Path(root) / "bili.mjs"
+            cli.touch()
+            args = ["/bili", "access", "51", "refresh"]
+            local = {"FFA_BILI_BOT_UID": "42", "FFA_BILI_WHALE_CLI": str(cli),
+                     "FFA_BILI_WHALE_PROFILE_DIR": root}
+            with patch.dict(environ, local), patch(
+                "fat_fish.external_platform.bili_poller.WhalePrivateReader._request",
+                return_value={"bot_follows": True, "peer_follows": False},
+            ) as observe:
+                first = await gateway._bili_command(runtime, message, owner, args, object())
+                self.assertIn("业务读取 关闭", first)
+                observe.return_value["peer_follows"] = True
+                refreshed = await gateway._bili_command(runtime, message, owner, args, object())
+                self.assertIn("已验证互关", refreshed)
+                self.assertIn("业务读取 允许", refreshed)
+                self.assertIn("私信会话 未授权", refreshed)
+
+                def revoke_during_read(*_):
+                    runtime.authorize = lambda _: None
+                    return {"bot_follows": True, "peer_follows": True}
+
+                observe.side_effect = revoke_during_read
+                rejected = await gateway._bili_command(
+                    runtime, message, owner, ["/bili", "access", "52", "refresh"], object())
+                self.assertIn("未取得", rejected)
+                access = BiliAccessStore(gateway.path.with_name("ffa-external-policy.db"), "42")
+                self.assertEqual(access.revision("52"), 0)
+
+            runtime.authorize = lambda _: owner
+            with patch.dict(environ, local), patch(
+                "fat_fish.integrations.bilibili_read._run_read_process", side_effect=TimeoutExpired("fixture", 10)
+            ):
+                late = await gateway._bili_command(runtime, message, owner, args, object())
+                self.assertIn("未取得", late)
+                self.assertEqual(access.revision("51"), 2)
+
     async def test_persisted_relation_is_separate_from_dm_and_revocation_fences_results(self):
         from pathlib import Path
         import tempfile

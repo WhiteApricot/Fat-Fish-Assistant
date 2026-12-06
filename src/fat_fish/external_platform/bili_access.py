@@ -101,13 +101,16 @@ class BiliAccessStore:
                 RETURNING revision
             """, (self.bot, peer, bool(read), bool(dm), revoked)).fetchone()[0]
 
-    def observe_relationship(self, peer, *, authenticated_bot, bot_follows, peer_follows, revision):
+    def observe_relationship(self, peer, *, authenticated_bot, bot_follows, peer_follows, revision,
+                             authorize=None):
         """Called only with an authenticated Provider observation of both directions."""
         peer = self._uid(peer)
         if (peer == self.bot or authenticated_bot != self.bot or type(bot_follows) is not bool
                 or type(peer_follows) is not bool):
             raise PermissionError("Unverified Bilibili relationship")
         with self._transaction() as db:
+            if authorize is not None and not authorize():
+                raise PermissionError("Relationship observation revoked")
             row = self._row(db, peer)
             if (row and row["revoked"]) or revision != (row["revision"] if row else 0):
                 return False
