@@ -1,10 +1,12 @@
 """Offline contract tests against the pinned AstrBot media consumers."""
+import importlib.util
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import wave
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -23,6 +25,44 @@ except ModuleNotFoundError as exc:
     if exc.name != "astrbot":
         raise
     preprocess = None
+
+
+class ForwardPluginLoadOrderTest(unittest.IsolatedAsyncioTestCase):
+    async def test_collector_late_load_and_unload_control_forward_bridge(self):
+        gateway = SimpleNamespace(forward_reader=None)
+        event_module = ModuleType("astrbot.api.event")
+        event_module.filter = SimpleNamespace(
+            on_plugin_loaded=lambda: (lambda handler: handler),
+            on_plugin_unloaded=lambda: (lambda handler: handler),
+        )
+        star_module = ModuleType("astrbot.api.star")
+        star_module.Star = object
+        gateway_module = ModuleType("astrbot.core.fat_fish_gateway")
+        gateway_module.gateway = gateway
+        path = Path(__file__).resolve().parents[1] / "plugins/fat_fish_forwards/main.py"
+        spec = importlib.util.spec_from_file_location("fixture_forward_plugin", path)
+        module = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {
+            event_module.__name__: event_module,
+            star_module.__name__: star_module,
+            gateway_module.__name__: gateway_module,
+        }):
+            spec.loader.exec_module(module)
+            plugin = module.FatFishForwards()
+            plugin.context = SimpleNamespace(get_registered_star=lambda name: None)
+            await plugin.initialize()
+            self.assertIsNone(gateway.forward_reader)
+            collector = SimpleNamespace(_is_private_message_event=lambda event: True)
+            updated = SimpleNamespace(name=plugin.collector_name, activated=True,
+                                      version="2.9.3", star_cls=collector)
+            await plugin.collector_loaded(updated)
+            self.assertIs(gateway.forward_reader, plugin.reader)
+            self.assertFalse(collector._is_private_message_event(
+                SimpleNamespace(get_extra=lambda key: True)))
+            await plugin.collector_unloaded(updated)
+            self.assertIsNone(gateway.forward_reader)
+            self.assertTrue(collector._is_private_message_event(None))
+            await plugin.terminate()
 
 
 @unittest.skipUnless(preprocess is not None, "Requires pinned AstrBot test runtime")
