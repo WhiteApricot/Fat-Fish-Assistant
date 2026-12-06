@@ -570,7 +570,7 @@ def read_whale(reference, cli, include_comments=False):
     return evidence
 
 
-def _run_read_process(argv, *, cwd, env):
+def _run_read_process(argv, *, cwd, env, timeout=10):
     """Keep a tool and its descendants inside the lifetime of one read step."""
     options = ({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt"
                else {"start_new_session": True})
@@ -590,7 +590,7 @@ def _run_read_process(argv, *, cwd, env):
             try:
                 if os.name == "nt":
                     job = WindowsJob(process.pid)
-                stdout, stderr = process.communicate(b"R" if job else None, timeout=10)
+                stdout, stderr = process.communicate(b"R" if job else None, timeout=timeout)
                 return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
             finally:
                 try:

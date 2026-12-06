@@ -116,6 +116,22 @@ class OwnerReadTasks:
                              subtitles={"part": part, "cid": cid, "language": language})
 
 
+    def submit_frames(self, message, principal, parent):
+        from fat_fish.external_platform.bili_media import media_tools_configured
+
+        status = self.status(message, principal, parent)
+        result = status["result"] if status and status["state"] == "succeeded" else None
+        source = result.get("source", {}) if result else {}
+        metadata = result.get("metadata", {}) if result else {}
+        pages = metadata.get("parts")
+        duration = metadata.get("duration_seconds")
+        if (not media_tools_configured() or source.get("kind") != "video"
+                or not isinstance(pages, list) or len(pages) != 1 or type(duration) is not int
+                or not 1 <= duration <= 90 or not isinstance(pages[0], dict)
+                or pages[0].get("number") != 1 or not pages[0].get("cid")):
+            raise ValueError("Frames need a verified short, single-part video and admitted media tools")
+        return self._enqueue(message, principal, source["url"], frames={"cid": pages[0]["cid"], "duration": duration})
+
     def submit_exploration(self, message, principal, target=None):
         if not self.authorized(message, principal):
             raise PermissionError("Owner external reading is disabled")
@@ -312,13 +328,17 @@ class OwnerReadTasks:
             result = await bilibili_read.read_target_thread(seed["target"], **thread)
         elif comments := seed.get("comments"):
             result = await bilibili_read.read_target_comments(seed["target"], **comments)
+        elif frames := seed.get("frames"):
+            from fat_fish.external_platform.bili_media import read_video_frames
+
+            result = await read_video_frames(seed["target"], **frames)
         else:
             reference = bilibili_read.resolve(seed["target"])
             options = {"owner_dynamic": True} if reference and reference.kind == "dynamic" else {}
             result = json.loads(await bilibili_read.read_target(seed["target"], include_comments=True, **options))
         if not await can_read():
             raise PermissionError("Owner external read grant changed")
-        if (self.summarizer is not None and not any(key in seed for key in ("comments", "thread", "subtitles", "search"))
+        if (self.summarizer is not None and not any(key in seed for key in ("comments", "thread", "subtitles", "search", "frames"))
                 and result.get("status") in {"partial", "complete"}
                 and result.get("authentication") != "verified_bot"):
             return ReadSlice({"summary_evidence": result}, resume_after=0)

@@ -335,6 +335,41 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(tasks.status(message, "owner-id", fresh)["result"]["text"],
                                  "current account evidence")
 
+    async def test_frame_task_requires_verified_single_part_and_returns_only_partial_evidence(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
+        from fat_fish.core.identity import Role
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        address = ProviderId("qq", "fixture")
+        room = Conversation(address, "bot", ChatKind.PRIVATE, "owner", "default")
+        message = MessageEvent(room, Account(address, "owner"), "parent", 0, "/bili read")
+        runtime = SimpleNamespace(authorize=lambda _: SimpleNamespace(role=Role.OWNER, principal_id="owner-id"))
+        url = "https://www.bilibili.com/video/BV1FAke00000"
+        capture = AsyncMock(return_value={"status": "partial", "requested_sample_seconds": [2, 6, 10, 14]})
+        memory = AsyncMock()
+        with tempfile.TemporaryDirectory() as root:
+            tasks = OwnerReadTasks(Path(root) / "queue.db", lambda: runtime,
+                                   lambda: {"global_features": {"webresearch": True}}, memory_handoff=memory)
+            parent = tasks.submit(message, "owner-id", url)
+            request = replace(message, message_id="media")
+            with patch("fat_fish.external_platform.bili_media.media_tools_configured", return_value=True):
+                with self.assertRaises(ValueError):
+                    tasks.submit_frames(request, "owner-id", parent)
+                lease = tasks.store.claim(15)
+                tasks.store.finish(lease, state="succeeded", document={
+                    "source": {"kind": "video", "url": url},
+                    "metadata": {"duration_seconds": 16, "parts": [{"cid": "99", "number": 1}]},
+                })
+                task = tasks.submit_frames(request, "owner-id", parent)
+            with patch("fat_fish.external_platform.bili_media.read_video_frames", capture):
+                self.assertTrue(await tasks.scheduler.executor.run_once())
+            capture.assert_awaited_once_with(url, cid="99", duration=16)
+            self.assertEqual(tasks.status(request, "owner-id", task)["result"]["status"], "partial")
+            memory.assert_not_awaited()
+
     async def test_comment_task_reuses_verified_parent_and_rejects_other_scope(self):
         from dataclasses import replace
         from types import SimpleNamespace

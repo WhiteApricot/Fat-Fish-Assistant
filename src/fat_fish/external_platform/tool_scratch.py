@@ -6,8 +6,8 @@ from time import monotonic, sleep
 
 
 @contextmanager
-def tool_scratch(prefix):
-    directory = tempfile.TemporaryDirectory(prefix=prefix)
+def tool_scratch(prefix, *, parent=None):
+    directory = tempfile.TemporaryDirectory(prefix=prefix, dir=parent)
     try:
         yield directory.name
     finally:
