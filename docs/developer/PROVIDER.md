@@ -61,7 +61,7 @@ DSH 0.2.2-rc.5 候选只读运行使用 sdk-minimal 与 dsh_readonly.patch.yml�
 
 手动动态的 PublicationStore 保留每版正文及指纹，预览与审批必须命中当前版本。领取执行资格后即登记为 unknown，重启后只能凭 Core 独立核验的证据对账。主人在已认证私聊使用 `/bili publish draft <正文>`、`/bili publish edit <ID> <当前版本> <正文>` 或 `/bili publish preview <ID>`。现有入口接受公开纯文本，送出预览前再次复核主人身份。完整预览收到宿主提交回执后才允许使用预览内的 `/bili publish approve <ID> <版本> <指纹>`。支持文件送达的私聊默认发送 PDF，主人可用 `/bili publish preview <ID> [pdf|word|text]` 指定格式。不能发送附件或不能完整渲染时，降级为同一版本的完整文本。文件送达未知时保留原状态，由主人核对后选择是否重新预览。预览哈希与草稿版本分别记录，临时文件在该次送达后清理。主人执行或对账成功时回执提供已核验的原生动态链接或评论 ID。素材发布仍待接入。
 
-主人在已认证的私聊通过 `/bili revise edit <动态链接> <新正文>` 为当前 Bot 已发布的公开纯文本动态新建编辑。独立预览包含原正文、新正文和目标，`/bili revise update <ID> <版本> <新正文>` 使旧审批失效。使用预览内的 `/bili revise approve` 完成独立确认。实际提交需显式启用 `FFA_BILI_ENABLE_DYNAMIC_EDIT=1`。编辑发送前再次检查原文、作者和原发布时间，确认后原目标 ID 先记入账本。只有匿名独立回读匹配当前正文才报告成功，未知继续对账。带素材的编辑及平台删除仍待独立接入和验证。
+主人在已认证的私聊通过 `/bili revise edit <动态链接> <新正文>` 为当前 Bot 已发布的公开纯文本动态新建编辑。独立预览包含原正文、新正文和目标，`/bili revise update <ID> <版本> <新正文>` 使旧审批失效。使用预览内的 `/bili revise approve` 完成独立确认。实际提交需显式启用 `FFA_BILI_ENABLE_DYNAMIC_EDIT=1`。编辑发送前再次检查原文、作者和原发布时间，确认后原目标 ID 先记入账本。只有匿名独立回读匹配当前正文才报告成功，未知继续对账。删除用 /bili revise delete <动态链接> 建立独立草稿和审批，需要单独启用 FFA_BILI_ENABLE_DYNAMIC_DELETE=1。公开精确目标明确返回 HTTP 410 时才可核验已删除。普通不可见、404 和网络失败均保留待对账，同目标其他变更保持冻结。载有素材的变更和真实平台删除终态仍待验证。
 
 自主日总结复用 PublicationStore 并通过外部任务持久队列调度，默认关闭。主人在认证私聊用 `/bili policy on <IANA 时区> <有时区的到期时间> <summary|highlight|both> [每日额度] [开始HH:MM 结束HH:MM]` 授权。每日额度默认一篇，省略时段时在授权时区 21:00 至当日结束运行。配置与当前 Bot UID、主人 Principal、来源私聊及修订绑定。发送能力仍由 `FFA_BILI_ENABLE_TEXT_PUBLICATION=1` 显式启用。无运行绑定的旧策略需要重新配置才能排队。Core 仅从当日 Bot 公开范围的完整阅读卡片生成带来源的文字，卡和索引须有效。缺证据时延期，不发布；启停、重绑、证据失效及跨日都在实际提交前再次复核。未知回执占额度，并暂停跨日的后续发布。已保存原生 ID 后最多进行三轮持久化只读对账，超限使用 `/bili policy` 显示的核验命令。主人主动发布仍使用独立逐次审批。
 

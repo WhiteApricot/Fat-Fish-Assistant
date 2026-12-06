@@ -136,6 +136,14 @@ class PublicationStore:
             row = db.execute("""
                 UPDATE publication SET state='unknown'
                 WHERE id=? AND owner=? AND version=? AND digest=? AND state='approved' AND expires>?
+                AND NOT EXISTS (
+                    SELECT 1 FROM publication AS pending
+                    WHERE pending.state='unknown' AND pending.id!=publication.id
+                      AND json_extract(publication.body, '$.kind') IN ('bilibili_dynamic_edit','bilibili_dynamic_delete')
+                      AND json_extract(pending.body, '$.kind') IN ('bilibili_dynamic_edit','bilibili_dynamic_delete')
+                      AND json_extract(pending.body, '$.account')=json_extract(publication.body, '$.account')
+                      AND json_extract(pending.body, '$.target')=json_extract(publication.body, '$.target')
+                )
                 RETURNING body
             """, (operation, owner, version, digest, self.clock())).fetchone()
             return json.loads(row["body"]) if row else None

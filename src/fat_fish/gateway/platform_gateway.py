@@ -966,19 +966,22 @@ class PlatformGateway:
         from fat_fish.integrations.bilibili_read import resolve
 
         usage = ("/bili revise edit <动态链接> <新正文>、/bili revise update <ID> <版本> <新正文>、"
-                 "/bili revise preview <ID> [pdf|word|text]、"
+                 "/bili revise delete <动态链接>、/bili revise preview <ID> [pdf|word|text]、"
                  "/bili revise <approve|send|reconcile> <ID> <版本> <指纹>")
         action = args[0] if args else ""
         if len(args) < 2:
             return usage
         principal = admission.principal_id
+        operation = args[1]
         uid = os.getenv("FFA_BILI_BOT_UID") or ""
         cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
+        enabled_flag = None
 
         def authorized():
             current = runtime.authorize(message)
             return (current is not None and current.role == Role.OWNER and current.principal_id == principal
-                    and os.getenv("FFA_BILI_BOT_UID") == uid)
+                    and os.getenv("FFA_BILI_BOT_UID") == uid
+                    and (enabled_flag is None or os.getenv(enabled_flag) == "1"))
 
         if not await asyncio.to_thread(authorized):
             raise PermissionError("Dynamic revision owner or account changed")
@@ -989,33 +992,37 @@ class PlatformGateway:
             reader = WhalePublicDynamicReader(cli.parent)
             adapter = None
             if action == "send":
-                if os.getenv("FFA_BILI_ENABLE_DYNAMIC_EDIT") != "1":
-                    return "此实例尚未开启已发布动态编辑。"
+                active = await asyncio.to_thread(ledger.draft, principal, operation)
+                kind = active["payload"].get("kind") if active else None
+                enabled_flag = {"bilibili_dynamic_edit": "FFA_BILI_ENABLE_DYNAMIC_EDIT",
+                                "bilibili_dynamic_delete": "FFA_BILI_ENABLE_DYNAMIC_DELETE"}.get(kind)
+                if enabled_flag is None or os.getenv(enabled_flag) != "1":
+                    return "此实例尚未开启该动态变更，或没有可用草稿。"
                 adapter = WhaleTextPublisher(cli.parent, os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "", uid)
-            service = DynamicRevision(ledger, reader.read, adapter.edit if adapter is not None else None, account=uid)
+            service = DynamicRevision(ledger, reader.read, adapter.revise if adapter is not None else None, account=uid)
         except ValueError:
             return "尚未配置独立 Bot 动态工具。"
 
-        operation = args[1]
         if action in {"send", "reconcile"} and len(args) == 4:
             invoke = service.dispatch if action == "send" else service.reconcile
             status = await invoke(principal, operation, int(args[2]), args[3], authorize=authorized)
             return {
-                "succeeded": "已独立回读核验动态编辑。",
+                "succeeded": "已独立回读核验动态变更。",
                 "not_submitted": "预检未提交。原操作不会重新发送。",
-                "unknown": "编辑结果待对账。请用原版本执行 reconcile。",
-            }.get(status, "当前版本没有有效的编辑审批。")
+                "unknown": "动态变更结果待对账。请用原版本执行 reconcile。",
+            }.get(status, "当前版本没有有效的变更审批。")
 
         if action == "approve" and len(args) == 4:
             def approve():
                 current = ledger.draft(principal, operation)
-                return (authorized() and current is not None and current["payload"].get("kind") == "bilibili_dynamic_edit"
+                return (authorized() and current is not None
+                        and current["payload"].get("kind") in {"bilibili_dynamic_edit", "bilibili_dynamic_delete"}
                         and current["payload"].get("account") == uid
                         and ledger.approve(principal, operation, int(args[2]), args[3], message.event_id,
                                            expires=ledger.clock() + 240))
 
             accepted = await asyncio.to_thread(approve)
-            return "已确认该动态编辑版本。" if accepted else "该编辑版本没有可用的完整预览。"
+            return "已确认该动态变更版本。" if accepted else "该变更版本没有可用的完整预览。"
 
         preview_format = "pdf"
         if action == "edit" and len(args) >= 3:
@@ -1028,6 +1035,15 @@ class PlatformGateway:
                 await service.prepare_edit(principal, operation, reference.native_id, body, authorize=authorized)
             except (OSError, ValueError):
                 return "无法验证原动态的所有者或完整正文，或新正文没有实质变化。"
+        elif action == "delete" and len(args) == 2 and not message.media:
+            reference = resolve(operation)
+            if reference is None or reference.kind != "dynamic":
+                return "请输入 Bot 自己已发布的纯文本动态链接。"
+            operation = message.event_id
+            try:
+                await service.prepare_delete(principal, operation, reference.native_id, authorize=authorized)
+            except (OSError, ValueError):
+                return "无法验证待删除动态的所有者或完整正文。"
         elif action == "update" and len(args) >= 4 and not message.media:
             current = await asyncio.to_thread(ledger.draft, principal, operation)
             if not current or current["payload"].get("kind") != "bilibili_dynamic_edit":
@@ -1049,17 +1065,21 @@ class PlatformGateway:
         if preview_format not in {"pdf", "word", "text"}:
             return usage
         draft = await asyncio.to_thread(ledger.draft, principal, operation)
-        if not draft or draft["payload"].get("kind") != "bilibili_dynamic_edit" or draft["payload"].get("account") != uid:
-            return "没有该账号的当前编辑草稿。"
+        if (not draft or draft["payload"].get("kind") not in {"bilibili_dynamic_edit", "bilibili_dynamic_delete"}
+                or draft["payload"].get("account") != uid):
+            return "没有该账号的当前变更草稿。"
         document = draft["payload"]
         version, digest = draft["version"], draft["digest"]
-        preview = (f"编辑已发布的 B 站公开动态 · 版本 {version}\n"
+        deleting = document["kind"] == "bilibili_dynamic_delete"
+        operation_name = "删除" if deleting else "编辑"
+        revised_text = "" if deleting else f"\n新正文\n{document['body']}\n"
+        preview = (f"{operation_name}已发布的 B 站公开动态 · 版本 {version}\n"
                    f"https://www.bilibili.com/opus/{document['target']}\n"
-                   f"原正文\n{document['previous_body']}\n\n新正文\n{document['body']}\n\n"
+                   f"原正文\n{document['previous_body']}\n{revised_text}\n"
                    f"确认命令：/bili revise approve {operation} {version} {digest}")
         artifact = await self._deliver_publication_preview(runtime, message, event, preview_format, preview, authorized)
         if artifact is None:
-            return f"未确认完整编辑预览送达。可用 /bili revise preview {operation} 查看。"
+            return f"未确认完整变更预览送达。可用 /bili revise preview {operation} 查看。"
         if await asyncio.to_thread(authorized):
             await asyncio.to_thread(ledger.previewed, principal, operation, version, digest, artifact=artifact)
         return None

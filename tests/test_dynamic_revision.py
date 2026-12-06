@@ -57,6 +57,23 @@ class DynamicRevisionTests(unittest.IsolatedAsyncioTestCase):
         self.submit.assert_awaited_once()
         self.assertEqual(await self.revision.dispatch(*args, authorize=lambda: True), "not_claimed")
 
+    async def test_delete_checks_specific_gone_result_and_blocks_overlapping_revision(self):
+        delete_version = await self.revision.prepare_delete("owner", "operation", "55", authorize=lambda: True)
+        edit_version = await self.revision.prepare_edit("owner", "next", "55", "edited", authorize=lambda: True)
+        self.approve(*delete_version, "delete-approval")
+        self.assertTrue(self.ledger.previewed("owner", "next", *edit_version))
+        self.assertTrue(self.ledger.approve("owner", "next", *edit_version, "edit-approval", expires=180))
+        args = "owner", "operation", *delete_version
+        self.reader.return_value = {"code": -404}
+        self.assertEqual(await self.revision.dispatch(*args, authorize=lambda: True), "unknown")
+        self.assertEqual(await self.revision.dispatch("owner", "next", *edit_version, authorize=lambda: True),
+                         "not_claimed")
+        self.reader.return_value = {"http_status": 410, "dynamic_id": "77", "authentication": "anonymous"}
+        self.assertEqual(await self.revision.reconcile(*args, authorize=lambda: True), "unknown")
+        self.reader.return_value["dynamic_id"] = "55"
+        self.assertEqual(await self.revision.reconcile(*args, authorize=lambda: True), "succeeded")
+        self.submit.assert_awaited_once()
+
     async def test_rejects_foreign_original_and_missing_owner_authorization(self):
         self.reader.return_value = detail("original", owner="47")
         with self.assertRaises(ValueError):

@@ -15,6 +15,7 @@ if (uid !== undefined) {
 const inspect = path.join(tools, 'verify', 'dynamic-inspect.mjs')
 const realFetch = globalThis.fetch
 let detail = null
+let gone = false
 let verified = false
 globalThis.fetch = async (url, options) => {
   const request = new URL(url)
@@ -30,6 +31,10 @@ globalThis.fetch = async (url, options) => {
     headers.set('cookie', cookie)
   }
   const response = await realFetch(url, { ...options, headers, redirect: 'error' })
+  if (isDetail && cookie === null && response.status === 410) {
+    gone = true
+    throw new Error('Requested public dynamic is explicitly gone')
+  }
   if (isDetail) detail = await response.clone().json()
   else if (cookie !== null) {
     const nav = await response.clone().json()
@@ -42,6 +47,11 @@ globalThis.fetch = async (url, options) => {
 process.argv = [process.execPath, inspect, id]
 console.log = () => {}
 console.error = () => {}
-await import(pathToFileURL(inspect).href)
+try {
+  await import(pathToFileURL(inspect).href)
+} catch (error) {
+  if (!gone) throw error
+  detail = { http_status: 410, dynamic_id: id, authentication: 'anonymous' }
+}
 if (!detail || typeof detail !== 'object' || Array.isArray(detail)) process.exit(3)
 process.stdout.write(JSON.stringify(detail))

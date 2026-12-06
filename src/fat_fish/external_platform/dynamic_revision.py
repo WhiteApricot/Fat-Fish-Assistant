@@ -58,12 +58,25 @@ class DynamicRevision:
             raise PermissionError("Dynamic edit authorization changed")
         return await asyncio.to_thread(self.ledger.save, owner, operation, payload, previous_version=previous_version)
 
+    async def prepare_delete(self, owner, operation, dynamic_id, *, authorize):
+        if not await asyncio.to_thread(authorize):
+            raise PermissionError("Dynamic deletion authorization changed")
+        detail = await self.reader(dynamic_id)
+        before = public_text_snapshot(detail, dynamic_id=dynamic_id, account=self.account)
+        if before is None:
+            raise ValueError("Deletion requires an independently verified Bot-owned public dynamic")
+        payload = {"kind": "bilibili_dynamic_delete", "account": self.account, "target": dynamic_id,
+                   "previous_body": before[0], "published_at": before[1], "body": None}
+        if not await asyncio.to_thread(authorize):
+            raise PermissionError("Dynamic deletion authorization changed")
+        return await asyncio.to_thread(self.ledger.save, owner, operation, payload, previous_version=0)
+
     async def dispatch(self, owner, operation, version, digest, *, authorize):
         if not await asyncio.to_thread(authorize):
             raise PermissionError("Dynamic edit authorization changed")
         candidate = await asyncio.to_thread(self.ledger.draft, owner, operation)
         if (candidate is None or candidate["version"] != version or candidate["digest"] != digest
-                or not self._is_edit(candidate["payload"])):
+                or not self._is_mutation(candidate["payload"])):
             return "not_claimed"
         payload = await asyncio.to_thread(self.ledger.claim, owner, operation, version, digest, authorize=authorize)
         if payload is None:
@@ -104,29 +117,44 @@ class DynamicRevision:
         pending = await asyncio.to_thread(self.ledger.pending_submission, owner, operation, version, digest)
         if pending is None:
             verified = await asyncio.to_thread(self.ledger.verified_submission, owner, operation, version, digest)
-            return "succeeded" if verified and self._is_edit(verified[0]) and verified[2] == self.account else "unknown"
+            return "succeeded" if verified and self._is_mutation(verified[0]) and verified[2] == self.account else "unknown"
         payload, target, account, submitted = pending
-        if not self._is_edit(payload) or target != payload["target"] or account != self.account:
+        if not self._is_mutation(payload) or target != payload["target"] or account != self.account:
             return "unknown"
         try:
-            actual = public_text_snapshot(await self.reader(target), dynamic_id=target, account=account)
+            detail = await self.reader(target)
         except (OSError, ValueError):
             return "unknown"
-        if (actual != (payload["body"], payload["published_at"])
-                or not math.isfinite(submitted) or not 0 < submitted <= self.ledger.clock()):
+        deleting = payload["kind"] == "bilibili_dynamic_delete"
+        if deleting:
+            # Missing content or HTTP 404 can also be a restricted or moderated post.
+            matched = detail == {"http_status": 410, "dynamic_id": target, "authentication": "anonymous"}
+        else:
+            actual = public_text_snapshot(detail, dynamic_id=target, account=account)
+            matched = actual == (payload["body"], payload["published_at"])
+        if not matched or not math.isfinite(submitted) or not 0 < submitted <= self.ledger.clock():
             return "unknown"
         if not await asyncio.to_thread(authorize):
             raise PermissionError("Dynamic edit receipt access revoked")
-        evidence = "bili:" + encode({"action": "edit", "dynamic": target, "account": account,
-                                     "body_sha256": hashlib.sha256(payload["body"].encode()).hexdigest(),
+        action = "delete" if deleting else "edit"
+        recorded_body = payload["previous_body"] if deleting else payload["body"]
+        evidence = "bili:" + encode({"action": action, "dynamic": target, "account": account,
+                                     "body_sha256": hashlib.sha256(recorded_body.encode()).hexdigest(),
                                      "checked_at": self.ledger.clock()})
         settled = await asyncio.to_thread(self.ledger.settle, owner, operation, version, digest,
                                           succeeded=True, evidence=evidence)
         return "succeeded" if settled else "unknown"
 
     def _is_edit(self, payload):
-        return (payload.get("kind") == "bilibili_dynamic_edit" and payload.get("account") == self.account
-                and isinstance(payload.get("target"), str) and re.fullmatch(r"[1-9][0-9]{0,23}", payload["target"])
-                and isinstance(payload.get("body"), str) and bool(payload["body"].strip())
-                and isinstance(payload.get("previous_body"), str) and payload["previous_body"] != payload["body"]
-                and type(payload.get("published_at")) is int)
+        return payload.get("kind") == "bilibili_dynamic_edit" and self._is_mutation(payload)
+
+    def _is_mutation(self, payload):
+        if (payload.get("account") != self.account or not isinstance(payload.get("target"), str)
+                or not re.fullmatch(r"[1-9][0-9]{0,23}", payload["target"])
+                or not isinstance(payload.get("previous_body"), str) or type(payload.get("published_at")) is not int):
+            return False
+        body = payload.get("body")
+        if payload.get("kind") == "bilibili_dynamic_delete":
+            return "body" in payload and body is None
+        return (payload.get("kind") == "bilibili_dynamic_edit" and isinstance(body, str)
+                and bool(body.strip()) and body != payload["previous_body"])

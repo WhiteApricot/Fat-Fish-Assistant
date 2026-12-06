@@ -26,16 +26,19 @@ class WhaleTextPublisher:
         result = await self._request(bridge, "publication/submit", {"body": text}, authorize)
         return result.get("id") if result is not None else None
 
-    async def edit(self, payload, authorize):
+    async def revise(self, payload, authorize):
         from fat_fish.external_platform.tool_scratch import tool_scratch
 
-        if not (self.tools / "commands" / "edit-dynamic.mjs").is_file():
+        deleting = payload["kind"] == "bilibili_dynamic_delete"
+        script = "dynamic.mjs" if deleting else "edit-dynamic.mjs"
+        if not (self.tools / "commands" / script).is_file():
             raise NotSubmitted("preflight")
-        bridge = Path(__file__).with_name("bili_dynamic_edit.mjs")
+        bridge = Path(__file__).with_name("bili_dynamic_revision.mjs")
         params = {"target": payload["target"], "body": payload["body"],
                   "previous": payload["previous_body"], "published": payload["published_at"]}
         with tool_scratch("ffa-bili-edit-") as directory:
-            await self._request(bridge, "publication/edit", params, authorize, directory)
+            method = "publication/delete" if deleting else "publication/edit"
+            await self._request(bridge, method, params, authorize, directory)
 
     async def _request(self, bridge, method, params, authorize, *args):
         if not (self.profile / ".bili-ai" / "credentials.json").is_file():
