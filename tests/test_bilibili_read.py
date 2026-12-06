@@ -262,7 +262,10 @@ class BilibiliChatRoutingTests(unittest.IsolatedAsyncioTestCase):
     async def test_search_with_link_never_creates_card_even_with_full_result(self):
         await self.check_dynamic_route(revoke=False, complete=True, search=True)
 
-    async def check_dynamic_route(self, *, revoke, complete=False, search=False):
+    async def test_platform_read_works_without_a_generic_web_key(self):
+        await self.check_dynamic_route(revoke=False, web_key="")
+
+    async def check_dynamic_route(self, *, revoke, complete=False, search=False, web_key="fixture"):
         import json
         import sys
         from types import ModuleType, SimpleNamespace
@@ -300,7 +303,9 @@ class BilibiliChatRoutingTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(web_search.bilibili_read, "read", read), \
                 patch.object(web_search, "DeepSeekChatBot") as generic_web:
             tool = web_search.offer_search(event, request, {}, may_search=lambda: True,
-                                           resolved_key="fixture", on_read=capture)
+                                           resolved_key=web_key, on_read=capture)
+            if not web_key:
+                self.assertEqual([item.name for item in offered], [web_search.READ_URL_TOOL])
             if search:
                 self.assertIsNone(tool)
                 context = SimpleNamespace(context=SimpleNamespace(event=event))

@@ -38,6 +38,34 @@ class ReadGatewayTests(unittest.IsolatedAsyncioTestCase):
             await gateway.read(ReadRequest("fixture", "room", "target"))
         read.assert_awaited_once_with("target")
 
+    async def test_dedicated_route_remains_claimed_when_disabled_or_missing_capability(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from fat_fish.external_platform.gateway import ReadCapability, ReadGateway, ReadReference, ReadRequest
+
+        account_url = "https://platform.example/watch/one"
+        second_url = "https://other.example/post/two"
+        account_read, second_read = AsyncMock(return_value="account evidence"), AsyncMock(return_value="public evidence")
+        gateway = ReadGateway(AsyncMock(return_value=True))
+        gateway.register("first", SimpleNamespace(
+            claims=lambda url: url == account_url, resolve=lambda url: ReadReference("video", "one", url),
+            read_capability=lambda _: ReadCapability.ACCOUNT, read_target=account_read,
+        ), capabilities={ReadCapability.ACCOUNT, ReadCapability.PUBLIC})
+        gateway.register("second", SimpleNamespace(
+            claims=lambda url: url == second_url, resolve=lambda url: ReadReference("post", "two", url),
+            read_capability=lambda _: ReadCapability.PUBLIC, read_target=second_read,
+        ))
+        route = gateway.route(account_url)
+        self.assertEqual(route.capability, ReadCapability.ACCOUNT)
+        with self.assertRaises(LookupError):
+            await gateway.read(ReadRequest("first", "room", account_url, ReadCapability.PUBLIC))
+        gateway.set_enabled("first", False)
+        self.assertFalse(gateway.route(account_url).available)
+        with self.assertRaises(LookupError):
+            await gateway.read(ReadRequest("first", "room", account_url, ReadCapability.ACCOUNT))
+        account_read.assert_not_awaited()
+        self.assertEqual(await gateway.read(ReadRequest("second", "room", second_url)), "public evidence")
+
     async def test_unauthorized_read_never_calls_provider(self):
         from unittest.mock import AsyncMock
         from types import SimpleNamespace

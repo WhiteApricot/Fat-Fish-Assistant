@@ -21,7 +21,7 @@ N02 读取由 Provider 和工具进程完成，无浏览器或前台窗口依赖
 
 固定版视频子进程要求 FFA_BILI_WHALE_PROFILE_DIR 指向单独授权且经过 UID 核验的 Bot 工具目录。匿名读取使用独立的临时工作目录和无凭据工具配置。配置了独立 Bot 目录时，匿名请求保护状态持久化到其下的 ffa-public-read，也可通过 FFA_BILI_PUBLIC_PROFILE_DIR 指定独立绝对路径。只部署匿名读取时应配置该目录，保留冷却和频率状态。配置禁止携带凭据，Linux 要求目录权限仅属于服务用户。匿名和认证两路的平台风控冷却互相生效。匿名与认证子进程均只继承运行 Node 所需的基础环境，以对应工具目录设置 HOME、USERPROFILE、DSH_HOME。模型密钥、其他平台凭据及 Node 注入环境不会传给固定版工具。
 
-B 站聊天读取经 ReadGateway 分发，按当前对话与规范链接检查权限，工具返回后再次复核。撤回期间取得的证据不会进入模型请求。
+聊天入口按注册的 ReadGateway 专用链接路由和声明能力读取。B 站视频绑定独立认证能力，动态和专栏走公开读取。通用网页服务缺少密钥时，仍可读取已经识别的专用平台链接。不可用的专用能力有明确回执。按当前对话与规范链接检查权限，工具返回后再次复核。撤回期间取得的证据不会进入模型请求。
 
 外部后台执行器按持久租约执行切片。超时后等待处理器完成清理，再释放全局槽。崩溃恢复先核对同机的 PID 与创建时间，再验证记录的 Windows Job 或 Linux cgroup v2 已无旧进程。失效的 leased 任务恢复已保存检查点，cancelling 转为 cancelled。租约缺少证明、外部 cgroup 不匹配、或同一次 Linux 启动中存在未受 cgroup 约束的工具时，继续保留围栏。同机 Linux 已重启可确认旧进程无法存活；平台写入仍由原账本决定，只读对账不会重发。 [Windows Job](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects) · [Linux cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)
 

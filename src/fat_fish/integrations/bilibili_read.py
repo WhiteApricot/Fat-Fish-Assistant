@@ -1,6 +1,6 @@
 """Read-only Bilibili sources for the chat gateway."""
 import asyncio
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from html.parser import HTMLParser
 import json
 from math import isfinite
@@ -15,16 +15,17 @@ from xml.etree import ElementTree
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from fat_fish.external_platform.gateway import ReadCapability, ReadReference as Reference
 from fat_fish.external_platform.linux_tool_group import LinuxToolGroup
 from fat_fish.external_platform.process_priority import ProcessCleanupUnconfirmed, background_argv
 from fat_fish.external_platform.tool_scratch import tool_scratch
 
 
-@dataclass(frozen=True)
-class Reference:
-    kind: str
-    native_id: str
-    url: str
+READ_CAPABILITIES = frozenset({ReadCapability.PUBLIC, ReadCapability.ACCOUNT})
+
+
+def read_capability(reference):
+    return ReadCapability.ACCOUNT if reference.kind == "video" else ReadCapability.PUBLIC
 
 
 def resolve(url):

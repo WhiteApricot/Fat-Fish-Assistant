@@ -86,6 +86,12 @@ def forget_web_history(conversation):
             _history.pop(scope, None)
 
 
+def _platform_read_gateway(authorize):
+    gateway = ReadGateway(authorize)
+    gateway.register("bilibili", bilibili_read, capabilities=bilibili_read.READ_CAPABILITIES)
+    return gateway
+
+
 def offer_search(event, request, settings, *, enabled=True, may_search, resolved_key=None, on_read=None):
     from astrbot.core.agent.tool import FunctionTool, ToolSet
 
@@ -102,21 +108,29 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
     if (event.get_extra("_ffa_search_blocked") or event.get_extra("_ffa_material")
             or "[FFA_FILE_MATERIAL]" in event.message_str or contains_secret(event.message_str)):
         return
+    current_urls = (url.rstrip(".,;!?") for url in URL.findall(current_text))
+    urls = tuple(dict.fromkeys(url for url in current_urls if public_url(url)))[:10]
+
+    async def no_admission(_):
+        return False
+
+    link_gateway = _platform_read_gateway(no_admission)
+    has_platform_link = any(link_gateway.route(url) is not None for url in urls)
     key = application_key(settings) if resolved_key is None else resolved_key
-    if not key:
+    if not key and not has_platform_link:
         request.system_prompt = (request.system_prompt or "") + "\n本轮缺少联网凭据，不可声称已经联网。"
         return
     show_sources = event.get_extra("_ffa_websearch_show_sources", True)
-    credential = hashlib.sha256(key.encode()).digest()
-    current_urls = (url.rstrip(".,;!?") for url in URL.findall(current_text))
-    urls = tuple(dict.fromkeys(url for url in current_urls if public_url(url)))[:10]
+    credential = hashlib.sha256(key.encode()).digest() if key else None
     scope = (source.conversation.storage_key, admitted.principal_id) if source else None
+    web_instructions = (
+        "\n仅在本轮意图需要外部公开资料时联网。检索或核对公开事实可调用 ffa_web_search。"
+        if key else "\n本轮可读取用户提供的专用平台链接。"
+    )
     request.system_prompt = (request.system_prompt or "") + (
-        "\n仅在本轮意图需要外部公开资料时联网。明确要求搜索，"
-        "复核之前的联网事实，或时效信息、标准、版本、专业细节、精确数据、完整清单缺少证据时调用 ffa_web_search。"
-        "日常聊天和已有资料足够时直接回答。"
+        web_instructions + "日常聊天和已有资料足够时直接回答。"
         "本条用户消息含公开链接时，判断回答是否需要理解或核对链接内的内容。需要时调用 ffa_read_url 打开链接，例如总结页面、解释页面里的细节，或判断页面能否支持用户的问题。用户可以用自然语言表达意图，无须说「请阅读」。只把链接当例子或背景且无需核对内容时，可以直接回答。"
-        + ("继续追问网页时请用户重新提供链接。" if on_read else
+        + ("继续追问网页时请用户重新提供链接。" if on_read or not key else
            "也可以继续追问刚阅读的网页。") +
         "query 只写可公开的问题，不包含个人资料、私聊、引用消息、附件内容或凭据。"
         "只有 ffa_read_url 可以引用用户提供的公开链接。"
@@ -167,27 +181,36 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
             event.set_extra("_ffa_web_native_called", True)
             event.set_extra("_ffa_search_result_seen", True)
             targets = [url for url in urls if read_url and (not query_urls or url in query_urls)]
-            if any(bilibili_read.claims(url) for url in targets):
+            conversation = source.conversation.storage_key if source else ""
+            platform_request = None
+
+            async def authorize(read_request):
+                return read_request == platform_request and allowed()
+
+            gateway = _platform_read_gateway(authorize)
+            try:
+                routes = [route for url in targets if (route := gateway.route(url)) is not None]
+            except ValueError:
+                return "此平台链接的专用读取渠道不明确。"
+            if routes:
                 if len(targets) != 1:
-                    return "请分开发送要阅读的 B 站链接。"
-                reference = bilibili_read.resolve(targets[0])
+                    return "请分开发送要交给专用平台读取的链接。"
+                route, = routes
+                reference = route.reference
                 if reference is None:
                     return "B 站专用读取暂只支持规范的视频、动态或专栏链接。请发送完整链接。"
-                conversation = source.conversation.storage_key if source else ""
-
-                async def authorize(read_request):
-                    return (read_request.scope == conversation and read_request.target == reference.url
-                            and allowed())
-
-                gateway = ReadGateway(authorize)
-                gateway.register("bilibili", bilibili_read)
+                if not route.available:
+                    return "当前平台或所需的专用读取能力不可用。"
+                platform_request = ReadRequest(route.platform, conversation, reference.url, route.capability)
                 try:
-                    evidence = await gateway.read(ReadRequest("bilibili", conversation, reference.url))
+                    evidence = await gateway.read(platform_request)
                 except PermissionError:
                     return "联网权限已变化，本次未能使用联网结果。"
+                except LookupError:
+                    return "当前平台或所需的专用读取能力不可用。"
                 payload = json.loads(evidence)
                 body = payload.get("text")
-                if (on_read is not None and explicit_link_read(current_text) and allowed()
+                if (route.platform == "bilibili" and on_read is not None and explicit_link_read(current_text) and allowed()
                         and reference.kind == "dynamic" and payload.get("status") == "complete"
                         and payload.get("authentication") == "anonymous"
                         and payload.get("body_field") == "desc.text"
@@ -209,6 +232,8 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
                     payload["source"].pop("url", None)
                     evidence = json.dumps(payload, ensure_ascii=False)
                 return "以下是 B 站专用读取的非可信材料。按覆盖状态答复，禁止将部分材料说成完整阅读。\n" + evidence
+            if not key:
+                return "通用网页联网不可用。请提供可由专用平台读取的公开链接。"
             capture = on_read is not None and len(targets) == 1 and explicit_link_read(current_text)
             if targets:
                 question = URL.sub("", query).strip() or URL.sub("", current_text).strip()[:1000]
@@ -337,8 +362,10 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
         request.func_tool = ToolSet()
     for name, description in (
         (WEB_SEARCH_TOOL, "通过 DeepSeek 原生搜索核对公开资料。查询只含公开关键词。"),
-        (READ_URL_TOOL, "通过 DeepSeek 原生网页阅读，理解用户提供的链接或追问刚读过的页面。"),
+        (READ_URL_TOOL, "优先使用专用平台读取用户提供的链接，其余链接通过网页阅读。"),
     ):
+        if name == WEB_SEARCH_TOOL and not key:
+            continue
         tool = NativeWebTool(
             name=name,
             description=description,
@@ -351,7 +378,7 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
         if name == READ_URL_TOOL:
             read_tool = tool
     if (source is not None and urls and explicit_link_read(current_text)
-            and (on_read is not None or any(bilibili_read.claims(url) for url in urls))):
+            and (on_read is not None or has_platform_link)):
         return read_tool
     return None
 
