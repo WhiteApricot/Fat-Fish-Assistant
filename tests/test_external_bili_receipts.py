@@ -146,7 +146,10 @@ class BiliWhaleReceiptTests(unittest.TestCase):
                 },
             }}}
             restarted = TextPublication(PublicationStore(path, clock=lambda: 105), submit, read, "42")
+            self.assertIsNone(store.verified_submission(*args))
             self.assertEqual(await restarted.reconcile(*args, authorize=lambda: True), "succeeded")
+            self.assertEqual(restarted.ledger.verified_submission(*args)[1:], ("111", "42", 100))
+            self.assertIsNone(restarted.ledger.verified_submission("other", *args[1:]))
             self.assertEqual(submit.await_count, 1)
 
         with tempfile.TemporaryDirectory() as root:

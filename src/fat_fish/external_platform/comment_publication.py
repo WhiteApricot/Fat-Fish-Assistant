@@ -78,6 +78,9 @@ class CommentPublication:
             raise PermissionError("Comment reconciliation revoked")
         pending = await asyncio.to_thread(self.ledger.pending_submission, owner, operation, version, digest)
         if pending is None:
+            verified = await asyncio.to_thread(self.ledger.verified_submission, owner, operation, version, digest)
+            if verified and self._intent(verified[0]) is not None and verified[2] == self.publisher.account:
+                return "succeeded"
             return "unknown"
         payload, reply, account, submitted_at = pending
         intent = self._intent(payload)

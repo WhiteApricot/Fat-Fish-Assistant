@@ -741,8 +741,13 @@ class PlatformGateway:
             service = CommentPublication(ledger, publisher)
             method = service.dispatch if action == "send" else service.reconcile
             result = await method(principal, operation, int(args[2]), args[3], authorize=authorized)
+            if result == "succeeded" and await asyncio.to_thread(authorized):
+                verified = await asyncio.to_thread(ledger.verified_submission, principal, operation, int(args[2]), args[3])
+                if (verified and verified[0].get("kind") == "bilibili_comment"
+                        and verified[2] == uid and CommentIntent._id(verified[1])):
+                    return f"B 站评论已通过匿名公开回读独立核验（评论 ID {verified[1]}）。"
+                return "尚无与当前评论版本匹配的已核验回执。"
             return {
-                "succeeded": "B 站评论已通过匿名公开回读独立核验。",
                 "not_submitted": "预检未提交。原操作不会重发。",
                 "unknown": "结果待对账。请使用相同版本参数执行 reconcile，保留此操作编号。",
             }.get(result, "当前没有可执行的有效确认。")
@@ -848,8 +853,14 @@ class PlatformGateway:
                 return "此实例尚未启用所需的 B 站动态能力。"
             method = service.dispatch_manual if action == "send" else service.reconcile
             status = await method(principal, operation, int(args[2]), args[3], authorize=is_owner)
+            if status == "succeeded" and await asyncio.to_thread(is_owner):
+                verified = await asyncio.to_thread(ledger.verified_submission, principal, operation, int(args[2]), args[3])
+                if (verified and verified[0].get("kind") != "bilibili_comment"
+                        and verified[2] == os.getenv("FFA_BILI_BOT_UID")
+                        and re.fullmatch(r"[1-9][0-9]{0,23}", verified[1])):
+                    return f"B 站公开动态已独立核验。https://www.bilibili.com/opus/{verified[1]}"
+                return "尚无与当前动态版本匹配的已核验回执。"
             return {
-                "succeeded": "B 站公开动态已独立核验。",
                 "not_submitted": "预检未提交。原操作不会重发。",
                 "failed": "平台结果已核验为失败。",
                 "unknown": "结果待对账。请使用相同版本参数执行 reconcile；不要重发。",

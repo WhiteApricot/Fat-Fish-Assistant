@@ -162,13 +162,19 @@ class PublicationStore:
             """, (native_id, account, submitted_at, operation, owner, version, digest)).rowcount == 1
 
     def pending_submission(self, owner, operation, version, digest):
+        return self._submission(owner, operation, version, digest, "unknown")
+
+    def verified_submission(self, owner, operation, version, digest):
+        return self._submission(owner, operation, version, digest, "succeeded")
+
+    def _submission(self, owner, operation, version, digest, state):
         with closing(sqlite3.connect(self.path, timeout=5)) as db:
             db.row_factory = sqlite3.Row
             row = db.execute("""
                 SELECT body, dynamic_id, account, submitted_at
                 FROM publication JOIN publication_submission USING(id, version)
-                WHERE publication.id=? AND owner=? AND version=? AND digest=? AND state='unknown'
-            """, (operation, owner, version, digest)).fetchone()
+                WHERE publication.id=? AND owner=? AND version=? AND digest=? AND state=?
+            """, (operation, owner, version, digest, state)).fetchone()
         if row is None:
             return None
         return json.loads(row["body"]), row["dynamic_id"], row["account"], row["submitted_at"]

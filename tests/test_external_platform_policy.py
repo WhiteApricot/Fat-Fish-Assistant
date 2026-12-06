@@ -126,13 +126,15 @@ class DailyPolicyCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("关闭", await gateway._bili_command(runtime, message, owner, status, object()))
 
     async def test_publication_requires_acknowledged_preview_and_exact_revision(self):
+        from os import environ
         from pathlib import Path
         import re
         import tempfile
         from types import SimpleNamespace
-        from unittest.mock import AsyncMock
+        from unittest.mock import AsyncMock, patch
         from fat_fish.communication.model import ChatKind
         from fat_fish.core.identity import Role as CoreRole
+        from fat_fish.external_platform.publication import PublicationStore
         from fat_fish.gateway.platform_gateway import PlatformGateway
 
         with tempfile.TemporaryDirectory() as root:
@@ -182,7 +184,18 @@ class DailyPolicyCommandTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIn("不要重发", await command(send, "send-1"))
             reconcile = approved.replace(" publish approve ", " publish reconcile ")
-            self.assertIn("独立核验", await command(reconcile, "reconcile-1"))
+            self.assertIn("尚无与当前动态版本匹配", await command(reconcile, "reconcile-1"))
+            _, _, _, operation, version, content_hash = approved.split()
+            args = ("owner", operation, int(version), content_hash)
+            actual = PublicationStore(gateway.path.with_name("ffa-external-operations.db"))
+            self.assertIsNotNone(actual.claim(*args, authorize=lambda: True))
+            self.assertTrue(actual.remember_submission(*args, native_id="111", account="42",
+                                                       submitted_at=actual.clock()))
+            self.assertTrue(actual.settle(*args, succeeded=True, evidence="fixture verified receipt"))
+            with patch.dict(environ, {"FFA_BILI_BOT_UID": "42"}):
+                result = await command(reconcile, "reconcile-confirmed")
+            self.assertIn("https://www.bilibili.com/opus/111", result)
+
 
 
     async def test_publication_file_preview_routes_to_current_private_owner_and_records_hash(self):
