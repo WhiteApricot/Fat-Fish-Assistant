@@ -281,6 +281,22 @@ print(json.dumps({"jsonrpc":"2.0","id":request["id"],"result":response.get("resu
 
 
 class DshLauncherTests(unittest.IsolatedAsyncioTestCase):
+    def test_dsh_startup_budget_stays_inside_read_scheduler_slice(self):
+        from unittest.mock import patch
+        from fat_fish.external_platform.dsh_launcher import configured_dsh
+
+        settings = {"FFA_DSH_READONLY_LAUNCHER": os.path.abspath("trusted-launcher"),
+                    "FFA_DSH_READONLY_LAUNCHER_SHA256": "0" * 64, "FFA_DSH_SCOPED_EVIDENCE": "1"}
+        with (patch("fat_fish.external_platform.dsh_launcher.sys.platform", "linux"),
+              patch.dict(os.environ, settings, clear=True)):
+            self.assertEqual(configured_dsh(scratch_root=os.getcwd()).timeout, 18)
+            with patch.dict(os.environ, {"FFA_DSH_SLICE_SECONDS": "40"}):
+                summary = configured_dsh(scratch_root=os.getcwd())
+                self.assertEqual(summary.timeout, 40)
+                self.assertTrue(summary.scoped_evidence)
+            with patch.dict(os.environ, {"FFA_DSH_SLICE_SECONDS": "41"}), self.assertRaises(ValueError):
+                configured_dsh(scratch_root=os.getcwd())
+
     async def test_launcher_is_pinned_and_receives_only_a_temporary_home(self):
         import hashlib
         import tempfile
@@ -292,8 +308,8 @@ class DshLauncherTests(unittest.IsolatedAsyncioTestCase):
         seen = {}
 
         class Transport:
-            def __init__(self, argv, *, cwd, env, reverse):
-                seen.update(argv=argv, cwd=cwd, env=env, reverse=reverse)
+            def __init__(self, argv, *, cwd, env, timeout, reverse):
+                seen.update(argv=argv, cwd=cwd, env=env, timeout=timeout, reverse=reverse)
 
             async def __aenter__(self):
                 return self
@@ -314,6 +330,7 @@ class DshLauncherTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(Path(seen["env"]["DSH_HOME"]).is_dir())
                     self.assertEqual(seen["env"]["DEEPSEEK_API_KEY"], "fixture-model-only")
                     self.assertIsNone(seen["reverse"])
+                    self.assertEqual(seen["timeout"], 25)
                     self.assertNotIn("USERPROFILE", seen["env"])
                     self.assertNotIn("FFA_BILI_BOT_UID", seen["env"])
                     self.assertEqual(seen["argv"][-1], scope.session_id)

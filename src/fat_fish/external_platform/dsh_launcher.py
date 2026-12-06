@@ -15,10 +15,11 @@ from fat_fish.external_platform.dsh_stdio import DshStdio
 
 
 class DshLauncher:
-    def __init__(self, executable, digest, *, model_key=None, scratch_root=None):
+    def __init__(self, executable, digest, *, model_key=None, scratch_root=None, rpc_timeout=25):
         self.executable = Path(executable)
         self.digest = digest
         self.model_key = model_key
+        self.rpc_timeout = rpc_timeout
         self.scratch_root = Path(scratch_root) if scratch_root is not None else None
         if self.scratch_root is not None and not self.scratch_root.is_absolute():
             raise ValueError("DSH scratch root must be absolute")
@@ -50,7 +51,7 @@ class DshLauncher:
                     patch = write_tool_overlay(patch, root, socket_path)
                     reverse = lambda frame: evidence.approve(frame, scope)
                 argv = [str(path), str(root), str(patch), scope.session_id]
-                transport = await stack.enter_async_context(DshStdio(argv, cwd=cwd, env=env, reverse=reverse))
+                transport = await stack.enter_async_context(DshStdio(argv, cwd=cwd, env=env, timeout=self.rpc_timeout, reverse=reverse))
                 yield transport, cwd
 
 
@@ -68,8 +69,12 @@ def configured_dsh(*, scratch_root):
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", model):
         raise ValueError("Invalid DSH model identifier")
     key = os.getenv("FFA_DSH_MODEL_API_KEY")
-    runtime = DshLauncher(launcher, digest, model_key=key, scratch_root=scratch_root)
+    budget = os.getenv("FFA_DSH_SLICE_SECONDS", "18")
+    if not re.fullmatch(r"[0-9]{2}", budget) or not 18 <= int(budget) <= 40:
+        raise ValueError("DSH slice budget must be between 18 and 40 seconds")
+    timeout = int(budget)
+    runtime = DshLauncher(launcher, digest, model_key=key, scratch_root=scratch_root, rpc_timeout=timeout)
     scoped = os.getenv("FFA_DSH_SCOPED_EVIDENCE", "0")
     if scoped not in {"0", "1"}:
         raise ValueError("Invalid DSH scoped evidence setting")
-    return DshEvidenceSummarizer(runtime.open, model=model, scoped_evidence=scoped == "1")
+    return DshEvidenceSummarizer(runtime.open, model=model, scoped_evidence=scoped == "1", timeout=timeout)

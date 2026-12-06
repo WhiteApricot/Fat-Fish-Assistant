@@ -10,13 +10,14 @@ from fat_fish.memory.experience import contains_secret
 
 
 class DshEvidenceSummarizer:
-    def __init__(self, open_runtime, *, model, provider="deepseek-official", scoped_evidence=False):
+    def __init__(self, open_runtime, *, model, provider="deepseek-official", scoped_evidence=False, timeout=18):
         # The trusted host supplies an async context manager yielding an OS-isolated
         # transport and cwd. No Agent or task payload can choose the launcher.
         self.open_runtime = open_runtime
         self.model = model
         self.provider = provider
         self.scoped_evidence = scoped_evidence
+        self.timeout = timeout
 
     async def summarize(self, scope, document, authorize):
         if contains_secret(document):
@@ -69,7 +70,7 @@ class DshEvidenceSummarizer:
                 return text
 
         try:
-            text = await asyncio.wait_for(run(), 18)
+            text = await asyncio.wait_for(run(), self.timeout)
         except PermissionError:
             raise
         except (OSError, DshProtocolError, DshRpcError, ValueError):
