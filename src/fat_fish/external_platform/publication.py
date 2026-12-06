@@ -131,14 +131,15 @@ class PublicationStore:
             return None
         return state
 
-    def remember_submission(self, owner, operation, version, digest, *, dynamic_id, account, submitted_at):
+    def remember_submission(self, owner, operation, version, digest, *, native_id, account, submitted_at):
+        # The historical dynamic_id column stores native IDs for both operations.
         with self._transaction() as db:
             return db.execute("""
                 INSERT INTO publication_submission
                 SELECT id, version, ?, ?, ? FROM publication
                 WHERE id=? AND owner=? AND version=? AND digest=? AND state='unknown'
                 ON CONFLICT(id) DO NOTHING
-            """, (dynamic_id, account, submitted_at, operation, owner, version, digest)).rowcount == 1
+            """, (native_id, account, submitted_at, operation, owner, version, digest)).rowcount == 1
 
     def pending_submission(self, owner, operation, version, digest):
         with closing(sqlite3.connect(self.path, timeout=5)) as db:

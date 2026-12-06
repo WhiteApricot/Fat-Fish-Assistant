@@ -174,6 +174,55 @@ class DailyPolicyCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("独立核验", await command(reconcile, "reconcile-1"))
 
 
+    async def test_comment_command_requires_owner_and_a_completed_comment_sample(self):
+        from pathlib import Path
+        from os import environ
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.communication.model import ChatKind
+        from fat_fish.core.identity import Role as CoreRole
+        from fat_fish.gateway.platform_gateway import PlatformGateway
+
+        with tempfile.TemporaryDirectory() as root, patch.dict(environ, {"FFA_BILI_BOT_UID": "42"}):
+            gateway = object.__new__(PlatformGateway)
+            gateway.path = Path(root) / "ffa.db"
+            gateway._send_command_receipt = AsyncMock(return_value="unknown")
+            owner = SimpleNamespace(role=CoreRole.OWNER, principal_id="owner")
+            other = SimpleNamespace(role=None, principal_id="other")
+            runtime = SimpleNamespace(authorize=lambda _: owner)
+            room = SimpleNamespace(kind=ChatKind.PRIVATE)
+            sample = {"state": "succeeded", "result": {
+                "source": {"kind": "dynamic", "url": "https://www.bilibili.com/opus/1234"},
+                "comments": {"status": "sampled", "comment_target": {"oid": "88", "type": 11}, "items": [{"id": "77"}]},
+            }}
+            gateway._start_external_reads = lambda: SimpleNamespace(status=lambda *_: sample)
+
+            async def command(text, event_id, admission=owner):
+                msg = SimpleNamespace(text=text, event_id=event_id, media=(), conversation=room)
+                return await gateway._bili_command(runtime, msg, admission, text.split(), object())
+
+            text = "/bili comment reply sample 77 原文\n第二行"
+            self.assertIn("主人", await command(text, "denied", admission=other))
+            self.assertIn("必须来自", await command(text.replace("77", "76"), "unverified"))
+            self.assertIn("预览送达未确认", await command(text, "draft"))
+            preview = gateway._send_command_receipt.await_args.args[2]
+            confirmation = preview.splitlines()[-1].removeprefix("确认：")
+            self.assertIn("目标评论 77", preview)
+            self.assertIn("原文\n第二行", preview)
+            self.assertIn("没有完整预览", await command(confirmation, "unpreviewed"))
+            gateway._send_command_receipt.return_value = "submitted"
+            self.assertIsNone(await command("/bili comment preview draft", "preview"))
+            self.assertIn("已确认", await command(confirmation, "approval"))
+            self.assertIsNone(await command("/bili comment edit draft 1 更新正文", "edit"))
+            self.assertIn("已经修改", await command(confirmation, "stale"))
+            revised = gateway._send_command_receipt.await_args.args[2]
+            self.assertIn("更新正文", revised)
+            self.assertIn("draft 2", revised)
+            with patch.dict(environ, {"FFA_BILI_ENABLE_COMMENT_PUBLICATION": "0"}):
+                self.assertIn("尚未开启", await command(confirmation.replace(" approve ", " send "), "send"))
+
+
 class BiliAccessTests(unittest.IsolatedAsyncioTestCase):
     async def test_persisted_relation_is_separate_from_dm_and_revocation_fences_results(self):
         from pathlib import Path

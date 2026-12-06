@@ -92,7 +92,7 @@ class TextPublication:
                 or not re.fullmatch(r"[1-9][0-9]{0,31}", dynamic_id)):
             return "unknown"
         if not await asyncio.to_thread(self.ledger.remember_submission, owner, operation, version, digest,
-                                       dynamic_id=dynamic_id, account=self.account, submitted_at=submitted_at):
+                                       native_id=dynamic_id, account=self.account, submitted_at=submitted_at):
             return "unknown"
         return await self.reconcile(owner, operation, version, digest, authorize=authorize_receipt or authorize)
 

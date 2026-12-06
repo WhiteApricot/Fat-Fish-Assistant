@@ -1,0 +1,96 @@
+"""Claim a versioned comment approval and reconcile independently of submission."""
+
+import asyncio
+from dataclasses import asdict
+import hashlib
+import math
+
+from fat_fish.agents.codec import encode
+from fat_fish.communication.model import NotSubmitted
+from fat_fish.external_platform.bili_comment_post import CommentIntent
+
+
+def comment_document(intent, account):
+    return {"kind": "bilibili_comment", "account": account, **asdict(intent)}
+
+
+class CommentPublication:
+    def __init__(self, ledger, publisher):
+        self.ledger = ledger
+        self.publisher = publisher
+
+    def _intent(self, payload):
+        data = dict(payload)
+        if data.pop("kind", None) != "bilibili_comment" or data.pop("account", None) != self.publisher.account:
+            return None
+        try:
+            return CommentIntent(**data)
+        except (TypeError, ValueError):
+            return None
+
+    async def dispatch(self, owner, operation, version, digest, *, authorize):
+        draft = await asyncio.to_thread(self.ledger.draft, owner, operation)
+        if (draft is None or draft["version"] != version or draft["digest"] != digest
+                or self._intent(draft["payload"]) is None):
+            return "not_claimed"
+        payload = await asyncio.to_thread(self.ledger.claim, owner, operation, version, digest, authorize=authorize)
+        if payload is None or (intent := self._intent(payload)) is None:
+            return "not_claimed"
+        submitted_at = None
+
+        def check(account):
+            nonlocal submitted_at
+            if (submitted_at is not None or account != self.publisher.account or not authorize()
+                    or self.ledger.operation_state(owner, operation, version, digest,
+                                                   require_live_manual=True) != "unknown"):
+                raise PermissionError("Comment authorization revoked")
+            submitted_at = self.ledger.clock()
+
+        try:
+            reply = await self.publisher.submit(intent, check)
+        except NotSubmitted as error:
+            if submitted_at is not None:
+                return "unknown"
+            reason = str(error) if str(error) in {"preflight", "profile_of_tool", "revoked"} else "preflight"
+            saved = await asyncio.to_thread(self.ledger.record_not_submitted, owner, operation,
+                                            version, digest, reason)
+            return "not_submitted" if saved else "unknown"
+        except (OSError, ValueError):
+            return "unknown"
+        if submitted_at is None or not CommentIntent._id(reply):
+            return "unknown"
+        saved = await asyncio.to_thread(self.ledger.remember_submission, owner, operation, version, digest,
+                                        native_id=reply, account=self.publisher.account, submitted_at=submitted_at)
+        if not saved:
+            return "unknown"
+        return await self.reconcile(owner, operation, version, digest, authorize=authorize)
+
+    async def reconcile(self, owner, operation, version, digest, *, authorize):
+        if not await asyncio.to_thread(authorize):
+            raise PermissionError("Comment reconciliation revoked")
+        pending = await asyncio.to_thread(self.ledger.pending_submission, owner, operation, version, digest)
+        if pending is None:
+            return "unknown"
+        payload, reply, account, submitted_at = pending
+        intent = self._intent(payload)
+        if intent is None or account != self.publisher.account:
+            return "unknown"
+        try:
+            row = await self.publisher.read_public(intent, reply)
+        except (OSError, ValueError):
+            return "unknown"
+        now = self.ledger.clock()
+        if (not isinstance(row, dict) or row.get("type") != intent.comment_type or row.get("oid") != intent.oid
+                or row.get("reply") != reply or row.get("root") != (intent.root or "0")
+                or row.get("parent") != (intent.parent or "0") or row.get("author") != account
+                or row.get("body") != intent.body or type(row.get("visibility")) is not int or row["visibility"] != 0
+                or type(row.get("created")) is not int or not math.floor(submitted_at) <= row["created"] <= math.floor(now)):
+            return "unknown"
+        if not await asyncio.to_thread(authorize):
+            raise PermissionError("Comment reconciliation revoked")
+        evidence = "bili:" + encode({"target": intent.target, "reply": reply, "account": account,
+                                     "checked_at": now, "published_at": row["created"],
+                                     "body_sha256": hashlib.sha256(intent.body.encode()).hexdigest()})
+        settled = await asyncio.to_thread(self.ledger.settle, owner, operation, version, digest,
+                                          succeeded=True, evidence=evidence)
+        return "succeeded" if settled else "unknown"

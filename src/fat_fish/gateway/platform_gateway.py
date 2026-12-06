@@ -268,6 +268,8 @@ class PlatformGateway:
         if args[:1] == ("access",) and len(args) in {2, 3}:
             return await asyncio.to_thread(self._bili_access_command, runtime, message,
                                            admission.principal_id, args[1:])
+        if args[:1] == ("comment",):
+            return await self._bili_comment_command(runtime, message, admission, args[1:], event)
         if args[:1] == ("publish",):
             return await self._bili_publication_command(runtime, message, admission, args[1:], event)
         if args[:1] == ("policy",):
@@ -461,6 +463,123 @@ class PlatformGateway:
         return (f"B 站对端策略（修订 {state['revision']}）"
                 f"：业务读取 {'允许' if state['may_read'] else '关闭'}，"
                 f"私信会话 {'已授权，仍需核验可达性' if state['dm_granted'] else '未授权'}。")
+
+    async def _bili_comment_command(self, runtime, message, admission, args, event):
+        from fat_fish.external_platform.bili_comment_post import CommentIntent, WhaleCommentPublisher
+        from fat_fish.external_platform.comment_publication import CommentPublication, comment_document
+        from fat_fish.external_platform.publication import PublicationStore
+
+        usage = ("/bili comment draft <已读任务ID> <正文>、/bili comment reply <评论样本任务ID> <评论ID> <正文>、"
+                 "/bili comment edit <ID> <当前版本> <正文>、/bili comment preview <ID>、"
+                 "/bili comment <approve|send|reconcile> <ID> <版本> <指纹>")
+        principal = admission.principal_id
+        action = args[0] if args else ""
+        if len(args) < 2:
+            return usage
+        operation = args[1]
+
+        def authorized():
+            current = runtime.authorize(message)
+            return current is not None and current.role == Role.OWNER and current.principal_id == principal
+
+        if not await asyncio.to_thread(authorized):
+            raise PermissionError("Owner admission changed")
+        ledger = await asyncio.to_thread(PublicationStore, self.path.with_name("ffa-external-operations.db"))
+        uid = os.getenv("FFA_BILI_BOT_UID") or ""
+        if action in {"send", "reconcile"} and len(args) == 4:
+            if action == "send" and os.getenv("FFA_BILI_ENABLE_COMMENT_PUBLICATION") != "1":
+                return "此实例尚未开启评论和回复的提交能力。"
+            tools = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
+            if not tools.is_absolute() or tools.name != "bili.mjs" or not tools.is_file():
+                return "尚未配置固定版 BiliWhale。"
+            try:
+                publisher = WhaleCommentPublisher(tools.parent, os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "", uid)
+            except ValueError:
+                return "尚未配置独立 Bot 工具环境。"
+            service = CommentPublication(ledger, publisher)
+            method = service.dispatch if action == "send" else service.reconcile
+            result = await method(principal, operation, int(args[2]), args[3], authorize=authorized)
+            return {
+                "succeeded": "B 站评论已通过匿名公开回读独立核验。",
+                "not_submitted": "预检未提交。原操作不会重发。",
+                "unknown": "结果待对账。请使用相同版本参数执行 reconcile，保留此操作编号。",
+            }.get(result, "当前没有可执行的有效确认。")
+        if action == "approve" and len(args) == 4:
+            def approve():
+                draft = ledger.draft(principal, operation)
+                return (authorized() and draft is not None and draft["payload"].get("kind") == "bilibili_comment"
+                        and ledger.approve(principal, operation, int(args[2]), args[3],
+                                           message.event_id, expires=ledger.clock() + 240))
+
+            if await asyncio.to_thread(approve):
+                return "已确认此评论版本。可使用相同参数的 send 命令派发。"
+            return "该版本没有完整预览、已经修改或已经确认。"
+        if (action == "draft" and len(args) >= 3) or (action == "reply" and len(args) >= 4):
+            if not CommentIntent._id(uid) or message.media:
+                return "请配置唯一 Bot UID，并提交纯文本。"
+            tasks = self._start_external_reads()
+            status = await asyncio.to_thread(tasks.status, message, principal, operation)
+            result = status["result"] if status and status["state"] == "succeeded" else None
+            if not result:
+                return "此私聊没有可用的已读任务或评论样本。"
+            source = result.get("source", {})
+            sample = result.get("comments", result)
+            coords = sample.get("comment_target") or {}
+            if not coords and source.get("kind") == "video":
+                coords = {"oid": result.get("metadata", {}).get("aid"), "type": 1}
+            root = parent = None
+            if action == "reply":
+                parent = args[2]
+                if sample.get("status") != "sampled" or not any(item["id"] == parent for item in sample.get("items", ())):
+                    return "评论 ID 必须来自本次已核验的评论样本。"
+                root = sample.get("root") or parent
+            body = message.text.split(maxsplit=4 if action == "draft" else 5)[-1]
+            try:
+                intent = CommentIntent(source.get("url"), coords.get("oid"), coords.get("type"), body, root, parent)
+            except ValueError:
+                return "无法核验评论目标、评论线程或正文。"
+            operation = message.event_id
+            def save():
+                if not authorized():
+                    raise PermissionError("Owner admission changed")
+                ledger.save(principal, operation, comment_document(intent, uid), previous_version=0)
+
+            await asyncio.to_thread(save)
+        elif action == "edit" and len(args) >= 4:
+            def edit():
+                if not authorized():
+                    raise PermissionError("Owner admission changed")
+                draft = ledger.draft(principal, operation)
+                if not draft or draft["payload"].get("kind") != "bilibili_comment":
+                    return False
+                values = draft["payload"]
+                if values["account"] != uid or message.media:
+                    return False
+                body = message.text.split(maxsplit=5)[-1]
+                intent = CommentIntent(values["target"], values["oid"], values["comment_type"], body,
+                                       values["root"], values["parent"])
+                ledger.save(principal, operation, comment_document(intent, uid), previous_version=int(args[2]))
+                return True
+
+            if int(args[2]) < 1 or not await asyncio.to_thread(edit):
+                return "没有可以编辑的同账号评论草稿。"
+        elif action != "preview" or len(args) != 2:
+            return usage
+
+        draft = await asyncio.to_thread(ledger.draft, principal, operation)
+        if not draft or draft["payload"].get("kind") != "bilibili_comment":
+            return "没有这份评论草稿。"
+        values = draft["payload"]
+        version, digest = draft["version"], draft["digest"]
+        parent = f"\n回复根评论 {values['root']} · 目标评论 {values['parent']}" if values["root"] else ""
+        preview = (f"B 站公开评论预览 · Bot {values['account']}\n{values['target']}{parent}\n"
+                   f"{values['body']}\n\n确认：/bili comment approve {operation} {version} {digest}")
+        if await self._send_command_receipt(
+                event, None, preview, management=True, authorized=lambda: asyncio.to_thread(authorized)) != "submitted":
+            return f"预览送达未确认。可使用 /bili comment preview {operation} 查看。"
+        if await asyncio.to_thread(authorized):
+            await asyncio.to_thread(ledger.previewed, principal, operation, version, digest)
+        return None
 
     async def _bili_publication_command(self, runtime, message, admission, args, event):
         from fat_fish.external_platform.publication import PublicationStore

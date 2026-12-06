@@ -475,8 +475,8 @@ async def read_target_thread(target, aid, root, *, page, comment_type=1):
         result = await _finish_blocking_read(read_page)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         result = None
-    return {"source": asdict(reference), **(result or {"status": "unavailable",
-            "reason": "无法取得与目标内容和根评论匹配的匿名楼中楼证据"})}
+    return {"source": asdict(reference), "comment_target": {"oid": aid, "type": comment_type},
+            **(result or {"status": "unavailable", "reason": "无法取得与目标内容和根评论匹配的匿名楼中楼证据"})}
 
 
 def project_thread_page(document, aid, root, page, *, comment_type=1):
