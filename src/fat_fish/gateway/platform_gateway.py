@@ -294,6 +294,12 @@ class PlatformGateway:
             return await self._bili_share(runtime, message, admission, args[1], args[2])
         if args == ("recommend",):
             return await self._bili_recommend(runtime, message, admission, event)
+        if args[:2] == ("interest", "mine"):
+            actor = await self._refresh_share_actor(runtime, message, admission.principal_id)
+            if not actor.may_recommend:
+                return "管理本人推荐兴趣需要当前的推荐授权。"
+            return await asyncio.to_thread(self._bili_interest_command, runtime, message,
+                                           admission.principal_id, args[1:])
         if admission.role != Role.OWNER:
             return "请由主人在已认证的私聊中输入 /bili 指令。"
         if args[:1] == ("feedback",):
@@ -444,7 +450,8 @@ class PlatformGateway:
         access = BiliAccessStore(self.path.with_name("ffa-external-policy.db"), bot)
         state = access.resolve(account.subject, authenticated=True)
         return ExternalAdmission(authenticated=True, explicit_grant=state["explicit_grant"],
-                                 verified_mutual=state["verified_mutual"], revoked=state["revoked"])
+                                 verified_mutual=state["verified_mutual"], revoked=state["revoked"],
+                                 recommendation_granted=state["recommend_granted"])
 
     async def _refresh_share_actor(self, runtime, message, principal):
         from fat_fish.external_platform.bili_access import BiliAccessStore
@@ -611,20 +618,19 @@ class PlatformGateway:
         }[result]
 
     async def _bili_recommend(self, runtime, message, admission, event):
-        from fat_fish.external_platform.policy import Role as ExternalRole
 
         bot = os.getenv("FFA_BILI_BOT_UID")
         principal = admission.principal_id
         snapshot = lambda: self.chat_settings.external_interest_snapshot(
             self.chat_settings.read(), "user", principal, purpose="recommendation")
         revision, topics = await asyncio.to_thread(snapshot)
-        if (await self._refresh_share_actor(runtime, message, principal)).role is ExternalRole.VISITOR:
-            return "推荐需要主人的授权或已验证的 B 站获准身份。"
+        if not (await self._refresh_share_actor(runtime, message, principal)).may_recommend:
+            return "推荐需要主人的明确推荐授权和当前获准身份。"
         if not bot or not topics:
             return "当前没有已启用的推荐兴趣。"
 
         def authorize():
-            return (self._share_actor(runtime, message, principal).role is not ExternalRole.VISITOR
+            return (self._share_actor(runtime, message, principal).may_recommend
                     and snapshot() == (revision, topics) and os.getenv("FFA_BILI_BOT_UID") == bot)
 
         candidates = await self.memory_bridge.recommend_read_experiences(bot, topics)
@@ -657,6 +663,8 @@ class PlatformGateway:
 
     def _bili_interest_command(self, runtime, message, principal, args):
         def authorize():
+            if args[0] == "mine":
+                return self._share_actor(runtime, message, principal).may_recommend
             current = runtime.authorize(message)
             return current is not None and current.role == Role.OWNER and current.principal_id == principal
 
@@ -678,7 +686,7 @@ class PlatformGateway:
         except ValueError:
             return usage
         enabled = "开启" if state["enabled"] else "关闭"
-        label = "主人推荐兴趣" if kind == "user" else "FFA 探索兴趣"
+        label = "本人推荐兴趣" if kind == "user" else "FFA 探索兴趣"
         topics = "、".join(state["topics"])[:850] or "暂无"
         return f"{label}（{enabled}，修订 {state['revision']}）：{topics}。"
 
@@ -722,11 +730,12 @@ class PlatformGateway:
                 return f"已记录 B 站对端授权策略（修订 {revision}）。"
             state = await asyncio.to_thread(access.resolve, peer, authenticated=True)
         except ValueError:
-            return "用法：/bili access <对端 UID> [refresh|grant-read|grant-dm|revoke]"
+            return "用法：/bili access <对端 UID> [refresh|grant-read|grant-dm|grant-recommend|revoke-recommend|revoke]"
         return (f"B 站对端策略（修订 {state['revision']}）"
                 f"：{'已验证互关' if state['verified_mutual'] else '暂无有效互关证据'}，"
                 f"业务读取 {'允许' if state['may_read'] else '关闭'}，"
-                f"私信会话 {'已授权，仍需核验可达性' if state['dm_granted'] else '未授权'}。")
+                f"私信会话 {'已授权，仍需核验可达性' if state['dm_granted'] else '未授权'}，"
+                f"推荐 {'允许' if state['recommend_granted'] else '关闭'}。")
 
     async def _bili_comment_command(self, runtime, message, admission, args, event):
         from fat_fish.external_platform.bili_comment_post import CommentIntent, WhaleCommentPublisher

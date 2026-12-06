@@ -274,6 +274,7 @@ class DailyPolicyCommandTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as root, patch.dict(environ, {"FFA_BILI_BOT_UID": "42"}):
             gateway = object.__new__(PlatformGateway)
             gateway.path = Path(root) / "ffa.db"
+            gateway.memory_bridge = SimpleNamespace(options=lambda: {"content_cards": False})
             gateway._send_command_receipt = AsyncMock(return_value="unknown")
             owner = SimpleNamespace(role=CoreRole.OWNER, principal_id="owner")
             other = SimpleNamespace(role=None, principal_id="other")
@@ -438,6 +439,51 @@ class ExternalInterestCommandTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RecommendationCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_personal_recommendation_requires_separate_owner_grant(self):
+        from pathlib import Path
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from fat_fish.communication.model import ChatKind
+        from fat_fish.core.identity import Role as CoreRole
+        from fat_fish.external_platform.bili_access import BiliAccessStore
+        from fat_fish.gateway.platform_gateway import PlatformGateway
+        from fat_fish.persona.chat_settings import ChatSettings
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}):
+            root = Path(folder)
+            gateway = object.__new__(PlatformGateway)
+            gateway.path = root / "instance"
+            gateway.chat_settings = ChatSettings(root / "chat.json")
+            gateway._share_bili_account = lambda *_: SimpleNamespace(subject="51")
+            access = BiliAccessStore(root / "ffa-external-policy.db", "42")
+            member = SimpleNamespace(role=CoreRole.MEMBER, principal_id="member")
+            runtime = SimpleNamespace(authorize=lambda _: member)
+            message = SimpleNamespace(event_id="fixture", conversation=SimpleNamespace(kind=ChatKind.PRIVATE))
+            event = object()
+
+            async def command(*args):
+                return await gateway._bili_command(runtime, message, member, ["/bili", *args], event)
+
+            with self.assertRaises(PermissionError):
+                access.change("51", "grant-recommend", authorize_owner=lambda: False)
+            access.change("51", "grant-recommend", authorize_owner=lambda: True)
+            self.assertEqual(access.resolve("51", authenticated=True)["role"], "visitor")
+            access.change("51", "grant-read", authorize_owner=lambda: True)
+            self.assertIn("本人推荐兴趣", await command("interest", "mine", "add", "铁路"))
+            self.assertIn("本人推荐兴趣", await command("interest", "mine", "on"))
+            self.assertIn("请由主人", await command("interest", "bot", "add", "海洋"))
+            self.assertIn("请由主人", await command("publish", "draft", "公开发布"))
+            self.assertFalse(access.resolve("51", authenticated=True)["dm_granted"])
+            access.change("51", "revoke-recommend", authorize_owner=lambda: True)
+            self.assertIn("需要当前的推荐授权", await command("interest", "mine", "add", "未获准"))
+            self.assertIn("明确推荐授权", await command("recommend"))
+            self.assertTrue(access.resolve("51", authenticated=True)["may_read"])
+            access.change("51", "grant-recommend", authorize_owner=lambda: True)
+            access.change("51", "revoke", authorize_owner=lambda: True)
+            access.change("51", "grant-read", authorize_owner=lambda: True)
+            self.assertFalse(access.resolve("51", authenticated=True)["recommend_granted"])
+
     async def test_recommendation_stays_in_current_conversation_and_deduplicates_across_platforms(self):
         from pathlib import Path
         import tempfile

@@ -24,6 +24,7 @@ class Admission:
     explicit_grant: bool = False
     verified_mutual: bool = False
     revoked: bool = False
+    recommendation_granted: bool = False
 
     @property
     def role(self):
@@ -32,6 +33,10 @@ class Admission:
         if self.owner:
             return Role.OWNER
         return Role.ADMITTED if self.explicit_grant or self.verified_mutual else Role.VISITOR
+
+    @property
+    def may_recommend(self):
+        return self.role is Role.OWNER or (self.role is Role.ADMITTED and self.recommendation_granted)
 
 
 def may_dm(admission, *, conversation_granted, reachable, proactive):

@@ -26,6 +26,8 @@ class BiliAccessStore:
             if "dm_revision" not in columns:
                 db.execute("ALTER TABLE bili_access ADD COLUMN dm_revision INTEGER NOT NULL DEFAULT 0")
                 db.execute("UPDATE bili_access SET dm_revision=revision WHERE dm_grant=1")
+            if "recommend_grant" not in columns:
+                db.execute("ALTER TABLE bili_access ADD COLUMN recommend_grant INTEGER NOT NULL DEFAULT 0")
 
     @staticmethod
     def _uid(value):
@@ -82,22 +84,32 @@ class BiliAccessStore:
 
     def change(self, peer, action, *, authorize_owner):
         peer = self._uid(peer)
-        if peer == self.bot or action not in {"grant-read", "grant-dm", "revoke"}:
+        if peer == self.bot or action not in {"grant-read", "grant-dm", "grant-recommend", "revoke-recommend", "revoke"}:
             raise ValueError("Invalid Bilibili grant")
         with self._transaction() as db:
             if not authorize_owner():
                 raise PermissionError("Grant requires the authenticated owner")
+            if action in {"grant-recommend", "revoke-recommend"}:
+                return db.execute("""
+                    INSERT INTO bili_access
+                        (bot,peer,revision,explicit_read,dm_grant,revoked,mutual_until,dm_revision,recommend_grant)
+                    VALUES (?, ?, 1, 0, 0, 0, 0, 0, ?)
+                    ON CONFLICT(bot,peer) DO UPDATE SET revision=revision+1, recommend_grant=excluded.recommend_grant
+                    RETURNING revision
+                """, (self.bot, peer, action == "grant-recommend")).fetchone()[0]
             prior = self._row(db, peer)
             read = action == "grant-read" or (action != "revoke" and prior and prior["explicit_read"])
             dm = action == "grant-dm" or (action != "revoke" and prior and prior["dm_grant"])
             revoked = action == "revoke"
             return db.execute("""
-                INSERT INTO bili_access VALUES (?, ?, 1, ?, ?, ?, 0, 1)
+                INSERT INTO bili_access (bot,peer,revision,explicit_read,dm_grant,revoked,mutual_until,dm_revision)
+                VALUES (?, ?, 1, ?, ?, ?, 0, 1)
                 ON CONFLICT(bot,peer) DO UPDATE SET revision=revision+1,
                     explicit_read=excluded.explicit_read,
                     dm_revision=dm_revision+CASE WHEN dm_grant!=excluded.dm_grant THEN 1 ELSE 0 END,
                     dm_grant=excluded.dm_grant,
-                    revoked=excluded.revoked, mutual_until=0
+                    revoked=excluded.revoked, mutual_until=0,
+                    recommend_grant=CASE WHEN excluded.revoked THEN 0 ELSE recommend_grant END
                 RETURNING revision
             """, (self.bot, peer, bool(read), bool(dm), revoked)).fetchone()[0]
 
@@ -116,7 +128,8 @@ class BiliAccessStore:
                 return False
             until = self.clock() + 120 if bot_follows and peer_follows else 0
             db.execute("""
-                INSERT INTO bili_access VALUES (?, ?, 1, 0, 0, 0, ?, 0)
+                INSERT INTO bili_access (bot,peer,revision,explicit_read,dm_grant,revoked,mutual_until,dm_revision)
+                VALUES (?, ?, 1, 0, 0, 0, ?, 0)
                 ON CONFLICT(bot,peer) DO UPDATE SET mutual_until=excluded.mutual_until, revision=revision+1
             """, (self.bot, peer, until))
             return True
@@ -135,6 +148,7 @@ class BiliAccessStore:
             "verified_mutual": admission.verified_mutual,
             "explicit_grant": admission.explicit_grant,
             "revoked": admission.revoked,
+            "recommend_granted": bool(row and row["recommend_grant"] and admission.role is Role.ADMITTED),
             "revision": row["revision"] if row else 0,
             "may_read": admission.role in {Role.OWNER, Role.ADMITTED} and
                         (owner or admission.verified_mutual or bool(row and row["explicit_read"])),
