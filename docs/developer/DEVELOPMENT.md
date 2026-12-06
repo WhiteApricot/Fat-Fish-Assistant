@@ -6,7 +6,7 @@
 4. GitHub CI 在 Windows 与 Ubuntu 上使用 Python 3.12 检查语法、发行归档及离线回归。涉及原生适配器的变更还应使用固定 AstrBot 环境运行对应定向回归，需要实机时另行记录。
 5. 仅文档变更检查相对链接、描述真实性、私有数据和变更范围。保留短验收结论，详细结果放本地报告。
 
-离线回归在安装清单锁定的 `cryptography` 和 `psutil` 后执行。按终端设置 `PYTHONPATH=src`，运行 `python -m unittest discover -s tests -v`。[CI 工作流](../../.github/workflows/core-tests.yml) · [外部依赖](../DEPENDENCIES.md)
+离线回归在安装清单锁定的 `cryptography`、`psutil` 和 `tzdata` 后执行。按终端设置 `PYTHONPATH=src`，运行 `python -m unittest discover -s tests -v`。[CI 工作流](../../.github/workflows/core-tests.yml) · [外部依赖](../DEPENDENCIES.md)
 
 ## 目录职责
 

@@ -52,7 +52,7 @@ jobs:
           from pathlib import Path
 
           versions = {entry["name"]: entry["version"] for entry in json.loads(Path("manifests/core.json").read_text(encoding="utf-8"))}
-          dependencies = [f"{name}=={versions[name]}" for name in ("cryptography", "psutil")]
+          dependencies = [f"{name}=={versions[name]}" for name in ("cryptography", "psutil", "tzdata")]
           subprocess.check_call([sys.executable, "-m", "pip", "install", *dependencies])
         shell: python
       - name: Run offline regressions
