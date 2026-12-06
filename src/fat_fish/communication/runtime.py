@@ -8,7 +8,8 @@ from dataclasses import dataclass, field
 from typing import Protocol
 
 from fat_fish.communication.model import (
-    Account, AdapterManifest, Capability, ChatKind, Conversation, NotSubmitted, Outgoing, ProviderId, identifier,
+    Account, AdapterManifest, Capability, ChatKind, Conversation, NativeReplyReceipt,
+    NotSubmitted, Outgoing, ProviderId, identifier,
 )
 from fat_fish.communication.reply_outbox import ReplyOutbox
 from fat_fish.gateway.dedup import SeenMessages
@@ -291,7 +292,7 @@ class CommunicationRuntime:
             await asyncio.to_thread(self.reply_outbox.remove, scope, operation)
 
     async def reply(self, event, admission, sequence, submit, *, check_on_submit=False,
-                    ready=None, commit=None, after_submit=None, persistent=False):
+                    ready=None, commit=None, after_submit=None, verify_receipt=None, persistent=False):
         """Dispatch a native envelope without losing its media or quote information."""
         scope = "reply:" + event.conversation.storage_key
         operation = event.event_id + ":" + str(sequence)
@@ -303,13 +304,14 @@ class CommunicationRuntime:
             self._active_native_replies.add(key)
         try:
             return await self._reply(event, admission, scope, operation, submit, check_on_submit=check_on_submit,
-                                     ready=ready, commit=commit, after_submit=after_submit, persistent=persistent)
+                                     ready=ready, commit=commit, after_submit=after_submit,
+                                     verify_receipt=verify_receipt, persistent=persistent)
         finally:
             if persistent:
                 self._active_native_replies.discard(key)
 
     async def _reply(self, event, admission, scope, operation, submit, *, check_on_submit, ready, commit,
-                     after_submit, persistent):
+                     after_submit, verify_receipt, persistent):
         target = event.conversation
         slot = self.connections[target.provider]
         claim = asyncio.create_task(self._ledger_retry(
@@ -384,7 +386,9 @@ class CommunicationRuntime:
                 slot.state = "unhealthy"
             raise
         receipt = None
-        if submitted and isinstance(result, dict):
+        if submitted and isinstance(result, NativeReplyReceipt):
+            receipt = result.message_id
+        elif submitted and isinstance(result, dict):
             data = result.get("data", result)
             if isinstance(data, dict):
                 value = data.get("message_id")
@@ -392,8 +396,19 @@ class CommunicationRuntime:
                     receipt = str(value)[:128]
         state = "retryable"
         if submitted:
-            state = ("uncertain" if reserved else "unknown") if result is False else "submitted"
+            unverified = result is False or isinstance(result, NativeReplyReceipt) and not result.verified
+            state = ("uncertain" if reserved else "unknown") if unverified else "submitted"
         await settle(state, receipt=receipt)
+        if (state == "uncertain" and isinstance(result, NativeReplyReceipt) and verify_receipt is not None
+                and await verify_receipt(result)):
+            current = await asyncio.to_thread(self.authorize, event)
+            if current is not None and current.principal_id == admission.principal_id:
+                verified = await self._ledger_retry(
+                    self._settlement_slots, self.seen.finish_delivery, scope, operation, "submitted",
+                    expected="uncertain", receipt=receipt,
+                )
+                if verified:
+                    result = NativeReplyReceipt(receipt, True)
         if after_submit is not None:
             await after_submit(result)
         return result

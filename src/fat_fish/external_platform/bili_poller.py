@@ -146,7 +146,8 @@ class BiliDmService:
                 if not await authorize(**scope):
                     return False
                 current = await asyncio.to_thread(runtime.authorize, message)
-                return current is not None and current.principal_id == admission.principal_id
+                return (current is not None and current.principal_id == admission.principal_id
+                        and await asyncio.to_thread(self.inbox.is_pending, message))
 
             if not await can_reply():
                 raise PermissionError("Bilibili DM chat permission was revoked")
@@ -193,6 +194,16 @@ class WhalePrivateReader:
         return await asyncio.to_thread(access.observe_relationship, peer, authenticated_bot=self.bot,
                                        bot_follows=data.get("bot_follows"), peer_follows=data.get("peer_follows"),
                                        revision=revision)
+
+    async def verify_reply(self, peer, ident, body, timestamp):
+        import hashlib
+        import json
+        from fat_fish.integrations.bilibili_read import _finish_blocking_read
+
+        payload = await _finish_blocking_read(self._request, peer, json.dumps({"id": ident}), "receipt")
+        return (payload.get("id") == ident and type(payload.get("ts")) is int
+                and timestamp <= payload["ts"] <= timestamp + 60
+                and payload.get("body_sha256") == hashlib.sha256(body.encode()).hexdigest())
 
     def _request(self, peer, cursor, mode):
         import json

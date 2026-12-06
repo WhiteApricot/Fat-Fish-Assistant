@@ -167,6 +167,17 @@ class MessageRetraction:
 
 
 @dataclass(frozen=True)
+class NativeReplyReceipt:
+    message_id: str
+    verified: bool
+
+    def __post_init__(self):
+        identifier(self.message_id)
+        if type(self.verified) is not bool:
+            raise ValueError("Reply verification must be explicit")
+
+
+@dataclass(frozen=True)
 class Outgoing:
     text: str
     media: tuple[Media, ...] = ()

@@ -85,7 +85,7 @@ Linux 上的 DSH SDK 和 BiliWhale 工具通过独立进程组启动，派生进
 
 主人在认证私聊用 `/bili access <UID> [grant-read|grant-dm|revoke]` 管理 B 站对端。显式读取与私信会话分别持久化，按当前 Bot 和对端隔离。关系桥在独立登录下验证两个关注方向，观察限时并以修订拒绝过期回证。互关无需跨平台绑定，私信仍另行核验会话授权和平台可达性。当前命令配置已接入，生产私信轮询和真实互关验证还未启用。
 
-BiliDmService 可通过受信宿主接入 PlatformGateway 生命周期。它仅轮询已显式授权的对端，经 CommunicationRuntime.receive 调用普通聊天处理器，并提供回复前复核闭包。撤权停止拉取，重新授权重新建立游标基线并清除旧暂存正文。默认未装配，注册清单已提供入站专用的 `bilibili-inbox` Provider。启用时须用同一 instance 与 Bot UID 装配 BiliDmService，并提供独立可达性核验与普通回复处理器。暂未声明发送能力。
+BiliDmService 由 PlatformGateway 装配。先在实例配置 `ffa-communication.json` 登记唯一 `bilibili-inbox`，平台为 `bilibili`，`bot` 与 `FFA_BILI_BOT_UID` 一致，`config` 为空对象。配置固定 BiliWhale 与独立 Bot 登录，并显式设置 `FFA_BILI_ENABLE_PRIVATE_CHAT=1`。主人使用 `/bili access <UID> grant-dm` 授权后才开始轮询该私聊，首次仅建立游标。该入口使用 CommunicationRuntime、普通人格渲染和原生回复账本，无需 DSH。互关关系是发送前通过平台核验的技术条件，授权和身份仍由 Core 独立决定。发送仅接受当前已获准的入站会话，回读须匹配账号、会话、原生 ID、时间和正文指纹。回读未确认时记录原生 ID 与不确定状态，永不盲目重发。撤权停止拉取、回复与回读，新授权重新建立游标。该 Provider 不声明主动发送或推送能力。
 
 B 站私信只有在已核验对端和当前会话授权有效时才建立本平台 Principal。授权只在普通聊天交付窗口内写入临时原生准入，结束即关闭。互关和会话准入均不会链接其他平台 Principal，也不会永久提升成员角色或打开私人记忆查询。
 

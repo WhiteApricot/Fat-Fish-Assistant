@@ -140,6 +140,143 @@ class BiliDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
 
 
+
+    async def test_ordinary_reply_uses_existing_persona_and_fenced_native_ledger(self):
+        from contextlib import ExitStack
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.communication.model import Account, ProviderId
+        from fat_fish.external_platform.bili_access import BiliAccessStore
+        from fat_fish.external_platform.bili_communication import BiliInboxProvider
+        from fat_fish.external_platform.bili_poller import BiliDmService, BiliPrivatePage
+        from fat_fish.gateway.platform_gateway import PlatformGateway
+
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
+            path = Path(tmp)
+            gateway = PlatformGateway(private=path)
+            runtime = gateway.communication()
+            owner = Account(ProviderId("qq", "fixture"), "100")
+            runtime.identities.confirm_owner_challenge(owner, runtime.identities.issue_owner_challenge(owner))
+            address = ProviderId("bilibili", "fixture")
+            runtime.register(BiliInboxProvider(address, "123"))
+            await runtime.enable(address)
+            runtime.seen.open()
+            cleanup.callback(runtime.seen.close)
+            inbox = BiliInbox(path / "inbox.db")
+            access = BiliAccessStore(path / "policy.db", "123")
+            fetch = AsyncMock(return_value=BiliPrivatePage("123", "456", "initial", ()))
+            reader = SimpleNamespace(verify_reply=AsyncMock(return_value=False))
+
+            async def send(peer, text, allowed):
+                self.assertEqual((peer, text), ("456", "合成回复"))
+                self.assertTrue(await allowed())
+                return "987", 100
+
+            publisher = SimpleNamespace(reply=AsyncMock(side_effect=send))
+            recorded = []
+
+            async def chat(message, admission, allowed):
+                recorded.append(message)
+                await gateway._handle_bili_dm(message, admission, allowed, publisher, reader)
+
+            service = BiliDmService(instance="fixture", access=access, inbox=inbox,
+                                    fetch_page=fetch, authorize_scope=AsyncMock(return_value=True), handle=chat)
+            access.change("456", "grant-dm", authorize_owner=lambda: True)
+            await service.poll_once(runtime)
+            rows = (dict(sender="456", type=1, key="first", ts=1, text="合成私信"),)
+            fetch.return_value = BiliPrivatePage("123", "456", "fresh", rows)
+            with patch("fat_fish.gateway.platform_gateway.render", AsyncMock(return_value="合成回复")) as render:
+                await service.poll_once(runtime)
+                await service.poll_once(runtime)
+                render.assert_awaited_once()
+                self.assertIn("123/bilibili/456", render.await_args.args[1])
+            self.assertIsNone(gateway._external_reads)
+            self.assertEqual(len(recorded), 1)
+            event = recorded[0]
+            scope = "reply:" + event.conversation.storage_key
+            self.assertEqual(runtime.seen.delivery(scope, event.event_id + ":1"), "uncertain")
+            reader.verify_reply.assert_awaited_once_with("456", "987", "合成回复", 100)
+            publisher.reply.assert_awaited_once()
+            self.assertEqual(inbox.pending("fixture", "123", "456"), [])
+
+            async def verify(peer, ident, text, timestamp):
+                event = recorded[-1]
+                self.assertEqual(runtime.seen.delivery(scope, event.event_id + ":1"), "uncertain")
+                return True
+
+            reader.verify_reply.side_effect = verify
+            fetch.return_value = BiliPrivatePage("123", "456", "matched",
+                                                 (dict(sender="456", type=1, key="second", ts=2, text="合成私信"),))
+            with patch("fat_fish.gateway.platform_gateway.render", AsyncMock(return_value="合成回复")):
+                await service.poll_once(runtime)
+            self.assertEqual(runtime.seen.delivery(scope, recorded[-1].event_id + ":1"), "submitted")
+
+            async def render_after_revoke(*args, **kwargs):
+                access.change("456", "revoke", authorize_owner=lambda: True)
+                return "合成回复"
+
+            fetch.return_value = BiliPrivatePage("123", "456", "revoking",
+                                                 (dict(sender="456", type=1, key="third", ts=3, text="合成私信"),))
+            with patch("fat_fish.gateway.platform_gateway.render", AsyncMock(side_effect=render_after_revoke)):
+                await service.poll_once(runtime)
+            self.assertEqual(publisher.reply.await_count, 2)
+            await runtime.stop_all()
+
+
+    async def test_dm_publisher_checks_immediately_before_the_bound_submit(self):
+        import shutil
+        from pathlib import Path
+        from unittest.mock import AsyncMock
+        from fat_fish.communication.model import NotSubmitted
+        from fat_fish.external_platform.bili_dm_reply import WhalePrivatePublisher
+
+        if shutil.which("node") is None:
+            self.skipTest("Node is unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tools = root / "tools"
+            profile = root / "profile"
+            fixtures = {
+                "package.json": '{"type":"module"}',
+                "lib/auth.js": "export async function verifyAccount() { return {mid:'123'} }",
+                "tools/commands/dm.mjs": "",
+                "tools/lib/cred.mjs": '''export const loadCred = () => ({bili_jct:'0'.repeat(32)})
+export const missingForWrite = () => []
+export const looksLikeJct = () => true''',
+                "tools/lib/msgfeed.mjs": "export const makeHeaders = () => ({})",
+                "tools/lib/json-exact.mjs": "export const exactJson = response => response.json()",
+                "tools/lib/traffic.mjs": '''import { appendFileSync } from 'node:fs'
+import path from 'node:path'
+export async function guardedFetch(url, options) {
+  if (url === 'https://api.bilibili.com/x/relation?fid=456')
+    return new Response(JSON.stringify({code:0,data:{mid:456,attribute:6}}))
+  if (url !== 'https://api.vc.bilibili.com/web_im/v1/web_im/send_msg' || options.method !== 'POST')
+    throw Error('Unexpected route')
+  const msg = new URLSearchParams(options.body)
+  if (msg.get('msg[sender_uid]') !== '123' || msg.get('msg[receiver_id]') !== '456' ||
+      JSON.parse(msg.get('msg[content]')).content !== 'fixture') throw Error('Unexpected payload')
+  appendFileSync(path.join(process.env.USERPROFILE,'submissions.txt'), 'one\\n')
+  return new Response(JSON.stringify({code:0,data:{msg_key_str:'98765432109876543'}}))
+}''',
+                "profile/.bili-ai/credentials.json": "{}",
+            }
+            for name, body in fixtures.items():
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(body, encoding="utf-8")
+            publisher = WhalePrivatePublisher(tools=tools, profile=profile, bot="123")
+            with self.assertRaises(NotSubmitted):
+                await publisher.reply("456", "fixture", AsyncMock(return_value=False))
+            submissions = profile / "submissions.txt"
+            self.assertFalse(submissions.exists())
+            allowed = AsyncMock(return_value=True)
+            ident, stamp = await publisher.reply("456", "fixture", allowed)
+            self.assertEqual(ident, "98765432109876543")
+            self.assertGreater(stamp, 0)
+            self.assertEqual(submissions.read_text().splitlines(), ["one"])
+            allowed.assert_awaited_once()
+
     async def test_service_regrant_rebaselines_and_drops_old_staged_text(self):
         from unittest.mock import AsyncMock
         from fat_fish.communication.runtime import CommunicationRuntime
