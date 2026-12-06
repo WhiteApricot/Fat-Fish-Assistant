@@ -23,6 +23,37 @@ class BilibiliReadTests(unittest.TestCase):
                                  "USERPROFILE": str(home), "DSH_HOME": str(home / "dsh")})
 
 
+    def test_public_profile_preserves_cooldown_and_never_accepts_credentials(self):
+        import json
+        from tempfile import TemporaryDirectory
+        from time import time
+        from fat_fish.communication.model import NotSubmitted
+        from fat_fish.integrations.bilibili_read import (
+            BiliTrafficPaused, whale_public_tool_environment, whale_tool_environment,
+        )
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            bot = root / "bot"
+            public = root / "anonymous"
+            settings = {"FFA_BILI_WHALE_PROFILE_DIR": str(bot), "FFA_BILI_PUBLIC_PROFILE_DIR": str(public)}
+            with patch.dict(os.environ, settings, clear=True):
+                self.assertEqual(whale_public_tool_environment(root / "first")["HOME"], str(public))
+                self.assertEqual(whale_public_tool_environment(root / "different")["USERPROFILE"], str(public))
+                state = public / ".bili-ai"
+                state.mkdir()
+                pause = state / "traffic-state.json"
+                pause.write_text(json.dumps({"until": int(time() * 1000) + 60_000}))
+                with self.assertRaises(BiliTrafficPaused):
+                    whale_public_tool_environment(root / "third")
+                with self.assertRaises(NotSubmitted):
+                    whale_tool_environment(bot, writing=True)
+                pause.write_text('{"until": 0}')
+                self.assertEqual(whale_tool_environment(bot)["HOME"], str(bot))
+                (state / "credentials.json").touch()
+                with self.assertRaises(ValueError):
+                    whale_public_tool_environment(root / "third")
+
     def test_only_known_hosts_and_paths(self):
         self.assertEqual(resolve("https://www.bilibili.com/video/BV1xx411c7mD?x=1").native_id, "BV1xx411c7mD")
         self.assertEqual(resolve("https://www.bilibili.com/read/cv123").kind, "article")

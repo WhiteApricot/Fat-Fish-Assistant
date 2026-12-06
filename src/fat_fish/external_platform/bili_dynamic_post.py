@@ -59,7 +59,7 @@ class WhaleTextPublisher:
 
         try:
             async with DshStdio(["node", str(bridge), str(self.tools), self.account, *args],
-                                 cwd=self.tools, env=whale_tool_environment(self.profile),
+                                 cwd=self.tools, env=whale_tool_environment(self.profile, writing=True),
                                  timeout=25, reverse=before_post) as transport:
                 result = await transport.call(method, params)
         except DshProtocolError:

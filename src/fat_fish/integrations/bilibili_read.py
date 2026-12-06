@@ -3,6 +3,7 @@ import asyncio
 from dataclasses import asdict, dataclass
 from html.parser import HTMLParser
 import json
+from math import isfinite
 import os
 from pathlib import Path
 import re
@@ -129,6 +130,7 @@ def article_evidence(html):
 
 
 def read_article(reference):
+    _check_bili_cooldown()
     request = Request(reference.url, headers={"User-Agent": "Mozilla/5.0 FFA/1"})
     with build_opener(NoRedirect()).open(request, timeout=6) as response:
         html = response.read(1_500_001)
@@ -421,7 +423,7 @@ async def read_dynamic_comments(reference, tool, target):
         with tool_scratch("ffa-bili-dynamic-comments-") as home:
             result = _run_read_process(["node", str(bridge), str(tool.parent), reference.native_id,
                                         target["oid"], str(target["type"])],
-                                       cwd=home, env=whale_tool_environment(home))
+                                       cwd=home, env=whale_public_tool_environment(home))
         if result.returncode or len(result.stdout) > 64000:
             return None
         return project_comment_page(json.loads(result.stdout), reference, target["oid"], page=1, sort="hot")
@@ -472,7 +474,7 @@ async def read_target_thread(target, aid, root, *, page, comment_type=1):
         with tool_scratch("ffa-bili-thread-") as home:
             result = _run_read_process(["node", str(bridge), str(cli.parent), aid, reference.native_id,
                                         root, str(page), str(comment_type)], cwd=home,
-                                       env=whale_tool_environment(home))
+                                       env=whale_public_tool_environment(home))
         if result.returncode or len(result.stdout) > 256000:
             return None
         return project_thread_page(json.loads(result.stdout), aid, root, page, comment_type=comment_type)
@@ -651,11 +653,74 @@ async def read_target_subtitles(target, *, part, cid, language):
             **(result or {"status": "unavailable", "reason": "指定分 P 的字幕读取失败或身份未核验"})}
 
 
-def whale_tool_environment(home):
+def whale_tool_environment(home, *, writing=False):
     # Use only the platform runtime environment and this tool's independent profile.
+    try:
+        _check_bili_cooldown(home)
+    except BiliTrafficPaused as error:
+        if not writing:
+            raise
+        from fat_fish.communication.model import NotSubmitted
+
+        raise NotSubmitted("preflight") from error
     inherited = {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "LANG"}
     env = {name: value for name, value in os.environ.items() if name.upper() in inherited}
     return dict(env, USERPROFILE=str(home), HOME=str(home), DSH_HOME=str(Path(home) / "dsh"))
+
+
+def _bili_public_home():
+    specified = os.getenv("FFA_BILI_PUBLIC_PROFILE_DIR")
+    bot_profile = os.getenv("FFA_BILI_WHALE_PROFILE_DIR")
+    if specified:
+        return Path(specified)
+    return Path(bot_profile) / "ffa-public-read" if bot_profile else None
+
+
+class BiliTrafficPaused(OSError):
+    """No platform call has been dispatched under the current cooldown."""
+
+
+def _check_bili_cooldown(home=None):
+    from time import time
+
+    current_bot = os.getenv("FFA_BILI_WHALE_PROFILE_DIR")
+    for profile in (home, Path(current_bot) if current_bot else None, _bili_public_home()):
+        if profile is None or not Path(profile).is_absolute():
+            continue
+        state = Path(profile) / ".bili-ai" / "traffic-state.json"
+        try:
+            with state.open("rb") as stream:
+                payload = stream.read(2_000_001)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise BiliTrafficPaused("Bilibili traffic state unavailable") from error
+        try:
+            if len(payload) > 2_000_000:
+                raise ValueError
+            value = json.loads(payload).get("until", 0)
+            if type(value) not in {int, float} or not isfinite(value):
+                raise ValueError
+            if value > time() * 1000:
+                raise BiliTrafficPaused("Bilibili traffic cooldown is active")
+        except (AttributeError, OverflowError, ValueError):
+            raise BiliTrafficPaused("Bilibili traffic state unavailable") from None
+
+
+def whale_public_tool_environment(scratch):
+    # Keep the fixed tool's traffic ledger across anonymous calls using a credential-free home.
+    home = _bili_public_home() or Path(scratch)
+    if not home.is_absolute() or home.is_symlink():
+        raise ValueError("Anonymous tool profile must be an absolute private directory")
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    stat = home.stat()
+    if os.name == "posix" and (stat.st_uid != os.geteuid() or stat.st_mode & 0o077):
+        raise PermissionError("Anonymous tool profile is not private")
+    state = home / ".bili-ai"
+    credentials = state / "credentials.json"
+    if state.is_symlink() or credentials.is_symlink() or credentials.exists():
+        raise ValueError("Anonymous tool profile cannot contain Bot credentials")
+    return whale_tool_environment(home)
 
 
 def run_whale(cli, command, native_id, home, *options):

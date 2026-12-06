@@ -4,7 +4,9 @@ import json
 from pathlib import Path
 import re
 
-from fat_fish.integrations.bilibili_read import _finish_blocking_read, _run_read_process, whale_tool_environment
+from fat_fish.integrations.bilibili_read import (
+    _finish_blocking_read, _run_read_process, whale_public_tool_environment, whale_tool_environment,
+)
 
 from fat_fish.external_platform.tool_scratch import tool_scratch
 
@@ -31,7 +33,7 @@ class WhalePublicDynamicReader:
 
     def _read(self, dynamic_id):
         with tool_scratch("ffa-bili-public-detail-") as public:
-            return self._run(dynamic_id, Path(public), whale_tool_environment(public))
+            return self._run(dynamic_id, Path(public), whale_public_tool_environment(public))
 
     def _run(self, dynamic_id, cwd, env, *args):
         bridge = Path(__file__).with_name("bili_dynamic_detail.mjs")

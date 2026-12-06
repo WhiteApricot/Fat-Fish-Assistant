@@ -41,7 +41,7 @@ class WhalePrivatePublisher:
         bridge = Path(__file__).with_name("bili_dm_reply.mjs")
         try:
             async with DshStdio(["node", str(bridge), str(self.tools), self.bot, peer],
-                                 cwd=self.tools, env=whale_tool_environment(self.profile),
+                                 cwd=self.tools, env=whale_tool_environment(self.profile, writing=True),
                                  timeout=20, reverse=authorize) as transport:
                 result = await transport.call("dm/reply", {"body": body})
         except DshProtocolError:

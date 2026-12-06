@@ -8,7 +8,9 @@ import re
 
 from fat_fish.communication.model import NotSubmitted
 from fat_fish.external_platform.dsh_stdio import DshProtocolError, DshStdio
-from fat_fish.integrations.bilibili_read import _finish_blocking_read, _run_read_process, resolve, whale_tool_environment
+from fat_fish.integrations.bilibili_read import (
+    _finish_blocking_read, _run_read_process, resolve, whale_public_tool_environment, whale_tool_environment,
+)
 
 _ID = re.compile(r"[1-9][0-9]{0,23}")
 
@@ -72,7 +74,7 @@ class WhaleCommentPublisher:
 
         try:
             async with DshStdio(["node", str(bridge), str(self.tools), self.account],
-                                 cwd=self.tools, env=whale_tool_environment(self.profile),
+                                 cwd=self.tools, env=whale_tool_environment(self.profile, writing=True),
                                  timeout=35, reverse=before_post) as transport:
                 result = await transport.call("comment/submit", params)
         except DshProtocolError:
@@ -116,7 +118,7 @@ class WhaleCommentPublisher:
                 result = _run_read_process(
                     ["node", str(bridge), str(self.tools), intent.target, intent.oid,
                      str(intent.comment_type), reply, intent.root or ""],
-                    cwd=home, env=whale_tool_environment(home),
+                    cwd=home, env=whale_public_tool_environment(home),
                 )
             if result.returncode or not 0 < len(result.stdout) < 16384:
                 raise OSError("Anonymous comment receipt unavailable")
