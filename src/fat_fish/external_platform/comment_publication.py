@@ -14,6 +14,14 @@ def comment_document(intent, account):
     return {"kind": "bilibili_comment", "account": account, **asdict(intent)}
 
 
+def comment_matches(row, intent, reply, account, submitted_at, now):
+    return (isinstance(row, dict) and type(row.get("type")) is int and row["type"] == intent.comment_type
+            and row.get("oid") == intent.oid and row.get("reply") == reply and row.get("root") == (intent.root or "0")
+            and row.get("parent") == (intent.parent or "0") and row.get("author") == account
+            and row.get("body") == intent.body and type(row.get("visibility")) is int and row["visibility"] == 0
+            and type(row.get("created")) is int and math.floor(submitted_at) <= row["created"] <= math.floor(now))
+
+
 class CommentPublication:
     def __init__(self, ledger, publisher):
         self.ledger = ledger
@@ -80,11 +88,7 @@ class CommentPublication:
         except (OSError, ValueError):
             return "unknown"
         now = self.ledger.clock()
-        if (not isinstance(row, dict) or row.get("type") != intent.comment_type or row.get("oid") != intent.oid
-                or row.get("reply") != reply or row.get("root") != (intent.root or "0")
-                or row.get("parent") != (intent.parent or "0") or row.get("author") != account
-                or row.get("body") != intent.body or type(row.get("visibility")) is not int or row["visibility"] != 0
-                or type(row.get("created")) is not int or not math.floor(submitted_at) <= row["created"] <= math.floor(now)):
+        if not comment_matches(row, intent, reply, account, submitted_at, now):
             return "unknown"
         if not await asyncio.to_thread(authorize):
             raise PermissionError("Comment reconciliation revoked")

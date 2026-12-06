@@ -322,7 +322,9 @@ class RecommendationCommandTests(unittest.IsolatedAsyncioTestCase):
             owner = SimpleNamespace(role=CoreRole.OWNER, principal_id="owner")
             runtime = SimpleNamespace(authorize=lambda _: owner)
             target = "https://www.bilibili.com/video/BV1FAke00000"
-            recommendation = AsyncMock(return_value=((target, "已读内容", object()),))
+            evidence = SimpleNamespace(memory_id="memory", event_id="reading", revision=1,
+                                       card_id="card", card_version=1)
+            recommendation = AsyncMock(return_value=((target, "已读内容", evidence),))
             gateway.memory_bridge = SimpleNamespace(recommend_read_experiences=recommendation,
                                                      runtime=SimpleNamespace(evidence_active=AsyncMock(return_value=True)))
             gateway._start_external_reads = lambda: SimpleNamespace(store=TaskStore(root / "external.db"))
@@ -338,3 +340,142 @@ class RecommendationCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(target, send.await_args.args[2])
             self.assertNotIn("私人兴趣", send.await_args.args[2])
             recommendation.assert_awaited_with("42", ("私人兴趣",))
+
+
+class ShareCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_recipient_only_link_delivery_requires_current_grant_and_source(self):
+        from contextlib import ExitStack
+        from pathlib import Path
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.communication.model import Account, Capability, ChatKind, Conversation, MessageEvent, ProviderId
+        from fat_fish.core.identity import Role as CoreRole
+        from fat_fish.external_platform.bili_access import BiliAccessStore
+        from fat_fish.external_platform.bili_communication import BiliInboxProvider
+        from fat_fish.gateway.platform_gateway import PlatformGateway
+        from fat_fish.tasks.store import TaskStore
+
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as stack, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}):
+            path = Path(folder)
+            gateway = PlatformGateway(private=path)
+            runtime = gateway.communication()
+            runtime.seen.open()
+            stack.callback(runtime.seen.close)
+            qq, lark, bili = ProviderId("qq", "q"), ProviderId("lark", "l"), ProviderId("bilibili", "b")
+            owner, member, linked = Account(qq, "100"), Account(qq, "200"), Account(lark, "ou_member")
+            bili_member = Account(bili, "77")
+            runtime.identities.confirm_owner_challenge(owner, runtime.identities.issue_owner_challenge(owner))
+            principal = runtime.identities.observe(member)
+            runtime.identities.provision(owner, member, CoreRole.MEMBER)
+            for account in (linked, bili_member):
+                runtime.identities.confirm_platform_link(account, runtime.identities.invite(owner, member, account))
+            self.assertEqual(runtime.identities.principal_id(linked), principal)
+            source = Conversation(qq, "botq", ChatKind.PRIVATE, member.subject, member.subject)
+            target = Conversation(lark, "botl", ChatKind.PRIVATE, linked.subject, linked.subject)
+            other = Conversation(lark, "botl", ChatKind.PRIVATE, "ou_owner", "ou_owner")
+            attempts = []
+
+            async def send(room, outgoing, allowed):
+                self.assertTrue(allowed())
+                attempts.append((room, outgoing.text))
+
+            def provider(address, bot, rooms):
+                return SimpleNamespace(address=address, bot=bot, capabilities={Capability.TEXT, Capability.PUSH},
+                                       start=AsyncMock(), stop=AsyncMock(), healthy=AsyncMock(return_value=True),
+                                       observed_private_rooms=lambda account: tuple(room for room in rooms if room.peer == account.subject),
+                                       send_checked=AsyncMock(side_effect=send))
+
+            for slot in (provider(qq, "botq", (source,)), provider(lark, "botl", (target, other)),
+                         BiliInboxProvider(bili, "42")):
+                runtime.register(slot)
+                await runtime.enable(slot.address)
+            access = BiliAccessStore(path / "ffa-external-policy.db", "42")
+            store = TaskStore(path / "ffa-external-reads.db")
+            url = "https://www.bilibili.com/video/BV1FAke00000"
+            token = store.claim_recommendation(principal, url)
+            proof = {"bot": "42", "memory_id": "mem", "event_id": "reading", "card_id": "card",
+                     "card_version": 1, "revision": 1}
+            store.settle_recommendation(principal, url, token, submitted=True, share_evidence=proof)
+            evidence_active = [True]
+            gateway.memory_bridge.runtime = SimpleNamespace(evidence_active_now=lambda _: evidence_active[0])
+            event = MessageEvent(source, member, "1", 0, f"/bili share {token} lark")
+            words = event.text.split()
+            admission = runtime.authorize(event)
+            self.assertIn("获准身份", await gateway._bili_command(runtime, event, admission, words, object()))
+            access.change("77", "grant-read", authorize_owner=lambda: True)
+            impostor = MessageEvent(Conversation(qq, "botq", ChatKind.PRIVATE, "100", "100"), owner, "2", 0, event.text)
+            self.assertIn("没有发给当前身份", await gateway._bili_command(runtime, impostor,
+                                                                        runtime.authorize(impostor), words, object()))
+            evidence_active[0] = False
+            self.assertIn("来源失效", await gateway._bili_command(runtime, event, admission, words, object()))
+            self.assertFalse(attempts)
+            evidence_active[0] = True
+            self.assertIn("所选渠道投递", await gateway._bili_command(runtime, event, admission, words, object()))
+            self.assertEqual(attempts, [(target, url)])
+            self.assertIn("原渠道", await gateway._bili_command(runtime, event, admission, words[:3]+["qq"], object()))
+            self.assertEqual(attempts, [(target, url)])
+            await runtime.stop_all()
+
+    async def test_bili_share_does_not_accept_other_peer_or_retry_after_unknown(self):
+        from pathlib import Path
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from fat_fish.external_platform.bili_comment_post import CommentIntent
+        from fat_fish.external_platform.policy import Admission
+        from fat_fish.external_platform.share import ShareDispatch
+        from fat_fish.tasks.store import TaskStore
+
+        with tempfile.TemporaryDirectory() as root:
+            store = TaskStore(Path(root) / "queue.db", clock=lambda: 100)
+            dispatcher = ShareDispatch(None, store)
+            actor = Admission(authenticated=True, explicit_grant=True)
+            url = "https://www.bilibili.com/opus/1234"
+            token = store.claim_recommendation("principal", url)
+            store.settle_recommendation("principal", url, token, submitted=True, share_evidence={})
+            offer = store.share_offer(token, "principal")
+            intent = CommentIntent(url, "5678", 11, "@接收者 分享链接：" + url)
+
+            async def post(_, check):
+                check("42")
+                return "7890"
+
+            row = {"oid": "5678", "type": 11, "reply": "7890", "root": "0", "parent": "0",
+                   "author": "42", "body": intent.body, "visibility": 0, "created": 100, "mentions": ["100"]}
+            receiver = SimpleNamespace(account="42", submit=AsyncMock(side_effect=post),
+                                       read_public=AsyncMock(return_value=row))
+            args = dict(token=token, principal="principal", actor=actor, intent=intent, peer="77",
+                        authorize=lambda: True, publisher=receiver)
+            self.assertEqual(await dispatcher.bilibili_mention(**args), "unknown")
+            row["mentions"] = ["77"]
+            self.assertEqual(await dispatcher.bilibili_mention(**args), "unknown")
+            receiver.submit.assert_awaited_once()
+            self.assertEqual(await dispatcher.bilibili_dm(token, "principal", actor, offer, "77",
+                                                           authorize=lambda: True, publisher=None, reader=None),
+                             "already_chosen")
+
+
+            next_url = "https://www.bilibili.com/opus/1235"
+            next_token = store.claim_recommendation("principal", next_url)
+            store.settle_recommendation("principal", next_url, next_token, submitted=True, share_evidence={})
+            confirmed = CommentIntent(next_url, "5678", 11, "@接收者 分享链接：" + next_url)
+            row["body"] = confirmed.body
+            self.assertEqual(await dispatcher.bilibili_mention(**{**args, "token": next_token, "intent": confirmed}),
+                             "submitted")
+
+            dm_url = "https://www.bilibili.com/opus/1236"
+            dm_token = store.claim_recommendation("principal", dm_url)
+            store.settle_recommendation("principal", dm_url, dm_token, submitted=True, share_evidence={})
+
+            async def deliver(peer, body, allowed):
+                self.assertEqual((peer, body), ("77", dm_url))
+                self.assertTrue(await allowed())
+                return "56789", 100
+
+            dm = SimpleNamespace(reply=AsyncMock(side_effect=deliver))
+            history = SimpleNamespace(verify_reply=AsyncMock(return_value=True))
+            self.assertEqual(await dispatcher.bilibili_dm(dm_token, "principal", actor, store.share_offer(dm_token, "principal"),
+                                                           "77", authorize=lambda: True, publisher=dm, reader=history),
+                             "submitted")
+            history.verify_reply.assert_awaited_once_with("77", "56789", dm_url, 100)

@@ -129,6 +129,9 @@ class BiliAccessStore:
                               revoked=bool(row and row["revoked"]))
         return {
             "role": admission.role.value,
+            "verified_mutual": admission.verified_mutual,
+            "explicit_grant": admission.explicit_grant,
+            "revoked": admission.revoked,
             "revision": row["revision"] if row else 0,
             "may_read": admission.role in {Role.OWNER, Role.ADMITTED} and
                         (owner or admission.verified_mutual or bool(row and row["explicit_read"])),

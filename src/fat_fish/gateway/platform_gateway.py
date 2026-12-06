@@ -258,10 +258,15 @@ class PlatformGateway:
         from fat_fish.external_platform.interaction_settings import InteractionSettings
         from fat_fish.external_platform.policy import Admission as ExternalAdmission
 
-        if (isinstance(event, _ManagementEvent) or message.conversation.kind is not ChatKind.PRIVATE
-                or admission.role != Role.OWNER):
-            return "请由主人在已认证的私聊中输入 /bili 指令。"
         args = tuple(words[1:])
+        if isinstance(event, _ManagementEvent) or message.conversation.kind is not ChatKind.PRIVATE:
+            return "请在已认证的私聊中输入 /bili 指令。"
+        if len(args) == 3 and args[0] == "share":
+            return await self._bili_share(runtime, message, admission, args[1], args[2])
+        if args == ("recommend",):
+            return await self._bili_recommend(runtime, message, admission, event)
+        if admission.role != Role.OWNER:
+            return "请由主人在已认证的私聊中输入 /bili 指令。"
         if args[:1] == ("interest",):
             return await asyncio.to_thread(self._bili_interest_command, runtime, message,
                                            admission.principal_id, args[1:])
@@ -289,8 +294,6 @@ class PlatformGateway:
             return (f"B 站定时探索修订 {plan['revision']}，每日 {config['starts']}–{config['stops']} "
                     f"（{config['timezone']}），窗口内最多入队一次。"
                     + (f"本轮任务 {plan['latest'][0]}（{plan['latest'][1]}）。" if plan["latest"] else ""))
-        if args == ("recommend",):
-            return await self._bili_recommend(runtime, message, admission, event)
         if args == ("explore",):
             tasks = self._start_external_reads()
             try:
@@ -370,18 +373,210 @@ class PlatformGateway:
 
 
 
+    def _share_bili_account(self, runtime, principal, bot):
+        matches = []
+        for address, slot in runtime.connections.copy().items():
+            if address.platform == "bilibili" and slot.enabled and slot.provider.bot == bot:
+                matches.extend(runtime.identities.accounts_for(principal, address))
+        return matches[0] if len(matches) == 1 else None
+
+    def _share_actor(self, runtime, message, principal):
+        from fat_fish.external_platform.bili_access import BiliAccessStore
+        from fat_fish.external_platform.policy import Admission as ExternalAdmission
+
+        current = runtime.authorize(message)
+        if current is None or current.principal_id != principal:
+            return ExternalAdmission(authenticated=False)
+        if current.role == Role.OWNER:
+            return ExternalAdmission(authenticated=True, owner=True)
+        bot = os.getenv("FFA_BILI_BOT_UID")
+        account = self._share_bili_account(runtime, principal, bot) if bot else None
+        if account is None:
+            return ExternalAdmission(authenticated=False)
+        access = BiliAccessStore(self.path.with_name("ffa-external-policy.db"), bot)
+        state = access.resolve(account.subject, authenticated=True)
+        return ExternalAdmission(authenticated=True, explicit_grant=state["explicit_grant"],
+                                 verified_mutual=state["verified_mutual"], revoked=state["revoked"])
+
+    async def _refresh_share_actor(self, runtime, message, principal):
+        from fat_fish.external_platform.bili_access import BiliAccessStore
+        from fat_fish.external_platform.bili_poller import WhalePrivateReader
+        from fat_fish.external_platform.policy import Admission as ExternalAdmission
+
+        actor = await asyncio.to_thread(self._share_actor, runtime, message, principal)
+        if actor.owner or actor.explicit_grant or actor.revoked or not actor.authenticated:
+            return actor
+        uid = os.getenv("FFA_BILI_BOT_UID")
+        account = await asyncio.to_thread(self._share_bili_account, runtime, principal, uid)
+        cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
+        if account is None or not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
+            return ExternalAdmission(authenticated=False)
+        try:
+            access = await asyncio.to_thread(BiliAccessStore, self.path.with_name("ffa-external-policy.db"), uid)
+            reader = WhalePrivateReader(tools=cli.parent, profile=os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "", bot=uid)
+            if await reader.refresh_relationship(access, peer=account.subject):
+                return await asyncio.to_thread(self._share_actor, runtime, message, principal)
+        except (OSError, ValueError):
+            pass
+        return ExternalAdmission(authenticated=False)
+
+    async def _bili_share(self, runtime, message, admission, token, selected):
+        from fat_fish.external_platform.bili_access import BiliAccessStore
+        from fat_fish.external_platform.bili_dm_reply import WhalePrivatePublisher
+        from fat_fish.external_platform.bili_poller import WhalePrivateReader
+        from fat_fish.external_platform.policy import Channel, Role as ExternalRole
+        from fat_fish.external_platform.share import ShareDispatch
+        from fat_fish.integrations.bilibili_read import resolve
+        from fat_fish.memory.runtime import Evidence
+        from fat_fish.tasks.store import ShareQuotaExceeded, TaskStore
+
+        try:
+            channel = Channel(selected)
+        except ValueError:
+            return "请选择 qq、lark、bilibili_dm 或 bilibili_mention。"
+        principal = admission.principal_id
+        actor = await self._refresh_share_actor(runtime, message, principal)
+        if actor.role is ExternalRole.VISITOR:
+            return "分享需要主人的授权或已验证的 B 站获准身份。"
+        if not re.fullmatch(r"[0-9a-f]{32}", token):
+            return "请提供当前推送回执中的有效编号。"
+        path = self.path.with_name("ffa-external-reads.db")
+        if not path.exists():
+            return "当前没有可用的推送回执。"
+        store = await asyncio.to_thread(TaskStore, path)
+        offer = await asyncio.to_thread(store.share_offer, token, principal)
+        if offer is None:
+            return "没有发给当前身份的有效推送回执。"
+        ref = resolve(offer["target"])
+        memory = self.memory_bridge.runtime
+        bot = os.getenv("FFA_BILI_BOT_UID")
+        origin = offer["evidence"]
+        if not ref or ref.url != offer["target"] or not memory or not bot or origin.get("bot") != bot:
+            return "该推送缺少仍然有效的公开来源。"
+        scope = self.memory_bridge.public_scope(self.memory_bridge.bot_experience_subject(bot))
+        try:
+            evidence = Evidence(origin["memory_id"], "", origin["event_id"], "content_read", None, True,
+                                scope.namespace, origin["revision"], source_ref=ref.url,
+                                card_id=origin["card_id"], card_version=origin["card_version"])
+        except (KeyError, TypeError):
+            return "该推送缺少 有效卡片来源。"
+
+        def authorize():
+            return (os.getenv("FFA_BILI_BOT_UID") == bot
+                    and self._share_actor(runtime, message, principal).role is not ExternalRole.VISITOR
+                    and store.share_offer(token, principal) == offer
+                    and memory.evidence_active_now((evidence,)))
+
+        if not await asyncio.to_thread(authorize):
+            return "当前推送授权已撤销、来源失效或已过期。"
+        dispatcher = ShareDispatch(runtime, store)
+        if channel in {Channel.QQ, Channel.LARK}:
+            try:
+                result = await dispatcher.messaging(token, principal, actor, channel, offer, message.conversation,
+                                                    authorize=authorize)
+            except NotSubmitted:
+                return "所选 QQ 或飞书会话暂不可达。"
+            except PermissionError:
+                return "所选平台没有唯一、已验证且获准的接收者私聊。"
+            except OSError:
+                return "所选会话在线状态或平台权限暂时无法核验。"
+        elif channel is Channel.BILIBILI_DM:
+            if os.getenv("FFA_BILI_ENABLE_PRIVATE_CHAT") != "1":
+                return "此实例尚未启用 B 站私信能力。"
+            account = await asyncio.to_thread(self._share_bili_account, runtime, principal, bot)
+            if account is None:
+                return "当前推送接收者没有唯一的已绑定 B 站账号。"
+            cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
+            profile = os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or ""
+            if not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
+                return "尚未配置固定版 BiliWhale。"
+            access = await asyncio.to_thread(BiliAccessStore, self.path.with_name("ffa-external-policy.db"), bot)
+            try:
+                reader = WhalePrivateReader(tools=cli.parent, profile=profile, bot=bot)
+                publisher = WhalePrivatePublisher(tools=cli.parent, profile=profile, bot=bot)
+                if not await asyncio.to_thread(access.dm_revision, account.subject):
+                    return "接收者的 B 站私信会话未获授权。"
+                observed = await reader.refresh_relationship(access, peer=account.subject)
+            except (OSError, ValueError):
+                return "无法核实接收者的 B 站私信可达性。"
+
+            def can_dm():
+                current = self._share_bili_account(runtime, principal, bot)
+                state = access.resolve(account.subject, authenticated=True, owner=actor.owner, reachable=observed)
+                return (authorize() and current == account and state["verified_mutual"] and state["may_contact"]
+                        and os.getenv("FFA_BILI_ENABLE_PRIVATE_CHAT") == "1")
+
+            if not await asyncio.to_thread(can_dm):
+                return "接收者的互关、会话授权或账号绑定未通过复核。"
+            try:
+                result = await dispatcher.bilibili_dm(token, principal, actor, offer, account.subject,
+                                                       authorize=can_dm, publisher=publisher, reader=reader)
+            except PermissionError:
+                return "接收者的 B 站私信授权已变化。"
+        else:
+            from fat_fish.external_platform.bili_comment_post import CommentIntent, WhaleCommentPublisher
+            from fat_fish.external_platform.interaction_settings import InteractionSettings
+            from fat_fish.integrations.bilibili_read import read_target
+
+            if os.getenv("FFA_BILI_ENABLE_COMMENT_PUBLICATION") != "1":
+                return "此实例尚未启用公开评论。"
+            policy = InteractionSettings(self.path.with_name("ffa-external-policy.db"))
+            interaction = await asyncio.to_thread(policy.apply, actor)
+            if not interaction.enabled:
+                return "主人的自主互动总开关目前关闭。"
+            account = await asyncio.to_thread(self._share_bili_account, runtime, principal, bot)
+            if account is None or account.subject == bot:
+                return "当前推送接收者没有唯一可提及的 B 站绑定账号。"
+            cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
+            if not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
+                return "尚未配置固定版 BiliWhale。"
+
+            def can_mention():
+                current = self._share_bili_account(runtime, principal, bot)
+                return (authorize() and current == account and policy.apply(actor) == interaction
+                        and os.getenv("FFA_BILI_ENABLE_COMMENT_PUBLICATION") == "1")
+
+            try:
+                publisher = WhaleCommentPublisher(cli.parent, os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "", bot)
+                name = await publisher.mention_name(account.subject)
+                detail = json.loads(await read_target(ref.url))
+                metadata = detail.get("metadata") or {}
+                coords = ({"oid": metadata.get("aid"), "type": 1} if ref.kind == "video"
+                          else metadata.get("comment_target") or {})
+                if contains_secret(name) or detail.get("source", {}).get("url") != ref.url:
+                    raise ValueError("Unverified public mention target")
+                intent = CommentIntent(ref.url, coords.get("oid"), coords.get("type"), f"@{name} 分享链接：{ref.url}")
+            except (OSError, ValueError):
+                return "无法核实实际接收者昵称或内容的评论坐标。"
+            try:
+                result = await dispatcher.bilibili_mention(token, principal, actor, intent, account.subject,
+                                                            authorize=can_mention, publisher=publisher)
+            except ShareQuotaExceeded:
+                return "近 24 小时的公开分享额度已用完。"
+            except PermissionError:
+                return "公开分享授权已变化，未提交。"
+        return {
+            "submitted": "已通过所选渠道投递给当前推送接收者。",
+            "not_submitted": "所选渠道在提交前拒绝了本次投递。",
+            "unknown": "所选渠道的投递结果待对账，请保留推送编号。",
+            "already_chosen": "此推送已有分享操作，已保留原渠道和接收者。",
+        }[result]
+
     async def _bili_recommend(self, runtime, message, admission, event):
+        from fat_fish.external_platform.policy import Role as ExternalRole
+
         bot = os.getenv("FFA_BILI_BOT_UID")
         principal = admission.principal_id
         snapshot = lambda: self.chat_settings.external_interest_snapshot(
             self.chat_settings.read(), "user", principal, purpose="recommendation")
         revision, topics = await asyncio.to_thread(snapshot)
+        if (await self._refresh_share_actor(runtime, message, principal)).role is ExternalRole.VISITOR:
+            return "推荐需要主人的授权或已验证的 B 站获准身份。"
         if not bot or not topics:
             return "当前没有已启用的推荐兴趣。"
 
         def authorize():
-            current = runtime.authorize(message)
-            return (current is not None and current.role == Role.OWNER and current.principal_id == principal
+            return (self._share_actor(runtime, message, principal).role is not ExternalRole.VISITOR
                     and snapshot() == (revision, topics) and os.getenv("FFA_BILI_BOT_UID") == bot)
 
         candidates = await self.memory_bridge.recommend_read_experiences(bot, topics)
@@ -401,11 +596,14 @@ class PlatformGateway:
             async def send_allowed():
                 return await asyncio.to_thread(authorize) and await memory.evidence_active((evidence,))
 
-            status = await self._send_command_receipt(event, None, f"已读内容推荐 · {title}\n{target}",
-                                                      management=True, authorized=send_allowed)
+            receipt = f"已读内容推荐 · {title}\n{target}\n分享编号 {token}"
+            status = await self._send_command_receipt(event, None, receipt, management=True, authorized=send_allowed)
             if status in {"submitted", "not_submitted"}:
+                proof = {"bot": bot, "memory_id": evidence.memory_id, "event_id": evidence.event_id,
+                         "revision": evidence.revision, "card_id": evidence.card_id,
+                         "card_version": evidence.card_version}
                 await asyncio.to_thread(store.settle_recommendation, principal, target, token,
-                                        submitted=status == "submitted")
+                                        submitted=status == "submitted", share_evidence=proof)
             return None if status == "submitted" else "推荐回执未确认。"
         return "当前没有符合兴趣且尚未推荐的已读内容。"
 

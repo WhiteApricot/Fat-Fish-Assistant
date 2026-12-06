@@ -8,6 +8,10 @@ import time
 from uuid import uuid4
 
 
+class ShareQuotaExceeded(PermissionError):
+    """The public share budget is fully reserved or already used."""
+
+
 @dataclass(frozen=True)
 class Lease:
     task_id: str
@@ -52,9 +56,27 @@ class TaskStore:
                 )
             """)
 
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS external_share_offer (
+                    token TEXT PRIMARY KEY, recipient TEXT NOT NULL, evidence TEXT NOT NULL,
+                    expires REAL NOT NULL
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS external_share_operation (
+                    token TEXT PRIMARY KEY, channel TEXT NOT NULL, address TEXT NOT NULL,
+                    state TEXT NOT NULL, created REAL NOT NULL, receipt TEXT
+                )
+            """)
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(external_share_operation)")}
+            if "digest" not in columns:
+                db.execute("ALTER TABLE external_share_operation ADD COLUMN digest TEXT")
+
+
     def erase_recommendations(self, recipient):
         with self.transaction() as db:
             db.execute("DELETE FROM external_recommendation WHERE recipient=?", (recipient,))
+            db.execute("DELETE FROM external_share_offer WHERE recipient=?", (recipient,))
 
     def claim_recommendation(self, recipient, target):
         token = uuid4().hex
@@ -64,18 +86,69 @@ class TaskStore:
                 ON CONFLICT(recipient,target) DO NOTHING
             """, (recipient, target, token)).rowcount else None
 
-    def settle_recommendation(self, recipient, target, token, *, submitted):
+    def settle_recommendation(self, recipient, target, token, *, submitted, share_evidence=None):
         with self.transaction() as db:
             if submitted:
-                db.execute("""
+                settled = db.execute("""
                     UPDATE external_recommendation SET state='submitted'
                     WHERE recipient=? AND target=? AND token=? AND state='unknown'
-                """, (recipient, target, token))
+                """, (recipient, target, token)).rowcount == 1
+                if settled and share_evidence is not None:
+                    db.execute("DELETE FROM external_share_offer WHERE expires<=?", (self.clock(),))
+                    db.execute("INSERT INTO external_share_offer VALUES (?, ?, ?, ?)", (
+                        token, recipient, json.dumps(share_evidence, allow_nan=False), self.clock() + 1800,
+                    ))
             else:
                 db.execute("""
                     DELETE FROM external_recommendation
                     WHERE recipient=? AND target=? AND token=? AND state='unknown'
                 """, (recipient, target, token))
+
+    def share_offer(self, token, recipient):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            row = db.execute("""
+                SELECT target,evidence,expires FROM external_share_offer AS offer
+                JOIN external_recommendation AS rec USING(token,recipient)
+                WHERE offer.token=? AND offer.recipient=? AND rec.state='submitted' AND expires>?
+            """, (token, recipient, self.clock())).fetchone()
+        if row is None:
+            return None
+        return {"target": row[0], "evidence": json.loads(row[1]), "expires": row[2]}
+
+    def claim_share(self, token, recipient, channel, address, *, digest=None):
+        with self.transaction() as db:
+            if not db.execute("""
+                SELECT 1 FROM external_share_offer AS offer JOIN external_recommendation AS rec USING(token,recipient)
+                WHERE offer.token=? AND offer.recipient=? AND rec.state='submitted' AND expires>?
+            """, (token, recipient, self.clock())).fetchone():
+                return False
+            if db.execute("SELECT 1 FROM external_share_operation WHERE token=?", (token,)).fetchone():
+                return False
+            if channel == "bilibili_mention" and db.execute("""
+                SELECT count(*) FROM external_share_operation
+                WHERE channel=? AND state!='not_submitted' AND created>?
+            """, (channel, self.clock() - 86400)).fetchone()[0] >= 3:
+                raise ShareQuotaExceeded("Public share quota exhausted")
+            db.execute("""
+                INSERT INTO external_share_operation VALUES (?, ?, ?, 'unknown', ?, NULL, ?)
+            """, (token, channel, address, self.clock(), digest))
+            return True
+
+    def share_state(self, token, channel, address):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            row = db.execute("""
+                SELECT state FROM external_share_operation WHERE token=? AND channel=? AND address=?
+            """, (token, channel, address)).fetchone()
+        return row[0] if row else None
+
+    def finish_share(self, token, channel, address, state, *, receipt=None):
+        if state not in {"unknown", "submitted", "not_submitted"}:
+            raise ValueError("Invalid private share settlement")
+        with self.transaction() as db:
+            return db.execute("""
+                UPDATE external_share_operation SET state=?, receipt=?
+                WHERE token=? AND channel=? AND address=? AND state='unknown'
+            """, (state, receipt, token, channel, address)).rowcount == 1
 
     def plan(self, bot):
         with closing(sqlite3.connect(self.path, timeout=5)) as db:

@@ -42,5 +42,7 @@ const receipt = found ? {
   root: String(found.root_str ?? found.root), parent: String(found.parent_str ?? found.parent),
   author: String(found.mid ?? found.member?.mid), body: found.content?.message,
   created: found.ctime, visibility: found.state,
+  mentions: Array.isArray(found.content?.members) && found.content.members.length <= 10
+    ? found.content.members.map(member => String(member.mid ?? member.uid ?? '')) : [],
 } : null
 process.stdout.write(JSON.stringify(receipt))

@@ -818,22 +818,23 @@ class MemoryRuntime:
         return await asyncio.to_thread(read)
 
     async def evidence_active(self, evidence):
-        def check():
-            with self._db() as db:
-                for entry in evidence:
-                    if entry.recipient is not None and not self._granted(db, entry.scope, entry.recipient, entry.purpose):
+        return await asyncio.to_thread(self.evidence_active_now, evidence)
+
+    def evidence_active_now(self, evidence):
+        with self._db() as db:
+            for entry in evidence:
+                if entry.recipient is not None and not self._granted(db, entry.scope, entry.recipient, entry.purpose):
+                    return False
+                row = db.execute("""SELECT j.authorization_ref,j.principal,j.kind,p.operation FROM publication p
+                    JOIN policy s USING(scope) JOIN job j USING(operation)
+                    WHERE p.scope=? AND p.memory=? AND p.visible=1 AND s.enabled=1 AND s.revision=?""",
+                    (entry.scope, entry.memory_id, entry.revision)).fetchone()
+                if not row or not self._source_allowed(row["authorization_ref"], row["principal"]):
+                    return False
+                if row["kind"] == "content_read":
+                    if not self.allow_cards:
                         return False
-                    row = db.execute("""SELECT j.authorization_ref,j.principal,j.kind,p.operation FROM publication p
-                        JOIN policy s USING(scope) JOIN job j USING(operation)
-                        WHERE p.scope=? AND p.memory=? AND p.visible=1 AND s.enabled=1 AND s.revision=?""",
-                        (entry.scope, entry.memory_id, entry.revision)).fetchone()
-                    if not row or not self._source_allowed(row["authorization_ref"], row["principal"]):
+                    card = self._card(db, row["operation"])
+                    if not card or (card["id"], card["version"]) != (entry.card_id, entry.card_version):
                         return False
-                    if row["kind"] == "content_read":
-                        if not self.allow_cards:
-                            return False
-                        card = self._card(db, row["operation"])
-                        if not card or (card["id"], card["version"]) != (entry.card_id, entry.card_version):
-                            return False
-                return True
-        return await asyncio.to_thread(check)
+            return True

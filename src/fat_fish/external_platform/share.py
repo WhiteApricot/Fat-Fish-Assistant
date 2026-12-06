@@ -1,0 +1,159 @@
+"""Deliver a public link to the recipient bound to a trusted push."""
+
+import asyncio
+from dataclasses import asdict
+import hashlib
+import json
+
+from fat_fish.communication.model import Capability, ChatKind, NotSubmitted, Outgoing
+from fat_fish.external_platform.bili_comment_post import CommentIntent
+from fat_fish.external_platform.comment_publication import comment_matches
+from fat_fish.external_platform.policy import Channel, Destination, resolve_share
+
+
+class ShareDispatch:
+    def __init__(self, runtime, store):
+        self.runtime = runtime
+        self.store = store
+
+    async def messaging_route(self, principal, channel, source):
+        if channel not in {Channel.QQ, Channel.LARK}:
+            raise ValueError("Messaging conversation required")
+        matches = []
+        for address, slot in self.runtime.connections.copy().items():
+            rooms = getattr(slot.provider, "observed_private_rooms", None)
+            if (address.platform != channel.value or not slot.enabled or not callable(rooms)
+                    or not {Capability.PUSH, Capability.TEXT} <= slot.provider.capabilities):
+                continue
+            for account in await asyncio.to_thread(self.runtime.identities.accounts_for, principal, address):
+                for room in rooms(account):
+                    if (room.provider == address and room.bot == slot.provider.bot and room.kind is ChatKind.PRIVATE
+                            and room.peer == account.subject):
+                        matches.append((account, room))
+        here = [entry for entry in matches if entry[1] == source]
+        candidates = here or matches
+        if len(candidates) != 1:
+            raise PermissionError("No unique observed recipient conversation in the selected channel")
+        account, room = candidates[0]
+        if not await self.runtime.ready_for_push(room):
+            raise NotSubmitted("Selected recipient conversation is offline")
+        slot = self.runtime.connections[room.provider]
+        refresh = getattr(slot.provider, "refresh_delivery_access", None)
+        if refresh is not None:
+            await refresh(account, room, self.runtime.identities)
+        return account, room
+
+    async def messaging(self, token, principal, actor, channel, offer, source, *, authorize):
+        account, room = await self.messaging_route(principal, channel, source)
+        address = room.storage_key
+
+        def allowed():
+            slot = self.runtime.connections.get(room.provider)
+            current = self.runtime.permissions.conversation(account, room)
+            observed = getattr(slot.provider, "observed_private_rooms", None) if slot else None
+            return (authorize() and slot is not None and slot.enabled and slot.provider.bot == room.bot
+                    and current is not None and current.principal_id == principal
+                    and self.runtime.identities.principal_id(account) == principal
+                    and callable(observed) and room in observed(account))
+
+        verified = await asyncio.to_thread(allowed)
+        resolve_share(actor=actor, recipient=principal, channel=channel,
+                      destination=Destination(principal, channel, address, verified, verified, True))
+        if not await asyncio.to_thread(self.store.claim_share, token, principal, channel.value, address):
+            return await asyncio.to_thread(self.store.share_state, token, channel.value, address) or "already_chosen"
+        operation = "bili-share:" + token
+        try:
+            sent = await self.runtime.send(account, room, Outgoing(offer["target"]), operation,
+                                           proactive=True, recheck=allowed)
+        except NotSubmitted:
+            state = self.runtime.outbound_state(room, operation)
+            result = "unknown" if state in {"processing", "unknown"} else "not_submitted"
+        except (PermissionError, ValueError):
+            state = self.runtime.outbound_state(room, operation)
+            result = "unknown" if state in {"processing", "unknown"} else "not_submitted"
+        except OSError:
+            result = "unknown"
+        else:
+            state = self.runtime.outbound_state(room, operation)
+            result = "submitted" if sent or state in {"submitted", "delivered"} else "unknown"
+        await asyncio.to_thread(self.store.finish_share, token, channel.value, address, result)
+        return result
+
+    async def bilibili_dm(self, token, principal, actor, offer, peer, *, authorize, publisher, reader):
+        channel = Channel.BILIBILI_DM
+        permitted = await asyncio.to_thread(authorize)
+        resolve_share(actor=actor, recipient=principal, channel=channel,
+                      destination=Destination(principal, channel, peer, permitted, permitted, permitted))
+        if not await asyncio.to_thread(self.store.claim_share, token, principal, channel.value, peer):
+            return await asyncio.to_thread(self.store.share_state, token, channel.value, peer) or "already_chosen"
+
+        submission_authorized = False
+
+        async def allow_submission():
+            nonlocal submission_authorized
+            if submission_authorized or not await asyncio.to_thread(authorize):
+                return False
+            submission_authorized = True
+            return True
+
+        try:
+            ident, stamp = await publisher.reply(peer, offer["target"], allow_submission)
+        except NotSubmitted:
+            if submission_authorized:
+                return "unknown"
+            await asyncio.to_thread(self.store.finish_share, token, channel.value, peer, "not_submitted")
+            return "not_submitted"
+        except (OSError, ValueError):
+            return "unknown"
+
+        if not submission_authorized:
+            return "unknown"
+        await asyncio.to_thread(self.store.finish_share, token, channel.value, peer, "unknown", receipt=ident)
+        try:
+            checked = await asyncio.to_thread(authorize) and await reader.verify_reply(peer, ident, offer["target"], stamp)
+        except (OSError, ValueError):
+            return "unknown"
+        if checked and await asyncio.to_thread(authorize):
+            if await asyncio.to_thread(self.store.finish_share, token, channel.value, peer, "submitted", receipt=ident):
+                return "submitted"
+        return "unknown"
+
+    async def bilibili_mention(self, token, principal, actor, intent, peer, *, authorize, publisher):
+        channel = Channel.BILIBILI_MENTION
+        permitted = await asyncio.to_thread(authorize)
+        resolve_share(actor=actor, recipient=principal, channel=channel,
+                      destination=Destination(principal, channel, peer, permitted, permitted, permitted))
+        version = {"account": publisher.account, "peer": peer, **asdict(intent)}
+        digest = hashlib.sha256(json.dumps(version, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        if not await asyncio.to_thread(self.store.claim_share, token, principal, channel.value, peer, digest=digest):
+            return await asyncio.to_thread(self.store.share_state, token, channel.value, peer) or "already_chosen"
+        submitted_at = None
+
+        def check(account):
+            nonlocal submitted_at
+            if submitted_at is not None or account != publisher.account or not authorize():
+                raise PermissionError("Mention authorization revoked")
+            submitted_at = self.store.clock()
+
+        try:
+            ident = await publisher.submit(intent, check)
+        except NotSubmitted:
+            if submitted_at is not None:
+                return "unknown"
+            await asyncio.to_thread(self.store.finish_share, token, channel.value, peer, "not_submitted")
+            return "not_submitted"
+        except (OSError, ValueError):
+            return "unknown"
+        if submitted_at is None or not CommentIntent._id(ident):
+            return "unknown"
+
+        await asyncio.to_thread(self.store.finish_share, token, channel.value, peer, "unknown", receipt=ident)
+        try:
+            row = await publisher.read_public(intent, ident) if await asyncio.to_thread(authorize) else None
+        except (OSError, ValueError):
+            return "unknown"
+        if (comment_matches(row, intent, ident, publisher.account, submitted_at, self.store.clock())
+                and row.get("mentions") == [peer] and await asyncio.to_thread(authorize)):
+            if await asyncio.to_thread(self.store.finish_share, token, channel.value, peer, "submitted", receipt=ident):
+                return "submitted"
+        return "unknown"

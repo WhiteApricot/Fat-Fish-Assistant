@@ -2,12 +2,13 @@
 
 import asyncio
 from dataclasses import dataclass
+import json
 from pathlib import Path
 import re
 
 from fat_fish.communication.model import NotSubmitted
 from fat_fish.external_platform.dsh_stdio import DshProtocolError, DshStdio
-from fat_fish.integrations.bilibili_read import resolve, whale_tool_environment
+from fat_fish.integrations.bilibili_read import _finish_blocking_read, _run_read_process, resolve, whale_tool_environment
 
 _ID = re.compile(r"[1-9][0-9]{0,23}")
 
@@ -84,12 +85,29 @@ class WhaleCommentPublisher:
         reply = result.get("id")
         return reply if checked and CommentIntent._id(reply) else None
 
+    async def mention_name(self, peer):
+        if not CommentIntent._id(peer) or peer == self.account:
+            raise ValueError("Invalid bound mention recipient")
+        bridge = Path(__file__).with_name("bili_mention_name.mjs")
+
+        def read():
+            result = _run_read_process(["node", str(bridge), str(self.tools), self.account, peer],
+                                       cwd=self.tools, env=whale_tool_environment(self.profile))
+            if result.returncode or not 0 < len(result.stdout) <= 1024:
+                raise OSError("Bilibili profile unavailable")
+            profile = json.loads(result.stdout)
+            name = profile.get("name")
+            if (profile.get("mid") != peer or not isinstance(name, str)
+                    or not 0 < len(name) <= 32 or "@" in name
+                    or any(char.isspace() or not char.isprintable() for char in name)):
+                raise ValueError("Unverified mention name")
+            return name
+
+        return await _finish_blocking_read(read)
+
     async def read_public(self, intent: CommentIntent, reply: str):
         from fat_fish.external_platform.bili_dynamic_detail import whale_public_environment
         from fat_fish.external_platform.tool_scratch import tool_scratch
-        from fat_fish.integrations.bilibili_read import _finish_blocking_read, _run_read_process
-        import json
-
         if not isinstance(intent, CommentIntent) or not CommentIntent._id(reply):
             raise ValueError("Invalid comment receipt coordinates")
         bridge = Path(__file__).with_name("bili_comment_receipt.mjs")

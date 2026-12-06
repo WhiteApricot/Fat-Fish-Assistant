@@ -233,5 +233,10 @@ class AstrBotCommunication:
         if not await self.context.send_native(origin, chain):
             raise ConnectionError("Native adapter rejected delivery")
 
+    def observed_private_rooms(self, account):
+        if account.provider != self.address:
+            return ()
+        return tuple(room for room in self.routes if room.kind is ChatKind.PRIVATE and room.peer == account.subject)
+
     def outbound_origin(self, target):
         return self.routes.get(target)
