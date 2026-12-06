@@ -1,0 +1,210 @@
+import unittest
+
+from fat_fish.agents.bili_whale import comment_result
+
+
+class BiliWhaleReceiptTests(unittest.TestCase):
+    def test_receipt_requires_independent_body_parent_and_visibility(self):
+        target = "BV1FAke00000"
+        args = dict(go=True, exit_code=0, target=target, account="42", checked_at=100,
+                    message="approved body", root="1000", parent="1001")
+        response = {"code": 0, "data": {"rpid_str": "1002"}}
+        evidence = {"target": target, "account": "42", "reply": "1002", "root": "1000",
+                    "parent": "1001", "message": "approved body", "public": True}
+        result = comment_result(response, **args, verified_reply=evidence)
+        self.assertTrue(result.succeeded)
+        self.assertNotIn("approved body", result.evidence)
+
+        for field, mismatch in (("message", "other"), ("root", "999"), ("parent", "999"),
+                                ("account", "other"), ("public", False)):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                comment_result(response, **args, verified_reply={**evidence, field: mismatch})
+
+    def test_code_zero_without_read_back_remains_unconfirmed(self):
+        with self.assertRaises(ValueError):
+            comment_result({"code": 0, "data": {"rpid_str": "1002"}}, go=True, exit_code=0,
+                           target="BV1FAke00000", account="42", checked_at=100, message="body")
+
+
+    def test_manual_publication_replaces_approval_and_never_replays_claim(self):
+        import sqlite3
+        import tempfile
+        from pathlib import Path
+        from fat_fish.external_platform.publication import PublicationStore
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "publication.db"
+            ledger = PublicationStore(path, clock=lambda: 10)
+            first, old_digest = ledger.save("owner", "op", {"body": "first"}, previous_version=0)
+            self.assertTrue(ledger.previewed("owner", "op", first, old_digest))
+            self.assertTrue(ledger.approve("owner", "op", first, old_digest, "event-1", expires=20))
+            second, digest = ledger.save("owner", "op", {"body": "revised"}, previous_version=first)
+            self.assertIsNone(ledger.claim("owner", "op", first, old_digest, authorize=lambda: True))
+            self.assertTrue(ledger.previewed("owner", "op", second, digest))
+            with self.assertRaises(sqlite3.IntegrityError):
+                ledger.approve("owner", "op", second, digest, "event-1", expires=20)
+            self.assertTrue(ledger.approve("owner", "op", second, digest, "event-2", expires=20))
+            with self.assertRaises(PermissionError):
+                ledger.claim("owner", "op", second, digest, authorize=lambda: False)
+            self.assertEqual(ledger.claim("owner", "op", second, digest, authorize=lambda: True),
+                             {"body": "revised"})
+            restarted = PublicationStore(path, clock=lambda: 11)
+            self.assertIsNone(restarted.claim("owner", "op", second, digest, authorize=lambda: True))
+            self.assertFalse(restarted.settle("other", "op", second, digest, succeeded=True, evidence="receipt"))
+            self.assertTrue(restarted.settle("owner", "op", second, digest, succeeded=True, evidence="receipt"))
+
+    def test_daily_grant_is_scoped_and_unknown_blocks_even_after_midnight(self):
+        import tempfile
+        from pathlib import Path
+        from fat_fish.external_platform.publication import PublicationStore
+
+        now = [86399]
+        payload = {"body": "public summary"}
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "publication.db"
+            ledger = PublicationStore(path, clock=lambda: now[0])
+
+            def claim(operation, revision=1, scope="public", verify=lambda *_: True):
+                return ledger.claim_daily("owner", operation, payload, revision=revision,
+                                          scope=scope, verify=verify)
+
+            self.assertIsNone(claim("disabled"))
+            with self.assertRaises(PermissionError):
+                ledger.configure_daily("owner", authorize_owner=lambda: False)
+            self.assertEqual(ledger.configure_daily("owner", authorize_owner=lambda: True,
+                                                    timezone="UTC", scopes=["public"], expires=200000), 1)
+            self.assertIsNone(claim("private", scope="private"))
+            self.assertIsNone(claim("no-evidence", verify=lambda *_: False))
+            version, digest = claim("one")
+            ledger = PublicationStore(path, clock=lambda: now[0])
+            self.assertIsNone(claim("two"))
+            now[0] += 2
+            self.assertIsNone(claim("two"))
+            self.assertTrue(ledger.settle("owner", "one", version, digest, succeeded=True, evidence="verified"))
+            self.assertIsNone(claim("one"))
+            second_version, second_digest = claim("two")
+            self.assertTrue(ledger.settle("owner", "two", second_version, second_digest,
+                                          succeeded=True, evidence="verified"))
+            self.assertIsNone(claim("three"))
+            self.assertEqual(ledger.configure_daily("owner", authorize_owner=lambda: True), 2)
+            self.assertIsNone(claim("three", revision=2))
+
+    def test_dynamic_readback_binds_public_author_time_and_exact_text(self):
+        from copy import deepcopy
+        from fat_fish.agents.bili_whale import verified_text_dynamic
+
+        args = dict(dynamic_id="100", account="42", body="confirmed body", anonymous=True,
+                    submitted_at=90, checked_at=110)
+        detail = {"code": 0, "data": {"item": {"id_str": "100", "type": "DYNAMIC_TYPE_WORD", "modules": {
+            "module_author": {"mid": 42, "pub_ts": "100"},
+            "module_dynamic": {"desc": {"text": "confirmed body"}, "major": None},
+        }}}}
+        verified = verified_text_dynamic(detail, **args)
+        self.assertTrue(verified.succeeded)
+        self.assertNotIn("confirmed body", verified.evidence)
+        for change in ({"anonymous": False}, {"dynamic_id": "101"}, {"account": "43"},
+                       {"body": "other"}, {"submitted_at": 101}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verified_text_dynamic(detail, **{**args, **change})
+        unreadable = deepcopy(detail)
+        unreadable["data"]["item"]["modules"]["module_dynamic"]["major"] = {"type": "MAJOR_TYPE_DRAW"}
+        with self.assertRaises(ValueError):
+            verified_text_dynamic(unreadable, **args)
+
+    def test_dispatch_persists_id_before_failed_readback_and_reconciles_without_post(self):
+        import asyncio
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import AsyncMock
+        from fat_fish.external_platform.publication import PublicationStore
+        from fat_fish.external_platform.text_publication import TextPublication
+
+        async def exercise(path):
+            store = PublicationStore(path, clock=lambda: 100)
+            version, digest = store.save("owner", "draft", {"body": "body", "audience": "public", "media": []},
+                                         previous_version=0)
+            store.previewed("owner", "draft", version, digest)
+            store.approve("owner", "draft", version, digest, "event", expires=110)
+
+            async def post(text, check):
+                self.assertEqual(text, "body")
+                check("42")
+                return "111"
+
+            submit = AsyncMock(side_effect=post)
+            read = AsyncMock(side_effect=TimeoutError())
+            service = TextPublication(store, submit, read, "42")
+            args = ("owner", "draft", version, digest)
+            self.assertEqual(await service.dispatch_manual(*args, authorize=lambda: True), "unknown")
+            self.assertEqual(await service.dispatch_manual(*args, authorize=lambda: True), "not_claimed")
+            self.assertEqual(submit.await_count, 1)
+            read.side_effect = None
+            read.return_value = {"code": 0, "data": {"item": {
+                "id_str": "111", "type": "DYNAMIC_TYPE_WORD", "modules": {
+                    "module_author": {"mid": 42, "pub_ts": "100"},
+                    "module_dynamic": {"desc": {"text": "body"}},
+                },
+            }}}
+            restarted = TextPublication(PublicationStore(path, clock=lambda: 105), submit, read, "42")
+            self.assertEqual(await restarted.reconcile(*args, authorize=lambda: True), "succeeded")
+            self.assertEqual(submit.await_count, 1)
+
+        with tempfile.TemporaryDirectory() as root:
+            asyncio.run(exercise(Path(root) / "operations.db"))
+
+    def test_raw_detail_adapter_uses_fresh_uncredentialed_environment(self):
+        import asyncio
+        import json
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from fat_fish.external_platform.bili_dynamic_detail import WhalePublicDynamicReader
+
+        with tempfile.TemporaryDirectory() as root:
+            tools = Path(root) / "tools"
+            script = tools / "verify" / "dynamic-inspect.mjs"
+            script.parent.mkdir(parents=True)
+            script.touch()
+            reader = WhalePublicDynamicReader(tools)
+            evidence = {"code": 0, "data": {"item": {"id_str": "42"}}}
+
+            def run(argv, *, cwd, env):
+                self.assertEqual(argv[-2:], [str(tools), "42"])
+                self.assertNotIn("BILI_WHALE_CONFIG", env)
+                self.assertNotIn("NODE_OPTIONS", env)
+                self.assertEqual(env["HOME"], str(cwd))
+                self.assertEqual(env["USERPROFILE"], str(cwd))
+                self.assertFalse((cwd / ".bili-ai" / "credentials.json").exists())
+                return SimpleNamespace(returncode=0, stdout=json.dumps(evidence).encode())
+
+            with patch("fat_fish.external_platform.bili_dynamic_detail._run_read_process", side_effect=run):
+                self.assertEqual(asyncio.run(reader.read("42")), evidence)
+                with self.assertRaises(ValueError):
+                    asyncio.run(reader.read("42&other=1"))
+
+    def test_proven_preflight_failure_does_not_consume_daily_quota(self):
+        import asyncio
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import AsyncMock
+        from fat_fish.communication.model import NotSubmitted
+        from fat_fish.external_platform.publication import PublicationStore
+        from fat_fish.external_platform.text_publication import TextPublication
+
+        with tempfile.TemporaryDirectory() as folder:
+            ledger = PublicationStore(Path(folder) / "operations.db", clock=lambda: 100)
+            revision = ledger.configure_daily("owner", authorize_owner=lambda: True, scopes=("summary",),
+                                              timezone="UTC", expires=200)
+            service = TextPublication(ledger, AsyncMock(side_effect=NotSubmitted("profile_of_tool")), AsyncMock(), "42")
+            payload = {"body": "summary", "audience": "public", "media": []}
+
+            async def run():
+                result = await service.dispatch_daily("owner", "op", payload, revision=revision,
+                                                       scope="summary", verify=lambda *_: True, authorize=lambda: True)
+                self.assertEqual(result, "not_submitted")
+                self.assertIsNotNone(ledger.claim_daily("owner", "different", payload, revision=revision,
+                                                        scope="summary", verify=lambda *_: True))
+                self.assertIsNone(ledger.claim_daily("owner", "op", payload, revision=revision,
+                                                     scope="summary", verify=lambda *_: True))
+            asyncio.run(run())

@@ -4,6 +4,7 @@ from dataclasses import replace
 from collections import OrderedDict, deque
 import json
 import logging
+import os
 import re
 import secrets
 import sqlite3
@@ -68,7 +69,7 @@ class _ManagementEvent:
 
 
 class PlatformGateway:
-    def __init__(self, *, private):
+    def __init__(self, *, private, external_summarizer=None, external_dm=None):
         self.path = Path(private) / "instance-runtime"
         self.context = None
         self.reminders = None
@@ -95,6 +96,7 @@ class PlatformGateway:
             "cancel": self._role_command,
             "whitelist": self._room_command,
             "new": self._new_command,
+            "bili": self._bili_command,
             "history": self._history_command,
             "help": self._help_command,
             "groupmode": self._group_mode_command,
@@ -103,6 +105,9 @@ class PlatformGateway:
             "memory": self._memory_command,
             "groupmemory": self._memory_command,
         })
+        self._external_reads = None
+        self._external_summarizer = external_summarizer
+        self._external_dm = external_dm
         self._room_signatures = {}
         self._command_receipts = OrderedDict()
         self._reminder_undo = OrderedDict()
@@ -227,6 +232,372 @@ class PlatformGateway:
         state["last"] = self.participation.clock()
         if not event.get_extra("_ffa_canonical_wake"):
             state["followups"] = 0
+
+    def _start_external_reads(self):
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        if self._stopping:
+            raise PermissionError("Gateway is stopping")
+        if self._external_reads is None:
+            from fat_fish.external_platform.dsh_launcher import configured_dsh
+
+            summarizer = self._external_summarizer
+            if summarizer is None:
+                try:
+                    summarizer = configured_dsh()
+                except ValueError:
+                    logger.warning("FFA DSH launcher configuration is invalid")
+            self._external_reads = OwnerReadTasks(self.path.with_name("ffa-external-reads.db"),
+                                                  self.communication, self.chat_settings.read,
+                                                  summarizer=summarizer,
+                                                  memory_handoff=self.memory_bridge.exploration_completed)
+        self._external_reads.scheduler.start()
+        return self._external_reads
+
+    async def _bili_command(self, runtime, message, admission, words, event):
+        from fat_fish.external_platform.interaction_settings import InteractionSettings
+        from fat_fish.external_platform.policy import Admission as ExternalAdmission
+
+        if (isinstance(event, _ManagementEvent) or message.conversation.kind is not ChatKind.PRIVATE
+                or admission.role != Role.OWNER):
+            return "请由主人在已认证的私聊中输入 /bili 指令。"
+        args = tuple(words[1:])
+        if args[:1] == ("interest",):
+            return await asyncio.to_thread(self._bili_interest_command, runtime, message,
+                                           admission.principal_id, args[1:])
+        if args[:1] == ("access",) and len(args) in {2, 3}:
+            return await asyncio.to_thread(self._bili_access_command, runtime, message,
+                                           admission.principal_id, args[1:])
+        if args[:1] == ("publish",):
+            return await self._bili_publication_command(runtime, message, admission, args[1:], event)
+        if args[:1] == ("policy",):
+            return await asyncio.to_thread(self._bili_daily_policy, runtime, message,
+                                           admission.principal_id, args[1:])
+        if args[:1] == ("schedule",):
+            from zoneinfo import ZoneInfoNotFoundError
+
+            tasks = self._start_external_reads()
+            try:
+                plan = await asyncio.to_thread(tasks.configure_schedule, message, admission.principal_id, args[1:])
+            except (ValueError, ZoneInfoNotFoundError):
+                return "用法：/bili schedule [off|on <IANA 时区> <开始 HH:MM> <结束 HH:MM> <有时区的到期时间>]"
+            if not plan or not plan["enabled"]:
+                return "B 站定时探索已关闭。"
+            config = plan["config"]
+            return (f"B 站定时探索修订 {plan['revision']}，每日 {config['starts']}–{config['stops']} "
+                    f"（{config['timezone']}），窗口内最多入队一次。"
+                    + (f"本轮任务 {plan['latest'][0]}（{plan['latest'][1]}）。" if plan["latest"] else ""))
+        if args == ("recommend",):
+            return await self._bili_recommend(runtime, message, admission, event)
+        if args == ("explore",):
+            tasks = self._start_external_reads()
+            try:
+                task = await asyncio.to_thread(tasks.submit_exploration, message, admission.principal_id)
+            except ValueError:
+                return "探索需要启用 FFA 兴趣，并装配经过验收的 DSH。"
+            tasks.scheduler.notify()
+            return f"探索已入队：{task}。使用 /bili status {task} 查看。"
+        if len(args) >= 2 and args[0] == "search":
+            tasks = self._start_external_reads()
+            try:
+                task = await asyncio.to_thread(tasks.submit_search, message, admission.principal_id, " ".join(args[1:]))
+            except ValueError:
+                return "请提供不含链接或敏感内容的公开搜索关键词。"
+            tasks.scheduler.notify()
+            return f"搜索已入队：{task}。使用 /bili status {task} 查看候选。"
+        if len(args) == 4 and args[0] == "subtitles":
+            tasks = self._start_external_reads()
+            try:
+                task = await asyncio.to_thread(tasks.submit_subtitles, message, admission.principal_id,
+                                               args[1], part=int(args[2]), language=args[3])
+            except ValueError:
+                return "请提供当前私聊已完成的视频任务 ID、其中的分 P 编号和字幕语言。"
+            tasks.scheduler.notify()
+            return f"字幕读取已入队：{task}。使用 /bili status {task} 查看。"
+        if len(args) == 4 and args[0] == "thread":
+            tasks = self._start_external_reads()
+            try:
+                task = await asyncio.to_thread(tasks.submit_thread, message, admission.principal_id,
+                                               args[1], root=args[2], page=int(args[3]))
+            except ValueError:
+                return "请提供当前私聊已完成的评论样本任务 ID、样本中的根评论 ID 和页码 1–3。"
+            tasks.scheduler.notify()
+            return f"楼中楼已入队：{task}。使用 /bili status {task} 查看。"
+        if len(args) in {3, 4} and args[0] == "comments":
+            tasks = self._start_external_reads()
+            try:
+                task = await asyncio.to_thread(tasks.submit_comments, message, admission.principal_id,
+                                               args[1], page=int(args[2]), sort=args[3] if len(args) == 4 else "hot")
+            except ValueError:
+                return "请提供当前私聊已完成的视频任务 ID、页码 1–3 和可选排序 hot 或 time。"
+            tasks.scheduler.notify()
+            return f"评论页已入队：{task}。使用 /bili status {task} 查看。"
+        if len(args) == 2 and args[0] in {"read", "status", "cancel"}:
+            tasks = self._start_external_reads()
+            if args[0] == "read":
+                task = await asyncio.to_thread(tasks.submit, message, admission.principal_id, args[1])
+                tasks.scheduler.notify()
+                return f"读取已入队：{task}。使用 /bili status {task} 查看。"
+            if args[0] == "cancel":
+                accepted = await asyncio.to_thread(tasks.cancel, message, admission.principal_id, args[1])
+                return ("已接受取消，运行中的读取会先清理再释放执行槽。"
+                        if accepted else "当前会话没有可取消的该任务。")
+            status = await asyncio.to_thread(tasks.status, message, admission.principal_id, args[1])
+            if status is None:
+                return "当前会话没有可见的该任务。"
+            if status["result"] is None:
+                return f"任务状态：{status['state']}。"
+            data = json.dumps(status["result"], ensure_ascii=False)
+            suffix = "\n（回执截断）" if len(data) > 1600 else ""
+            return f"任务状态：{status['state']}。\n{data[:1600]}{suffix}"
+
+        if args not in {(), ("interact",), ("interact", "on"), ("interact", "off")}:
+            return "用法：/bili interact [on|off]、/bili read <链接>、/bili search <公开关键词>、/bili comments <视频任务 ID> <页码> [hot|time]、/bili thread <样本任务 ID> <根评论 ID> <页码>、/bili subtitles <视频任务 ID> <分 P> <语言>、/bili status <任务 ID>、/bili cancel <任务 ID>、/bili policy"
+        enabled = args[-1] == "on" if len(args) == 2 else None
+
+        def apply():
+            current = runtime.authorize(message)
+            if current is None or current.role != Role.OWNER or current.principal_id != admission.principal_id:
+                raise PermissionError("Owner admission changed")
+            settings = InteractionSettings(self.path.with_name("ffa-external-policy.db"))
+            return settings.apply(ExternalAdmission(authenticated=True, owner=True), enabled)
+
+        policy = await asyncio.to_thread(apply)
+        state = "开启" if policy.enabled else "关闭"
+        return f"B 站自主互动授权：{state}（修订 {policy.revision}）。外部写入仍受执行器与能力准入控制。"
+
+
+
+    async def _bili_recommend(self, runtime, message, admission, event):
+        bot = os.getenv("FFA_BILI_BOT_UID")
+        principal = admission.principal_id
+        snapshot = lambda: self.chat_settings.external_interest_snapshot(
+            self.chat_settings.read(), "user", principal, purpose="recommendation")
+        revision, topics = await asyncio.to_thread(snapshot)
+        if not bot or not topics:
+            return "当前没有已启用的推荐兴趣。"
+
+        def authorize():
+            current = runtime.authorize(message)
+            return (current is not None and current.role == Role.OWNER and current.principal_id == principal
+                    and snapshot() == (revision, topics) and os.getenv("FFA_BILI_BOT_UID") == bot)
+
+        candidates = await self.memory_bridge.recommend_read_experiences(bot, topics)
+        store = self._start_external_reads().store
+        for target, title, evidence in candidates:
+            if not await asyncio.to_thread(authorize):
+                raise PermissionError("Recommendation grant changed")
+            memory = self.memory_bridge.runtime
+            if memory is None or not await memory.evidence_active((evidence,)):
+                continue
+            token = await asyncio.to_thread(store.claim_recommendation, principal, target)
+            if token is None:
+                continue
+            if not await asyncio.to_thread(authorize) or not await memory.evidence_active((evidence,)):
+                await asyncio.to_thread(store.settle_recommendation, principal, target, token, submitted=False)
+                raise PermissionError("Recommendation evidence is no longer deliverable")
+            async def send_allowed():
+                return await asyncio.to_thread(authorize) and await memory.evidence_active((evidence,))
+
+            status = await self._send_command_receipt(event, None, f"已读内容推荐 · {title}\n{target}",
+                                                      management=True, authorized=send_allowed)
+            if status in {"submitted", "not_submitted"}:
+                await asyncio.to_thread(store.settle_recommendation, principal, target, token,
+                                        submitted=status == "submitted")
+            return None if status == "submitted" else "推荐回执未确认。"
+        return "当前没有符合兴趣且尚未推荐的已读内容。"
+
+    def _bili_interest_command(self, runtime, message, principal, args):
+        def authorize():
+            current = runtime.authorize(message)
+            return current is not None and current.role == Role.OWNER and current.principal_id == principal
+
+        usage = "用法：/bili interest <mine|bot> [on|off|add 主题|remove 主题]"
+        if not args or args[0] not in {"mine", "bot"}:
+            return usage
+        kind = "user" if args[0] == "mine" else "bot"
+        subject = principal if kind == "user" else os.getenv("FFA_BILI_BOT_UID")
+        if not subject:
+            return "此实例尚未绑定 B 站 Bot UID。"
+        action = args[1] if len(args) > 1 else "list"
+        if (action in {"add", "remove"} and len(args) < 3
+                or action not in {"add", "remove"} and len(args) > 2):
+            return usage
+        try:
+            state = self.chat_settings.configure_external_interest(
+                kind, subject, action, " ".join(args[2:]), source=message.event_id, authorize=authorize,
+            )
+        except ValueError:
+            return usage
+        enabled = "开启" if state["enabled"] else "关闭"
+        label = "主人推荐兴趣" if kind == "user" else "FFA 探索兴趣"
+        topics = "、".join(state["topics"])[:850] or "暂无"
+        return f"{label}（{enabled}，修订 {state['revision']}）：{topics}。"
+
+    def _bili_access_command(self, runtime, message, principal, args):
+        from fat_fish.external_platform.bili_access import BiliAccessStore
+
+        def authorize():
+            current = runtime.authorize(message)
+            return current is not None and current.role == Role.OWNER and current.principal_id == principal
+
+        if not authorize():
+            raise PermissionError("Owner admission changed")
+        uid = os.getenv("FFA_BILI_BOT_UID")
+        if not uid:
+            return "此实例尚未绑定 B 站 Bot UID。"
+        access = BiliAccessStore(self.path.with_name("ffa-external-policy.db"), uid)
+        peer = args[0]
+        try:
+            if len(args) == 2:
+                revision = access.change(peer, args[1], authorize_owner=authorize)
+                service = getattr(self, "_external_dm", None)
+                if args[1] == "revoke" and service is not None and service.access.bot == uid:
+                    service.discard_closed(peer)
+                return f"已记录 B 站对端授权策略（修订 {revision}）。"
+            state = access.resolve(peer, authenticated=True)
+        except ValueError:
+            return "用法：/bili access <对端 UID> [grant-read|grant-dm|revoke]"
+        return (f"B 站对端策略（修订 {state['revision']}）"
+                f"：业务读取 {'允许' if state['may_read'] else '关闭'}，"
+                f"私信会话 {'已授权，仍需核验可达性' if state['dm_granted'] else '未授权'}。")
+
+    async def _bili_publication_command(self, runtime, message, admission, args, event):
+        from fat_fish.external_platform.publication import PublicationStore
+
+        usage = ("/bili publish draft <正文>、/bili publish edit <ID> <当前版本> <正文>、"
+                 "/bili publish preview <ID>、/bili publish <approve|send|reconcile> <ID> <版本> <指纹>")
+        principal = admission.principal_id
+
+        def is_owner():
+            current = runtime.authorize(message)
+            return current is not None and current.role == Role.OWNER and current.principal_id == principal
+
+        def open_ledger():
+            if not is_owner():
+                raise PermissionError("Owner admission changed")
+            return PublicationStore(self.path.with_name("ffa-external-operations.db"))
+
+        operation = args[1] if len(args) > 1 else ""
+        action = args[0] if args else ""
+        if action in {"send", "reconcile"} and len(args) == 4:
+            ledger = await asyncio.to_thread(open_ledger)
+            service = self._bili_text_publication(ledger, for_send=action == "send")
+            if service is None:
+                return "此实例尚未启用所需的 B 站动态能力。"
+            method = service.dispatch_manual if action == "send" else service.reconcile
+            status = await method(principal, operation, int(args[2]), args[3], authorize=is_owner)
+            return {
+                "succeeded": "B 站公开动态已独立核验。",
+                "not_submitted": "预检未提交。原操作不会重发。",
+                "failed": "平台结果已核验为失败。",
+                "unknown": "结果待对账。请使用相同版本参数执行 reconcile；不要重发。",
+            }.get(status, "当前版本没有可执行的有效确认或待核验记录。")
+        if action == "approve" and len(args) == 4:
+            def approve():
+                ledger = open_ledger()
+                return ledger.approve(principal, operation, int(args[2]), args[3],
+                                      message.event_id, expires=ledger.clock() + 240)
+
+            accepted = await asyncio.to_thread(approve)
+            return ("已记录该版本的主人确认。可使用相同参数的 send 命令派发。" if accepted
+                    else "该版本尚未完成预览、已经修改或已经确认。")
+
+        if action == "draft" and len(args) >= 2:
+            operation = message.event_id
+            previous = 0
+        elif action == "edit" and len(args) >= 4:
+            previous = int(args[2])
+            if previous < 1:
+                return usage
+        elif action != "preview" or len(args) != 2:
+            return usage
+
+        def prepare():
+            ledger = open_ledger()
+            if action != "preview":
+                # Preserve prose and line breaks from the authenticated original message.
+                body = message.text.split(maxsplit=3 if action == "draft" else 5)[-1]
+                if not body.strip() or len(body.encode()) > 1500 or message.media:
+                    raise ValueError("This preview route accepts bounded text only")
+                ledger.save(principal, operation, {"body": body, "audience": "public", "media": [],
+                                                   "account": os.getenv("FFA_BILI_BOT_UID")},
+                            previous_version=previous)
+            return ledger, ledger.draft(principal, operation)
+
+        ledger, draft = await asyncio.to_thread(prepare)
+        if draft is None:
+            return "没有该发布草稿。"
+        document = draft["payload"]
+        if (set(document) not in ({"body", "audience", "media"}, {"body", "audience", "media", "account"}) or document["media"]
+                or document["audience"] != "public" or not isinstance(document["body"], str)):
+            return "此会话无法完整预览该草稿的素材或受众。"
+        version, digest = draft["version"], draft["digest"]
+        receipt = (f"B 站动态完整文本预览（公开，纯文本）\n草稿 {operation} · 版本 {version}\n"
+                   f"{document['body']}\n\n确认命令：/bili publish approve {operation} {version} {digest}")
+        if await self._send_command_receipt(event, None, receipt, management=True) != "submitted":
+            return f"未确认完整预览送达。请使用 /bili publish preview {operation} 重试。"
+        if await asyncio.to_thread(is_owner):
+            await asyncio.to_thread(ledger.previewed, principal, operation, version, digest)
+        return None
+
+    @staticmethod
+    def _bili_text_publication(ledger, *, for_send):
+        from fat_fish.external_platform.bili_dynamic_detail import WhalePublicDynamicReader
+        from fat_fish.external_platform.bili_dynamic_post import WhaleTextPublisher
+        from fat_fish.external_platform.text_publication import TextPublication
+
+        if for_send and os.getenv("FFA_BILI_ENABLE_TEXT_PUBLICATION") != "1":
+            return None
+        cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
+        uid = os.getenv("FFA_BILI_BOT_UID") or ""
+        try:
+            if not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
+                return None
+            reader = WhalePublicDynamicReader(cli.parent)
+            publisher = WhaleTextPublisher(cli.parent, os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "", uid) if for_send else None
+            return TextPublication(ledger, publisher.submit if publisher else None, reader.read, uid)
+        except ValueError:
+            return None
+
+    def _bili_daily_policy(self, runtime, message, principal, args):
+        from datetime import datetime, timezone
+        from zoneinfo import ZoneInfoNotFoundError
+        from fat_fish.external_platform.publication import PublicationStore
+
+        def is_owner():
+            current = runtime.authorize(message)
+            return current is not None and current.role == Role.OWNER and current.principal_id == principal
+
+        if not is_owner():
+            raise PermissionError("Owner admission changed")
+        ledger = PublicationStore(self.path.with_name("ffa-external-operations.db"))
+        usage = ("用法：/bili policy [off|on <IANA 时区> <带时区的 ISO 到期时间> "
+                 "<summary|highlight|both> [每日额度]]")
+        if args == ("off",):
+            revision = ledger.configure_daily(principal, authorize_owner=is_owner)
+            return f"B 站自主日总结授权已关闭（修订 {revision}）。"
+        if len(args) in {4, 5} and args[0] == "on":
+            modes = {"summary": ("summary",), "highlight": ("highlight",), "both": ("summary", "highlight")}
+            try:
+                expiry = datetime.fromisoformat(args[2])
+                if expiry.tzinfo is None:
+                    return usage
+                ledger.configure_daily(principal, authorize_owner=is_owner, timezone=args[1],
+                                       expires=expiry.timestamp(), scopes=modes[args[3]],
+                                       quota=int(args[4]) if len(args) == 5 else 1)
+            except (KeyError, ZoneInfoNotFoundError, ValueError, OverflowError, OSError):
+                return usage
+        elif args:
+            return usage
+        state = ledger.daily_policy(principal)
+        if state is None or not state["enabled"]:
+            return "B 站自主日总结授权：关闭或已过期。"
+        expires = datetime.fromtimestamp(state["expires"], timezone.utc).isoformat()
+        scopes = "、".join(state["scopes"])
+        return (f"B 站自主日总结授权：已配置（修订 {state['revision']}），范围 {scopes}，"
+                f"时区 {state['timezone']}，到期 {expires}，每日额度 {state['quota']}。"
+                "日总结调度与平台发送尚未接入。")
 
     async def _settings_command(self, runtime, message, admission, words, event):
         reply = self.chat_settings.command(event, message, admission, runtime.permissions,
@@ -400,7 +771,7 @@ class PlatformGateway:
             logger.warning("FFA management command failed (%s)", type(exc).__name__)
             return "指令执行失败，无法确认结果。"
 
-    async def _send_command_receipt(self, event, command, receipt, *, management=False):
+    async def _send_command_receipt(self, event, command, receipt, *, management=False, authorized=None):
         split = command is not None and command.name in {"remind", "reminder"} and command.args[-1:] != ("help",)
         sent = False
         for line in receipt.splitlines() if split else (receipt,):
@@ -410,7 +781,10 @@ class PlatformGateway:
             if management:
                 event.set_extra("_ffa_management_receipt_result", result)
                 event.set_extra("_ffa_management_receipt_acked", False)
+                event.set_extra("_ffa_management_receipt_authorized", authorized)
             try:
+                if authorized is not None and not await authorized():
+                    return "partial" if sent else "not_submitted"
                 await event.send(result)
                 if management and not event.get_extra("_ffa_management_receipt_acked"):
                     return "partial" if sent else "not_submitted"
@@ -427,6 +801,7 @@ class PlatformGateway:
             finally:
                 if management:
                     event.set_extra("_ffa_management_receipt_result", None)
+                    event.set_extra("_ffa_management_receipt_authorized", None)
         return "submitted" if sent else "not_submitted"
 
     def _bind_management(self, runtime, message, admission, event, allowed, explicit_reminder, pending):
@@ -816,11 +1191,20 @@ class PlatformGateway:
                                        or self.context.get_platform_inst(address.instance) is not None))
                 if self._onebot_recovery is None and any(address.platform == "qq" for address in configured):
                     self._onebot_recovery = asyncio.create_task(self._recover_onebot())
+            if configured and self.path.with_name("ffa-external-reads.db").exists():
+                self._start_external_reads()
+            if self._external_dm is not None:
+                self._external_dm.start(self.communication())
         except (AttributeError, KeyError, OSError, PermissionError, TypeError, ValueError, sqlite3.Error) as exc:
             logger.warning("FFA provider initialization skipped (%s)", type(exc).__name__)
 
     async def stop_configured(self):
         self._stopping = True
+        if self._external_dm is not None:
+            await self._external_dm.close()
+        if self._external_reads is not None:
+            await self._external_reads.scheduler.close()
+            self._external_reads = None
         if self._onebot_recovery is not None:
             self._onebot_recovery.cancel()
             await asyncio.gather(self._onebot_recovery, return_exceptions=True)
@@ -890,6 +1274,10 @@ class PlatformGateway:
                         def erase_previous(principal):
                             self.memory_bridge.erase_private_principal(principal, message)
                             self.chat_settings.erase_principal(principal)
+                            queue = self.path.with_name("ffa-external-reads.db")
+                            if queue.is_file():
+                                from fat_fish.tasks.store import TaskStore
+                                TaskStore(queue).erase_recommendations(principal)
                             if self.reminders is not None:
                                 self.reminders.erase_principal(principal)
 
@@ -1374,6 +1762,9 @@ class PlatformGateway:
                     logger.info("FFA reply blocked before native send: memory evidence unavailable (event=%s)",
                                 source_message.event_id)
                     result = event.plain_result(await regenerate_without_memory())
+                extra_authorize = event.get_extra("_ffa_management_receipt_authorized") if receipt else None
+                if extra_authorize is not None and not await extra_authorize():
+                    raise NotSubmitted("Recommendation authorization changed")
                 submitted = True
                 native_reply = getattr(slot.provider, "reply_native", None)
                 try:

@@ -1,0 +1,323 @@
+import unittest
+
+from fat_fish.integrations.bilibili_read import article_evidence, claims, dynamic_evidence, resolve, video_evidence
+
+
+class BilibiliReadTests(unittest.TestCase):
+    def test_only_known_hosts_and_paths(self):
+        self.assertEqual(resolve("https://www.bilibili.com/video/BV1xx411c7mD?x=1").native_id, "BV1xx411c7mD")
+        self.assertEqual(resolve("https://www.bilibili.com/read/cv123").kind, "article")
+        self.assertIsNone(resolve("https://www.bilibili.com.evil.test/read/cv123"))
+        self.assertIsNone(resolve("https://me@www.bilibili.com/read/cv123"))
+        self.assertTrue(claims("https://b23.tv/example"))
+        self.assertIsNone(resolve("https://b23.tv/example"))
+
+    def test_shell_is_not_evidence(self):
+        self.assertEqual(article_evidence("<title>登录</title>")["status"], "unavailable")
+
+    def test_bounded_article_preserves_coverage(self):
+        result = article_evidence(
+            '<meta name="author" content="作者"><div id="read-article-holder">'
+            '<h2>小标题</h2><p>正文</p><script>忽略</script><img alt="图注"></div>'
+        )
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["metadata"]["author"], "作者")
+        self.assertIn("小标题\n正文", result["text"])
+        self.assertNotIn("忽略", result["text"])
+        self.assertTrue(result["body_container_closed"])
+        self.assertEqual(result["images_seen"], 1)
+
+
+    def test_dynamic_source_requires_matching_id_and_preserves_limits(self):
+        reference = resolve("https://t.bilibili.com/1234")
+        self.assertEqual(reference, resolve("https://www.bilibili.com/opus/1234"))
+        item = {"id_str": "1234", "type": "DYNAMIC_TYPE_DRAW", "modules": {
+            "module_author": {"name": "示例", "mid": 42, "pub_ts": "1780000000"},
+            "module_dynamic": {"desc": {"text": "正文"}, "major": {
+                "type": "MAJOR_TYPE_DRAW", "draw": {"items": [{}, {}]},
+            }},
+        }}
+        output = {"code": 0, "data": {"item": item}}
+        result = dynamic_evidence(reference, output)
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["metadata"]["author_id"], "42")
+        self.assertEqual(result["metadata"]["published_at"], 1780000000)
+        self.assertEqual(result["text"], "正文")
+        self.assertEqual(result["images_seen"], 2)
+        self.assertEqual(result["authentication"], "anonymous")
+        item["id_str"] = "9999"
+        self.assertEqual(dynamic_evidence(reference, output)["status"], "unavailable")
+
+    def test_missing_dynamic_description_and_photo_count_are_unknown(self):
+        reference = resolve("https://www.bilibili.com/opus/1234")
+        dynamic = {"desc": None, "major": {"type": "MAJOR_TYPE_DRAW", "draw": {"items": []}}}
+        output = {"code": 0, "data": {"item": {"id_str": "1234", "modules": {"module_dynamic": dynamic}}}}
+        result = dynamic_evidence(reference, output)
+        self.assertFalse(result["body_available"])
+        self.assertIsNone(result["images_seen"])
+
+    def test_only_untruncated_text_dynamic_is_complete(self):
+        ref = resolve("https://www.bilibili.com/opus/1234")
+        dynamic = {"desc": {"text": "真实正文"}, "major": None}
+        item = {"id_str": "1234", "type": "DYNAMIC_TYPE_WORD", "modules": {"module_dynamic": dynamic}}
+        response = {"code": 0, "data": {"item": item}}
+        self.assertEqual(dynamic_evidence(ref, response)["status"], "complete")
+        dynamic["additional"] = {"type": "ADDITIONAL_TYPE_COMMON"}
+        self.assertEqual(dynamic_evidence(ref, response)["status"], "partial")
+        dynamic["additional"] = None
+        dynamic["desc"]["text"] = "长" * 12001
+        self.assertEqual(dynamic_evidence(ref, response)["status"], "partial")
+
+
+    def test_comment_sample_binds_video_page_and_sort_and_keeps_first_duplicate(self):
+        from fat_fish.integrations.bilibili_read import project_comment_page
+
+        ref = resolve("https://www.bilibili.com/video/BV1FAke00000")
+        row = {"rpid": "301", "text": "sample", "mid": "private-test-id", "replies": 2, "tag": "UP置顶"}
+        page = {"ok": True, "bvid": ref.native_id, "aid": 42, "page": 2, "sort": "hot",
+                "total": 4, "items": [row, {**row, "tag": None}]}
+        result = project_comment_page(page, ref, "42", page=2, sort="hot")
+        self.assertEqual(result["items"], [{"id": "301", "text": "sample", "reply_count": 2, "pinned": True}])
+        self.assertIsNone(project_comment_page(page, ref, "41", page=2, sort="hot"))
+        self.assertIsNone(project_comment_page(page, ref, "42", page=1, sort="hot"))
+        self.assertEqual(project_comment_page({**page, "items": []}, ref, "42", page=2, sort="hot")["status"],
+                         "empty_page")
+
+    def test_thread_page_is_scoped_to_verified_video_and_root(self):
+        from fat_fish.integrations.bilibili_read import project_thread_page
+
+        reply = {"rpid": 203, "oid": 42, "root": 201, "parent": 202,
+                 "content": {"message": "reply"}, "member": {"mid": "some-user"}}
+        data = {"root": {"oid": 42, "rpid": 201}, "replies": [reply, reply]}
+        raw = {"code": 0, "data": data}
+        result = project_thread_page(raw, "42", "201", 2)
+        self.assertEqual(result["items"], [{"id": "203", "parent": "202", "text": "reply"}])
+        self.assertIsNone(project_thread_page(raw, "43", "201", 2))
+        reply["root"] = 999
+        self.assertIsNone(project_thread_page(raw, "42", "201", 2))
+        data["replies"] = None
+        self.assertEqual(project_thread_page(raw, "42", "201", 3)["status"], "empty_page")
+
+    def test_structured_video_metadata_binds_bv_and_lists_all_sampled_parts(self):
+        from fat_fish.integrations.bilibili_read import video_metadata
+
+        ref = resolve("https://www.bilibili.com/video/BV1FAke00000")
+        data = {"bvid": ref.native_id, "aid": 42, "duration": 20, "pubdate": 100, "title": "标题",
+                "owner": {"name": "作者"}, "pages": [
+                    {"page": 1, "cid": 51, "duration": 8, "part": "第一段"},
+                    {"page": 2, "cid": 52, "duration": 12, "part": "第二段"},
+                ]}
+        tags = {"code": 0, "data": [{"tag_name": "演示"}]}
+        result = video_metadata(ref, {"code": 0, "data": data}, tags)
+        self.assertEqual(result["part_count"], 2)
+        self.assertEqual(result["parts"][1]["duration_seconds"], 12)
+        self.assertEqual(result["tags"], ["演示"])
+        data["bvid"] = "BV1xx411c7mD"
+        self.assertIsNone(video_metadata(ref, {"code": 0, "data": data}, tags))
+
+    def test_danmaku_snapshot_is_bound_to_part_and_rejects_untrusted_xml(self):
+        from fat_fish.integrations.bilibili_read import project_danmaku
+
+        xml = '<i><d p="0.25,1">第一条 &amp; 片段</d><d p="NaN,1">无效</d></i>'
+        result = project_danmaku({"cid": "51", "xml": xml}, "51", 12)
+        self.assertEqual(result["items"], [{"time_seconds": 0.25, "text": "第一条 & 片段"}])
+        self.assertEqual(result["invalid"], 1)
+        self.assertEqual(project_danmaku({"cid": "52", "xml": xml}, "51")["status"], "unavailable")
+        self.assertEqual(project_danmaku({"cid": "51", "xml": "<!DOCTYPE i><i/>"}, "51")["status"], "unavailable")
+        self.assertEqual(project_danmaku({"cid": "51", "xml": "<i/>"}, "51")["status"], "empty_snapshot")
+        self.assertEqual(project_danmaku({"cid": "51", "oversize": True}, "51")["status"], "over_budget")
+
+
+
+    def test_bilibili_search_projects_only_public_candidate_metadata(self):
+        from fat_fish.external_platform.bili_search import project_candidates, public_query
+
+        row = {"type": "video", "bvid": "BV1FAke00000", "title": '<em>样本</em> &amp; 标题',
+               "author": "UP", "duration": "0:16", "description": "untrusted"}
+        data = {"page": 1, "rows": [row, row, {**row, "type": "user"}, {**row, "bvid": "invalid"}]}
+        result = project_candidates(data, 1)
+        self.assertEqual(result["status"], "candidates")
+        self.assertEqual(result["items"], [{"kind": "video", "url": "https://www.bilibili.com/video/BV1FAke00000/",
+                                            "title": "样本 & 标题", "author": "UP", "duration": "0:16"}])
+        self.assertIsNone(project_candidates(data, 2))
+        with self.assertRaises(ValueError):
+            public_query("https://www.bilibili.com/video/BV1FAke00000/")
+
+    def test_video_projection_keeps_cues_without_signed_urls(self):
+        output = (
+            '=== 元信息 ===\n  标题\n  UP 作者 | 知识 | 42s | 发布 今天\n'
+            '  aid=1 cid=2\n  简介原文:\n    描述\n'
+            '    简体 (zh-CN) -> https://cdn.example/path?auth_key=temporary\n'
+            '  字幕行数=2（轨道 zh-CN），前 40 行：\n    [3.0s] 台词\n'
+        )
+        result = video_evidence(output)
+        self.assertEqual(result["metadata"]["duration_seconds"], 42)
+        self.assertEqual(result["subtitles"]["language"], "zh-CN")
+        self.assertEqual(result["subtitles"]["sample"], [{"start_seconds": 3.0, "text": "台词"}])
+        self.assertNotIn("temporary", repr(result))
+        self.assertEqual(result["status"], "partial")
+
+
+class BilibiliChatRoutingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_explicit_dynamic_read_routes_before_model_without_card_capture(self):
+        await self.check_dynamic_route(revoke=False)
+
+    async def test_revoked_dynamic_read_cannot_reach_model(self):
+        await self.check_dynamic_route(revoke=True)
+
+    async def test_explicit_complete_dynamic_hands_off_to_n01(self):
+        await self.check_dynamic_route(revoke=False, complete=True)
+
+    async def test_search_with_link_never_creates_card_even_with_full_result(self):
+        await self.check_dynamic_route(revoke=False, complete=True, search=True)
+
+    async def check_dynamic_route(self, *, revoke, complete=False, search=False):
+        import json
+        import sys
+        from types import ModuleType, SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+
+        from fat_fish.integrations import web_search
+
+        class FunctionTool:
+            def __init__(self, name, **options):
+                self.name = name
+
+        module = ModuleType("astrbot.core.agent.tool")
+        module.FunctionTool = FunctionTool
+        module.ToolSet = list
+        url = "https://www.bilibili.com/opus/1234"
+        source = SimpleNamespace(text=f"{'请搜索' if search else '请阅读'} {url}", conversation=SimpleNamespace(storage_key="test"))
+        state = {"_ffa_platform_admission": SimpleNamespace(principal_id="test"),
+                 "_ffa_message_event": source, "_ffa_websearch_show_sources": False}
+        event = SimpleNamespace(message_str=source.text, get_extra=state.get, set_extra=state.__setitem__)
+        request = SimpleNamespace(func_tool=None, system_prompt="")
+        result = json.dumps({"source": {"url": url}, "status": "complete" if complete else "partial",
+                             "body_available": complete, "body_field": "desc.text" if complete else None,
+                             "authentication": "anonymous", "text": "公开正文材料", "metadata": {"author": "示例"}})
+        capture = AsyncMock()
+        offered = []
+        async def read_and_maybe_revoke(reference, *, include_comments=False):
+            if revoke:
+                state["_ffa_reply_superseded"] = True
+            return result
+
+        read = AsyncMock(side_effect=read_and_maybe_revoke)
+        with patch.dict(sys.modules, {module.__name__: module}), \
+                patch.object(web_search, "bind_native_tool", side_effect=lambda _, __, tool, ___: offered.append(tool)), \
+                patch.object(web_search.bilibili_read, "read", read), \
+                patch.object(web_search, "DeepSeekChatBot") as generic_web:
+            tool = web_search.offer_search(event, request, {}, may_search=lambda: True,
+                                           resolved_key="fixture", on_read=capture)
+            if search:
+                self.assertIsNone(tool)
+                context = SimpleNamespace(context=SimpleNamespace(event=event))
+                request.system_prompt += await offered[-1].call(context, query="测试")
+            else:
+                self.assertIsNotNone(tool)
+                await web_search.read_requested_page(event, request, tool)
+
+        read.assert_awaited_once_with(resolve(url), include_comments=False)
+        generic_web.assert_not_called()
+        if revoke:
+            self.assertNotIn("body_available", request.system_prompt)
+            self.assertIn("权限已变化", request.system_prompt)
+        else:
+            self.assertIn("body_available", request.system_prompt)
+        self.assertNotIn(url, request.system_prompt)
+        if complete and not revoke and not search:
+            capture.assert_awaited_once()
+            self.assertEqual(capture.await_args.args[0], url)
+        else:
+            capture.assert_not_awaited()
+
+
+
+class BilibiliAuthenticationTests(unittest.TestCase):
+    def test_tool_session_requires_exact_single_bot_uid(self):
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from fat_fish.integrations.bilibili_read import bot_session_matches
+
+        with patch("fat_fish.integrations.bilibili_read.run_whale") as run:
+            run.return_value = SimpleNamespace(returncode=0, stdout=b"  mid       : 1234\r\n")
+            self.assertTrue(bot_session_matches(Path("bili.mjs"), Path("bot"), "1234"))
+            self.assertFalse(bot_session_matches(Path("bili.mjs"), Path("bot"), "123"))
+            run.return_value.stdout += b"  mid       : 1234\r\n"
+            self.assertFalse(bot_session_matches(Path("bili.mjs"), Path("bot"), "1234"))
+            run.assert_called_with(Path("bili.mjs"), "session", None, Path("bot"))
+
+
+
+class SubtitleTrackTests(unittest.TestCase):
+    def test_preserves_exact_coverage_without_changing_video_status(self):
+        from fat_fish.integrations.bilibili_read import project_subtitle_track
+        body = [{"from": .08, "to": 3.06, "content": "第一段"},
+                {"from": 12.27, "to": 15.08, "content": "第二段"}]
+        result = project_subtitle_track({"body": body}, "ai-zh")
+        self.assertEqual(result["coverage_start_seconds"], .08)
+        self.assertEqual(result["coverage_end_seconds"], 15.08)
+        self.assertEqual(result["sample"][1]["end_seconds"], 15.08)
+        self.assertFalse(result["truncated"])
+
+    def test_rejects_invalid_raw_cues(self):
+        from fat_fish.integrations.bilibili_read import project_subtitle_track
+        for start in (True, float("nan"), 10):
+            self.assertIsNone(project_subtitle_track(
+                {"body": [{"from": start, "to": 3, "content": "正文"}]}, "ai-zh"))
+
+
+
+class ReadProcessTests(unittest.TestCase):
+    def test_read_process_reaps_descendants_after_main_exit(self):
+        import os
+        import sys
+        from pathlib import Path
+        from fat_fish.external_platform.tool_scratch import tool_scratch
+        from fat_fish.integrations.bilibili_read import _run_read_process
+
+        fixture = (
+            'import subprocess, sys; '
+            'child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], '
+            'stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); '
+            'print(child.pid, flush=True)'
+        )
+        with tool_scratch("ffa-read-process-fixture-") as directory:
+            result = _run_read_process([sys.executable, "-c", fixture], cwd=directory, env=os.environ)
+        self.assertFalse(Path(directory).exists())
+        self.assertEqual(result.returncode, 0)
+        pid = int(result.stdout.strip())
+        if os.name == "nt":
+            import ctypes as c
+            from ctypes import wintypes as w
+
+            api = c.WinDLL("kernel32", use_last_error=True)
+            api.OpenProcess.argtypes = (w.DWORD, w.BOOL, w.DWORD)
+            api.OpenProcess.restype = w.HANDLE
+            api.WaitForSingleObject.argtypes = (w.HANDLE, w.DWORD)
+            api.CloseHandle.argtypes = (w.HANDLE,)
+            handle = api.OpenProcess(0x00100000, False, pid)
+            if handle:
+                try:
+                    self.assertEqual(api.WaitForSingleObject(handle, 1000), 0)
+                finally:
+                    api.CloseHandle(handle)
+            else:
+                self.assertEqual(c.get_last_error(), 87)
+
+    def test_linux_background_exec_preserves_stdio_and_inherits_limits(self):
+        import os
+        import sys
+        from fat_fish.integrations.bilibili_read import _run_read_process
+
+        if not sys.platform.startswith("linux"):
+            self.skipTest("requires Linux process priority support")
+        result = _run_read_process(
+            [sys.executable, "-c", "import os, resource; print(os.nice(0), resource.getrlimit(resource.RLIMIT_CORE)[0])"],
+            cwd=os.getcwd(), env=os.environ,
+        )
+        self.assertEqual(result.returncode, 0)
+        niceness, core = map(int, result.stdout.split())
+        self.assertGreaterEqual(niceness, 10)
+        self.assertEqual(core, 0)

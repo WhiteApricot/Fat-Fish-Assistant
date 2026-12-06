@@ -24,6 +24,20 @@
 | 开关 | `/memory status`、`/memory on`、`/memory off` |
 | 人格 | `/persona help`，私聊回复长度使用 `/personal 简短`、`/personal 标准` 或 `/personal 详细` |
 
+## B 站后台任务（N02 开发预览）
+
+以下命令限主人已认证的私聊。读取、搜索和探索需要开启当前会话的联网权限。
+
+| 操作 | 用法 |
+| --- | --- |
+| 提交和查看 | `/bili read <B 站链接>`、`/bili search <公开关键词>`、`/bili status <任务 ID>`、`/bili cancel <任务 ID>` |
+| 视频证据 | `/bili comments <视频任务 ID> <页码> [hot或time]`、`/bili thread <评论样本任务 ID> <根评论 ID> <页码>`、`/bili subtitles <视频任务 ID> <分 P 编号> <语言>` |
+| 兴趣和推荐 | `/bili interest mine` 管理自己的推荐兴趣，`/bili interest bot` 管理 FFA 探索兴趣。支持 `on`、`off`、`add <主题>`、`remove <主题>`。 `/bili recommend` 在当前私聊返回一项已读内容。 |
+| 探索 | 配置隔离 DSH 后使用 `/bili explore`。 `/bili schedule on <IANA 时区> <开始 HH:MM> <结束 HH:MM> <带时区的到期时间>` 设置日内窗口，`/bili schedule off` 关闭。 |
+| 纯文本动态 | `/bili publish draft <正文>` 生成公开纯文本预览，`/bili publish edit <草稿 ID> <当前版本> <正文>` 产生新版。按预览提示确认精确版本。启用平台发送后可用 `/bili publish send <草稿 ID> <版本> <指纹>`，结果待核验时用同参数的 `reconcile`。 |
+
+搜索仅返回候选。视频、图文动态及专栏可能只取得部分证据，具体范围以任务回执为准。动态发送和 B 站私信需要独立的 Bot 登录与相应能力配置，真实发布成功以平台回读为准。[Provider 配置与验收边界](developer/PROVIDER.md)
+
 ## 会话与权限设置
 
 在 QQ 群或飞书群中操作时，先使用平台自带的 @ 功能点名机器人。私聊无需 @。没有准入的群先由主人开通，并在原群完成确认。

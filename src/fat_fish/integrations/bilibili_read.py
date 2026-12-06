@@ -1,0 +1,662 @@
+"""Read-only Bilibili sources for the chat gateway."""
+import asyncio
+from dataclasses import asdict, dataclass
+from html.parser import HTMLParser
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+from urllib.error import HTTPError
+from xml.etree import ElementTree
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+from fat_fish.external_platform.linux_tool_group import LinuxToolGroup
+from fat_fish.external_platform.process_priority import background_argv
+from fat_fish.external_platform.tool_scratch import tool_scratch
+
+
+@dataclass(frozen=True)
+class Reference:
+    kind: str
+    native_id: str
+    url: str
+
+
+def resolve(url):
+    try:
+        link = urlsplit(url)
+        if (link.scheme not in {"http", "https"} or link.hostname not in {"bilibili.com", "www.bilibili.com", "t.bilibili.com"}
+                or link.username is not None or link.port not in {None, 80, 443}):
+            return None
+    except ValueError:
+        return None
+    if link.hostname == "t.bilibili.com":
+        match = re.fullmatch(r"/(\d{1,24})/?", link.path)
+        if match:
+            return Reference("dynamic", match[1], f"https://www.bilibili.com/opus/{match[1]}")
+        return None
+    for kind, route, pattern in (
+        ("dynamic", "opus", r"[0-9]{1,24}"),
+        ("video", "video", r"(?:BV[A-Za-z0-9]{10}|av[0-9]{1,18})"),
+        ("article", "read", r"cv[0-9]{1,18}"),
+    ):
+        match = re.fullmatch(f"/{route}/({pattern})/?", link.path)
+        if match:
+            native_id = match[1]
+            return Reference(kind, native_id, f"https://www.bilibili.com/{route}/{native_id}")
+    return None
+
+
+def claims(url):
+    try:
+        return urlsplit(url).hostname in {"bilibili.com", "www.bilibili.com", "b23.tv", "m.bilibili.com", "t.bilibili.com"}
+    except ValueError:
+        return False
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class Article(HTMLParser):
+    """Recognize the legacy article body without treating a page shell as evidence."""
+    def __init__(self):
+        super().__init__()
+        self.body = False
+        self.divs = 0
+        self.ignored = 0
+        self.closed = False
+        self.fields = {}
+        self.blocks = []
+        self.images = 0
+
+    def handle_starttag(self, tag, attrs):
+        fields = dict(attrs)
+        if tag == "meta":
+            key = fields.get("property") or fields.get("name")
+            if key in {"og:title", "author", "article:published_time"} and fields.get("content"):
+                self.fields[key] = fields["content"][:400]
+        if tag == "div" and (self.body or fields.get("id") == "read-article-holder"):
+            self.body = True
+            self.divs += 1
+        if self.body:
+            if tag in {"script", "style"}:
+                self.ignored += 1
+            elif tag == "img" and not self.ignored:
+                self.images += 1
+                alt = fields.get("alt")
+                if alt:
+                    self.blocks.append(f"\n[图片替代文本] {alt[:200]}\n")
+            elif tag in {"p", "br", "li", "blockquote", "h1", "h2", "h3"} and not self.ignored:
+                self.blocks.append("\n")
+
+    def handle_endtag(self, tag):
+        if self.body and tag in {"script", "style"} and self.ignored:
+            self.ignored -= 1
+        elif self.body and tag == "div" and not self.ignored:
+            self.divs -= 1
+            if not self.divs:
+                self.body = False
+                self.closed = True
+
+    def handle_data(self, data):
+        if self.body and not self.ignored:
+            self.blocks.append(data)
+
+
+def article_evidence(html):
+    article = Article()
+    article.feed(html)
+    article.close()
+    lines = [" ".join(line.split()) for line in "".join(article.blocks).splitlines()]
+    body = "\n".join(filter(None, lines))
+    if not body:
+        return {"status": "unavailable", "reason": "未识别到专栏正文，可能是新版页面或访问受限"}
+    return {
+        "status": "partial",
+        "metadata": article.fields,
+        "text": body[:12000],
+        "body_container_closed": article.closed,
+        "truncated": len(body) > 12000,
+        "images_seen": article.images,
+        "coverage": "仅 HTML 正文提取，未验证原文完整性、分页或图片内容",
+    }
+
+
+def read_article(reference):
+    request = Request(reference.url, headers={"User-Agent": "Mozilla/5.0 FFA/1"})
+    with build_opener(NoRedirect()).open(request, timeout=6) as response:
+        html = response.read(1_500_001)
+    if len(html) > 1_500_000:
+        return {"status": "unavailable", "reason": "专栏页面超过读取上限"}
+    return article_evidence(html.decode("utf-8", "replace"))
+
+
+def dynamic_evidence(reference, response):
+    def mapping(parent, key):
+        child = parent.get(key) if isinstance(parent, dict) else None
+        return child if isinstance(child, dict) else {}
+
+    item = mapping(mapping(response, "data"), "item")
+    if (not isinstance(response, dict) or type(response.get("code")) is not int
+            or response["code"] != 0 or item.get("id_str") != reference.native_id):
+        return {"status": "unavailable", "reason": "工具未返回与请求匹配的动态"}
+    modules = mapping(item, "modules")
+    author = mapping(modules, "module_author")
+    dynamic = mapping(modules, "module_dynamic")
+    major = mapping(dynamic, "major")
+    opus = mapping(major, "opus")
+    body = mapping(dynamic, "desc").get("text")
+    body_field = "desc.text" if isinstance(body, str) and body.strip() else None
+    if body_field is None:
+        body = mapping(opus, "summary").get("text")
+        body_field = "major.opus.summary.text" if isinstance(body, str) and body.strip() else None
+    body = body if body_field else ""
+    images = mapping(major, "draw").get("items")
+    if not isinstance(images, list) or not images:
+        images = opus.get("pics")
+    complete = (item.get("type") == "DYNAMIC_TYPE_WORD" and body_field == "desc.text"
+                and 0 < len(body) <= 12000 and dynamic.get("major") is None
+                and dynamic.get("additional") is None and not item.get("orig"))
+    return {
+        "status": "complete" if complete else "partial",
+        "metadata": {
+            "type": item.get("type"), "author": author.get("name"), "author_id": str(author.get("mid") or "") or None,
+            "published": author.get("pub_time"), "published_at": dynamic_timestamp(author.get("pub_ts")),
+            "media_type": major.get("type"),
+        },
+        "text": body[:12000],
+        "body_available": bool(body),
+        "body_field": body_field,
+        "images_seen": len(images) if isinstance(images, list) and images else None,
+        "truncated": len(body) > 12000,
+        "coverage": ("匿名详情提供完整文字正文。互动区未纳入阅读。" if complete else
+                     "仅匿名详情的文本与图片条目数。摘要字段、不可用正文和图片内容均未视为完整阅读。"),
+        "authentication": "anonymous",
+    }
+
+
+def dynamic_timestamp(value):
+    if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,11}", value):
+        value = int(value)
+    return value if type(value) is int and 0 < value <= 253402300799 else None
+
+
+_SENSITIVE_URL = re.compile(r"https?://\S*[?&](?:auth_key|token|sign|signature|access_key)=\S+", re.I)
+
+
+def video_evidence(output):
+    """Project fixed-version metadata and subtitle samples without signed media URLs."""
+    header = re.search(
+        r"(?m)^=== 元信息 ===\r?\n  ([^\r\n]+)\r?\n  UP (.*?) \| (.*?) \| (\d+)s \| 发布 ([^\r\n]+)",
+        output,
+    )
+    if not header:
+        return {"status": "unavailable", "reason": "工具未确认视频元数据"}
+    description = re.search(r"(?m)^  简介原文:\r?\n((?:    [^\r\n]*\r?\n)*)", output)
+    cid = re.search(r"(?m)^  aid=(\d+) cid=(\d+)", output)
+    track = re.search(r"字幕行数=(\d+)（轨道 ([A-Za-z0-9-]+)）", output)
+    cues = [
+        {"start_seconds": float(match[1]), "text": match[2][:400]}
+        for match in re.finditer(r"(?m)^    \[(\d+(?:\.\d+)?)s\] ([^\r\n]*)", output)
+    ][:40]
+    body = "\n".join(line[4:] for line in description[1].splitlines()) if description else ""
+    # Signed subtitle and media URLs are printed by the upstream CLI. Never project them.
+    body = _SENSITIVE_URL.sub("[已隐藏授权链接]", body)
+    for cue in cues:
+        cue["text"] = _SENSITIVE_URL.sub("[已隐藏授权链接]", cue["text"])
+    return {
+        "status": "partial",
+        "metadata": {
+            "title": header[1][:400], "author": header[2][:400], "category": header[3][:100],
+            "duration_seconds": int(header[4]), "published": header[5][:100],
+            "aid": cid[1] if cid else None, "first_cid": cid[2] if cid else None,
+        },
+        "description": body[:5000],
+        "subtitles": {"language": track[2] if track else None,
+                      "total_lines": int(track[1]) if track else None, "sample": cues},
+        "coverage": "固定版检查首分 P，只提供字幕起点样本；没有轨道或样本不证明视频不存在字幕。未验证完整分 P、评论及媒体。",
+    }
+
+
+def video_metadata(reference, document, tags):
+    if not isinstance(document, dict) or type(document.get("code")) is not int or document["code"] != 0:
+        return None
+    video = document.get("data")
+    if not isinstance(video, dict) or video.get("bvid") != reference.native_id:
+        return None
+    owner = video.get("owner")
+    pages = video.get("pages")
+    basic = ("aid", "duration", "pubdate")
+    if (any(type(video.get(field)) is not int or video[field] <= 0 for field in basic)
+            or not isinstance(owner, dict) or not isinstance(owner.get("name"), str)
+            or not isinstance(video.get("title"), str) or not isinstance(pages, list) or not pages):
+        return None
+    parts = []
+    for index, item in enumerate(pages[:100], 1):
+        if (not isinstance(item, dict) or item.get("page") != index or type(item.get("cid")) is not int
+                or item["cid"] <= 0 or type(item.get("duration")) is not int or item["duration"] < 0
+                or not isinstance(item.get("part"), str)):
+            return None
+        parts.append({"number": index, "cid": str(item["cid"]), "duration_seconds": item["duration"],
+                      "title": item["part"][:240]})
+    labels = None
+    if isinstance(tags, dict) and tags.get("code") == 0 and isinstance(tags.get("data"), list):
+        labels = [item["tag_name"][:120] for item in tags["data"][:30]
+                  if isinstance(item, dict) and isinstance(item.get("tag_name"), str)]
+    return {"title": video["title"][:400], "author": owner["name"][:400],
+            "aid": str(video["aid"]), "first_cid": parts[0]["cid"],
+            "duration_seconds": video["duration"], "published_at": video["pubdate"],
+            "parts": parts, "part_count": len(pages), "tags": labels}
+
+
+def project_danmaku(payload, cid, duration=None):
+    """Consume a bounded XML snapshot tied to the verified first part."""
+    unavailable = {"status": "unavailable", "scope": "first_part"}
+    if not isinstance(payload, dict) or not cid or payload.get("cid") != cid:
+        return unavailable
+    if payload.get("oversize") is True:
+        return {"status": "over_budget", "scope": "first_part"}
+    xml = payload.get("xml")
+    if not isinstance(xml, str) or len(xml.encode()) > 524288 or re.search(r"<!\s*(?:DOCTYPE|ENTITY)", xml, re.I):
+        return unavailable
+    try:
+        root = ElementTree.fromstring(xml)
+    except ElementTree.ParseError:
+        return unavailable
+    if root.tag != "i":
+        return unavailable
+    items = []
+    invalid, limit = 0, 50
+    rows = root.findall("d")
+    for row in rows:
+        try:
+            timestamp = float(row.get("p", "").split(",", 1)[0])
+        except ValueError:
+            invalid += 1
+            continue
+        if not 0 <= timestamp <= (duration if duration is not None else 1_000_000) or not row.text:
+            invalid += 1
+            continue
+        if len(items) < limit:
+            items.append({"time_seconds": timestamp,
+                          "text": _SENSITIVE_URL.sub("[已隐藏授权链接]", row.text)[:200]})
+    return {"status": "sampled" if items else ("unavailable" if rows else "empty_snapshot"),
+            "scope": "first_part", "received": len(rows), "invalid": invalid, "items": items,
+            "truncated": len(rows) - invalid > len(items)}
+
+
+def project_subtitle_track(raw, language):
+    """Return bounded cues and exact coverage without promoting subtitles to video coverage."""
+    if not isinstance(raw, dict) or not isinstance(raw.get("body"), list) or not raw["body"]:
+        return None
+    cues = []
+    prior = -1
+    end = 0
+    text_budget = 12000
+    for row in raw["body"]:
+        if not isinstance(row, dict):
+            return None
+        start, stop, text = row.get("from"), row.get("to"), row.get("content")
+        if (type(start) not in {int, float} or type(stop) not in {int, float}
+                or not 0 <= start <= stop <= 1_000_000 or start < prior or not isinstance(text, str)):
+            return None
+        prior, end = start, max(end, stop)
+        text = _SENSITIVE_URL.sub("[已隐藏授权链接]", text)
+        if text_budget >= len(text) and len(cues) < 400:
+            cues.append({"start_seconds": start, "end_seconds": stop, "text": text})
+            text_budget -= len(text)
+        else:
+            text_budget = -1
+    return {"language": language, "total_lines": len(raw["body"]), "sample": cues,
+            "coverage_start_seconds": raw["body"][0]["from"], "coverage_end_seconds": end,
+            "truncated": len(cues) < len(raw["body"])}
+
+
+def subtitle_track(cli, reference, home, language):
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,24}", language or ""):
+        return None
+    with tool_scratch("ffa-bili-subtitles-") as folder:
+        result = run_whale(cli, "subtitles", reference.native_id, home, "--lan", language,
+                           "--out", folder, "--print", "0")
+        path = Path(folder) / f"{reference.native_id}-{language}.json"
+        if result.returncode or not path.is_file():
+            return None
+        with path.open("rb") as stream:
+            data = stream.read(2_000_001)
+        if len(data) > 2_000_000:
+            return None
+        try:
+            return project_subtitle_track(json.loads(data), language)
+        except (UnicodeError, ValueError):
+            return None
+
+
+def bot_session_matches(cli, home, expected_uid):
+    if not expected_uid or not re.fullmatch(r"[1-9][0-9]{0,23}", expected_uid):
+        return False
+    result = run_whale(cli, "session", None, home)
+    if result.returncode:
+        return False
+    report = result.stdout.decode("utf-8", "replace")
+    accounts = re.findall(r"(?m)^\s*mid[ \t]*:[ \t]*([0-9]+)[ \t]*\r?$", report)
+    return accounts == [expected_uid]
+
+
+def project_comment_page(raw, reference, aid, *, page, sort):
+    """Project bounded, explicitly sampled comments without exposing author identifiers."""
+    if (not isinstance(raw, dict) or raw.get("ok") is not True or raw.get("bvid") != reference.native_id
+            or str(raw.get("aid")) != aid or raw.get("page") != page or raw.get("sort") != sort
+            or not isinstance(raw.get("items"), list) or len(raw["items"]) > 24
+            or type(raw.get("total")) is not int or raw["total"] < 0):
+        return None
+    items = {}
+    for row in raw["items"]:
+        if not isinstance(row, dict):
+            return None
+        reply = row.get("rpid")
+        body = row.get("text")
+        replies = row.get("replies")
+        if (not isinstance(reply, str) or not re.fullmatch(r"[1-9][0-9]{0,31}", reply)
+                or not isinstance(body, str) or type(replies) is not int or replies < 0):
+            return None
+        items.setdefault(reply, {
+            "id": reply, "text": _SENSITIVE_URL.sub("[已隐藏授权链接]", body[:240]),
+            "reply_count": replies, "pinned": row.get("tag") in ("置顶", "UP置顶"),
+        })
+    return {"status": "sampled" if items else "empty_page", "page": page, "sort": sort,
+            "reported_total": raw["total"], "items": list(items.values())}
+
+
+def read_comment_page(cli, reference, aid, home, *, page=1, sort="hot"):
+    if not aid or type(page) is not int or not 1 <= page <= 3 or sort not in {"hot", "time"}:
+        raise ValueError("Invalid bounded Bilibili comment request")
+    result = run_whale(cli, "comments", reference.native_id, home, "--ps", "10",
+                       "--pn", str(page), "--sort", sort, "--max-chars", "240", "--json")
+    if result.returncode or len(result.stdout) > 64000:
+        return None
+    try:
+        return project_comment_page(json.loads(result.stdout), reference, aid, page=page, sort=sort)
+    except (UnicodeError, ValueError):
+        return None
+
+
+def verified_video_tool(reference, cli):
+    tool = Path(cli or "")
+    home = Path(os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "")
+    if (reference.kind != "video" or not reference.native_id.startswith("BV")
+            or tool.name != "bili.mjs" or not tool.is_absolute() or not tool.is_file()
+            or not home.is_absolute() or not (home / ".bili-ai" / "credentials.json").is_file()
+            or not bot_session_matches(tool, home, os.getenv("FFA_BILI_BOT_UID"))):
+        return None
+    return tool, home
+
+
+async def read_target_comments(target, aid, *, page, sort):
+    reference = resolve(target)
+    if reference is None or not isinstance(aid, str) or not re.fullmatch(r"[1-9][0-9]{0,23}", aid):
+        raise ValueError("Invalid comment target")
+
+    def read_page():
+        context = verified_video_tool(reference, os.getenv("FFA_BILI_WHALE_CLI"))
+        if context is None:
+            return None
+        cli, home = context
+        return read_comment_page(cli, reference, aid, home, page=page, sort=sort)
+
+    try:
+        result = await _finish_blocking_read(read_page)
+    except (OSError, subprocess.TimeoutExpired):
+        result = None
+    return {"source": asdict(reference), "metadata": {"aid": aid}, **(result or {"status": "unavailable",
+            "reason": "评论页不可用或无法核验 Bot 与目标视频"})}
+
+
+async def read_target_thread(target, aid, root, *, page):
+    reference = resolve(target)
+    if (reference is None or reference.kind != "video" or not reference.native_id.startswith("BV")
+            or any(not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]{0,23}", value)
+                   for value in (aid, root)) or type(page) is not int or not 1 <= page <= 3):
+        raise ValueError("Invalid Bilibili thread target")
+
+    def read_page():
+        from fat_fish.external_platform.bili_dynamic_detail import whale_public_environment
+
+        cli = Path(os.getenv("FFA_BILI_WHALE_CLI", ""))
+        if not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
+            return None
+        bridge = Path(__file__).parent.parent / "external_platform" / "bili_thread_page.mjs"
+        with tool_scratch("ffa-bili-thread-") as home:
+            result = _run_read_process(["node", str(bridge), str(cli.parent), aid, reference.native_id,
+                                        root, str(page)], cwd=home, env=whale_public_environment(home))
+        if result.returncode or len(result.stdout) > 256000:
+            return None
+        return project_thread_page(json.loads(result.stdout), aid, root, page)
+
+    try:
+        result = await _finish_blocking_read(read_page)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        result = None
+    return {"source": asdict(reference), **(result or {"status": "unavailable",
+            "reason": "无法取得与目标视频和根评论匹配的匿名楼中楼证据"})}
+
+
+def project_thread_page(document, aid, root, page):
+    if not isinstance(document, dict) or type(document.get("code")) is not int or document["code"] != 0:
+        return None
+    data = document.get("data")
+    root_row = data.get("root") if isinstance(data, dict) else None
+    if (not isinstance(root_row, dict) or str(root_row.get("oid")) != aid
+            or str(root_row.get("rpid_str", root_row.get("rpid"))) != root):
+        return None
+    rows = data.get("replies")
+    if rows is None:
+        rows = []
+    if not isinstance(rows, list) or len(rows) > 10:
+        return None
+    items = {}
+    for row in rows:
+        if not isinstance(row, dict) or str(row.get("oid")) != aid or str(row.get("root_str", row.get("root"))) != root:
+            return None
+        reply = str(row.get("rpid_str", row.get("rpid")))
+        parent = str(row.get("parent_str", row.get("parent")))
+        body = row.get("content")
+        body = body.get("message") if isinstance(body, dict) else None
+        if not all(re.fullmatch(r"[1-9][0-9]{0,23}", i) for i in (reply, parent)) or not isinstance(body, str):
+            return None
+        items.setdefault(reply, {"id": reply, "parent": parent,
+                                 "text": _SENSITIVE_URL.sub("[已隐藏授权链接]", body[:240])})
+    return {"status": "sampled" if items else "empty_page", "page": page, "root": root,
+            "authentication": "anonymous", "items": list(items.values())}
+
+
+def read_whale(reference, cli, include_comments=False):
+    context = verified_video_tool(reference, cli)
+    if context is None:
+        return {"status": "unavailable", "reason": "视频读取需要 BV 链接、固定工具和经过核验的独立 Bot 登录"}
+    cli, home = context
+    result = run_whale(cli, "video", reference.native_id, home)
+    if result.returncode or not result.stdout.strip():
+        return {"status": "unavailable", "reason": "BiliWhale 未返回可用视频材料"}
+    if len(result.stdout) > 4_000_000:
+        return {"status": "unavailable", "reason": "视频结果超出读取预算"}
+    try:
+        document = json.loads(result.stdout)
+        metadata = video_metadata(reference, document["view"], document["tags"])
+        evidence = video_evidence(document["output"])
+    except (TypeError, KeyError, ValueError):
+        return {"status": "unavailable", "reason": "视频工具未提供有效结构化证据"}
+    if evidence["status"] == "unavailable":
+        return evidence
+    if metadata is None:
+        evidence["coverage"] += " 结构化分 P 与标签不可用。"
+    else:
+        if (metadata["aid"] != evidence["metadata"]["aid"]
+                or metadata["first_cid"] != evidence["metadata"]["first_cid"]):
+            return {"status": "unavailable", "reason": "视频工具返回的分 P 标识不一致"}
+        evidence["metadata"].update(metadata)
+    track = evidence.get("subtitles")
+    if track and track["language"]:
+        try:
+            precise = subtitle_track(cli, reference, home, track["language"])
+        except (OSError, subprocess.TimeoutExpired):
+            precise = None
+        if precise:
+            evidence["subtitles"] = precise
+            evidence["coverage"] = (
+                "首分 P 的字幕覆盖。字幕间隙保留；未验证其他分 P、评论或画面。"
+            )
+    parts = evidence["metadata"].get("parts")
+    evidence["danmaku"] = project_danmaku(document.get("danmaku"), evidence["metadata"]["first_cid"],
+                                          parts[0]["duration_seconds"] if parts else None)
+    evidence["coverage"] += " 弹幕仅代表首分 P 当前响应的有界样本。"
+    aid = evidence.get("metadata", {}).get("aid")
+    if aid and include_comments:
+        try:
+            comments = read_comment_page(cli, reference, aid, home)
+        except (OSError, subprocess.TimeoutExpired):
+            comments = None
+        evidence["comments"] = comments or {"status": "unavailable"}
+        evidence["coverage"] += " 热评仅尝试首屏，尚未核验后续页和楼中楼。"
+    return evidence
+
+
+def _run_read_process(argv, *, cwd, env):
+    """Keep a tool and its descendants inside the lifetime of one read step."""
+    options = ({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt"
+               else {"start_new_session": True})
+    if os.name == "nt":
+        from fat_fish.external_platform.windows_job import WAIT_AND_LAUNCH, WindowsJob
+
+        launch = [sys.executable, "-I", "-c", WAIT_AND_LAUNCH, *argv]
+    else:
+        launch = background_argv(argv)
+    group = LinuxToolGroup.create()
+    if group is not None:
+        launch = group.command(launch)
+    try:
+        with subprocess.Popen(launch, cwd=cwd, env=env, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options) as process:
+            job = None
+            try:
+                if os.name == "nt":
+                    job = WindowsJob(process.pid)
+                stdout, stderr = process.communicate(b"R" if job else None, timeout=10)
+                return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+            finally:
+                if job is not None:
+                    job.terminate_and_wait()
+                elif os.name == "posix":
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                elif process.poll() is None:
+                    process.kill()
+                if process.poll() is None:
+                    process.wait()
+    finally:
+        if group is not None:
+            group.close()
+
+
+
+async def read_target_subtitles(target, *, part, cid, language):
+    reference = resolve(target)
+    uid = os.getenv("FFA_BILI_BOT_UID", "")
+    if (reference is None or reference.kind != "video" or not reference.native_id.startswith("BV")
+            or not re.fullmatch(r"[1-9][0-9]{0,23}", cid)
+            or not re.fullmatch(r"[A-Za-z0-9-]{1,24}", language)):
+        raise ValueError("Invalid subtitle request")
+
+    def read_track():
+        cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
+        home = Path(os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "")
+        if (cli.name != "bili.mjs" or not cli.is_absolute() or not cli.is_file()
+                or not home.is_absolute() or not (home / ".bili-ai" / "credentials.json").is_file()
+                or not re.fullmatch(r"[1-9][0-9]{0,23}", uid)):
+            return None
+        bridge = Path(__file__).parent.parent / "external_platform" / "bili_subtitle_part.mjs"
+        result = _run_read_process(["node", str(bridge), str(cli.parent), reference.native_id, cid, language, uid],
+                                   cwd=cli.parent, env=whale_tool_environment(home))
+        if result.returncode or len(result.stdout) > 2_100_000:
+            return None
+        data = json.loads(result.stdout)
+        if not isinstance(data, dict) or data.get("cid") != cid or data.get("language") != language:
+            return None
+        if data.get("status") == "track_unavailable":
+            return {"status": "track_unavailable"}
+        if data.get("status") == "sampled" and (track := project_subtitle_track(data, language)):
+            return {"status": "partial", "subtitles": track}
+        return None
+
+    try:
+        result = await _finish_blocking_read(read_track)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        result = None
+    return {"source": asdict(reference), "part": part, "cid": cid, "requested_language": language,
+            **(result or {"status": "unavailable", "reason": "指定分 P 的字幕读取失败或身份未核验"})}
+
+
+def whale_tool_environment(home):
+    # The fixed scripts use USERPROFILE for traffic state and their own login file.
+    env = dict(os.environ, USERPROFILE=str(home), DSH_HOME=str(home / "dsh"))
+    for name in ("BILI_WHALE_CONFIG", "BILI_TRAFFIC_TEST", "NODE_TEST_CONTEXT", "NODE_OPTIONS", "BILI_NO_CACHE"):
+        env.pop(name, None)
+
+    return env
+
+
+def run_whale(cli, command, native_id, home, *options):
+    scripts = {"session": "verify/session.mjs", "comments": "commands/comments.mjs",
+               "subtitles": "commands/subtitles.mjs"}
+    if command == "video":
+        script = Path(__file__).parent.parent / "external_platform" / "bili_video_evidence.mjs"
+        argv = ["node", str(script), str(cli.parent), native_id]
+    else:
+        script = cli.parent / scripts[command]
+        argv = ["node", str(script), *([native_id] if native_id is not None else []), *options]
+    return _run_read_process(argv, cwd=cli.parent, env=whale_tool_environment(home))
+
+
+async def _finish_blocking_read(callback, *args):
+    work = asyncio.create_task(asyncio.to_thread(callback, *args))
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        await asyncio.gather(work, return_exceptions=True)
+        raise
+
+
+async def read(reference, *, include_comments=False):
+    try:
+        if reference.kind == "dynamic":
+            from fat_fish.external_platform.bili_dynamic_detail import WhalePublicDynamicReader
+
+            cli = Path(os.getenv("FFA_BILI_WHALE_CLI", ""))
+            if not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
+                result = {"status": "unavailable", "reason": "未配置固定版 BiliWhale 动态读取工具"}
+            else:
+                detail = await WhalePublicDynamicReader(cli.parent).read(reference.native_id)
+                result = dynamic_evidence(reference, detail)
+        elif reference.kind == "video":
+            result = await _finish_blocking_read(read_whale, reference, os.getenv("FFA_BILI_WHALE_CLI"), include_comments)
+        else:
+            result = await _finish_blocking_read(read_article, reference)
+    except HTTPError as error:
+        result = {"status": "unavailable", "reason": f"专栏 HTTP {error.code}，未继续访问"}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        result = {"status": "unavailable", "reason": "B 站只读请求失败或超时"}
+    return json.dumps({"source": asdict(reference), **result}, ensure_ascii=False)
+
+
+async def read_target(target, *, include_comments=False):
+    reference = resolve(target)
+    if reference is None:
+        raise ValueError("Unsupported Bilibili source")
+    return await read(reference, include_comments=include_comments)

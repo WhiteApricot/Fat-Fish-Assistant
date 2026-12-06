@@ -1,0 +1,292 @@
+"""Owner-initiated Bilibili reads using the durable task queue."""
+
+import asyncio
+from datetime import datetime, time as daytime
+import json
+import os
+import re
+from zoneinfo import ZoneInfo
+
+from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId, key
+from fat_fish.core.identity import Role
+from fat_fish.integrations import bilibili_read
+from fat_fish.external_platform.dsh_sessions import SessionScope
+from fat_fish.external_platform.bili_search import public_query, search_videos
+from fat_fish.persona.chat_settings import ChatSettings, feature_enabled
+from fat_fish.tasks.executor import ReadExecutor, ReadSlice
+from fat_fish.tasks.scheduler import ReadScheduler
+from fat_fish.tasks.store import TaskStore
+
+
+class OwnerReadTasks:
+    def __init__(self, path, runtime, settings, *, summarizer=None, memory_handoff=None):
+        self.store = TaskStore(path)
+        self.runtime = runtime
+        self.settings = settings
+        self.summarizer = summarizer
+        self.memory_handoff = memory_handoff
+        self.scheduler = ReadScheduler(ReadExecutor(self.store, self._slice, timeout=45),
+                                       enqueue_due=self.enqueue_due_exploration)
+
+    @staticmethod
+    def namespace(message, principal):
+        return key(message.conversation.storage_key, principal)
+
+    def authorized(self, message, principal, *, require_web=True):
+        current = self.runtime().authorize(message)
+        return (message.conversation.kind is ChatKind.PRIVATE and current is not None
+                and current.role == Role.OWNER and current.principal_id == principal
+                and (not require_web or feature_enabled(self.settings(), "webresearch", principal)))
+
+    def submit(self, message, principal, target):
+        reference = bilibili_read.resolve(target)
+        if reference is None:
+            raise ValueError("Unsupported Bilibili target")
+        if not self.authorized(message, principal):
+            raise PermissionError("Owner external reading is disabled")
+        return self._enqueue(message, principal, reference.url)
+
+    def submit_search(self, message, principal, query):
+        if not self.authorized(message, principal):
+            raise PermissionError("Owner external search is disabled")
+        return self._enqueue(message, principal, None, search=public_query(query))
+
+    def submit_comments(self, message, principal, parent, *, page, sort):
+        if type(page) is not int or not 1 <= page <= 3 or sort not in {"hot", "time"}:
+            raise ValueError("Unsupported comment page")
+        status = self.status(message, principal, parent)
+        result = status["result"] if status and status["state"] == "succeeded" else None
+        if not result or result.get("source", {}).get("kind") != "video":
+            raise ValueError("No verified video task available")
+        aid = result.get("metadata", {}).get("aid")
+        if not aid:
+            raise ValueError("Video does not have a confirmed aid")
+        return self._enqueue(message, principal, result["source"]["url"],
+                             comments={"aid": aid, "page": page, "sort": sort})
+
+    def submit_thread(self, message, principal, parent, *, page, root):
+        if type(page) is not int or not 1 <= page <= 3:
+            raise ValueError("Unsupported thread page")
+        status = self.status(message, principal, parent)
+        result = status["result"] if status and status["state"] == "succeeded" else None
+        if not result or result.get("source", {}).get("kind") != "video":
+            raise ValueError("No verified video task available")
+        sample = result.get("comments", result)
+        aid = result.get("metadata", {}).get("aid")
+        if (not aid or sample.get("status") != "sampled"
+                or not any(item["id"] == root for item in sample.get("items", ()))):
+            raise ValueError("Root comment is outside the sampled page")
+        return self._enqueue(message, principal, result["source"]["url"],
+                             thread={"aid": aid, "root": root, "page": page})
+
+    def submit_subtitles(self, message, principal, parent, *, part, language):
+        if type(part) is not int or not 1 <= part <= 100 or not re.fullmatch(r"[A-Za-z0-9-]{1,24}", language):
+            raise ValueError("Unsupported subtitle track")
+        status = self.status(message, principal, parent)
+        result = status["result"] if status and status["state"] == "succeeded" else None
+        if not result or result.get("source", {}).get("kind") != "video":
+            raise ValueError("No verified video task available")
+        parts = result.get("metadata", {}).get("parts", ())
+        cid = next((item["cid"] for item in parts if item["number"] == part), None)
+        if not cid:
+            raise ValueError("Video part is outside verified metadata")
+        return self._enqueue(message, principal, result["source"]["url"],
+                             subtitles={"part": part, "cid": cid, "language": language})
+
+
+    def submit_exploration(self, message, principal):
+        if not self.authorized(message, principal):
+            raise PermissionError("Owner external reading is disabled")
+        bot = os.getenv("FFA_BILI_BOT_UID")
+        revision, topics = ChatSettings.external_interest_snapshot(self.settings(), "bot", bot, purpose="exploration")
+        if not bot or not topics or not callable(getattr(self.summarizer, "choose", None)):
+            raise ValueError("Bot exploration needs explicitly enabled topics and DSH")
+        topic = public_query(topics[int(message.event_id[:8], 16) % len(topics)])
+        return self._enqueue(message, principal, None, priority=3,
+                             exploration={"bot": bot, "revision": revision, "topic": topic})
+
+
+    def configure_schedule(self, message, principal, args):
+        bot = os.getenv("FFA_BILI_BOT_UID")
+        if not bot:
+            raise ValueError("Bot UID required")
+        authorize = lambda: self.authorized(message, principal, require_web=False)
+        if not authorize():
+            raise PermissionError("Owner exploration schedule is unavailable")
+        if not args:
+            return self.store.plan(bot)
+        if args == ("off",):
+            self.store.save_plan(bot, None, authorize=authorize)
+            return self.store.plan(bot)
+        if len(args) != 5 or args[0] != "on":
+            raise ValueError("Invalid exploration schedule")
+        _, tz_name, starts, stops, expiration = args
+        zone = ZoneInfo(tz_name)
+        if any(not re.fullmatch(r"[0-9]{2}:[0-9]{2}", value) for value in (starts, stops)):
+            raise ValueError("Invalid schedule window")
+        start = daytime.fromisoformat(starts)
+        stop = daytime.fromisoformat(stops)
+        expires = datetime.fromisoformat(expiration)
+        if expires.tzinfo is None or expires.timestamp() <= self.store.clock() or start >= stop:
+            raise ValueError("Invalid schedule lifetime")
+        revision, topics = ChatSettings.external_interest_snapshot(self.settings(), "bot", bot, purpose="exploration")
+        if not topics:
+            raise ValueError("No active Bot topics")
+        for topic in topics:
+            public_query(topic)
+        config = {"room": message.conversation.storage_key, "sender": message.sender.subject,
+                  "principal": principal, "topics_revision": revision, "timezone": zone.key,
+                  "starts": starts, "stops": stops, "expires": expires.timestamp()}
+        self.store.save_plan(bot, config, authorize=authorize)
+        return self.store.plan(bot)
+
+    def enqueue_due_exploration(self):
+        bot = os.getenv("FFA_BILI_BOT_UID")
+        if not bot or not callable(getattr(self.summarizer, "choose", None)):
+            return False
+        plan = self.store.plan(bot)
+        if plan is None or not plan["enabled"]:
+            return False
+        now = self.store.clock()
+        config = plan["config"]
+        local = datetime.fromtimestamp(now, ZoneInfo(config["timezone"]))
+        if not config["starts"] <= local.strftime("%H:%M") < config["stops"] or now >= config["expires"]:
+            return False
+        revision, topics = ChatSettings.external_interest_snapshot(self.settings(), "bot", bot, purpose="exploration")
+        if revision != config["topics_revision"] or not topics:
+            return False
+        date = local.date()
+        topic = public_query(topics[date.toordinal() % len(topics)])
+        seed = {"room": config["room"], "sender": config["sender"], "principal": config["principal"],
+                "message": f"exploration-{bot}-{date}", "target": None,
+                "exploration": {"bot": bot, "revision": revision, "topic": topic, "schedule": plan["revision"]}}
+        message = self._source_message(seed)
+        if not self.authorized(message, config["principal"]):
+            return False
+        window_end = datetime.combine(date, daytime.fromisoformat(config["stops"]), local.tzinfo).timestamp()
+        return self.store.admit_exploration_day(bot, plan["revision"], date.isoformat(),
+                                                self.namespace(message, config["principal"]), seed,
+                                                min(now + 1800, window_end, config["expires"]))
+
+    @staticmethod
+    def _source_message(seed):
+        platform, instance, bot, kind, peer, thread = json.loads(seed["room"])
+        address = ProviderId(platform, instance)
+        room = Conversation(address, bot, ChatKind(kind), peer, thread)
+        return MessageEvent(room, Account(address, seed["sender"]), seed["message"], 0, "")
+
+    def _exploration_live(self, plan):
+        revision, topics = ChatSettings.external_interest_snapshot(
+            self.settings(), "bot", plan["bot"], purpose="exploration")
+        if "schedule" in plan:
+            current = self.store.plan(plan["bot"])
+            if not current or not current["enabled"] or current["revision"] != plan["schedule"]:
+                return False
+        return (plan["bot"] == os.getenv("FFA_BILI_BOT_UID") and revision == plan["revision"]
+                and plan["topic"] in topics)
+
+    async def _explore_slice(self, lease, scope, authorize):
+        plan = lease.payload["exploration"]
+        checkpoint = lease.checkpoint or {}
+        if not await authorize():
+            raise PermissionError("Exploration grant changed")
+        if "selection" in checkpoint:
+            reference = bilibili_read.resolve(checkpoint["selection"])
+            if reference is None or reference.kind != "video":
+                raise ValueError("Invalid selected candidate")
+            evidence = json.loads(await bilibili_read.read_target(reference.url, include_comments=True))
+            if not await authorize():
+                raise PermissionError("Exploration grant changed")
+            if evidence.get("status") in {"partial", "complete"}:
+                return ReadSlice({"summary_evidence": {**evidence, "origin": "bot_exploration"}}, resume_after=0)
+            return ReadSlice(evidence, failed=True)
+        if "candidates" in checkpoint:
+            items = checkpoint["candidates"]
+            if not callable(getattr(self.summarizer, "choose", None)):
+                return ReadSlice({"status": "skipped", "reason": "runtime_unavailable"})
+            selection = await self.summarizer.choose(scope, plan["topic"], items, authorize)
+            if not await authorize():
+                raise PermissionError("Exploration grant changed")
+            if selection is None or all(row["url"] != selection for row in items):
+                return ReadSlice({"status": "skipped", "reason": "no_suitable_candidate"})
+            return ReadSlice({"selection": selection}, resume_after=0)
+        result = await search_videos(plan["topic"])
+        if not await authorize():
+            raise PermissionError("Exploration grant changed")
+        if not result.get("items"):
+            return ReadSlice(result, failed=result.get("status") == "unavailable")
+        return ReadSlice({"candidates": result["items"]}, resume_after=0)
+
+    def _enqueue(self, message, principal, target, *, priority=2, **options):
+        return self.store.submit(
+            self.namespace(message, principal), message.event_id,
+            {"room": message.conversation.storage_key, "sender": message.sender.subject,
+             "message": message.message_id, "principal": principal, "target": target, **options},
+            priority=priority, expires=self.store.clock() + 1800,
+        )
+
+    async def _slice(self, lease):
+        seed = lease.payload
+        message = self._source_message(seed)
+        room = message.conversation
+        address = room.provider
+        plan = seed.get("exploration")
+
+        async def can_read():
+            def check():
+                return self.authorized(message, seed["principal"]) and (not plan or self._exploration_live(plan))
+
+            return await asyncio.to_thread(check)
+
+        if not await can_read():
+            raise PermissionError("Owner external read grant changed")
+        session_scope = SessionScope(key(address.platform, address.instance), seed["principal"],
+                                     room.storage_key, lease.task_id)
+        if lease.checkpoint and "experience_evidence" in lease.checkpoint:
+            evidence = lease.checkpoint["experience_evidence"]
+            outcome = (await self.memory_handoff(message, seed["principal"], lease.task_id, evidence, can_read)
+                       if self.memory_handoff is not None else "disabled")
+            if not await can_read():
+                raise PermissionError("Exploration memory grant changed")
+            return ReadSlice({**evidence, "experience": outcome})
+        if lease.checkpoint and "summary_evidence" in lease.checkpoint:
+            result = lease.checkpoint["summary_evidence"]
+            scope = SessionScope(session_scope.instance, session_scope.principal, session_scope.conversation,
+                                 lease.task_id + ":summary") if plan else session_scope
+            summary = (await self.summarizer.summarize(scope, result, can_read)
+                       if self.summarizer is not None else {"status": "unavailable", "reason": "runtime_disabled"})
+            if not await can_read():
+                raise PermissionError("Owner external read grant changed")
+            evidence = {**result, "summary": summary}
+            if plan and evidence.get("status") == "complete" and self.memory_handoff is not None:
+                return ReadSlice({"experience_evidence": evidence}, resume_after=0)
+            return ReadSlice(evidence)
+        if plan:
+            return await self._explore_slice(lease, session_scope, can_read)
+        if search := seed.get("search"):
+            result = await search_videos(search)
+        elif subtitles := seed.get("subtitles"):
+            result = await bilibili_read.read_target_subtitles(seed["target"], **subtitles)
+        elif thread := seed.get("thread"):
+            result = await bilibili_read.read_target_thread(seed["target"], **thread)
+        elif comments := seed.get("comments"):
+            result = await bilibili_read.read_target_comments(seed["target"], **comments)
+        else:
+            result = json.loads(await bilibili_read.read_target(seed["target"], include_comments=True))
+        if not await can_read():
+            raise PermissionError("Owner external read grant changed")
+        if (self.summarizer is not None and not any(key in seed for key in ("comments", "thread", "subtitles", "search"))
+                and result.get("status") in {"partial", "complete"}):
+            return ReadSlice({"summary_evidence": result}, resume_after=0)
+        return ReadSlice(result, failed=result.get("status") == "unavailable")
+
+    def status(self, message, principal, task_id):
+        if not self.authorized(message, principal):
+            raise PermissionError("Owner external reading is disabled")
+        return self.store.status(self.namespace(message, principal), task_id)
+
+
+    def cancel(self, message, principal, task_id):
+        if not self.authorized(message, principal, require_web=False):
+            raise PermissionError("Owner external read cancellation is unavailable")
+        return self.store.cancel(self.namespace(message, principal), task_id)

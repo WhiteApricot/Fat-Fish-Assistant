@@ -1,0 +1,291 @@
+import unittest
+
+from fat_fish.external_platform.policy import Admission, Channel, Destination, Role, may_dm, resolve_share
+
+
+class ExternalPolicyTests(unittest.TestCase):
+    def test_dm_technical_reach_does_not_grant_role_or_proactive_contact(self):
+        peer = Admission(authenticated=True)
+        self.assertEqual(peer.role, Role.VISITOR)
+        self.assertFalse(may_dm(peer, conversation_granted=True, reachable=True, proactive=True))
+        self.assertFalse(may_dm(peer, conversation_granted=False, reachable=True, proactive=False))
+        self.assertEqual(Admission(authenticated=True, verified_mutual=True).role, Role.ADMITTED)
+        self.assertEqual(Admission(authenticated=True, verified_mutual=True, revoked=True).role, Role.VISITOR)
+
+    def test_share_refuses_fallback(self):
+        actor = Admission(authenticated=True, explicit_grant=True)
+        owner = Destination("owner", Channel.QQ, "owner-room", True, True, True)
+        peer = Destination("peer", Channel.BILIBILI_DM, "peer-mid", True, True, True)
+        with self.assertRaises(PermissionError):
+            resolve_share(actor=actor, recipient="peer", channel=Channel.QQ, destination=owner)
+        with self.assertRaises(PermissionError):
+            resolve_share(actor=actor, recipient="peer", channel=Channel.QQ, destination=peer)
+        self.assertEqual(resolve_share(actor=actor, recipient="peer", channel=Channel.BILIBILI_DM,
+                                       destination=peer), "peer-mid")
+
+
+class ReadGatewayTests(unittest.IsolatedAsyncioTestCase):
+    async def test_revoked_authorization_prevents_evidence_delivery(self):
+        from unittest.mock import AsyncMock
+        from types import SimpleNamespace
+        from fat_fish.external_platform.gateway import ReadGateway, ReadRequest
+
+        authorize = AsyncMock(side_effect=[True, False])
+        read = AsyncMock(return_value="private evidence")
+        gateway = ReadGateway(authorize)
+        gateway.register("fixture", SimpleNamespace(read_target=read))
+        with self.assertRaises(PermissionError):
+            await gateway.read(ReadRequest("fixture", "room", "target"))
+        read.assert_awaited_once_with("target")
+
+    async def test_unauthorized_read_never_calls_provider(self):
+        from unittest.mock import AsyncMock
+        from types import SimpleNamespace
+        from fat_fish.external_platform.gateway import ReadGateway, ReadRequest
+
+        read = AsyncMock()
+        gateway = ReadGateway(AsyncMock(return_value=False))
+        gateway.register("fixture", SimpleNamespace(read_target=read))
+        with self.assertRaises(PermissionError):
+            await gateway.read(ReadRequest("fixture", "room", "target"))
+        read.assert_not_called()
+
+
+
+class InteractionPolicyTests(unittest.TestCase):
+    def test_only_owner_may_enable_and_disabling_revokes_previous_revision(self):
+        from fat_fish.external_platform.policy import InteractionPolicy
+
+        owner = Admission(authenticated=True, owner=True)
+        friend = Admission(authenticated=True, verified_mutual=True)
+        policy = InteractionPolicy()
+        checks = dict(capability_allowed=True, privacy_checked=True, rate_allowed=True)
+        with self.assertRaises(PermissionError):
+            policy.change(friend, True)
+        enabled = policy.change(owner, True)
+        self.assertFalse(enabled.allows(revision=policy.revision, **checks))
+        self.assertTrue(enabled.allows(revision=enabled.revision, **checks))
+        self.assertFalse(enabled.change(owner, False).allows(revision=enabled.revision, **checks))
+
+
+
+class InteractionSettingsTests(unittest.TestCase):
+    def test_persisted_gate_is_idempotent_and_revokes_previous_revision(self):
+        import tempfile
+        from pathlib import Path
+        from fat_fish.external_platform.interaction_settings import InteractionSettings
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "policy.db"
+            owner = Admission(authenticated=True, owner=True)
+            settings = InteractionSettings(path)
+            self.assertFalse(settings.apply(owner).enabled)
+            with self.assertRaises(PermissionError):
+                settings.apply(Admission(authenticated=True, verified_mutual=True), True)
+            first = settings.apply(owner, True)
+            reopened = InteractionSettings(path)
+            self.assertEqual(reopened.apply(owner, True), first)
+            self.assertEqual(reopened.apply(owner, False).revision, first.revision + 1)
+
+
+
+class DailyPolicyCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_owner_private_policy_command_persists_and_clears_grant(self):
+        from datetime import datetime, timedelta, timezone
+        from pathlib import Path
+        import tempfile
+        from types import SimpleNamespace
+        from fat_fish.commands.registry import Command, is_lookup
+        from fat_fish.communication.model import ChatKind
+        from fat_fish.core.identity import Role as CoreRole
+        from fat_fish.gateway.platform_gateway import PlatformGateway
+
+        self.assertTrue(is_lookup(Command("bili", ("policy",))))
+        self.assertFalse(is_lookup(Command("bili", ("policy", "off"))))
+        with tempfile.TemporaryDirectory() as root:
+            gateway = object.__new__(PlatformGateway)
+            gateway.path = Path(root) / "ffa.db"
+            owner = SimpleNamespace(role=CoreRole.OWNER, principal_id="owner")
+            other = SimpleNamespace(role=None, principal_id="other")
+            message = SimpleNamespace(conversation=SimpleNamespace(kind=ChatKind.PRIVATE))
+            runtime = SimpleNamespace(authorize=lambda _: owner)
+            expiry = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+            command = ["/bili", "policy", "on", "UTC", expiry, "summary"]
+            denied = await gateway._bili_command(runtime, message, other, command, object())
+            self.assertIn("主人", denied)
+            self.assertFalse(gateway.path.with_name("ffa-external-operations.db").exists())
+            reply = await gateway._bili_command(runtime, message, owner, command, object())
+            self.assertIn("每日额度 1", reply)
+            status = ["/bili", "policy"]
+            self.assertIn("范围 summary", await gateway._bili_command(runtime, message, owner, status, object()))
+            runtime.authorize = lambda _: other
+            with self.assertRaises(PermissionError):
+                await gateway._bili_command(runtime, message, owner, status + ["off"], object())
+            runtime.authorize = lambda _: owner
+            self.assertIn("已关闭", await gateway._bili_command(runtime, message, owner, status + ["off"], object()))
+            self.assertIn("关闭", await gateway._bili_command(runtime, message, owner, status, object()))
+
+    async def test_publication_requires_acknowledged_preview_and_exact_revision(self):
+        from pathlib import Path
+        import re
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from fat_fish.communication.model import ChatKind
+        from fat_fish.core.identity import Role as CoreRole
+        from fat_fish.gateway.platform_gateway import PlatformGateway
+
+        with tempfile.TemporaryDirectory() as root:
+            gateway = object.__new__(PlatformGateway)
+            gateway.path = Path(root) / "ffa.db"
+            gateway._send_command_receipt = AsyncMock(return_value="unknown")
+            owner = SimpleNamespace(role=CoreRole.OWNER, principal_id="owner")
+            room = SimpleNamespace(kind=ChatKind.PRIVATE)
+            runtime = SimpleNamespace(authorize=lambda _: owner)
+
+            async def command(text, event_id):
+                msg = SimpleNamespace(text=text, event_id=event_id, media=(), conversation=room)
+                return await gateway._bili_command(runtime, msg, owner, text.split(), object())
+
+            result = await command("/bili publish draft 第一行\n第二行", "draft-1")
+            self.assertIn("未确认完整预览送达", result)
+            preview = gateway._send_command_receipt.await_args.args[2]
+            self.assertIn("第一行\n第二行", preview)
+            original = re.search(r"/bili publish approve .*", preview).group()
+            self.assertIn("尚未完成预览", await command(original, "approval-1"))
+            gateway._send_command_receipt.return_value = "submitted"
+            self.assertIsNone(await command("/bili publish preview draft-1", "preview-1"))
+            self.assertIn("已记录", await command(original, "approval-2"))
+            self.assertIsNone(await command("/bili publish edit draft-1 1 新版正文", "edit-1"))
+            self.assertIn("已经修改", await command(original, "approval-3"))
+            revised = gateway._send_command_receipt.await_args.args[2]
+            self.assertIn("新版正文", revised)
+            self.assertIn("版本 2", revised)
+            approved = re.search(r"/bili publish approve .*", revised).group()
+            self.assertIn("已记录", await command(approved, "approval-4"))
+            send = approved.replace(" publish approve ", " publish send ")
+            self.assertIn("尚未启用", await command(send, "send-0"))
+            gateway._bili_text_publication = lambda ledger, for_send: SimpleNamespace(
+                dispatch_manual=AsyncMock(return_value="unknown"),
+                reconcile=AsyncMock(return_value="succeeded"),
+            )
+            self.assertIn("不要重发", await command(send, "send-1"))
+            reconcile = approved.replace(" publish approve ", " publish reconcile ")
+            self.assertIn("独立核验", await command(reconcile, "reconcile-1"))
+
+
+class BiliAccessTests(unittest.IsolatedAsyncioTestCase):
+    async def test_persisted_relation_is_separate_from_dm_and_revocation_fences_results(self):
+        from pathlib import Path
+        import tempfile
+        from fat_fish.external_platform.bili_access import BiliAccessStore
+
+        now = [10]
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "policy.db"
+            store = BiliAccessStore(path, "42", clock=lambda: now[0])
+            self.assertTrue(store.observe_relationship("51", authenticated_bot="42", bot_follows=True,
+                                                       peer_follows=False, revision=0))
+            self.assertEqual(store.resolve("51", authenticated=True, reachable=True)["role"], "visitor")
+            previous = store.revision("51")
+            self.assertTrue(store.observe_relationship("51", authenticated_bot="42", bot_follows=True,
+                                                       peer_follows=True, revision=previous))
+            state = store.resolve("51", authenticated=True, reachable=True)
+            self.assertEqual(state["role"], "admitted")
+            self.assertFalse(state["may_contact"])
+            self.assertFalse(store.observe_relationship("51", authenticated_bot="42", bot_follows=False,
+                                                       peer_follows=False, revision=previous))
+            now[0] += 121
+            self.assertEqual(store.resolve("51", authenticated=True)["role"], "visitor")
+            store.change("51", "grant-dm", authorize_owner=lambda: True)
+            reopened = BiliAccessStore(path, "42", clock=lambda: now[0])
+            self.assertFalse(reopened.resolve("51", authenticated=True)["may_read"])
+            self.assertTrue(reopened.resolve("51", authenticated=True, reachable=True)["may_contact"])
+            old = reopened.revision("51")
+            reopened.change("51", "revoke", authorize_owner=lambda: True)
+            self.assertFalse(reopened.observe_relationship("51", authenticated_bot="42", bot_follows=True,
+                                                          peer_follows=True, revision=old))
+            self.assertFalse(reopened.resolve("51", authenticated=True, reachable=True)["may_contact"])
+            self.assertEqual(BiliAccessStore(path, "43").resolve("51", authenticated=True)["role"], "visitor")
+
+
+class ExternalInterestCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_uses_separate_bot_and_user_topics_and_revokes_only_one_purpose(self):
+        from pathlib import Path
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from fat_fish.communication.model import ChatKind
+        from fat_fish.core.identity import Role as CoreRole
+        from fat_fish.gateway.platform_gateway import PlatformGateway
+        from fat_fish.persona.chat_settings import ChatSettings
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}):
+            gateway = object.__new__(PlatformGateway)
+            settings = gateway.chat_settings = ChatSettings(Path(folder) / "chat.json")
+            owner = SimpleNamespace(role=CoreRole.OWNER, principal_id="owner")
+            message = SimpleNamespace(event_id="source-event", conversation=SimpleNamespace(kind=ChatKind.PRIVATE))
+            runtime = SimpleNamespace(authorize=lambda _: owner)
+
+            async def run(text):
+                return await gateway._bili_command(runtime, message, owner, text.split(), object())
+
+            await run("/bili interest mine add 火车")
+            await run("/bili interest bot add 历史")
+            self.assertEqual(settings.external_interest_topics("user", "owner", purpose="recommendation"), ())
+            await run("/bili interest mine on")
+            await run("/bili interest bot on")
+            self.assertEqual(settings.external_interest_topics("user", "owner", purpose="recommendation"), ("火车",))
+            self.assertEqual(settings.external_interest_topics("bot", "42", purpose="exploration"), ("历史",))
+            with self.assertRaises(PermissionError):
+                settings.external_interest_topics("user", "owner", purpose="exploration")
+            self.assertEqual(settings.external_interest_topics("bot", "43", purpose="exploration"), ())
+            await run("/bili interest mine off")
+            self.assertEqual(settings.external_interest_topics("user", "owner", purpose="recommendation"), ())
+            self.assertEqual(settings.external_interest_topics("bot", "42", purpose="exploration"), ("历史",))
+            settings.erase_principal("owner")
+            self.assertNotIn("owner", settings.read()["external_interests"]["user"])
+            self.assertIn("42", settings.read()["external_interests"]["bot"])
+
+
+class RecommendationCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_recommendation_stays_in_current_conversation_and_deduplicates_across_platforms(self):
+        from pathlib import Path
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.communication.model import ChatKind
+        from fat_fish.core.identity import Role as CoreRole
+        from fat_fish.gateway.platform_gateway import PlatformGateway
+        from fat_fish.persona.chat_settings import ChatSettings
+        from fat_fish.tasks.store import TaskStore
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}):
+            root = Path(folder)
+            gateway = object.__new__(PlatformGateway)
+            settings = gateway.chat_settings = ChatSettings(root / "chat.json")
+            settings.configure_external_interest("user", "owner", "add", "私人兴趣", source="explicit",
+                                                 authorize=lambda: True)
+            settings.configure_external_interest("user", "owner", "on", "", source="explicit",
+                                                 authorize=lambda: True)
+            settings.configure_external_interest("bot", "42", "add", "Bot 主题", source="explicit",
+                                                 authorize=lambda: True)
+            owner = SimpleNamespace(role=CoreRole.OWNER, principal_id="owner")
+            runtime = SimpleNamespace(authorize=lambda _: owner)
+            target = "https://www.bilibili.com/video/BV1FAke00000"
+            recommendation = AsyncMock(return_value=((target, "已读内容", object()),))
+            gateway.memory_bridge = SimpleNamespace(recommend_read_experiences=recommendation,
+                                                     runtime=SimpleNamespace(evidence_active=AsyncMock(return_value=True)))
+            gateway._start_external_reads = lambda: SimpleNamespace(store=TaskStore(root / "external.db"))
+            send = gateway._send_command_receipt = AsyncMock(return_value="submitted")
+            qq = SimpleNamespace(conversation=SimpleNamespace(kind=ChatKind.PRIVATE, provider="qq"))
+            lark = SimpleNamespace(conversation=SimpleNamespace(kind=ChatKind.PRIVATE, provider="lark"))
+            qq_event, lark_event = object(), object()
+            self.assertIsNone(await gateway._bili_command(runtime, qq, owner, ["/bili", "recommend"], qq_event))
+            self.assertIn("尚未推荐",
+                          await gateway._bili_command(runtime, lark, owner, ["/bili", "recommend"], lark_event))
+            send.assert_awaited_once()
+            self.assertIs(send.await_args.args[0], qq_event)
+            self.assertIn(target, send.await_args.args[2])
+            self.assertNotIn("私人兴趣", send.await_args.args[2])
+            recommendation.assert_awaited_with("42", ("私人兴趣",))

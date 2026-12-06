@@ -1,0 +1,218 @@
+"""Read-only polling boundary for an authorized Bilibili private conversation."""
+
+import asyncio
+import logging
+import sqlite3
+from dataclasses import dataclass
+
+from fat_fish.communication.model import Account, ChatKind, Conversation, ProviderId
+
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class BiliPrivatePage:
+    bot: str
+    peer: str
+    cursor: str
+    messages: tuple[dict, ...]
+    withdrawn: tuple[str, ...] = ()
+
+
+class BiliPrivatePoller:
+    def __init__(self, inbox, *, fetch_page, authorize):
+        self.inbox = inbox
+        self.fetch_page = fetch_page
+        self.authorize = authorize
+
+    async def poll(self, *, instance, bot, peer, grant_revision=None):
+        scope = {"instance": instance, "bot": bot, "peer": peer}
+        if not await self.authorize(**scope):
+            raise PermissionError("Bilibili DM scope not granted")
+        old = await asyncio.to_thread(self.inbox.cursor, **scope)
+        page = await self.fetch_page(bot=bot, peer=peer, cursor=old)
+        if not isinstance(page, BiliPrivatePage) or (page.bot, page.peer) != (bot, peer):
+            raise PermissionError("Bilibili DM page scope mismatch")
+        if not await self.authorize(**scope):
+            raise PermissionError("Bilibili DM grant was revoked during poll")
+        return await asyncio.to_thread(
+            self.inbox.stage, **scope, expected_cursor=old, next_cursor=page.cursor,
+            rows=page.messages if old is not None else (), withdrawn=page.withdrawn, grant_revision=grant_revision,
+        )
+
+
+
+
+    async def deliver_ready(self, *, instance, bot, peer, runtime, handle):
+        """Deliver only via the ordinary CommunicationRuntime ingress ledger."""
+        scope = {"instance": instance, "bot": bot, "peer": peer}
+        if not await self.authorize(**scope):
+            raise PermissionError("Bilibili DM scope not granted")
+        delivered = 0
+        for event in await asyncio.to_thread(self.inbox.pending, **scope):
+            if not await self.authorize(**scope):
+                break
+
+            async def handoff(message, admission):
+                if (not await self.authorize(**scope)
+                        or not await asyncio.to_thread(self.inbox.is_pending, message)):
+                    raise PermissionError("Bilibili DM was withdrawn or revoked")
+                await handle(message, admission)
+
+            await runtime.receive(event, handoff)
+            # A boolean return alone does not prove a durable completion.
+            state = await asyncio.to_thread(runtime.seen.delivery, "ingress", event.event_id)
+            if state != "completed":
+                continue
+            if await asyncio.to_thread(self.inbox.acknowledge, event):
+                delivered += 1
+        return delivered
+
+
+class BiliDmService:
+    """Poll explicitly granted conversations through the ordinary inbound runtime."""
+
+    def __init__(self, *, instance, access, inbox, fetch_page, authorize_scope, handle, interval=30):
+        if not 5 <= interval <= 300:
+            raise ValueError("Invalid Bilibili DM poll interval")
+        self.instance = instance
+        self.access = access
+        self.inbox = inbox
+        self.fetch_page = fetch_page
+        self.authorize_scope = authorize_scope
+        self.handle = handle
+        self.interval = interval
+        self._runner = None
+
+    def start(self, runtime):
+        if self._runner is None or self._runner.done():
+            self._runner = asyncio.create_task(self._run(runtime))
+
+    async def close(self):
+        runner = self._runner
+        if runner is not None:
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
+            self._runner = None
+
+    async def _run(self, runtime):
+        while True:
+            try:
+                await self.poll_once(runtime)
+            except (OSError, ValueError, sqlite3.Error):
+                logger.warning("Bilibili DM cycle unavailable")
+            await asyncio.sleep(self.interval)
+
+    def discard_closed(self, peer):
+        revision = self.access.closed_dm_revision(peer)
+        if revision is not None:
+            self.inbox.bind_grant(instance=self.instance, bot=self.access.bot, peer=peer, revision=revision)
+
+    async def poll_once(self, runtime):
+        closed = await asyncio.to_thread(self.access.closed_dm_grants)
+        for peer, revision in closed:
+            await asyncio.to_thread(self.inbox.bind_grant, instance=self.instance, bot=self.access.bot,
+                                    peer=peer, revision=revision)
+        grants = await asyncio.to_thread(self.access.dm_grants)
+        for peer, revision in grants:
+            try:
+                await self._poll_peer(runtime, peer, revision)
+            except (OSError, ValueError, sqlite3.Error):
+                logger.warning("Bilibili DM conversation unavailable")
+
+    async def _poll_peer(self, runtime, peer, revision):
+        scope = {"instance": self.instance, "bot": self.access.bot, "peer": peer}
+        address = ProviderId("bilibili", self.instance)
+        slot = runtime.connections.get(address)
+        if slot is None or not slot.enabled or slot.provider.bot != self.access.bot:
+            return
+        account = Account(address, peer)
+        room = Conversation(address, self.access.bot, ChatKind.PRIVATE, peer, "dm")
+
+        async def authorize(**candidate):
+            live = await asyncio.to_thread(self.access.dm_revision, peer)
+            return (candidate == scope and slot.enabled and live == revision
+                    and await self.authorize_scope(**scope))
+
+        if not await authorize(**scope):
+            return
+        if not await asyncio.to_thread(self.inbox.bind_grant, **scope, revision=revision):
+            return
+        poller = BiliPrivatePoller(self.inbox, fetch_page=self.fetch_page, authorize=authorize)
+        await poller.poll(**scope, grant_revision=revision)
+        async def handle(message, admission):
+            async def can_reply():
+                if not await authorize(**scope):
+                    return False
+                current = await asyncio.to_thread(runtime.authorize, message)
+                return current is not None and current.principal_id == admission.principal_id
+
+            if not await can_reply():
+                raise PermissionError("Bilibili DM chat permission was revoked")
+            await self.handle(message, admission, can_reply)
+
+        if not await authorize(**scope):
+            return
+        if not await asyncio.to_thread(self.inbox.pending, **scope):
+            return
+        await asyncio.to_thread(runtime.identities.observe, account)
+        runtime.identities.set_native_access(account, room, allowed=True)
+        try:
+            await poller.deliver_ready(**scope, runtime=runtime, handle=handle)
+        finally:
+            runtime.identities.set_native_access(account, room, allowed=False)
+
+
+class WhalePrivateReader:
+    """Spawn the read-only bridge with an independently provisioned Bot profile."""
+
+    def __init__(self, *, tools, profile, bot):
+        from pathlib import Path
+
+        self.tools = Path(tools)
+        self.profile = Path(profile)
+        self.bot = bot
+        if not self.tools.is_absolute() or not self.profile.is_absolute():
+            raise ValueError("Bilibili DM tool and profile paths must be absolute")
+
+    async def fetch(self, *, bot, peer, cursor):
+        if bot != self.bot:
+            raise PermissionError("Bilibili DM requested a different Bot")
+        from fat_fish.integrations.bilibili_read import _finish_blocking_read
+
+        return await _finish_blocking_read(self._fetch, peer, cursor)
+
+    async def refresh_relationship(self, access, *, peer):
+        from fat_fish.integrations.bilibili_read import _finish_blocking_read
+
+        if access.bot != self.bot:
+            raise PermissionError("Relationship store belongs to another Bot")
+        revision = await asyncio.to_thread(access.revision, peer)
+        data = await _finish_blocking_read(self._request, peer, "", "relationship")
+        return await asyncio.to_thread(access.observe_relationship, peer, authenticated_bot=self.bot,
+                                       bot_follows=data.get("bot_follows"), peer_follows=data.get("peer_follows"),
+                                       revision=revision)
+
+    def _request(self, peer, cursor, mode):
+        import json
+        from pathlib import Path
+
+        from fat_fish.integrations.bilibili_read import _run_read_process, whale_tool_environment
+
+        bridge = Path(__file__).with_name("bili_dm_history.mjs")
+        result = _run_read_process(
+            ["node", str(bridge), str(self.tools), self.bot, peer, cursor or "", mode],
+            cwd=self.tools, env=whale_tool_environment(self.profile),
+        )
+        if result.returncode or len(result.stdout) > 2_000_000:
+            raise OSError("Bilibili DM history unavailable")
+        payload = json.loads(result.stdout)
+        if payload.get("bot") != self.bot or payload.get("peer") != peer:
+            raise PermissionError("Bilibili DM evidence accounts do not match")
+        return payload
+
+    def _fetch(self, peer, cursor):
+        payload = self._request(peer, cursor, "history")
+        return BiliPrivatePage(self.bot, peer, payload["cursor"], tuple(payload["messages"]),
+                               tuple(payload["withdrawn"]))

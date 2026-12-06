@@ -1,0 +1,32 @@
+# Example managed Linux host. Install pinned FFA code and its locked venv at /opt/ffa.
+[Unit]
+Description=Fat Fish Assistant
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=exec
+User=ffa
+Group=ffa
+WorkingDirectory=/var/lib/ffa/instance
+EnvironmentFile=-/etc/ffa/runtime.env
+Environment=PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
+StateDirectory=ffa
+CacheDirectory=ffa
+UMask=0077
+ExecStart=/opt/ffa/venv/bin/python -B /opt/ffa/fat_fish_management/run_chat.py --instance /var/lib/ffa/instance
+ExecStop=/bin/sh -c 'touch /var/lib/ffa/instance/private/STOP; while test -e /var/lib/ffa/instance/private/RUNNING; do sleep 1; done'
+KillMode=control-group
+TimeoutStopSec=60s
+Restart=on-failure
+RestartSec=8s
+MemoryHigh=3G
+MemoryMax=3400M
+TasksMax=384
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

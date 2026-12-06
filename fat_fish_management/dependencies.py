@@ -231,13 +231,17 @@ def build_release(destination,cache,plugins=None,offline=False,progress=None,*,r
     selected=[x for x in load('sources.json') if x['name'] in ['astrbot','selfreply-decision',*plugins]]
     dashboard=load('dashboard.json')
     reusable_files=[]
+    reusable_targets=set()
     if reuse is not None:
         previous=json.loads((reuse/'release.json').read_text(encoding='utf-8'))
-        if previous.get('external_sources')==selected and previous.get('dashboard')==dashboard:
+        if previous.get('dashboard')==dashboard:
+            reusable_targets={item['target'] for item in selected if item in previous.get('external_sources',())}
+            reusable_targets.add(dashboard['target'])
             from fat_fish_management.instance import verify_release
             verify_release(reuse)
             reusable_files=json.loads((reuse/'payload-manifest.json').read_text(encoding='utf-8'))
     def copy_verified_tree(relative):
+        if relative not in reusable_targets:return False
         prefix=relative.rstrip('/')+'/'
         matched=False
         for row in reusable_files:
@@ -271,7 +275,7 @@ def build_release(destination,cache,plugins=None,offline=False,progress=None,*,r
             apply_patches(target,spec)
             if spec['name']=='selfreply-decision':(target/'__init__.py').write_text('"""Externally acquired GPL-3.0 decision subset; see LICENSE."""\n')
         target=safe_path(stage,dashboard['target'])
-        if not target.exists():
+        if not target.exists() and not copy_verified_tree(dashboard['target']):
             archive=acquire(dashboard,cache,offline,progress)
             unpack(archive,target,dashboard['strip_prefix'])
         if (target/'assets/version').read_text(encoding='utf-8').strip()!=dashboard['version'] or not (target/'index.html').is_file():

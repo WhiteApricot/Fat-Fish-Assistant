@@ -779,6 +779,44 @@ class MemoryRuntime:
         if not task.cancelled():
             task.exception()
 
+
+    async def recommendable_cards(self, scope, topics):
+        """Rank existing public cards locally without exporting recommendation interests."""
+        if not self.ready or not self.allow_cards or scope.kind != "public" or not topics:
+            return ()
+
+        def read():
+            with self._db() as db:
+                rows = db.execute("""
+                    SELECT c.*, p.memory, j.event, j.occurred, j.authorization_ref, j.principal, s.revision
+                    FROM content_card c JOIN publication p USING(operation,scope)
+                    JOIN job j USING(operation) JOIN policy s ON s.scope=c.scope
+                    WHERE c.scope=? AND p.visible=1 AND s.enabled=1
+                    ORDER BY c.updated DESC LIMIT 100
+                """, (scope.namespace,)).fetchall()
+
+            ranked = []
+            for row in rows:
+                material = (row["title"] + "\n" + row["summary"] + "\n" + row["excerpts"]).casefold()
+                score = sum(topic.casefold() in material for topic in topics[:4])
+                if score and self._unexpired(row["expires"]) and self._source_allowed(row["authorization_ref"],
+                                                                                       row["principal"]):
+                    ranked.append((score, row))
+            hits = []
+            for _, row in sorted(ranked, key=lambda x: -x[0])[:self.top_k]:
+                points = self.backend.scan(scope.namespace, row["operation"])
+                if not any(str(point.get("id")) == row["memory"]
+                           and (point.get("metadata") or {}).get("card_version") == row["version"]
+                           and (point.get("metadata") or {}).get("card_id") == row["id"]
+                           and point.get("expiration_date") == row["expires"] for point in points):
+                    continue
+                hits.append(Evidence(row["memory"], row["title"], row["event"], "content_read", row["occurred"],
+                                     True, scope.namespace, row["revision"], source_ref=row["url"],
+                                     card_id=row["id"], card_version=row["version"]))
+            return tuple(hits)
+
+        return await asyncio.to_thread(read)
+
     async def evidence_active(self, evidence):
         def check():
             with self._db() as db:

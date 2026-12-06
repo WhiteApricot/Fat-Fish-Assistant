@@ -1,0 +1,20 @@
+{
+  "provider_id": "bilibili-inbox",
+  "name": "Bilibili inbox",
+  "version": "1",
+  "entrypoint": "fat_fish.external_platform.bili_communication:create_provider",
+  "supported_platforms": [
+    "bilibili"
+  ],
+  "capabilities": [
+    "direct_message"
+  ],
+  "configuration_schema": {},
+  "required_dependencies": [],
+  "verification_capabilities": [],
+  "lifecycle_capabilities": [
+    "start",
+    "stop",
+    "health"
+  ]
+}

@@ -1,0 +1,395 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from fat_fish.tasks.store import TaskStore
+
+
+class TaskStoreTests(unittest.TestCase):
+    def test_single_slot_and_token_fencing_after_expiry(self):
+        with tempfile.TemporaryDirectory() as root:
+            now = [10]
+            path = Path(root) / "queue.db"
+            store = TaskStore(path, clock=lambda: now[0])
+            task_id = store.submit("bili", "sample", {"id": "1"}, priority=2, expires=100)
+            self.assertEqual(store.submit("bili", "sample", {"id": "1"}, priority=2, expires=100), task_id)
+            first = store.claim(1)
+            now[0] = 12
+            restarted = TaskStore(path, clock=lambda: now[0])
+            self.assertIsNone(restarted.claim(5))
+            self.assertFalse(store.finish(first, state="succeeded", document={}))
+            self.assertTrue(restarted.recover(first))
+            second = restarted.claim(5)
+            self.assertNotEqual(second.token, first.token)
+            self.assertFalse(store.recover(first))
+            self.assertTrue(restarted.finish(second, state="succeeded", document={"ok": True}))
+
+    def test_priority_checkpoint_and_namespaced_cancel(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = TaskStore(Path(root) / "queue.db", clock=lambda: 10)
+            background = store.submit("bili", "bg", {}, priority=3, expires=100)
+            foreground = store.submit("bili", "fg", {}, priority=1, expires=100)
+            self.assertFalse(store.cancel("another", background))
+            lease = store.claim(2)
+            self.assertEqual(lease.task_id, foreground)
+            self.assertTrue(store.finish(lease, state="queued", document={"offset": 5}))
+            self.assertEqual(store.claim(2).checkpoint, {"offset": 5})
+            self.assertTrue(store.cancel("bili", background))
+
+
+
+
+    def test_in_flight_cancel_holds_slot_and_discards_late_artifact(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = TaskStore(Path(root) / "queue.db", clock=lambda: 10)
+            task = store.submit("owner", "one", {}, priority=1, expires=100)
+            other = store.submit("owner", "two", {}, priority=2, expires=100)
+            lease = store.claim(10)
+            self.assertFalse(store.cancel("other", task))
+            self.assertTrue(store.cancel("owner", task))
+            self.assertEqual(store.status("owner", task)["state"], "cancelling")
+            self.assertIsNone(store.claim(10))
+            self.assertTrue(store.finish(lease, state="succeeded", document={"must_not_escape": 1}))
+            self.assertEqual(store.status("owner", task), {"state": "cancelled", "result": None})
+            self.assertEqual(store.claim(10).task_id, other)
+
+
+class ReadExecutorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_timeout_waits_for_cleanup_before_releasing_slot(self):
+        import asyncio
+        from fat_fish.tasks.executor import ReadExecutor, ReadSlice
+
+        with tempfile.TemporaryDirectory() as root:
+            store = TaskStore(Path(root) / "queue.db")
+            expires = store.clock() + 60
+            first = store.submit("fixture", "slow", {}, priority=1, expires=expires)
+            second = store.submit("fixture", "next", {}, priority=2, expires=expires)
+            cleaning = asyncio.Event()
+            stopped = asyncio.Event()
+
+            async def handler(lease):
+                if lease.task_id != first:
+                    return ReadSlice({"ok": True})
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cleaning.set()
+                    await stopped.wait()
+
+            executor = ReadExecutor(store, handler, timeout=.02)
+            run = asyncio.create_task(executor.run_once())
+            await asyncio.wait_for(cleaning.wait(), 2)
+            self.assertFalse(await executor.run_once())
+            stopped.set()
+            self.assertTrue(await run)
+            self.assertTrue(await executor.run_once())
+            with store.transaction() as db:
+                states = dict(db.execute("SELECT id, state FROM external_read_task"))
+            self.assertEqual(states, {first: "failed", second: "succeeded"})
+
+    async def test_checkpoint_is_reused_after_a_slice(self):
+        from fat_fish.tasks.executor import ReadExecutor, ReadSlice
+
+        with tempfile.TemporaryDirectory() as root:
+            store = TaskStore(Path(root) / "queue.db")
+            store.submit("fixture", "sliced", {}, priority=1, expires=store.clock() + 60)
+            seen = []
+
+            async def handler(lease):
+                seen.append(lease.checkpoint)
+                if lease.checkpoint is None:
+                    return ReadSlice({"offset": 1}, resume_after=0)
+                return ReadSlice({"finished": True})
+
+            executor = ReadExecutor(store, handler)
+            self.assertTrue(await executor.run_once())
+            self.assertTrue(await executor.run_once())
+            self.assertEqual(seen, [None, {"offset": 1}])
+
+
+
+class ReadSchedulerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_close_drains_claimed_slice_without_claiming_next(self):
+        import asyncio
+        from fat_fish.tasks.executor import ReadExecutor, ReadSlice
+        from fat_fish.tasks.scheduler import ReadScheduler
+
+        with tempfile.TemporaryDirectory() as root:
+            store = TaskStore(Path(root) / "queue.db")
+            expires = store.clock() + 60
+            first = store.submit("fixture", "first", {}, priority=1, expires=expires)
+            second = store.submit("fixture", "second", {}, priority=2, expires=expires)
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def handler(lease):
+                self.assertEqual(lease.task_id, first)
+                started.set()
+                await release.wait()
+                return ReadSlice({"ok": True})
+
+            scheduler = ReadScheduler(ReadExecutor(store, handler))
+            scheduler.start()
+            scheduler.start()
+            await asyncio.wait_for(started.wait(), 2)
+            closing = asyncio.create_task(scheduler.close())
+            await asyncio.sleep(0)
+            self.assertFalse(closing.done())
+            self.assertIsNone(store.claim(2))
+            release.set()
+            await asyncio.wait_for(closing, 2)
+            self.assertEqual(store.claim(2).task_id, second)
+
+
+
+class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
+    async def test_scoped_result_and_revocation(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
+        from fat_fish.core.identity import Role
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        address = ProviderId("qq", "fixture")
+        room = Conversation(address, "bot", ChatKind.PRIVATE, "owner", "default")
+        message = MessageEvent(room, Account(address, "owner"), "1", 0, "/bili read")
+        runtime = SimpleNamespace(authorize=lambda _: SimpleNamespace(role=Role.OWNER, principal_id="owner-id"))
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "queue.db"
+            first = OwnerReadTasks(path, lambda: runtime, lambda: {"global_features": {"webresearch": True}})
+            task_id = first.submit(message, "owner-id", "https://www.bilibili.com/opus/1234")
+            instance = OwnerReadTasks(path, lambda: runtime, lambda: {"global_features": {"webresearch": True}})
+            self.assertIsNone(instance.store.status("wrong-scope", task_id))
+            mock = AsyncMock(return_value='{"status":"partial","metadata":{"title":"fixture"}}')
+            with patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", mock):
+                self.assertTrue(await instance.scheduler.executor.run_once())
+            self.assertEqual(instance.status(message, "owner-id", task_id)["state"], "succeeded")
+            runtime.authorize = lambda _: None
+            with self.assertRaises(PermissionError):
+                instance.status(message, "owner-id", task_id)
+
+
+
+    async def test_comment_task_reuses_verified_parent_and_rejects_other_scope(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
+        from fat_fish.core.identity import Role
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        address = ProviderId("qq", "fixture")
+        room = Conversation(address, "bot", ChatKind.PRIVATE, "owner", "default")
+        message = MessageEvent(room, Account(address, "owner"), "1", 0, "")
+        runtime = SimpleNamespace(authorize=lambda _: SimpleNamespace(role=Role.OWNER, principal_id="owner-id"))
+        url = "https://www.bilibili.com/video/BV1FAke00000"
+        with tempfile.TemporaryDirectory() as root:
+            tasks = OwnerReadTasks(Path(root) / "queue.db", lambda: runtime,
+                                   lambda: {"global_features": {"webresearch": True}})
+            parent = tasks.submit(message, "owner-id", url)
+            lease = tasks.store.claim(15)
+            tasks.store.finish(lease, state="succeeded", document={
+                "source": {"kind": "video", "url": url},
+                "metadata": {"aid": "42", "parts": [{"cid": "99", "number": 2}]},
+            })
+            new_message = replace(message, message_id="2")
+            other_room = replace(room, thread="other")
+            with self.assertRaises(ValueError):
+                tasks.submit_comments(replace(new_message, conversation=other_room), "owner-id",
+                                      parent, page=2, sort="time")
+            task = tasks.submit_comments(new_message, "owner-id", parent, page=2, sort="time")
+            mock = AsyncMock(return_value={"status": "sampled", "source": {"kind": "video", "url": url},
+                                              "metadata": {"aid": "42"}, "items": [{"id": "201"}]})
+            with patch("fat_fish.tasks.owner_reads.bilibili_read.read_target_comments", mock):
+                self.assertTrue(await tasks.scheduler.executor.run_once())
+            mock.assert_awaited_once_with(url, aid="42", page=2, sort="time")
+            subtitle_message = replace(message, message_id="subtitle")
+            with self.assertRaises(ValueError):
+                tasks.submit_subtitles(subtitle_message, "owner-id", parent, part=3, language="ai-zh")
+            subtitle = tasks.submit_subtitles(subtitle_message, "owner-id", parent, part=2, language="ai-zh")
+            subtitle_read = AsyncMock(return_value={"status": "track_unavailable"})
+            with patch("fat_fish.tasks.owner_reads.bilibili_read.read_target_subtitles", subtitle_read):
+                self.assertTrue(await tasks.scheduler.executor.run_once())
+            subtitle_read.assert_awaited_once_with(url, cid="99", part=2, language="ai-zh")
+            self.assertEqual(tasks.status(message, "owner-id", subtitle)["result"]["status"], "track_unavailable")
+            third = replace(message, message_id="3")
+            with self.assertRaises(ValueError):
+                tasks.submit_thread(third, "owner-id", task, page=1, root="999")
+            thread = tasks.submit_thread(third, "owner-id", task, page=1, root="201")
+            reply = AsyncMock(return_value={"status": "empty_page"})
+            with patch("fat_fish.tasks.owner_reads.bilibili_read.read_target_thread", reply):
+                self.assertTrue(await tasks.scheduler.executor.run_once())
+            reply.assert_awaited_once_with(url, aid="42", root="201", page=1)
+            self.assertEqual(tasks.status(message, "owner-id", thread)["result"]["status"], "empty_page")
+
+
+    async def test_optional_summary_restarts_from_evidence_without_reading_again(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
+        from fat_fish.core.identity import Role
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        provider = ProviderId("qq", "fixture")
+        room = Conversation(provider, "bot", ChatKind.PRIVATE, "owner", "default")
+        message = MessageEvent(room, Account(provider, "owner"), "1", 0, "")
+        runtime = SimpleNamespace(authorize=lambda _: SimpleNamespace(role=Role.OWNER, principal_id="owner-id"))
+        settings = lambda: {"global_features": {"webresearch": True}}
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "queue.db"
+            summary = AsyncMock(return_value={"status": "unavailable", "reason": "runtime_unavailable"})
+            summarizer = SimpleNamespace(summarize=summary)
+            tasks = OwnerReadTasks(path, lambda: runtime, settings, summarizer=summarizer)
+            task = tasks.submit(message, "owner-id", "https://www.bilibili.com/opus/1234")
+            read = AsyncMock(return_value='{"status":"partial","text":"verified input"}')
+            with patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", read):
+                self.assertTrue(await tasks.scheduler.executor.run_once())
+                self.assertEqual(tasks.status(message, "owner-id", task)["state"], "queued")
+                restarted = OwnerReadTasks(path, lambda: runtime, settings, summarizer=summarizer)
+                self.assertTrue(await restarted.scheduler.executor.run_once())
+                read.assert_awaited_once()
+            search_msg = replace(message, message_id="search")
+            search_task = restarted.submit_search(search_msg, "owner-id", "公开关键词")
+            search = AsyncMock(return_value={"status": "candidates", "items": [{"title": "候选"}]})
+            with patch("fat_fish.tasks.owner_reads.search_videos", search):
+                self.assertTrue(await restarted.scheduler.executor.run_once())
+            search.assert_awaited_once_with("公开关键词")
+            summary.assert_awaited_once()
+            self.assertEqual(restarted.status(message, "owner-id", search_task)["result"]["status"], "candidates")
+            status = restarted.status(message, "owner-id", task)
+            self.assertEqual(status["state"], "succeeded")
+            self.assertEqual(status["result"]["text"], "verified input")
+            self.assertEqual(status["result"]["summary"]["status"], "unavailable")
+            self.assertEqual(summary.await_args.args[0].task, task)
+
+
+
+    async def test_exploration_uses_bot_topics_and_rejects_out_of_set_selection(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
+        from fat_fish.core.identity import Role
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        provider = ProviderId("qq", "test")
+        room = Conversation(provider, "bot", ChatKind.PRIVATE, "owner", "default")
+        event = MessageEvent(room, Account(provider, "owner"), "7", 0, "")
+        runtime = SimpleNamespace(authorize=lambda _: SimpleNamespace(role=Role.OWNER, principal_id="owner"))
+        config = {"global_features": {"webresearch": True}, "external_interests": {
+            "bot": {"42": {"enabled": True, "revision": 3, "topics": {"公共主题": {}}}},
+            "user": {"owner": {"enabled": True, "topics": {"私人主题": {}}}},
+        }}
+        url = "https://www.bilibili.com/video/BV1FAke00000/"
+        candidate = {"url": url, "title": "示例"}
+        search = AsyncMock(return_value={"status": "candidates", "items": [candidate]})
+        choose = AsyncMock(return_value="https://www.bilibili.com/video/BV1xx411c7mD/")
+        read = AsyncMock(return_value='{"status":"partial","text":"evidence"}')
+        summary = AsyncMock(return_value={"status": "generated", "text": "fixture"})
+        with tempfile.TemporaryDirectory() as root, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}), \
+                patch("fat_fish.tasks.owner_reads.search_videos", search), \
+                patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", read):
+            tasks = OwnerReadTasks(Path(root) / "queue.db", lambda: runtime, lambda: config,
+                                   summarizer=SimpleNamespace(choose=choose, summarize=summary))
+            ident = tasks.submit_exploration(event, "owner")
+            self.assertTrue(await tasks.scheduler.executor.run_once())
+            self.assertTrue(await tasks.scheduler.executor.run_once())
+            search.assert_awaited_once_with("公共主题")
+            self.assertEqual(choose.await_args.args[2], [candidate])
+            read.assert_not_awaited()
+            self.assertEqual(tasks.status(event, "owner", ident)["result"]["status"], "skipped")
+            choose.return_value = url
+            good = tasks.submit_exploration(replace(event, message_id="8"), "owner")
+            for _ in range(4):
+                self.assertTrue(await tasks.scheduler.executor.run_once())
+            result = tasks.status(event, "owner", good)["result"]
+            self.assertEqual(result["origin"], "bot_exploration")
+            self.assertEqual(result["summary"]["status"], "generated")
+            read.assert_awaited_once_with(url.rstrip('/'), include_comments=True)
+
+            revoked = tasks.submit_exploration(replace(event, message_id="9"), "owner")
+            self.assertTrue(await tasks.scheduler.executor.run_once())
+            config["external_interests"]["bot"]["42"]["revision"] += 1
+            self.assertTrue(await tasks.scheduler.executor.run_once())
+            self.assertEqual(tasks.status(event, "owner", revoked)["state"], "failed")
+            read.assert_awaited_once()
+
+
+
+    async def test_scheduled_exploration_is_once_per_day_and_revision_bound(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
+        from fat_fish.core.identity import Role
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        address = ProviderId("qq", "fixture")
+        room = Conversation(address, "bot", ChatKind.PRIVATE, "owner", "default")
+        event = MessageEvent(room, Account(address, "owner"), "3", 0, "")
+        runtime = SimpleNamespace(authorize=lambda _: SimpleNamespace(role=Role.OWNER, principal_id="owner"))
+        config = {"global_features": {"webresearch": True}, "external_interests": {
+            "bot": {"42": {"enabled": True, "revision": 4, "topics": {"公共主题": {}}}},
+        }}
+        now = [35]
+        args = ("on", "UTC", "00:01", "01:00", "1970-01-03T00:00:00+00:00")
+        with tempfile.TemporaryDirectory() as root, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}):
+            path = Path(root) / "task.db"
+
+            def instance():
+                obj = OwnerReadTasks(path, lambda: runtime, lambda: config,
+                                     summarizer=SimpleNamespace(choose=AsyncMock()))
+                obj.store.clock = lambda: now[0]
+                return obj
+
+            first = instance()
+            first.configure_schedule(event, "owner", args)
+            self.assertFalse(first.enqueue_due_exploration())
+            now[0] = 120
+            self.assertTrue(first.enqueue_due_exploration())
+            restarted = instance()
+            self.assertFalse(restarted.enqueue_due_exploration())
+            restarted.configure_schedule(event, "owner", args)
+            self.assertFalse(restarted.enqueue_due_exploration())
+            with patch("fat_fish.tasks.owner_reads.search_videos", AsyncMock()) as search:
+                self.assertTrue(await restarted.scheduler.executor.run_once())
+                search.assert_not_awaited()
+            now[0] += 86400
+            self.assertTrue(restarted.enqueue_due_exploration())
+            restarted.configure_schedule(event, "owner", ("off",))
+            self.assertFalse(restarted.enqueue_due_exploration())
+
+
+class ReadCancellationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_durable_cancel_interrupts_running_handler_but_holds_slot_through_cleanup(self):
+        import asyncio
+        from fat_fish.tasks.executor import ReadExecutor
+
+        with tempfile.TemporaryDirectory() as root:
+            store = TaskStore(Path(root) / "queue.db")
+            expires = store.clock() + 60
+            task_id = store.submit("owner", "run", {}, priority=1, expires=expires)
+            other = store.submit("owner", "next", {}, priority=2, expires=expires)
+            started = asyncio.Event()
+            cleanup = asyncio.Event()
+            stopped = asyncio.Event()
+
+            async def handler(lease):
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cleanup.set()
+                    await stopped.wait()
+
+            runner = asyncio.create_task(ReadExecutor(store, handler, timeout=20).run_once())
+            try:
+                await asyncio.wait_for(started.wait(), 3)
+                self.assertTrue(store.cancel("owner", task_id))
+                await asyncio.wait_for(cleanup.wait(), 3)
+                self.assertIsNone(store.claim(2))
+            finally:
+                stopped.set()
+                await runner
+            self.assertEqual(store.status("owner", task_id), {"state": "cancelled", "result": None})
+            self.assertEqual(store.claim(2).task_id, other)

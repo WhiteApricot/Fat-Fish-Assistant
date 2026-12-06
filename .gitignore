@@ -64,3 +64,11 @@ models/
 /*.local.yml
 /*.local.toml
 /WORKFLOW.local.md
+
+!/tests/test_bilibili_read.py
+
+!/tests/test_external_task_store.py
+!/tests/test_external_platform_policy.py
+!/tests/test_external_dsh_stdio.py
+!/tests/test_external_bili_receipts.py
+!/tests/test_external_bili_inbox.py

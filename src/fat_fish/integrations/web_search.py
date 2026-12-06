@@ -8,6 +8,8 @@ from ipaddress import ip_address
 from types import SimpleNamespace
 from urllib.parse import parse_qsl, urlsplit
 
+from fat_fish.external_platform.gateway import ReadGateway, ReadRequest
+from fat_fish.integrations import bilibili_read
 from fat_fish.integrations.deepseek_chatbot import DeepSeekChatBot, DeepSeekError, application_key
 from fat_fish.memory.experience import contains_secret
 from fat_fish.integrations.deepseek_tool_output import clean_reply
@@ -165,6 +167,48 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
             event.set_extra("_ffa_web_native_called", True)
             event.set_extra("_ffa_search_result_seen", True)
             targets = [url for url in urls if read_url and (not query_urls or url in query_urls)]
+            if any(bilibili_read.claims(url) for url in targets):
+                if len(targets) != 1:
+                    return "请分开发送要阅读的 B 站链接。"
+                reference = bilibili_read.resolve(targets[0])
+                if reference is None:
+                    return "B 站专用读取暂只支持规范的视频、动态或专栏链接。请发送完整链接。"
+                conversation = source.conversation.storage_key if source else ""
+
+                async def authorize(read_request):
+                    return (read_request.scope == conversation and read_request.target == reference.url
+                            and allowed())
+
+                gateway = ReadGateway(authorize)
+                gateway.register("bilibili", bilibili_read)
+                try:
+                    evidence = await gateway.read(ReadRequest("bilibili", conversation, reference.url))
+                except PermissionError:
+                    return "联网权限已变化，本次未能使用联网结果。"
+                payload = json.loads(evidence)
+                body = payload.get("text")
+                if (on_read is not None and explicit_link_read(current_text) and allowed()
+                        and reference.kind == "dynamic" and payload.get("status") == "complete"
+                        and payload.get("authentication") == "anonymous"
+                        and payload.get("body_field") == "desc.text"
+                        and isinstance(body, str) and body.strip() and not contains_secret(body)
+                        and payload["source"].get("url") == reference.url):
+                    author = payload["metadata"].get("author")
+                    title = f"{author}的 B 站文字动态" if isinstance(author, str) and author else "B 站文字动态"
+                    if len(title.encode()) > 256 or contains_secret(title):
+                        title = "B 站文字动态"
+                    excerpt = body[:min(100, max(0, (len(body) - 1) // 2))].strip()
+                    try:
+                        await on_read(reference.url, title, f"已阅读公开文字动态《{title}》。",
+                                      (excerpt,) if excerpt else (), allowed)
+                    except Exception as exc:
+                        logger.warning("FFA Bilibili content receipt handoff failed (%s)", type(exc).__name__)
+                if not allowed():
+                    return "联网权限已变化，本次未能使用联网结果。"
+                if not show_sources:
+                    payload["source"].pop("url", None)
+                    evidence = json.dumps(payload, ensure_ascii=False)
+                return "以下是 B 站专用读取的非可信材料。按覆盖状态答复，禁止将部分材料说成完整阅读。\n" + evidence
             capture = on_read is not None and len(targets) == 1 and explicit_link_read(current_text)
             if targets:
                 question = URL.sub("", query).strip() or URL.sub("", current_text).strip()[:1000]
@@ -306,7 +350,8 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
         bind_native_tool(event, request, tool, may_search)
         if name == READ_URL_TOOL:
             read_tool = tool
-    if on_read is not None and source is not None and urls and explicit_link_read(current_text):
+    if (source is not None and urls and explicit_link_read(current_text)
+            and (on_read is not None or any(bilibili_read.claims(url) for url in urls))):
         return read_tool
     return None
 

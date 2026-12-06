@@ -1,0 +1,246 @@
+"""Durable publication intents. Only the trusted Core may call this store."""
+from contextlib import closing, contextmanager
+from datetime import datetime, time as daytime, timedelta
+import hashlib
+import json
+import math
+import sqlite3
+import time
+from zoneinfo import ZoneInfo
+
+from fat_fish.memory.experience import contains_secret
+
+
+class PublicationStore:
+    def __init__(self, path, clock=time.time):
+        self.path = path
+        self.clock = clock
+        with self._transaction() as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS publication (
+                    id TEXT PRIMARY KEY, owner TEXT NOT NULL, version INTEGER NOT NULL,
+                    body TEXT NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL,
+                    approval TEXT UNIQUE, expires REAL, evidence TEXT
+                );
+                CREATE TABLE IF NOT EXISTS publication_version (
+                    id TEXT NOT NULL, version INTEGER NOT NULL, body TEXT NOT NULL,
+                    digest TEXT NOT NULL, PRIMARY KEY (id, version)
+                );
+                CREATE TABLE IF NOT EXISTS publication_daily_policy (
+                    owner TEXT PRIMARY KEY, revision INTEGER NOT NULL, timezone TEXT,
+                    scopes TEXT NOT NULL, expires REAL, quota INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS publication_daily_claim (
+                    id TEXT PRIMARY KEY, claimed REAL NOT NULL, revision INTEGER NOT NULL, scope TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS publication_submission (
+                    id TEXT PRIMARY KEY, version INTEGER NOT NULL, dynamic_id TEXT NOT NULL,
+                    account TEXT NOT NULL, submitted_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS publication_approval_event (
+                    event TEXT PRIMARY KEY
+                );
+            """)
+
+    @contextmanager
+    def _transaction(self):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+
+    @staticmethod
+    def _encode_payload(owner, operation, payload):
+        if not owner or not operation or not isinstance(payload, dict) or contains_secret(payload):
+            raise ValueError("Invalid publication")
+        body = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False, ensure_ascii=False)
+        if len(body.encode()) > 65536:
+            raise ValueError("Publication exceeds payload budget")
+        return body, hashlib.sha256(body.encode()).hexdigest()
+
+    def save(self, owner, operation, payload, *, previous_version):
+        body, digest = self._encode_payload(owner, operation, payload)
+        with self._transaction() as db:
+            if previous_version == 0:
+                db.execute("INSERT INTO publication VALUES (?, ?, 1, ?, ?, 'draft', NULL, NULL, NULL)",
+                           (operation, owner, body, digest))
+            elif not db.execute("""
+                UPDATE publication SET version=version+1, body=?, digest=?, state='draft',
+                    approval=NULL, expires=NULL
+                WHERE id=? AND owner=? AND version=? AND state IN ('draft','previewed','approved')
+            """, (body, digest, operation, owner, previous_version)).rowcount:
+                raise ValueError("Publication is no longer editable at that version")
+            db.execute("INSERT INTO publication_version VALUES (?, ?, ?, ?)",
+                       (operation, previous_version + 1, body, digest))
+        return previous_version + 1, digest
+
+
+    def draft(self, owner, operation):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            db.row_factory = sqlite3.Row
+            row = db.execute("""
+                SELECT version, digest, body FROM publication
+                WHERE id=? AND owner=? AND state IN ('draft','previewed','approved')
+            """, (operation, owner)).fetchone()
+        if row is None:
+            return None
+        return {"version": row["version"], "digest": row["digest"], "payload": json.loads(row["body"])}
+
+    def previewed(self, owner, operation, version, digest):
+        with self._transaction() as db:
+            return db.execute("""
+                UPDATE publication SET state='previewed'
+                WHERE id=? AND owner=? AND version=? AND digest=? AND state='draft'
+            """, (operation, owner, version, digest)).rowcount == 1
+
+    def approve(self, owner, operation, version, digest, event, *, expires):
+        if not event or not self.clock() < expires <= self.clock() + 300:
+            raise ValueError("Invalid publication approval lifetime")
+        with self._transaction() as db:
+            if not db.execute("""
+                UPDATE publication SET state='approved', approval=?, expires=?
+                WHERE id=? AND owner=? AND version=? AND digest=? AND state='previewed'
+            """, (event, expires, operation, owner, version, digest)).rowcount:
+                return False
+            db.execute("INSERT INTO publication_approval_event VALUES (?)", (event,))
+            return True
+
+    def claim(self, owner, operation, version, digest, *, authorize):
+        """Reserve one dispatch. An interrupted dispatch remains reconcilable."""
+        with self._transaction() as db:
+            if not authorize():
+                raise PermissionError("Publication authorization revoked")
+            row = db.execute("""
+                UPDATE publication SET state='unknown'
+                WHERE id=? AND owner=? AND version=? AND digest=? AND state='approved' AND expires>?
+                RETURNING body
+            """, (operation, owner, version, digest, self.clock())).fetchone()
+            return json.loads(row["body"]) if row else None
+
+
+    def operation_state(self, owner, operation, version, digest, *, require_live_manual=False):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            row = db.execute("""
+                SELECT state, expires FROM publication
+                WHERE id=? AND owner=? AND version=? AND digest=?
+            """, (operation, owner, version, digest)).fetchone()
+        if row is None:
+            return None
+        state, expires = row
+        if require_live_manual and (state != "unknown" or expires is None or expires <= self.clock()):
+            return None
+        return state
+
+    def remember_submission(self, owner, operation, version, digest, *, dynamic_id, account, submitted_at):
+        with self._transaction() as db:
+            return db.execute("""
+                INSERT INTO publication_submission
+                SELECT id, version, ?, ?, ? FROM publication
+                WHERE id=? AND owner=? AND version=? AND digest=? AND state='unknown'
+                ON CONFLICT(id) DO NOTHING
+            """, (dynamic_id, account, submitted_at, operation, owner, version, digest)).rowcount == 1
+
+    def pending_submission(self, owner, operation, version, digest):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            db.row_factory = sqlite3.Row
+            row = db.execute("""
+                SELECT body, dynamic_id, account, submitted_at
+                FROM publication JOIN publication_submission USING(id, version)
+                WHERE publication.id=? AND owner=? AND version=? AND digest=? AND state='unknown'
+            """, (operation, owner, version, digest)).fetchone()
+        if row is None:
+            return None
+        return json.loads(row["body"]), row["dynamic_id"], row["account"], row["submitted_at"]
+
+    def record_not_submitted(self, owner, operation, version, digest, reason):
+        if reason not in {"invalid_text", "profile_of_tool", "preflight", "revoked"}:
+            raise ValueError("Unrecognized preflight reason")
+        with self._transaction() as db:
+            return db.execute("""
+                UPDATE publication SET state='not_submitted', evidence=?
+                WHERE id=? AND owner=? AND version=? AND digest=? AND state='unknown'
+                  AND NOT EXISTS (SELECT 1 FROM publication_submission WHERE id=publication.id)
+            """, (reason, operation, owner, version, digest)).rowcount == 1
+
+    def settle(self, owner, operation, version, digest, *, succeeded, evidence):
+        """Core must verify the platform evidence independently before settling."""
+        if type(succeeded) is not bool or not isinstance(evidence, str) or not evidence or contains_secret(evidence):
+            raise ValueError("Verified evidence required")
+        state = "succeeded" if succeeded else "failed"
+        with self._transaction() as db:
+            return db.execute("""
+                UPDATE publication SET state=?, evidence=?
+                WHERE id=? AND owner=? AND version=? AND digest=? AND state='unknown'
+            """, (state, evidence, operation, owner, version, digest)).rowcount == 1
+
+
+    def daily_policy(self, owner):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            db.row_factory = sqlite3.Row
+            row = db.execute("SELECT * FROM publication_daily_policy WHERE owner=?", (owner,)).fetchone()
+        if row is None:
+            return None
+        return {"revision": row["revision"], "timezone": row["timezone"],
+                "expires": row["expires"], "quota": row["quota"], "scopes": json.loads(row["scopes"]),
+                "enabled": row["timezone"] is not None and row["expires"] > self.clock()}
+
+    def configure_daily(self, owner, *, authorize_owner, scopes=(), timezone=None, expires=None, quota=1):
+        """An absent timezone disables the grant and invalidates queued revisions."""
+        if not owner or not authorize_owner():
+            raise PermissionError("Daily publication policy requires owner authorization")
+        if timezone is None:
+            if scopes or expires is not None:
+                raise ValueError("Disabled policies cannot carry a grant")
+        else:
+            ZoneInfo(timezone)
+            if (not scopes or any(not isinstance(scope, str) or not scope for scope in scopes)
+                    or not isinstance(expires, (int, float)) or not math.isfinite(expires)
+                    or expires <= self.clock() or type(quota) is not int or quota < 1):
+                raise ValueError("Invalid daily publication grant")
+        with self._transaction() as db:
+            return db.execute("""
+                INSERT INTO publication_daily_policy VALUES (?, 1, ?, ?, ?, ?)
+                ON CONFLICT(owner) DO UPDATE SET revision=revision+1, timezone=excluded.timezone,
+                    scopes=excluded.scopes, expires=excluded.expires, quota=excluded.quota
+                RETURNING revision
+            """, (owner, timezone, json.dumps(sorted(set(scopes))), expires, quota)).fetchone()[0]
+
+    def claim_daily(self, owner, operation, payload, *, revision, scope, verify):
+        """Authorize current evidence and reserve an autonomous dispatch in one transaction.
+
+        The trusted verifier checks the reviewed payload, current account state,
+        provenance, scope and local-day evidence. A false result leaves no claim.
+        """
+        body, digest = self._encode_payload(owner, operation, payload)
+        with self._transaction() as db:
+            now = self.clock()
+            policy = db.execute("""
+                SELECT * FROM publication_daily_policy
+                WHERE owner=? AND revision=? AND timezone IS NOT NULL AND expires>?
+            """, (owner, revision, now)).fetchone()
+            if policy is None or scope not in json.loads(policy["scopes"]):
+                return None
+            zone = ZoneInfo(policy["timezone"])
+            local = datetime.fromtimestamp(now, zone)
+            start = datetime.combine(local.date(), daytime.min, zone).timestamp()
+            end = datetime.combine(local.date() + timedelta(days=1), daytime.min, zone).timestamp()
+            if db.execute("""
+                SELECT 1 FROM publication_daily_claim JOIN publication USING (id)
+                WHERE publication.owner=? AND publication.state='unknown'
+            """, (owner,)).fetchone():
+                return None
+            used = db.execute("""
+                SELECT count(*) FROM publication_daily_claim JOIN publication USING (id)
+                WHERE publication.owner=? AND publication.state!='not_submitted' AND claimed>=? AND claimed<?
+            """, (owner, start, end)).fetchone()[0]
+            if used >= policy["quota"] or not verify(json.loads(body), scope, local.date(), zone):
+                return None
+            if not db.execute("""
+                INSERT INTO publication VALUES (?, ?, 1, ?, ?, 'unknown', NULL, NULL, NULL)
+                ON CONFLICT(id) DO NOTHING
+            """, (operation, owner, body, digest)).rowcount:
+                return None
+            db.execute("INSERT INTO publication_version VALUES (?, 1, ?, ?)", (operation, body, digest))
+            db.execute("INSERT INTO publication_daily_claim VALUES (?, ?, ?, ?)",
+                       (operation, now, revision, scope))
+            return 1, digest

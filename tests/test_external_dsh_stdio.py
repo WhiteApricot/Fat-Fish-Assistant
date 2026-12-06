@@ -1,0 +1,233 @@
+import os
+import sys
+import tempfile
+import unittest
+
+from fat_fish.external_platform.dsh_stdio import DshProtocolError, DshStdio
+
+
+class DshStdioTests(unittest.IsolatedAsyncioTestCase):
+    async def test_typed_response_and_untrusted_reverse_request(self):
+        fixture = (
+            'import json, sys\n'
+            'request = json.loads(sys.stdin.readline())\n'
+            'print(json.dumps(dict(jsonrpc="2.0",method="approval/request",id="reverse")),flush=True)\n'
+            'deny = json.loads(sys.stdin.readline())\n'
+            'print(json.dumps(dict(jsonrpc="2.0",id=request["id"],result=deny["error"]["code"])),flush=True)\n'
+        )
+        with tempfile.TemporaryDirectory() as cwd:
+            async with DshStdio((sys.executable, "-u", "-c", fixture), cwd=cwd, env=os.environ) as sdk:
+                self.assertEqual(await sdk.call("initialize"), -32601)
+            with self.assertRaises(DshProtocolError):
+                await sdk.call("initialize")
+
+    async def test_timeout_stops_the_process_before_reuse(self):
+        with tempfile.TemporaryDirectory() as cwd:
+            async with DshStdio((sys.executable, "-u", "-c", "import time; time.sleep(30)"),
+                                cwd=cwd, env=os.environ, timeout=.15) as sdk:
+                with self.assertRaises(TimeoutError):
+                    await sdk.call("initialize")
+                with self.assertRaises(DshProtocolError):
+                    await sdk.call("initialize")
+
+
+    async def test_close_stops_a_descendant_that_inherits_stdout(self):
+        fixture = (
+            'import json, subprocess, sys\n'
+            'request = json.loads(sys.stdin.readline())\n'
+            'child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])\n'
+            'print(json.dumps(dict(jsonrpc="2.0",id=request["id"],result=child.pid)),flush=True)\n'
+            'child.wait()\n'
+        )
+        import asyncio
+        with tempfile.TemporaryDirectory() as cwd:
+            async with DshStdio((sys.executable, "-u", "-c", fixture), cwd=cwd, env=os.environ) as sdk:
+                self.assertGreater(await sdk.call("initialize"), 0)
+                await asyncio.wait_for(sdk.close(), 3)
+
+
+
+    async def test_sdk_shutdown_waits_for_acknowledgement_and_exit(self):
+        fixture = (
+            'import json, sys\n'
+            'request = json.loads(sys.stdin.readline())\n'
+            'assert request["method"] == "shutdown"\n'
+            'print(json.dumps(dict(jsonrpc="2.0",id=request["id"],result={})),flush=True)\n'
+        )
+        with tempfile.TemporaryDirectory() as cwd:
+            async with DshStdio((sys.executable, "-u", "-c", fixture), cwd=cwd, env=os.environ) as sdk:
+                await sdk.shutdown()
+                with self.assertRaises(DshProtocolError):
+                    await sdk.call("initialize")
+
+
+
+class DshSessionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_scoped_resume_and_wait_ignore_other_session_events(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from fat_fish.external_platform.dsh_sessions import DshReadSessions, SessionScope
+
+        scope = SessionScope("runtime", "principal", "room", "task")
+        other = SessionScope("runtime", "other", "room", "task")
+        self.assertNotEqual(scope.session_id, other.session_id)
+        methods = []
+
+        async def call(method, params=None, *, notify=None):
+            methods.append(method)
+            if method == "initialize":
+                return {"serverInfo": {"name": "deepseek-harness-sdk-runtime"}}
+            if method == "session/prompt":
+                return {"messageId": "m"}
+            if method == "session/wait":
+                for identity in (other.session_id, scope.session_id):
+                    notify({"method": "session.event", "params": {"sessionId": identity, "event": {"id": identity}}})
+            return {}
+
+        sdk = DshReadSessions(SimpleNamespace(call=call, close=AsyncMock()),
+                              authorize=AsyncMock(return_value=True))
+        await sdk.initialize(cwd="fixture", model="fixture")
+        with self.assertRaises(PermissionError):
+            await sdk.turn(scope, "read", resume_id=other.session_id)
+        result = await sdk.turn(scope, "read", resume_id=scope.session_id)
+        self.assertEqual(methods, ["initialize", "session/resume", "session/prompt", "session/wait"])
+        self.assertEqual(result.events, ({"id": scope.session_id},))
+
+    def test_projects_only_a_completed_reply_to_the_acknowledged_prompt(self):
+        from fat_fish.external_platform.dsh_sessions import ReadTurnReceipt
+        from fat_fish.external_platform.dsh_stdio import DshProtocolError
+
+        def event(kind, **data):
+            return {"type": kind, "data": data}
+
+        start = event("turn/start", turn=3)
+        prompt = event("user/message", id="msg")
+        answer = event("assistant/message", turn=3, message={
+            "content": [{"type": "text", "text": "Evidence summary"}],
+        })
+        end = event("turn/end", turn=3, reason={"kind": "completed"})
+        receipt = ReadTurnReceipt("test", "msg", (start, prompt, answer, end))
+        self.assertEqual(receipt.assistant_text(), "Evidence summary")
+        for events in (
+            (start, prompt, answer),
+            (start, prompt, answer, event("turn/end", turn=3, reason={"kind": "aborted"})),
+            (start, event("user/message", id="other"), answer, end),
+            (start, prompt, answer, answer, end),
+        ):
+            with self.subTest(events=events), self.assertRaises(DshProtocolError):
+                ReadTurnReceipt("test", "msg", events).assistant_text()
+
+
+class DshEvidenceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_evidence_summary_uses_committed_turn_without_replacing_evidence(self):
+        from contextlib import asynccontextmanager
+        from fat_fish.external_platform.dsh_evidence import DshEvidenceSummarizer
+        from fat_fish.external_platform.dsh_sessions import SessionScope
+
+        scope = SessionScope("runtime", "owner", "room", "task")
+
+        class Fixture:
+            async def call(self, method, params=None, *, notify=None):
+                if method == "initialize":
+                    return {"serverInfo": {"name": "deepseek-harness-sdk-runtime"}}
+                if method == "session/prompt":
+                    self.assert_prompt(params)
+                    return {"messageId": "prompt"}
+                if method == "session/wait":
+                    for kind, data in (
+                        ("turn/start", {"turn": 1}), ("user/message", {"id": "prompt"}),
+                        ("assistant/message", {"turn": 1, "message": {"content": [{"type": "text", "text": "摘要"}]}}),
+                        ("turn/end", {"turn": 1, "reason": {"kind": "completed"}}),
+                    ):
+                        notify({"method": "session.event", "params": {
+                            "sessionId": scope.session_id, "event": {"type": kind, "data": data},
+                        }})
+                return {}
+
+            @staticmethod
+            def assert_prompt(params):
+                assert "仅用以下 JSON" in params["contentBlocks"][0]["text"]
+                assert "provider evidence" in params["contentBlocks"][0]["text"]
+
+            async def shutdown(self):
+                pass
+
+        @asynccontextmanager
+        async def launch(requested):
+            self.assertEqual(requested, scope)
+            yield Fixture(), "fixture"
+
+        async def authorize():
+            return True
+
+        result = await DshEvidenceSummarizer(launch, model="fixture").summarize(
+            scope, {"text": "provider evidence"}, authorize)
+        self.assertEqual(result, {"status": "generated", "text": "摘要"})
+
+
+class PublicationTransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_trusted_reverse_callback_blocks_publish_before_result(self):
+        import os
+        import sys
+        from fat_fish.external_platform.dsh_stdio import DshStdio
+
+        fixture = """
+import json, sys
+request = json.loads(input())
+print(json.dumps({"jsonrpc":"2.0","id":"authorize","method":"publication/authorize",
+                  "params":{"uid":"42"}}), flush=True)
+response = json.loads(input())
+print(json.dumps({"jsonrpc":"2.0","id":request["id"],"result":response.get("result") is True}), flush=True)
+"""
+        async def deny(frame):
+            self.assertEqual(frame["params"], {"uid": "42"})
+            raise PermissionError("revoked")
+
+        argv = [sys.executable, "-c", fixture]
+        async with DshStdio(argv, cwd=os.getcwd(), env=os.environ) as transport:
+            self.assertFalse(await transport.call("publication/submit"))
+        async with DshStdio(argv, cwd=os.getcwd(), env=os.environ, reverse=deny) as transport:
+            with self.assertRaises(PermissionError):
+                await transport.call("publication/submit")
+
+
+class DshLauncherTests(unittest.IsolatedAsyncioTestCase):
+    async def test_launcher_is_pinned_and_receives_only_a_temporary_home(self):
+        import hashlib
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from fat_fish.external_platform.dsh_launcher import DshLauncher
+        from fat_fish.external_platform.dsh_sessions import SessionScope
+
+        seen = {}
+
+        class Transport:
+            def __init__(self, argv, *, cwd, env):
+                seen.update(argv=argv, cwd=cwd, env=env)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                pass
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "launcher"
+            path.write_bytes(b"trusted launcher")
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            launcher = DshLauncher(path, digest, model_key="fixture-model-only")
+            scope = SessionScope("runtime", "principal", "room", "task")
+            with patch("fat_fish.external_platform.dsh_launcher.DshStdio", Transport):
+                async with launcher.open(scope) as (_, cwd):
+                    self.assertTrue(cwd.is_dir())
+                    self.assertTrue(Path(seen["env"]["DSH_HOME"]).is_dir())
+                    self.assertEqual(seen["env"]["DEEPSEEK_API_KEY"], "fixture-model-only")
+                    self.assertNotIn("USERPROFILE", seen["env"])
+                    self.assertNotIn("FFA_BILI_BOT_UID", seen["env"])
+                    self.assertEqual(seen["argv"][-1], scope.session_id)
+                self.assertFalse(cwd.exists())
+                path.write_bytes(b"unexpected launcher")
+                with self.assertRaises(ValueError):
+                    async with launcher.open(scope):
+                        self.fail("Changed launcher was called")

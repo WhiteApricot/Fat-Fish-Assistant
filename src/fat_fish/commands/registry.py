@@ -17,6 +17,7 @@ ROUTES = {
     'cancel': {'': {0}},
     'undo': {'': {0}, '*': {1}},
     'new': {'': {0}},
+    'bili': {'': {0}, 'interest': set(range(2, 83)), 'access': {2, 3}, 'interact': {1, 2}, 'policy': {1, 2, 5, 6}, 'publish': set(range(1, 1504)), 'read': {2}, 'explore': {1}, 'recommend': {1}, 'schedule': {1, 2, 6}, 'search': set(range(2, 122)), 'comments': {3, 4}, 'thread': {4}, 'subtitles': {4}, 'status': {2}, 'cancel': {2}},
     'naturalcommand': {'': {0}, 'on': {1}, 'off': {1}, 'global': {1, 2}},
     'websearch': {'': {0}, 'on': {1}, 'off': {1}, 'global': {1, 2}, 'sources': {1, 2}},
     'memory': {'': {0}, 'help': {1}, 'reset': {1}, 'search': {2}, 'update': {3}, 'delete': {2},
@@ -52,6 +53,9 @@ def is_lookup(command):
     if command.name not in ROUTES:
         return False
     if command.args == ("help",) or command.name == "help":
+        return True
+    if command.name == "bili" and (command.args in {(), ("interact",), ("policy",), ("schedule",)} or command.args[:1] == ("status",)
+                                    or len(command.args) == 2 and command.args[0] in {"access", "interest"}):
         return True
     if command.name == "websearch" and command.args == ("sources",):
         return True

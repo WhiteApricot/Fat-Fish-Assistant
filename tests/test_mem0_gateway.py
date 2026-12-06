@@ -112,3 +112,54 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
         event.set_extra("_ffa_platform_authorize", lambda: False)
         await self.bridge.sent(event)
         self.assertEqual(self.bridge.runtime.events, [])
+
+    async def test_bot_read_card_has_independent_subject_and_no_user_recall_grant(self):
+        import tempfile
+        from unittest.mock import patch
+        from fat_fish.core.identity import Role
+        from fat_fish.memory.runtime import MemoryRuntime
+        from test_mem0_runtime import FaultBackend
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}):
+            root = Path(folder)
+            (root / "ffa-mem0.json").write_text('{"enabled":true,"content_cards":true}', encoding="utf-8")
+            current = SimpleNamespace(principal_id="principal", role=Role.OWNER)
+            permissions = SimpleNamespace(conversation=lambda *_: current)
+            self.bridge.gateway.path = root / "instance"
+            self.bridge.gateway.communication = lambda: SimpleNamespace(permissions=permissions)
+            self.bridge.settings = self.bridge.options()
+            self.bridge.runtime = runtime = MemoryRuntime(root / "memory.db", FaultBackend,
+                                                           authorize_source=self.bridge.authorize_source)
+            await runtime.start()
+            try:
+                message = self.event("/bili explore").get_extra("_ffa_message_event")
+                doc = {"origin": "bot_exploration", "status": "complete", "metadata": {"title": "公开素材"},
+                       "source": {"kind": "video", "native_id": "BV1FAke00000",
+                                  "url": "https://www.bilibili.com/video/BV1FAke00000"}}
+
+                async def allowed():
+                    return True
+
+                self.assertEqual(await self.bridge.exploration_completed(message, "principal", "partial",
+                                       {**doc, "status": "partial"}, allowed), "insufficient_evidence")
+                self.assertEqual(await self.bridge.exploration_completed(message, "principal", "task", doc, allowed),
+                                 "accepted")
+                bot = self.bridge.bot_experience_subject("42")
+                bot_scope = self.bridge.public_scope(bot)
+                self.assertNotEqual(bot_scope, self.bridge.public_scope("principal"))
+                for _ in range(100):
+                    hits = await runtime.recall("公开素材", (bot_scope,))
+                    if hits:
+                        break
+                    await asyncio.sleep(.02)
+                self.assertTrue(hits and hits[0].card_id)
+                fit = await self.bridge.recommend_read_experiences("42", ("公开素材",))
+                self.assertEqual(fit[0][0], doc["source"]["url"])
+                self.assertEqual(await self.bridge.recommend_read_experiences("42", ("其他主题",)), ())
+                user = self.bridge.scope(message.conversation, "principal")
+                self.assertEqual(await runtime.recall("公开素材", (user,), principal="principal",
+                                                      purpose="private_chat"), [])
+                current.role = Role.MEMBER
+                self.assertFalse(await runtime.evidence_active(hits))
+            finally:
+                await runtime.close()

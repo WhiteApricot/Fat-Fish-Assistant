@@ -5,9 +5,11 @@ import json
 import logging
 import os
 import re
+from uuid import NAMESPACE_URL, uuid5
 
 from fat_fish.communication.model import Account, ChatKind, Conversation, ProviderId, key
-from fat_fish.memory.experience import sensitive_information
+from fat_fish.memory.experience import contains_secret, sensitive_information
+from fat_fish.core.identity import Role
 from fat_fish.memory.runtime import ContentCard, MemoryRuntime, Scope, SourceEvent
 
 logger = logging.getLogger(__name__)
@@ -74,11 +76,11 @@ class Mem0GatewayMemory:
                 recall_parallel=settings.get("recall_parallel", 10), authorize_source=self.authorize_source,
                 allow_cards=settings.get("content_cards") is True,
             )
+            self.settings = settings
             await candidate.start()
             if not candidate.ready:
                 await candidate.close()
                 return
-            self.settings = settings
             self.loop = asyncio.get_running_loop()
             self.runtime = candidate
         except Exception as exc:
@@ -109,11 +111,22 @@ class Mem0GatewayMemory:
 
     def authorize_source(self, reference, principal):
         try:
-            room_key, subject = json.loads(reference)
+            authority = json.loads(reference)
+            if len(authority) == 5 and authority[0] == "bot-exploration":
+                _, bot, owner, room_key, subject = authority
+                if (not bot or bot != os.getenv("FFA_BILI_BOT_UID") or principal != self.bot_experience_subject(bot)
+                        or self.options().get("content_cards") is not True):
+                    return False
+            else:
+                owner = None
+                room_key, subject = authority
             platform, instance, bot, kind, peer, thread = json.loads(room_key)
             provider = ProviderId(platform, instance)
             room = Conversation(provider, bot, ChatKind(kind), peer, thread)
             current = self.gateway.communication().permissions.conversation(Account(provider, subject), room)
+            if owner is not None:
+                return bool(current and current.principal_id == owner and current.role == Role.OWNER
+                            and room.kind is ChatKind.PRIVATE)
             return bool(current and current.principal_id == principal)
         except (TypeError, ValueError, PermissionError):
             return False
@@ -125,6 +138,61 @@ class Mem0GatewayMemory:
         if message is None or admission is None or not callable(allowed):
             raise PermissionError("Unverified memory context")
         return message, admission, allowed
+
+
+    def bot_experience_subject(self, bot):
+        return str(uuid5(NAMESPACE_URL, key("ffa-bilibili-bot", self.settings.get("bot_namespace", "ffa"), bot)))
+
+    async def recommend_read_experiences(self, bot, topics):
+        """Only trusted Core code may directly read the independent Bot scope."""
+        from fat_fish.integrations.bilibili_read import resolve
+
+        runtime = self.runtime
+        if runtime is None or bot != os.getenv("FFA_BILI_BOT_UID") or not topics:
+            return ()
+        scope = self.public_scope(self.bot_experience_subject(bot))
+        hits = await runtime.recommendable_cards(scope, topics)
+        unique = {}
+        for entry in hits:
+            reference = resolve(entry.source_ref or "")
+            if (entry.scope == scope.namespace and entry.source_kind == "content_read" and entry.card_id
+                    and reference and reference.url == entry.source_ref):
+                title = entry.text.splitlines()[0][:160] if entry.text.strip() else ""
+                if title and not contains_secret(title):
+                    unique.setdefault(reference.url, (title, entry))
+        return tuple((url, title, entry) for url, (title, entry) in unique.items())
+
+    async def exploration_completed(self, message, principal, task, result, authorize):
+        """Submit only complete autonomous reading to an independent N01 scope."""
+        from fat_fish.integrations.bilibili_read import resolve
+
+        runtime = self.runtime
+        bot = os.getenv("FFA_BILI_BOT_UID")
+        if runtime is None or self.settings.get("content_cards") is not True or not bot:
+            return "disabled"
+        if result.get("origin") != "bot_exploration" or result.get("status") != "complete":
+            return "insufficient_evidence"
+        metadata, source = result.get("metadata", {}), result.get("source", {})
+        reference = resolve(source.get("url", ""))
+        if reference is None or reference.kind != source.get("kind") or reference.native_id != source.get("native_id"):
+            return "insufficient_evidence"
+        if not await authorize():
+            raise PermissionError("Exploration memory grant revoked")
+        subject = self.bot_experience_subject(bot)
+        scope = self.public_scope(subject)
+        if not await runtime.enabled(scope):
+            return "disabled"
+        label = metadata.get("title") or "B 站公开内容"
+        if not isinstance(label, str) or len(label.encode()) > 400 or contains_secret(label):
+            label = "B 站公开内容"
+        summary = f"FFA 完成自主阅读《{label}》。来源：{reference.url}"
+        receipt = hashlib.sha256(key("bot-exploration", task, reference.url).encode()).hexdigest()
+        auth_ref = key("bot-exploration", bot, principal, message.conversation.storage_key, message.sender.subject)
+        return await runtime.submit(SourceEvent(
+            receipt, scope, summary, subject, source_kind="content_read", role="confirmed",
+            source_ref=reference.url, delivery_ref=receipt, authorization_ref=auth_ref,
+            card=ContentCard(label, summary, reference.url),
+        ))
 
     async def read_completed(self, event, url, title, summary, excerpts, verify):
         runtime = self.runtime

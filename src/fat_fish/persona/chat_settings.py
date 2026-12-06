@@ -4,9 +4,11 @@ from copy import deepcopy
 import json
 from time import monotonic
 from threading import Lock
+import unicodedata
 
 from fat_fish.communication.model import ChatKind
 from fat_fish.core.identity import Role
+from fat_fish.memory.experience import contains_secret
 from fat_fish.persona.persona_settings import PERSONA_HELP, edit_persona, effective_notes
 
 
@@ -45,12 +47,56 @@ class ChatSettings:
             for revisions in config.get("preference_revisions", {}).values():
                 revisions.pop(principal, None)
             config.get("persona_entries", {}).pop("private:" + principal, None)
+            config.get("external_interests", {}).get("user", {}).pop(principal, None)
             if self.path.exists():
                 self.save(config)
             for entries in (self.persona_undo, self.preference_undo):
                 for key in tuple(entries):
                     if key[0] == principal:
                         del entries[key]
+
+
+    def configure_external_interest(self, kind, subject, action, topic, *, source, authorize):
+        """Record explicit preferences in the existing persona configuration."""
+        if kind not in {"user", "bot"} or not subject or action not in {"list", "on", "off", "add", "remove"}:
+            raise ValueError("Invalid external interest change")
+        if action in {"add", "remove"}:
+            topic = unicodedata.normalize("NFKC", topic).strip().casefold()
+            if not topic or len(topic.encode()) > 160 or any(ord(ch) < 32 for ch in topic) or contains_secret(topic):
+                raise ValueError("Invalid interest topic")
+        with self.lock:
+            if not authorize():
+                raise PermissionError("Interest scope revoked")
+            config = self.read()
+            scope = config.setdefault("external_interests", {}).setdefault(kind, {})
+            previous = scope.get(subject, {"enabled": False, "revision": 0, "topics": {}})
+            if action == "list":
+                return previous
+            settings = deepcopy(previous)
+            if action == "add":
+                if topic not in settings["topics"] and len(settings["topics"]) >= 50:
+                    raise ValueError("Interest topic limit reached")
+                settings["topics"][topic] = {"source": source, "origin": "explicit"}
+            elif action == "remove":
+                settings["topics"].pop(topic, None)
+            else:
+                settings["enabled"] = action == "on"
+            if settings != previous:
+                settings["revision"] += 1
+                scope[subject] = settings
+                self.save(config)
+            return settings
+
+    @staticmethod
+    def external_interest_snapshot(config, kind, subject, *, purpose):
+        if (kind, purpose) not in {("user", "recommendation"), ("bot", "exploration")}:
+            raise PermissionError("External interest purpose mismatch")
+        settings = config.get("external_interests", {}).get(kind, {}).get(subject, {})
+        topics = tuple(settings.get("topics", {})) if settings.get("enabled") is True else ()
+        return settings.get("revision", 0), topics
+
+    def external_interest_topics(self, kind, subject, *, purpose):
+        return self.external_interest_snapshot(self.read(), kind, subject, purpose=purpose)[1]
 
     def prepare(self, event, message, admission):
         config = self.read()
