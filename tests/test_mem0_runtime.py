@@ -86,6 +86,28 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
                            role="confirmed", source_ref=url, delivery_ref=origin,
                            authorization_ref="verified", card=ContentCard("Article", summary, url, expires))
 
+    async def test_private_feedback_uses_card_source_without_changing_card_anchor(self):
+        self.runtime.authorize_source = lambda ref, principal: ref == "verified" and principal == "principal"
+        origin = self.content_event("read", "已读正文")
+        await self.runtime.submit(origin)
+        existing, = await self.evidence("Article\n已读正文\nhttps://example.org/article")
+        feedback = SourceEvent("review", self.scope, "这篇的案例很清楚", "principal", source_kind="content_feedback",
+                               role="confirmed", source_ref=origin.source_ref, authorization_ref="verified")
+        with patch.object(self.backend, "add", wraps=self.backend.add) as write:
+            self.assertEqual(await self.runtime.submit(feedback), "accepted")
+            combined = await self.evidence(feedback.text)
+        self.assertFalse(write.call_args.kwargs["infer"])
+        new = next(hit for hit in combined if hit.source_kind == "content_feedback")
+        card = next(hit for hit in combined if hit.card_id)
+        self.assertIsNone(new.card_id)
+        self.assertEqual(new.source_ref, card.source_ref)
+        self.assertEqual((card.card_id, card.card_version), (existing.card_id, existing.card_version))
+        await self.runtime.erase(self.scope, event_id=feedback.event_id)
+        refreshed, = await self.evidence("Article\n已读正文\nhttps://example.org/article")
+        self.assertEqual((refreshed.card_id, refreshed.card_version), (card.card_id, card.card_version))
+        self.assertTrue(await self.runtime.evidence_active((refreshed,)))
+        self.assertFalse(await self.runtime.evidence_active((new,)))
+
     async def test_card_waits_for_index_and_retracts_with_source(self):
         self.runtime.authorize_source = lambda ref, principal: True
         self.assertEqual(await self.runtime.submit(self.content_event("read", "slow")), "accepted")

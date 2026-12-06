@@ -291,6 +291,23 @@ class PlatformGateway:
             return await self._bili_recommend(runtime, message, admission, event)
         if admission.role != Role.OWNER:
             return "请由主人在已认证的私聊中输入 /bili 指令。"
+        if args[:1] == ("feedback",):
+            if len(args) < 3 or message.media:
+                return "用法：/bili feedback <B 站链接> <对此内容的评价>。请在私聊中发送纯文本。"
+            principal = admission.principal_id
+
+            def feedback_allowed():
+                current = runtime.authorize(message)
+                return current is not None and current.role == Role.OWNER and current.principal_id == principal
+
+            text = message.text.split(maxsplit=3)[-1].strip()
+            result = await self.memory_bridge.record_content_feedback(message, principal, args[1], text, feedback_allowed)
+            return {
+                "accepted": "已提交到你的私域记忆，来源绑定此 B 站内容。",
+                "duplicate": "这条评价已经提交。",
+                "invalid": "请提供有效的 B 站链接和简短评价，避免写入敏感信息。",
+                "busy": "记忆后台暂忙，稍后可重新提交。",
+            }.get(result, "当前私聊未授权或未启用记忆写入。")
         if args[:1] == ("interest",):
             return await asyncio.to_thread(self._bili_interest_command, runtime, message,
                                            admission.principal_id, args[1:])
@@ -383,7 +400,7 @@ class PlatformGateway:
             return f"任务状态：{status['state']}。\n{data[:1600]}{suffix}"
 
         if args not in {(), ("interact",), ("interact", "on"), ("interact", "off")}:
-            return "用法：/bili interact [on|off]、/bili read <链接>、/bili search <公开关键词>、/bili comments <视频任务 ID> <页码> [hot|time]、/bili thread <样本任务 ID> <根评论 ID> <页码>、/bili subtitles <视频任务 ID> <分 P> <语言>、/bili status <任务 ID>、/bili cancel <任务 ID>、/bili policy"
+            return "用法：/bili interact [on|off]、/bili read <链接>、/bili search <公开关键词>、/bili comments <视频任务 ID> <页码> [hot|time]、/bili thread <样本任务 ID> <根评论 ID> <页码>、/bili subtitles <视频任务 ID> <分 P> <语言>、/bili status <任务 ID>、/bili cancel <任务 ID>、/bili feedback <B 站链接> <评价>、/bili policy"
         enabled = args[-1] == "on" if len(args) == 2 else None
 
         def apply():

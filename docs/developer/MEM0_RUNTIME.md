@@ -10,6 +10,8 @@ FFA 通过进程内的 Mem0 适配器调用 DeepSeek、CPU BGE 与持久化 Qdra
 
 异步作业在宿主确认送达后进入治理库。写入前保存稳定 operation ID、输入及 Mem0 会话检查点。向量携带 operation ID，治理库发布后的向量才能作为召回证据。发布收据丢失时通过操作标识扫描，回退该次写入和近期消息。进程重启后由唯一 owner 执行对账。底层正在执行的动作不能仅靠取消等待视作结束。
 
+`content_feedback` 接收已确认的私域作品评价。写入前复核当前会话、Principal 和来源，直接保留输入原句。与 Content Card 的联系使用同 scope 的规范对象链接，读时分别判断授权和版本。反馈撤回可独立失效，内容卡使用其原来的阅读锚点。
+
 ## 版本耦合
 
 Adapter 对 Mem0 2.2.1 的实体及消息存储行为有契约依赖。升级使用 `diagnostics/verify_mem0_storage.py` 覆盖 scope 隔离、模型等待时的检索、局部向量故障、近期消息恢复和 Qdrant 重开。该诊断使用真实 SDK、嵌入和向量库，本地注入模型结果以避免额外 API 调用。

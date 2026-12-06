@@ -213,6 +213,28 @@ class Mem0GatewayMemory:
             card=ContentCard(label, summary, reference.url),
         ))
 
+    async def record_content_feedback(self, message, principal, target, text, authorize):
+        from fat_fish.integrations.bilibili_read import resolve
+
+        reference = resolve(target)
+        if (message.conversation.kind is not ChatKind.PRIVATE or reference is None
+                or not text.strip() or len(text.encode("utf-8")) > 1000 or sensitive_information(text)):
+            return "invalid"
+        runtime = self.runtime
+        if runtime is None:
+            return "disabled"
+        scope = self.scope(message.conversation, principal)
+        if not await asyncio.to_thread(authorize) or not await runtime.enabled(scope):
+            return "disabled"
+        source = self.source_id(message.conversation, message.event_id)
+        feedback = SourceEvent(
+            hashlib.sha256(key(source, "content_feedback", reference.url).encode()).hexdigest(),
+            scope, text, principal, source_kind="content_feedback", role="confirmed",
+            occurred_at=message.timestamp, source_ref=reference.url, delivery_ref=source,
+            authorization_ref=self.authorization_ref(message),
+        )
+        return await runtime.submit(feedback)
+
     async def read_completed(self, event, url, title, summary, excerpts, verify):
         runtime = self.runtime
         if runtime is None:

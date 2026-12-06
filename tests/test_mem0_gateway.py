@@ -107,6 +107,21 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(event.get_extra("_ffa_memory_evidence"))
         self.assertTrue(await self.bridge.reply_valid(event))
 
+    async def test_bili_feedback_only_submits_private_explicit_content_evidence(self):
+        message = self.event("这条片子很好").get_extra("_ffa_message_event")
+        group = self.event("这条片子很好", group=True).get_extra("_ffa_message_event")
+        url = "https://www.bilibili.com/video/BV1xx411c7mD?from=test"
+        self.assertEqual(await self.bridge.record_content_feedback(
+            message, "principal", url, message.text, lambda: False), "disabled")
+        self.assertEqual(await self.bridge.record_content_feedback(
+            group, "principal", url, group.text, lambda: True), "invalid")
+        await self.bridge.record_content_feedback(message, "principal", url, message.text, lambda: True)
+        item, = self.bridge.runtime.events
+        self.assertEqual((item.scope.kind, item.scope.owner, item.source_kind), ("private", "principal", "content_feedback"))
+        self.assertEqual(item.source_ref, "https://www.bilibili.com/video/BV1xx411c7mD")
+        self.assertEqual(item.text, message.text)
+        self.assertIsNone(item.card)
+
     async def test_auth_change_skips_capture(self):
         event = self.event("我喜欢桂花茶")
         event.set_extra("_ffa_platform_authorize", lambda: False)

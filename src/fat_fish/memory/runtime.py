@@ -232,7 +232,7 @@ class MemoryRuntime:
     async def _offer(self, event, replaces):
         if self.backend is None or self.stopping:
             return "busy"
-        if (event.schema_version != 1 or event.source_kind not in {"chat", "public_activity", "work", "content_read"}
+        if (event.schema_version != 1 or event.source_kind not in {"chat", "public_activity", "work", "content_read", "content_feedback"}
                 or event.role not in {"user", "confirmed"}
                 or not all((event.event_id, event.principal, event.text.strip()))
                 or len(event.text) > 6000
@@ -242,6 +242,7 @@ class MemoryRuntime:
                 or (event.scope.kind == "private" and event.scope.owner != event.principal)
                 or (event.source_kind == "public_activity" and event.scope.kind != "public")
                 or (event.source_kind == "content_read" and event.scope.kind not in {"private", "group", "public"})
+                or (event.source_kind == "content_feedback" and (event.scope.kind != "private" or event.role != "confirmed"))
                 or (event.source_kind == "work" and event.scope.kind != "work")):
             return "denied"
         if event.card is not None:
@@ -549,7 +550,7 @@ class MemoryRuntime:
                 for point in points for key, value in metadata.items()
             ) or points[0].get("expiration_date") != card["expires"]:
                 raise RuntimeError("Invalid content publication")
-        elif row["replaces"] is not None or row["kind"] == "public_activity":
+        elif row["replaces"] is not None or row["kind"] in {"public_activity", "content_feedback"}:
             result = self.backend.add(messages, scope, operation, infer=False)
         else:
             result = self.backend.add(messages, scope, operation)
