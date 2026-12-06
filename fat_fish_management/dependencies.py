@@ -384,6 +384,7 @@ print('All pinned dependency versions match')
 def verify_linux_core_host():
     """Admit the supported native runtime before writing an environment."""
     import platform
+    import sqlite3
 
     if not sys.platform.startswith('linux') or platform.machine() != 'x86_64':
         raise ValueError('Linux Core requires x86_64 Linux')
@@ -392,6 +393,8 @@ def verify_linux_core_host():
     name, _, version = (os.confstr('CS_GNU_LIBC_VERSION') or '').partition(' ')
     if name != 'glibc' or tuple(map(int, version.split('.')[:2])) < (2, 39):
         raise ValueError('Linux Core requires glibc 2.39 or newer')
+    if sqlite3.sqlite_version_info < (3, 51, 3):
+        raise ValueError('Linux Core requires CPython linked to SQLite 3.51.3 or newer')
 
 
 def install_environment(base_python,destination,cache,profile='chat',offline=False,progress=None):

@@ -24,7 +24,7 @@ PyPI 优先使用国内镜像匹配固定文件名，失败后回退官方 PyPI�
 
 ## Linux Core 安装与服务
 
-支持 Ubuntu 24.04 x86_64、CPython 3.12、glibc 2.39 及以上版本。系统 Python 需要 venv 组件，服务示例需要 systemd 254+ 和统一 cgroup v2。Linux Core 使用与 Windows Core 一致的包版本，按 [Linux 原生包覆盖清单](../manifests/linux-core-x86_64.json)替换 wheel，省略 Windows 专用依赖。锁定的源包在虚拟环境外的独立构建环境中构建，安装与校验不读取系统的第三方 Python 包。
+支持 Ubuntu 24.04 x86_64、CPython 3.12、glibc 2.39 及以上版本。 安装和启动前均检查 CPython 实际加载的 SQLite，要求 3.51.3 或更新版本。Ubuntu 系统 Python 可能链接旧版 SQLite，应准备独立 CPython 或仅对此服务提供合规的共享库。使用 `python3.12 -c 'import sqlite3; print(sqlite3.sqlite_version)'` 核对，安装和服务需使用同一解释器及 SQLite 加载环境。[SQLite WAL 修复说明](https://www.sqlite.org/wal.html#the_wal_reset_bug)系统 Python 需要 venv 组件，服务示例需要 systemd 254+ 和统一 cgroup v2。Linux Core 使用与 Windows Core 一致的包版本，按 [Linux 原生包覆盖清单](../manifests/linux-core-x86_64.json)替换 wheel，省略 Windows 专用依赖。锁定的源包在虚拟环境外的独立构建环境中构建，安装与校验不读取系统的第三方 Python 包。
 
 从固定 FFA 版本的源码目录，以服务账户运行以下命令。预先准备并授权各目标路径。发行物、实例、venv 和下载缓存须独立存放。
 

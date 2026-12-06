@@ -1,13 +1,15 @@
 """Regression coverage for the Linux installation and service boundaries."""
 
 import logging
+import sqlite3
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from fat_fish.core.local_credentials import InitialPasswordFilter, load_password
-from fat_fish_management.dependencies import load, profile_fingerprint
+from fat_fish_management.dependencies import load, profile_fingerprint, verify_linux_core_host
 from fat_fish_management.linux_run import configure_tool_budget
 
 
@@ -26,6 +28,15 @@ class LinuxDeploymentTest(unittest.TestCase):
                     self.assertNotEqual(row["sha256"], core[name]["sha256"])
                 else:
                     self.assertEqual(row, core[name])
+
+    def test_linux_rejects_core_python_with_old_sqlite(self):
+        with (patch("fat_fish_management.dependencies.sys.platform", "linux"),
+              patch("platform.machine", return_value="x86_64"),
+              patch("fat_fish_management.dependencies.sys.version_info", (3, 12, 3)),
+              patch("fat_fish_management.dependencies.os.confstr", return_value="glibc 2.39", create=True),
+              patch.object(sqlite3, "sqlite_version_info", (3, 45, 1))):
+            with self.assertRaisesRegex(ValueError, "SQLite 3.51.3"):
+                verify_linux_core_host()
 
     def test_unrelated_cgroup_is_never_reconfigured(self):
         with TemporaryDirectory() as tmp:
