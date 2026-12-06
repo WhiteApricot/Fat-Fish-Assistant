@@ -69,15 +69,23 @@ class OwnerReadTasks:
             raise ValueError("Unsupported thread page")
         status = self.status(message, principal, parent)
         result = status["result"] if status and status["state"] == "succeeded" else None
-        if not result or result.get("source", {}).get("kind") != "video":
-            raise ValueError("No verified video task available")
+        kind = result.get("source", {}).get("kind") if result else None
+        if kind not in {"video", "dynamic"}:
+            raise ValueError("No verified comment sample available")
         sample = result.get("comments", result)
         aid = result.get("metadata", {}).get("aid")
+        options = {}
+        if kind == "dynamic":
+            coords = sample.get("comment_target") or {}
+            aid = coords.get("oid")
+            if coords.get("type") not in {11, 17}:
+                raise ValueError("No verified dynamic comment type")
+            options["comment_type"] = coords["type"]
         if (not aid or sample.get("status") != "sampled"
                 or not any(item["id"] == root for item in sample.get("items", ()))):
             raise ValueError("Root comment is outside the sampled page")
         return self._enqueue(message, principal, result["source"]["url"],
-                             thread={"aid": aid, "root": root, "page": page})
+                             thread={"aid": aid, "root": root, "page": page, **options})
 
     def submit_subtitles(self, message, principal, parent, *, part, language):
         if type(part) is not int or not 1 <= part <= 100 or not re.fullmatch(r"[A-Za-z0-9-]{1,24}", language):

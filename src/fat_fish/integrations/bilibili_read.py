@@ -423,7 +423,8 @@ async def read_dynamic_comments(reference, tool, target):
         evidence = await _finish_blocking_read(read_page)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         evidence = None
-    return evidence or {"status": "unavailable", "reason": "无法核验动态的公开评论页"}
+    return ({**evidence, "comment_target": target} if evidence else
+            {"status": "unavailable", "reason": "无法核验动态的公开评论页"})
 
 
 async def read_target_comments(target, aid, *, page, sort):
@@ -446,9 +447,11 @@ async def read_target_comments(target, aid, *, page, sort):
             "reason": "评论页不可用或无法核验 Bot 与目标视频"})}
 
 
-async def read_target_thread(target, aid, root, *, page):
+async def read_target_thread(target, aid, root, *, page, comment_type=1):
     reference = resolve(target)
-    if (reference is None or reference.kind != "video" or not reference.native_id.startswith("BV")
+    kinds = {1: "video", 11: "dynamic", 17: "dynamic"}
+    if (reference is None or type(comment_type) is not int or kinds.get(comment_type) != reference.kind
+            or (reference.kind == "video" and not reference.native_id.startswith("BV"))
             or any(not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]{0,23}", value)
                    for value in (aid, root)) or type(page) is not int or not 1 <= page <= 3):
         raise ValueError("Invalid Bilibili thread target")
@@ -462,26 +465,28 @@ async def read_target_thread(target, aid, root, *, page):
         bridge = Path(__file__).parent.parent / "external_platform" / "bili_thread_page.mjs"
         with tool_scratch("ffa-bili-thread-") as home:
             result = _run_read_process(["node", str(bridge), str(cli.parent), aid, reference.native_id,
-                                        root, str(page)], cwd=home, env=whale_public_environment(home))
+                                        root, str(page), str(comment_type)], cwd=home,
+                                       env=whale_public_environment(home))
         if result.returncode or len(result.stdout) > 256000:
             return None
-        return project_thread_page(json.loads(result.stdout), aid, root, page)
+        return project_thread_page(json.loads(result.stdout), aid, root, page, comment_type=comment_type)
 
     try:
         result = await _finish_blocking_read(read_page)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         result = None
     return {"source": asdict(reference), **(result or {"status": "unavailable",
-            "reason": "无法取得与目标视频和根评论匹配的匿名楼中楼证据"})}
+            "reason": "无法取得与目标内容和根评论匹配的匿名楼中楼证据"})}
 
 
-def project_thread_page(document, aid, root, page):
+def project_thread_page(document, aid, root, page, *, comment_type=1):
     if not isinstance(document, dict) or type(document.get("code")) is not int or document["code"] != 0:
         return None
     data = document.get("data")
     root_row = data.get("root") if isinstance(data, dict) else None
     if (not isinstance(root_row, dict) or str(root_row.get("oid")) != aid
-            or str(root_row.get("rpid_str", root_row.get("rpid"))) != root):
+            or str(root_row.get("rpid_str", root_row.get("rpid"))) != root
+            or type(root_row.get("type")) is not int or root_row["type"] != comment_type):
         return None
     rows = data.get("replies")
     if rows is None:
@@ -490,7 +495,9 @@ def project_thread_page(document, aid, root, page):
         return None
     items = {}
     for row in rows:
-        if not isinstance(row, dict) or str(row.get("oid")) != aid or str(row.get("root_str", row.get("root"))) != root:
+        if (not isinstance(row, dict) or str(row.get("oid")) != aid
+                or str(row.get("root_str", row.get("root"))) != root
+                or type(row.get("type")) is not int or row["type"] != comment_type):
             return None
         reply = str(row.get("rpid_str", row.get("rpid")))
         parent = str(row.get("parent_str", row.get("parent")))

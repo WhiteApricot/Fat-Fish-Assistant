@@ -103,13 +103,14 @@ class BilibiliReadTests(unittest.TestCase):
     def test_thread_page_is_scoped_to_verified_video_and_root(self):
         from fat_fish.integrations.bilibili_read import project_thread_page
 
-        reply = {"rpid": 203, "oid": 42, "root": 201, "parent": 202,
+        reply = {"rpid": 203, "oid": 42, "type": 1, "root": 201, "parent": 202,
                  "content": {"message": "reply"}, "member": {"mid": "some-user"}}
-        data = {"root": {"oid": 42, "rpid": 201}, "replies": [reply, reply]}
+        data = {"root": {"oid": 42, "rpid": 201, "type": 1}, "replies": [reply, reply]}
         raw = {"code": 0, "data": data}
         result = project_thread_page(raw, "42", "201", 2)
         self.assertEqual(result["items"], [{"id": "203", "parent": "202", "text": "reply"}])
         self.assertIsNone(project_thread_page(raw, "43", "201", 2))
+        self.assertIsNone(project_thread_page(raw, "42", "201", 2, comment_type=11))
         reply["root"] = 999
         self.assertIsNone(project_thread_page(raw, "42", "201", 2))
         data["replies"] = None
