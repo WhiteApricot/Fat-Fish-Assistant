@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 from fat_fish.external_platform.linux_tool_group import LinuxToolGroup
-from fat_fish.external_platform.process_priority import background_argv
+from fat_fish.external_platform.process_priority import ProcessCleanupUnconfirmed, background_argv
 
 
 class DshProtocolError(RuntimeError):
@@ -58,7 +58,10 @@ class DshStdio:
                 )
             except BaseException:
                 if self._linux_group is not None:
-                    await asyncio.to_thread(self._linux_group.close)
+                    try:
+                        await asyncio.to_thread(self._linux_group.close)
+                    except OSError as error:
+                        raise ProcessCleanupUnconfirmed("DSH launch cleanup could not be confirmed") from error
                     self._linux_group = None
                 raise
             if os.name == "nt":
@@ -147,21 +150,24 @@ class DshStdio:
         process = self._process
         if process is None:
             return
-        process.stdin.close()
         try:
-            if os.name == "posix":
-                os.killpg(process.pid, signal.SIGKILL)
-            elif self._job is not None:
-                await asyncio.to_thread(self._job.terminate_and_wait)
-                self._job = None
-            elif process.returncode is None:
-                process.kill()
-        except ProcessLookupError:
-            pass
-        if self._linux_group is not None:
-            await asyncio.to_thread(self._linux_group.close)
-            self._linux_group = None
-        await self._drain_exit()
+            process.stdin.close()
+            try:
+                if os.name == "posix":
+                    os.killpg(process.pid, signal.SIGKILL)
+                elif self._job is not None:
+                    await asyncio.to_thread(self._job.terminate_and_wait)
+                    self._job = None
+                elif process.returncode is None:
+                    process.kill()
+            except ProcessLookupError:
+                pass
+            if self._linux_group is not None:
+                await asyncio.to_thread(self._linux_group.close)
+                self._linux_group = None
+            await asyncio.wait_for(self._drain_exit(), timeout=5)
+        except OSError as error:
+            raise ProcessCleanupUnconfirmed("DSH process teardown could not be confirmed") from error
         self._process = None
 
     async def _drain_exit(self):

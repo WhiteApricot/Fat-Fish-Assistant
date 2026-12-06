@@ -3,6 +3,10 @@
 import sys
 
 
+class ProcessCleanupUnconfirmed(RuntimeError):
+    """The tool supervisor could not prove all child processes stopped."""
+
+
 # Run in a fresh child to avoid preexec_fn in the threaded FFA host. exec
 # preserves the process ID, stdio and the process group owned by the caller.
 _LINUX_LOW_PRIORITY = (

@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import dataclass
 from typing import Awaitable, Callable
 
+from fat_fish.external_platform.process_priority import ProcessCleanupUnconfirmed
 from fat_fish.tasks.store import Lease, TaskStore
 
 
@@ -49,6 +50,9 @@ class ReadExecutor:
                 self.store.finish, lease, state=state,
                 document=result.document, delay=0 if delay is None else delay,
             )
+        except ProcessCleanupUnconfirmed:
+            # Keep the durable lease fenced until the supervisor proves teardown.
+            raise
         except Exception as error:
             reason = "timeout" if isinstance(error, TimeoutError) else "read_failed"
             finished = await asyncio.to_thread(self.store.finish, lease, state="failed",
@@ -69,7 +73,9 @@ class ReadExecutor:
         finally:
             if not handler.done():
                 handler.cancel()
-                await asyncio.gather(handler, return_exceptions=True)
+            result, = await asyncio.gather(handler, return_exceptions=True)
+            if isinstance(result, ProcessCleanupUnconfirmed):
+                raise result
 
 
 class _ReadCancelled(Exception):

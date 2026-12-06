@@ -87,6 +87,39 @@ class ReadExecutorTests(unittest.IsolatedAsyncioTestCase):
                 states = dict(db.execute("SELECT id, state FROM external_read_task"))
             self.assertEqual(states, {first: "failed", second: "succeeded"})
 
+    async def test_unconfirmed_cleanup_keeps_slot_fenced_even_on_cancel(self):
+        import asyncio
+        from fat_fish.external_platform.process_priority import ProcessCleanupUnconfirmed
+        from fat_fish.tasks.executor import ReadExecutor
+
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel), tempfile.TemporaryDirectory() as root:
+                path = Path(root) / "queue.db"
+                store = TaskStore(path)
+                expires = store.clock() + 60
+                first = store.submit("scope", "first", {}, priority=1, expires=expires)
+                store.submit("scope", "next", {}, priority=2, expires=expires)
+                started = asyncio.Event()
+
+                async def handler(_):
+                    try:
+                        started.set()
+                        await asyncio.Event().wait()
+                    finally:
+                        raise ProcessCleanupUnconfirmed("fixture")
+
+                runner = asyncio.create_task(ReadExecutor(store, handler, timeout=1 if cancel else .02).run_once())
+                await asyncio.wait_for(started.wait(), 2)
+                if cancel:
+                    self.assertTrue(store.cancel("scope", first))
+                with self.assertRaises(ProcessCleanupUnconfirmed):
+                    await runner
+                after_restart = TaskStore(path)
+                self.assertIsNone(after_restart.claim(5))
+                self.assertEqual(after_restart.status("scope", first), {
+                    "state": "cancelling" if cancel else "leased", "result": None,
+                })
+
     async def test_checkpoint_is_reused_after_a_slice(self):
         from fat_fish.tasks.executor import ReadExecutor, ReadSlice
 

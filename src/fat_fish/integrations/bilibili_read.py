@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from fat_fish.external_platform.linux_tool_group import LinuxToolGroup
-from fat_fish.external_platform.process_priority import background_argv
+from fat_fish.external_platform.process_priority import ProcessCleanupUnconfirmed, background_argv
 from fat_fish.external_platform.tool_scratch import tool_scratch
 
 
@@ -549,20 +549,26 @@ def _run_read_process(argv, *, cwd, env):
                 stdout, stderr = process.communicate(b"R" if job else None, timeout=10)
                 return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
             finally:
-                if job is not None:
-                    job.terminate_and_wait()
-                elif os.name == "posix":
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                elif process.poll() is None:
-                    process.kill()
-                if process.poll() is None:
-                    process.wait()
+                try:
+                    if job is not None:
+                        job.terminate_and_wait()
+                    elif os.name == "posix":
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    elif process.poll() is None:
+                        process.kill()
+                    if process.poll() is None:
+                        process.wait()
+                except OSError as error:
+                    raise ProcessCleanupUnconfirmed("BiliWhale tool teardown could not be confirmed") from error
     finally:
         if group is not None:
-            group.close()
+            try:
+                group.close()
+            except OSError as error:
+                raise ProcessCleanupUnconfirmed("BiliWhale cgroup teardown could not be confirmed") from error
 
 
 
@@ -629,7 +635,9 @@ async def _finish_blocking_read(callback, *args):
     try:
         return await asyncio.shield(work)
     except asyncio.CancelledError:
-        await asyncio.gather(work, return_exceptions=True)
+        result, = await asyncio.gather(work, return_exceptions=True)
+        if isinstance(result, ProcessCleanupUnconfirmed):
+            raise result
         raise
 
 
