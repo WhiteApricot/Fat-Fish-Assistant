@@ -164,6 +164,7 @@ def dynamic_evidence(reference, response):
         body = mapping(opus, "summary").get("text")
         body_field = "major.opus.summary.text" if isinstance(body, str) and body.strip() else None
     body = body if body_field else ""
+    creator = _public_creator(author.get("mid"))
     images = mapping(major, "draw").get("items")
     if not isinstance(images, list) or not images:
         images = opus.get("pics")
@@ -173,7 +174,7 @@ def dynamic_evidence(reference, response):
     return {
         "status": "complete" if complete else "partial",
         "metadata": {
-            "type": item.get("type"), "author": author.get("name"), "author_id": str(author.get("mid") or "") or None,
+            "type": item.get("type"), "author": author.get("name"), **creator,
             "published": author.get("pub_time"), "published_at": dynamic_timestamp(author.get("pub_ts")),
             "media_type": major.get("type"),
             "comment_target": comment_target,
@@ -187,6 +188,13 @@ def dynamic_evidence(reference, response):
                      "仅匿名详情的文本与图片条目数。摘要字段、不可用正文和图片内容均未视为完整阅读。"),
         "authentication": "anonymous",
     }
+
+
+def _public_creator(value):
+    uid = str(value)
+    if not re.fullmatch(r"[1-9][0-9]{0,23}", uid):
+        return {"author_id": None, "author_url": None}
+    return {"author_id": uid, "author_url": f"https://space.bilibili.com/{uid}"}
 
 
 def dynamic_timestamp(value):
@@ -258,7 +266,7 @@ def video_metadata(reference, document, tags):
         labels = [item["tag_name"][:120] for item in tags["data"][:30]
                   if isinstance(item, dict) and isinstance(item.get("tag_name"), str)]
     return {"title": video["title"][:400], "author": owner["name"][:400],
-            "aid": str(video["aid"]), "first_cid": parts[0]["cid"],
+            **_public_creator(owner.get("mid")), "aid": str(video["aid"]), "first_cid": parts[0]["cid"],
             "duration_seconds": video["duration"], "published_at": video["pubdate"],
             "parts": parts, "part_count": len(pages), "tags": labels}
 

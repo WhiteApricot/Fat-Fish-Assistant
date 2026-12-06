@@ -121,7 +121,7 @@ class BilibiliReadTests(unittest.TestCase):
 
         ref = resolve("https://www.bilibili.com/video/BV1FAke00000")
         data = {"bvid": ref.native_id, "aid": 42, "duration": 20, "pubdate": 100, "title": "标题",
-                "owner": {"name": "作者"}, "pages": [
+                "owner": {"name": "作者", "mid": 178}, "pages": [
                     {"page": 1, "cid": 51, "duration": 8, "part": "第一段"},
                     {"page": 2, "cid": 52, "duration": 12, "part": "第二段"},
                 ]}
@@ -130,6 +130,10 @@ class BilibiliReadTests(unittest.TestCase):
         self.assertEqual(result["part_count"], 2)
         self.assertEqual(result["parts"][1]["duration_seconds"], 12)
         self.assertEqual(result["tags"], ["演示"])
+        self.assertEqual(result["author_id"], "178")
+        self.assertEqual(result["author_url"], "https://space.bilibili.com/178")
+        data["owner"]["mid"] = "https://invalid.example/"
+        self.assertIsNone(video_metadata(ref, {"code": 0, "data": data}, tags)["author_url"])
         data["bvid"] = "BV1xx411c7mD"
         self.assertIsNone(video_metadata(ref, {"code": 0, "data": data}, tags))
 
