@@ -106,3 +106,5 @@ Linux 宿主可配置 FFA_DSH_READONLY_LAUNCHER 与 FFA_DSH_READONLY_LAUNCHER_SH
 主人私聊可用 `/bili recommend` 从已读 Bot 内容卡获得一条推荐。匹配使用本地已启用的用户兴趣、卡片元数据及既有有效记忆索引，兴趣不发送给 B 站或模型。回复直接回当前会话，按 Principal 和规范链接跨 QQ／飞书去重；结果未知时保留占位避免重发。自动推荐推送尚未启用。
 
 Linux 的 FFA_EXTERNAL_CGROUP 可指向管理员预先创建的 cgroup v2 子树。要求启用 CPU、内存和 PID 控制器，并设置该子树的总内存上限。每个后台工具子树限制 640 MiB、最多 64 进程及一个 CPU 的带宽，512 MiB 开始内存压力控制。进程在执行工具前加入子树，退出后等待子树清空。清场异常时本宿主停止创建新的后台子树。examples/config/ffa-n02.service 提供宿主资源上限和停机示例，后台委派须根据部署拓扑另行配置。内核接口见 [cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)。
+
+自主日总结在实际提交前重新核验持久操作、同一授权修订、授权时区内的同一自然日和来源证据。跨日或丢失证据的操作以可证未提交结算。

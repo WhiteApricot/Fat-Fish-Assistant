@@ -183,6 +183,45 @@ class BiliWhaleReceiptTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     asyncio.run(reader.read("42&other=1"))
 
+    def test_daily_dispatch_rechecks_evidence_and_reserved_day_before_sending(self):
+        import asyncio
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import AsyncMock
+        from fat_fish.communication.model import NotSubmitted
+        from fat_fish.external_platform.publication import PublicationStore
+        from fat_fish.external_platform.text_publication import TextPublication
+
+        for cross_midnight in (False, True):
+            with self.subTest(cross_midnight=cross_midnight), tempfile.TemporaryDirectory() as folder:
+                now = [86399]
+                has_evidence = [True]
+                ledger = PublicationStore(Path(folder) / "operations.db", clock=lambda: now[0])
+                revision = ledger.configure_daily("owner", authorize_owner=lambda: True, scopes=("summary",),
+                                                  timezone="UTC", expires=100000)
+
+                async def tool(text, check):
+                    self.assertEqual(text, "summary")
+                    if cross_midnight:
+                        now[0] += 2
+                    else:
+                        has_evidence[0] = False
+                    try:
+                        check("42")
+                    except PermissionError:
+                        raise NotSubmitted("revoked") from None
+                    self.fail("An invalidated operation reached the platform submission boundary")
+
+                read_back = AsyncMock()
+                service = TextPublication(ledger, tool, read_back, "42")
+                payload = {"body": "summary", "audience": "public", "media": []}
+                result = asyncio.run(service.dispatch_daily(
+                    "owner", "op", payload, revision=revision, scope="summary",
+                    verify=lambda *_: has_evidence[0], authorize=lambda: True,
+                ))
+                self.assertEqual(result, "not_submitted")
+                read_back.assert_not_awaited()
+
     def test_proven_preflight_failure_does_not_consume_daily_quota(self):
         import asyncio
         import tempfile

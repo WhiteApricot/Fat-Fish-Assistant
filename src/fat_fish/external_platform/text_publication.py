@@ -1,6 +1,8 @@
 """Connect one authorized publication dispatch and a separate public receipt lookup."""
 
 import asyncio
+from copy import deepcopy
+from datetime import datetime
 import re
 
 from fat_fish.agents.bili_whale import verified_text_dynamic
@@ -32,23 +34,35 @@ class TextPublication:
                                     authorize_receipt=authorize)
 
     async def dispatch_daily(self, owner, operation, payload, *, revision, scope, verify, authorize):
+        payload = deepcopy(payload)
         if self._public_text(payload) is None:
             raise ValueError("Daily publication requires public text")
+        reservation = None
+
+        def verify_intent(document, current_scope, local_day, zone):
+            nonlocal reservation
+            if authorize() and verify(document, current_scope, local_day, zone):
+                reservation = local_day, zone
+                return True
+            return False
+
+        claim = await asyncio.to_thread(self.ledger.claim_daily, owner, operation, payload,
+                                        revision=revision, scope=scope, verify=verify_intent)
+        if claim is None or reservation is None:
+            return "not_claimed"
+        version, digest = claim
+        local_day, zone = reservation
 
         def grant_current():
             grant = self.ledger.daily_policy(owner)
             return (authorize() and grant is not None and grant["enabled"]
-                    and grant["revision"] == revision and scope in grant["scopes"])
+                    and grant["revision"] == revision and scope in grant["scopes"]
+                    and datetime.fromtimestamp(self.ledger.clock(), zone).date() == local_day
+                    and self.ledger.operation_state(owner, operation, version, digest) == "unknown"
+                    and verify(deepcopy(payload), scope, local_day, zone))
 
-        def verify_intent(document, current_scope, local_day, zone):
-            return authorize() and verify(document, current_scope, local_day, zone)
-
-        claim = await asyncio.to_thread(self.ledger.claim_daily, owner, operation, payload,
-                                        revision=revision, scope=scope, verify=verify_intent)
-        if claim is None:
-            return "not_claimed"
-        version, digest = claim
-        return await self._dispatch(owner, operation, version, digest, payload, grant_current)
+        return await self._dispatch(owner, operation, version, digest, payload, grant_current,
+                                    authorize_receipt=authorize)
 
     async def _dispatch(self, owner, operation, version, digest, payload, authorize, *, authorize_receipt=None):
         text = self._public_text(payload)
