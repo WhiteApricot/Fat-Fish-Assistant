@@ -1,4 +1,5 @@
 # Example managed Linux host. Install pinned FFA code and its locked venv at /opt/ffa.
+# Requires systemd 254+ and the Linux Core installer.
 [Unit]
 Description=Fat Fish Assistant
 After=network-online.target
@@ -11,17 +12,21 @@ Type=exec
 User=ffa
 Group=ffa
 WorkingDirectory=/var/lib/ffa/instance
+Environment=PYTHONPATH=/opt/ffa
 EnvironmentFile=-/etc/ffa/runtime.env
 Environment=PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
 StateDirectory=ffa
 CacheDirectory=ffa
 UMask=0077
-ExecStart=/opt/ffa/venv/bin/python -B /opt/ffa/fat_fish_management/run_chat.py --instance /var/lib/ffa/instance
+ExecStart=/opt/ffa/venv/bin/python -B -m fat_fish_management.linux_run --unit %n --instance /var/lib/ffa/instance
 ExecStop=/bin/sh -c 'touch /var/lib/ffa/instance/private/STOP; while test -e /var/lib/ffa/instance/private/RUNNING; do sleep 1; done'
 KillMode=control-group
 TimeoutStopSec=60s
 Restart=on-failure
 RestartSec=8s
+CPUQuota=200%
+Delegate=cpu memory pids
+DelegateSubgroup=ffa-host
 MemoryHigh=3G
 MemoryMax=3400M
 TasksMax=384

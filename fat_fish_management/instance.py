@@ -109,6 +109,10 @@ def materialize(destination,cache=None,plugins=None,offline=False):
     cache=cache or Path(os.environ.get('FFA_CACHE',PROJECT.parent/'Fat-Fish-Assistant.local/cache'))
     build_release(destination,cache,plugins,offline)
 
+def _ffmpeg_program():
+    return 'ffmpeg.exe' if os.name == 'nt' else 'ffmpeg'
+
+
 def initialize(destination, release, seed_persona=True):
     verify_release(release)
     if destination.exists(): raise ValueError('Instance destination exists')
@@ -117,7 +121,7 @@ def initialize(destination, release, seed_persona=True):
     protect_boundary(destination)
     import imageio_ffmpeg
     (destination/'bin').mkdir()
-    link_or_copy(imageio_ffmpeg.get_ffmpeg_exe(),destination/'bin/ffmpeg.exe')
+    link_or_copy(imageio_ffmpeg.get_ffmpeg_exe(),destination/'bin'/_ffmpeg_program())
     private = destination / 'private'
     (private / 'instance-identity.json').write_text(json.dumps({'schema': 2, 'mode': 'verified'}))
     for name in ('ffa-communication.json', 'ffa-mem0.json'):
@@ -166,7 +170,7 @@ def _backup_locked(instance, destination):
             parts=tuple(part.casefold() for part in rel.parts)
             if '__pycache__' in parts or path.suffix=='.pyc':continue
             if parts[:2]==('diagnostics','latency_probe') or parts==('latency-client.jsonl',):continue
-            if parts==('bin','ffmpeg.exe'):
+            if parts[0] == 'bin' and len(parts) == 2 and parts[1] == _ffmpeg_program():
                 import imageio_ffmpeg
                 if digest(path)!=digest(Path(imageio_ffmpeg.get_ffmpeg_exe())):raise ValueError('Managed FFmpeg was modified; explicit compatibility review required')
                 continue
@@ -237,7 +241,7 @@ def restore(snapshot,destination,release,installation_root=None,*,erasure_ledger
                 if db.execute('PRAGMA integrity_check').fetchone()[0]!='ok':raise ValueError('Restore database check failed; staging quarantined')
     import imageio_ffmpeg
     (stage/'bin').mkdir(exist_ok=True)
-    link_or_copy(imageio_ffmpeg.get_ffmpeg_exe(),stage/'bin/ffmpeg.exe')
+    link_or_copy(imageio_ffmpeg.get_ffmpeg_exe(),stage/'bin'/_ffmpeg_program())
     (stage/'logs').mkdir(exist_ok=True)
     identity=manifest.get('instance_identity',{'schema':SCHEMA})
     if identity.get('schema')!=SCHEMA:raise ValueError('Unsupported instance identity schema')

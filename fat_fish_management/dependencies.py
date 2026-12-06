@@ -35,7 +35,40 @@ def link_or_copy(source,target):
 def digest(path):
     with Path(path).open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
 
-def load(name):return json.loads((PROJECT/'manifests'/name).read_text(encoding='utf-8'))
+def _linux_core():
+    """Apply the Ubuntu x86_64 artifact overlay to identical Core package versions."""
+    base = load('core.json')
+    overlay = json.loads((PROJECT / 'manifests' / 'linux-core-x86_64.json').read_text(encoding='utf-8'))
+    snapshot = json.dumps(base, sort_keys=True, separators=(',', ':')).encode()
+    if (overlay.get('schema') != 1 or overlay.get('target') != 'linux-x86_64-cp312-glibc2.39'
+            or overlay.get('base_sha256') != hashlib.sha256(snapshot).hexdigest()):
+        raise ValueError('Linux artifact overlay does not match the pinned Core package versions')
+    omitted = set(overlay['omit'])
+    if omitted != {'pywin32', 'win32_setctime'}:
+        raise ValueError('Unexpected platform-only omissions from Linux Core')
+    native = {row['name']: row for row in overlay['replace']}
+    required = {row['name'] for row in base if '-win_' in row['file'] and row['name'] not in omitted}
+    if set(native) != required or len(native) != len(overlay['replace']):
+        raise ValueError('Missing or duplicate Linux native wheel')
+    rows = []
+    for row in base:
+        name = row['name']
+        if name in omitted:
+            continue
+        if name in native:
+            wheel = native[name]
+            if (wheel['version'] != row['version'] or wheel['format'] != 'wheel'
+                    or '-win_' in wheel['file'] or not wheel['file'].endswith('.whl')):
+                raise ValueError('Invalid Linux Core replacement for ' + name)
+            row = {**row, **wheel}
+        rows.append(row)
+    return rows
+
+
+def load(name):
+    if name == 'linux-core.json':
+        return _linux_core()
+    return json.loads((PROJECT / 'manifests' / name).read_text(encoding='utf-8'))
 
 def prune_download_cache(cache,built=()):
     """Evict only known, hash-verified inputs; leave unknown/user files alone."""
@@ -317,7 +350,10 @@ def clean_environment():
 def profile_fingerprint(profile):
     # v2 builds the venv at its final versioned path: Windows console launchers
     # embed absolute interpreter paths and must never be moved after installation.
-    data=(PROJECT/'manifests'/(profile+'.json')).read_bytes()+b'\0venv-layout-v2'
+    if profile == 'linux-core':
+        data = json.dumps(load('linux-core.json'), sort_keys=True).encode() + b'\0linux-x86_64-cp312-venv-v1'
+    else:
+        data = (PROJECT/'manifests'/(profile+'.json')).read_bytes() + b'\0venv-layout-v2'
     if profile in {'chat','core'}:data+=(PROJECT/'manifests/build.json').read_bytes()
     return hashlib.sha256(data).hexdigest()
 
@@ -345,8 +381,23 @@ print('All pinned dependency versions match')
 """
     run_logged([python,'-I','-c',code,json.dumps(expected)],log)
 
+def verify_linux_core_host():
+    """Admit the supported native runtime before writing an environment."""
+    import platform
+
+    if not sys.platform.startswith('linux') or platform.machine() != 'x86_64':
+        raise ValueError('Linux Core requires x86_64 Linux')
+    if sys.implementation.name != 'cpython' or sys.version_info[:2] != (3, 12):
+        raise ValueError('Linux Core requires CPython 3.12')
+    name, _, version = (os.confstr('CS_GNU_LIBC_VERSION') or '').partition(' ')
+    if name != 'glibc' or tuple(map(int, version.split('.')[:2])) < (2, 39):
+        raise ValueError('Linux Core requires glibc 2.39 or newer')
+
+
 def install_environment(base_python,destination,cache,profile='chat',offline=False,progress=None):
     """Build pinned sdists locally; derive a local lock only from verified inputs."""
+    if profile == 'linux-core':
+        verify_linux_core_host()
     destination=external(destination);cache=external(cache)
     fingerprint=profile_fingerprint(profile)
     marker=destination/'ffa-environment.json'

@@ -74,3 +74,4 @@ models/
 !/tests/test_external_bili_receipts.py
 !/tests/test_bili_comment_publication.py
 !/tests/test_external_bili_inbox.py
+!/tests/test_linux_deployment.py

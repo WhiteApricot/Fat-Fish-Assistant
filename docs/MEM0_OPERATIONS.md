@@ -2,7 +2,7 @@
 
 Mem0 与 QQ、飞书连接由同一个 AstrBot 进程管理。正式启用前核对 QQ 与飞书账号状态、模型配额、BGE 冷启动和持久 Qdrant 目录权限。在线数据目录由一个进程持有。部署从全新的 Principal、授权及记忆数据库开始，按现有身份绑定流程重新登记账号。
 
-Linux 无界面实例应在 AstrBot 配置中设置 `dashboard.enable=false`。FFA 受管 Dashboard 的本地密码保存使用 Windows DPAPI。
+Linux 无界面实例应在 AstrBot 配置中设置 `dashboard.enable=false`。受管 Dashboard 的本地登录信息由宿主账户保护。Windows 使用 DPAPI，Linux 使用实例私有目录内的 0600 文件。
 
 1. 停止目标实例或建立隔离新实例。保存停机前的应用、插件、配置和实例目录关系。
 2. 在目标实例的 Python 环境安装 [Mem0 依赖表](../manifests/mem0-requirements.txt)，运行 `python -m pip check`。预先准备 CPU BGE 缓存并确认服务用户可读。

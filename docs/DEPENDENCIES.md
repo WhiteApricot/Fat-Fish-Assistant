@@ -22,4 +22,22 @@ SnowLuma 仅从官方 GitHub 仓库或官方 Release 获取。任何获准的传
 
 PyPI 优先使用国内镜像匹配固定文件名，失败后回退官方 PyPI。同意使用的 GitHub 加速服务可设置 FFA_GITHUB_TRANSFER_BASE，地址需为 HTTPS。加速服务失败后回退固定官方 URL。SnowLuma 接入使用用户保存的原始官方 ZIP 或有效安装目录。本地 ZIP 校验大小与 SHA256。[Windows QQ 接入](SNOWLUMA_WINDOWS.md)
 
+## Linux Core 安装与服务
+
+支持 Ubuntu 24.04 x86_64、CPython 3.12、glibc 2.39 及以上版本。系统 Python 需要 venv 组件，服务示例需要 systemd 254+ 和统一 cgroup v2。Linux Core 使用与 Windows Core 一致的包版本，按 [Linux 原生包覆盖清单](../manifests/linux-core-x86_64.json)替换 wheel，省略 Windows 专用依赖。锁定的源包在虚拟环境外的独立构建环境中构建，安装与校验不读取系统的第三方 Python 包。
+
+从固定 FFA 版本的源码目录，以服务账户运行以下命令。预先准备并授权各目标路径。发行物、实例、venv 和下载缓存须独立存放。
+
+```sh
+python3.12 -m fat_fish_management.linux_install \
+  --instance /var/lib/ffa/instance \
+  --release /var/lib/ffa/releases/n02 \
+  --venv /opt/ffa/venv \
+  --cache /var/cache/ffa
+```
+
+离线安装增加 `--offline`，缓存须包含清单中对应的固定产物。可通过 `--reuse-release` 指定已封存发行物以复用经校验的上游文件。升级时先在独立路径准备候选版本，保留原有发行物作为回退入口。安装命令在已有实例目录处退出，以保护现有配置和数据。
+
+按 [systemd 示例](../examples/config/ffa-n02.service)配置服务。示例中 Core 与 AstrBot 驻留，DSH、Node 及媒体工具按任务启动，使用委托子组限制工具资源。Node、DSH 以及 Mem0/BGE 的独立部署和凭据仍需按对应配置启用。部署 OneBot 适配器或飞书前，应核对本机监听和凭据的权限。Linux 使用受管 FFmpeg 可执行文件 `bin/ffmpeg`。 管理页初始密码在 Linux 实例私有目录以服务账户专用的 0600 文件保存，日志只显示脱敏提示。管理页默认仅监听本机。
+
 [开发与验证流程](developer/DEVELOPMENT.md)。
