@@ -256,6 +256,32 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(tasks.status(message, "owner-id", thread)["result"]["status"], "empty_page")
 
 
+    async def test_bot_authenticated_dynamic_stays_out_of_dsh(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
+        from fat_fish.core.identity import Role
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        provider = ProviderId("qq", "fixture")
+        room = Conversation(provider, "bot", ChatKind.PRIVATE, "owner", "default")
+        message = MessageEvent(room, Account(provider, "owner"), "1", 0, "")
+        runtime = SimpleNamespace(authorize=lambda _: SimpleNamespace(role=Role.OWNER, principal_id="owner"))
+        summarize = AsyncMock()
+        read = AsyncMock(return_value='{"status":"partial","authentication":"verified_bot","text":"fixture"}')
+        with tempfile.TemporaryDirectory() as root, patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", read):
+            tasks = OwnerReadTasks(Path(root) / "queue.db", lambda: runtime,
+                                   lambda: {"global_features": {"webresearch": True}},
+                                   summarizer=SimpleNamespace(summarize=summarize))
+            url = "https://www.bilibili.com/opus/1234"
+            task = tasks.submit(message, "owner", url)
+            self.assertTrue(await tasks.scheduler.executor.run_once())
+            result = tasks.status(message, "owner", task)
+            self.assertEqual(result["state"], "succeeded")
+            self.assertEqual(result["result"]["text"], "fixture")
+            summarize.assert_not_awaited()
+            read.assert_awaited_once_with(url, include_comments=True, owner_dynamic=True)
+
     async def test_optional_summary_restarts_from_evidence_without_reading_again(self):
         from dataclasses import replace
         from types import SimpleNamespace

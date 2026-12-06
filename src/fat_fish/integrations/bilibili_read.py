@@ -641,7 +641,7 @@ async def _finish_blocking_read(callback, *args):
         raise
 
 
-async def read(reference, *, include_comments=False):
+async def read(reference, *, include_comments=False, owner_dynamic=False):
     try:
         if reference.kind == "dynamic":
             from fat_fish.external_platform.bili_dynamic_detail import WhalePublicDynamicReader
@@ -650,8 +650,24 @@ async def read(reference, *, include_comments=False):
             if not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
                 result = {"status": "unavailable", "reason": "未配置固定版 BiliWhale 动态读取工具"}
             else:
-                detail = await WhalePublicDynamicReader(cli.parent).read(reference.native_id)
+                reader = WhalePublicDynamicReader(cli.parent)
+                detail = await reader.read(reference.native_id)
                 result = dynamic_evidence(reference, detail)
+                account, profile = os.getenv("FFA_BILI_BOT_UID"), os.getenv("FFA_BILI_WHALE_PROFILE_DIR")
+                if owner_dynamic and account and profile and result["status"] == "partial" and not result["body_available"]:
+                    try:
+                        authenticated = dynamic_evidence(reference, await reader.read_authenticated(
+                            reference.native_id, profile=profile, account=account))
+                    except (OSError, ValueError, subprocess.TimeoutExpired):
+                        authenticated = {"status": "unavailable"}
+                    if authenticated.get("body_available"):
+                        result = {**authenticated, "status": "partial", "authentication": "verified_bot",
+                                  "authenticated_read_status": "body_available",
+                                  "coverage": "已核验 Bot 登录。此正文仅限主人私聊，公共可见性与媒体仍未核验。"}
+                    else:
+                        result["authenticated_read_status"] = (
+                            "body_missing" if authenticated["status"] == "partial" else "unavailable"
+                        )
         elif reference.kind == "video":
             result = await _finish_blocking_read(read_whale, reference, os.getenv("FFA_BILI_WHALE_CLI"), include_comments)
         else:
@@ -663,8 +679,8 @@ async def read(reference, *, include_comments=False):
     return json.dumps({"source": asdict(reference), **result}, ensure_ascii=False)
 
 
-async def read_target(target, *, include_comments=False):
+async def read_target(target, *, include_comments=False, owner_dynamic=False):
     reference = resolve(target)
     if reference is None:
         raise ValueError("Unsupported Bilibili source")
-    return await read(reference, include_comments=include_comments)
+    return await read(reference, include_comments=include_comments, owner_dynamic=owner_dynamic)

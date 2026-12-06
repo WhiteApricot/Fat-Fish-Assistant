@@ -183,6 +183,38 @@ class BiliWhaleReceiptTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     asyncio.run(reader.read("42&other=1"))
 
+    def test_owner_dynamic_fallback_never_upgrades_private_body_to_public_evidence(self):
+        import asyncio
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.integrations.bilibili_read import read_target
+
+        with tempfile.TemporaryDirectory() as root:
+            cli = Path(root) / "bili.mjs"
+            cli.touch()
+            target = "https://www.bilibili.com/opus/1234"
+            public = {"code": 0, "data": {"item": {"id_str": "1234", "type": "DYNAMIC_TYPE_WORD"}}}
+            verified = {"code": 0, "data": {"item": {
+                "id_str": "1234", "type": "DYNAMIC_TYPE_WORD",
+                "modules": {"module_dynamic": {"desc": {"text": "account-only body"}}},
+            }}}
+            env = {"FFA_BILI_WHALE_CLI": str(cli), "FFA_BILI_WHALE_PROFILE_DIR": root, "FFA_BILI_BOT_UID": "42"}
+            with patch.dict("os.environ", env), patch(
+                    "fat_fish.external_platform.bili_dynamic_detail.WhalePublicDynamicReader") as reader:
+                reader.return_value.read = AsyncMock(return_value=public)
+                authenticated = reader.return_value.read_authenticated = AsyncMock(return_value=verified)
+                public_result = json.loads(asyncio.run(read_target(target)))
+                self.assertEqual(public_result["authentication"], "anonymous")
+                self.assertFalse(public_result["body_available"])
+                authenticated.assert_not_awaited()
+                owner_result = json.loads(asyncio.run(read_target(target, owner_dynamic=True)))
+                authenticated.assert_awaited_once_with("1234", profile=root, account="42")
+                self.assertEqual(owner_result["authentication"], "verified_bot")
+                self.assertEqual(owner_result["status"], "partial")
+                self.assertEqual(owner_result["text"], "account-only body")
+
     def test_daily_dispatch_rechecks_evidence_and_reserved_day_before_sending(self):
         import asyncio
         import tempfile

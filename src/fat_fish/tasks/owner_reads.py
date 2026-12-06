@@ -272,11 +272,14 @@ class OwnerReadTasks:
         elif comments := seed.get("comments"):
             result = await bilibili_read.read_target_comments(seed["target"], **comments)
         else:
-            result = json.loads(await bilibili_read.read_target(seed["target"], include_comments=True))
+            reference = bilibili_read.resolve(seed["target"])
+            options = {"owner_dynamic": True} if reference and reference.kind == "dynamic" else {}
+            result = json.loads(await bilibili_read.read_target(seed["target"], include_comments=True, **options))
         if not await can_read():
             raise PermissionError("Owner external read grant changed")
         if (self.summarizer is not None and not any(key in seed for key in ("comments", "thread", "subtitles", "search"))
-                and result.get("status") in {"partial", "complete"}):
+                and result.get("status") in {"partial", "complete"}
+                and result.get("authentication") != "verified_bot"):
             return ReadSlice({"summary_evidence": result}, resume_after=0)
         return ReadSlice(result, failed=result.get("status") == "unavailable")
 

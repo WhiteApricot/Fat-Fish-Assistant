@@ -197,7 +197,8 @@ class BilibiliChatRoutingTests(unittest.IsolatedAsyncioTestCase):
                              "authentication": "anonymous", "text": "公开正文材料", "metadata": {"author": "示例"}})
         capture = AsyncMock()
         offered = []
-        async def read_and_maybe_revoke(reference, *, include_comments=False):
+        async def read_and_maybe_revoke(reference, *, include_comments=False, owner_dynamic=False):
+            self.assertFalse(owner_dynamic)
             if revoke:
                 state["_ffa_reply_superseded"] = True
             return result
@@ -217,7 +218,7 @@ class BilibiliChatRoutingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNotNone(tool)
                 await web_search.read_requested_page(event, request, tool)
 
-        read.assert_awaited_once_with(resolve(url), include_comments=False)
+        read.assert_awaited_once_with(resolve(url), include_comments=False, owner_dynamic=False)
         generic_web.assert_not_called()
         if revoke:
             self.assertNotIn("body_available", request.system_prompt)
