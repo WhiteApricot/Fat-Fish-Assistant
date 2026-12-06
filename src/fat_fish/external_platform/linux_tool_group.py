@@ -2,9 +2,12 @@
 
 import os
 from pathlib import Path
+import re
 import sys
 from time import monotonic, sleep
 from uuid import uuid4
+
+from fat_fish.external_platform.process_fence import record_guard
 
 
 _LIMITS = {
@@ -33,7 +36,10 @@ class LinuxToolGroup:
     @classmethod
     def create(cls):
         configured = os.getenv("FFA_EXTERNAL_CGROUP")
-        if not configured or not sys.platform.startswith("linux"):
+        if not sys.platform.startswith("linux"):
+            return None
+        if not configured:
+            record_guard("uncontained", "linux_process_group")
             return None
         mount = Path("/sys/fs/cgroup").resolve(strict=True)
         root = Path(configured).resolve(strict=True)
@@ -47,6 +53,7 @@ class LinuxToolGroup:
         if not total_max.isdecimal() or int(total_max) <= 0:
             raise OSError("External cgroup subtree requires a total hard memory budget")
         path = root / f"ffa-tool-{uuid4().hex}"
+        record_guard("linux_cgroup", str(path))
         path.mkdir()
         try:
             for name, value in _LIMITS.items():
@@ -58,11 +65,29 @@ class LinuxToolGroup:
             raise
         return cls(path)
 
+    @classmethod
+    def clean_previous(cls, address):
+        mount = Path("/sys/fs/cgroup").resolve(strict=True)
+        configured = os.getenv("FFA_EXTERNAL_CGROUP")
+        if not configured or not (mount / "cgroup.controllers").is_file():
+            raise OSError("Recovery requires the configured cgroup v2 mount")
+        root = Path(configured).resolve(strict=False)
+        path = Path(address)
+        if (root == mount or not root.is_relative_to(mount) or path.parent != root
+                or not re.fullmatch(r"ffa-tool-[0-9a-f]{32}", path.name)):
+            raise ValueError("Unexpected recovery cgroup")
+        if path.resolve(strict=False) != path:
+            raise ValueError("Recovery cgroup is not canonical")
+        cls(path).close()
+        _blocked_roots.discard(root)
+
     def command(self, argv):
         return (sys.executable, "-I", "-c", _JOIN, str(self.path / "cgroup.procs"), *argv)
 
     def close(self):
-        if not self.path.exists():
+        try:
+            self.path.stat()
+        except FileNotFoundError:
             return
         try:
             (self.path / "cgroup.kill").write_text("1")

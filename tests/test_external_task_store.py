@@ -55,6 +55,101 @@ class TaskStoreTests(unittest.TestCase):
 
 
 class ReadExecutorTests(unittest.IsolatedAsyncioTestCase):
+
+
+    async def test_windows_crash_reclaims_only_after_the_named_job_drains(self):
+        import asyncio
+        import json
+        import os
+        import subprocess
+        import sys
+        from fat_fish.external_platform.process_fence import worker_identity
+        from fat_fish.tasks.executor import ReadExecutor, ReadSlice
+
+        if os.name != "nt" or worker_identity() is None:
+            self.skipTest("Windows process identity required")
+        import psutil
+
+        script = r'''import asyncio, json, os, subprocess, sys
+from pathlib import Path
+from fat_fish.external_platform.dsh_stdio import DshStdio
+from fat_fish.external_platform.process_fence import track_processes, worker_identity
+from fat_fish.tasks.store import TaskStore
+
+async def hold():
+    root = Path(sys.argv[1])
+    store = TaskStore(root / "tasks.db", clock=lambda: 10)
+    lease = store.claim(2, worker=worker_identity())
+    fixture = """
+import json, os, subprocess, sys
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+request = json.loads(sys.stdin.readline())
+print(json.dumps({"jsonrpc": "2.0", "id": request["id"],
+                  "result": {"pid": os.getpid(), "child": child.pid}}), flush=True)
+sys.stdin.read()
+"""
+    with track_processes(lambda kind, name: store.record_guard(lease, kind, name)):
+        async with DshStdio([sys.executable, "-c", fixture], cwd=root, env=os.environ) as test:
+            print(json.dumps(await test.call("fixture")), flush=True)
+            await asyncio.to_thread(sys.stdin.buffer.read, 1)
+            os._exit(0)
+
+asyncio.run(hold())
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            now = [10]
+            store = TaskStore(root / "tasks.db", clock=lambda: now[0])
+            ident = store.submit("fixture", "job", {}, priority=2, expires=100)
+            original = store.claim(10)
+            self.assertTrue(store.finish(original, state="queued", document={"previous_slice": True}))
+            holder = subprocess.Popen([sys.executable, "-c", script, tmp], stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            recovered = []
+
+            async def handler(lease):
+                recovered.append(lease.checkpoint)
+                return ReadSlice({"ok": True})
+
+            executor = ReadExecutor(store, handler)
+            try:
+                output = await asyncio.wait_for(asyncio.to_thread(holder.stdout.readline), 8)
+                if not output:
+                    self.fail(holder.stderr.read())
+                processes = json.loads(output)
+                now[0] = 13
+                execution = store.expired_execution()
+                self.assertEqual(execution[0].task_id, ident)
+                self.assertEqual(execution[2][0][0], "windows_job")
+                self.assertFalse(await executor.run_once())
+                holder.communicate("x", timeout=10)
+                self.assertEqual(holder.returncode, 0)
+                self.assertTrue(await executor.run_once())
+                self.assertEqual(recovered, [{"previous_slice": True}])
+                self.assertEqual(store.status("fixture", ident)["state"], "succeeded")
+                self.assertIsNone(store.expired_execution())
+                for pid in processes.values():
+                    self.assertFalse(psutil.pid_exists(pid))
+            finally:
+                if holder.poll() is None:
+                    holder.kill()
+                holder.communicate(timeout=10)
+
+    async def test_unknown_or_uncontained_execution_stays_fenced(self):
+        from unittest.mock import patch
+        from fat_fish.external_platform.process_fence import prior_stopped
+
+        previous = {"platform": "linux", "machine": "fixture", "boot": "first", "namespace": ["one", "two"],
+                    "pid": 200, "started": 5}
+        current = {**previous, "pid": 201}
+        with patch("fat_fish.external_platform.process_fence._linux_start", return_value=10) as inspect:
+            self.assertFalse(prior_stopped(previous, [("uncontained", "linux_process_group")], current))
+            inspect.return_value = 5
+            self.assertFalse(prior_stopped(previous, [], current))
+        self.assertFalse(prior_stopped(previous, (), {**current, "namespace": ["different"]}))
+        self.assertFalse(prior_stopped(previous, (), {**current, "machine": "different"}))
+        self.assertTrue(prior_stopped(previous, [("uncontained", "linux_process_group")], {**current, "boot": "second"}))
     async def test_timeout_waits_for_cleanup_before_releasing_slot(self):
         import asyncio
         from fat_fish.tasks.executor import ReadExecutor, ReadSlice

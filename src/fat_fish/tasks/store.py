@@ -39,6 +39,18 @@ class TaskStore:
             """)
 
             db.execute("""
+                CREATE TABLE IF NOT EXISTS external_lease_owner (
+                    token TEXT PRIMARY KEY, identity TEXT NOT NULL
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS external_lease_guard (
+                    token TEXT NOT NULL, kind TEXT NOT NULL, address TEXT NOT NULL,
+                    PRIMARY KEY(token, kind, address)
+                )
+            """)
+
+            db.execute("""
                 CREATE TABLE IF NOT EXISTS external_explore_plan (
                     bot TEXT PRIMARY KEY, revision INTEGER NOT NULL, enabled INTEGER NOT NULL, config TEXT NOT NULL
                 )
@@ -216,7 +228,7 @@ class TaskStore:
                 raise ValueError("Task dedupe key already identifies another payload")
             return row["id"]
 
-    def claim(self, lease_seconds):
+    def claim(self, lease_seconds, *, worker=None):
         if lease_seconds <= 0:
             raise ValueError("Lease must have a positive lifetime")
         now = self.clock()
@@ -234,9 +246,40 @@ class TaskStore:
             token = uuid4().hex
             db.execute("UPDATE external_read_task SET state='leased', token=?, lease_until=? WHERE id=?",
                        (token, min(now + lease_seconds, row["expires"]), row["id"]))
+            if worker is not None:
+                db.execute("INSERT INTO external_lease_owner VALUES (?, ?)", (token, json.dumps(worker, allow_nan=False)))
             return Lease(row["id"], token, json.loads(row["payload"]),
                          json.loads(row["checkpoint"]) if row["checkpoint"] else None,
                          min(now + lease_seconds, row["expires"]))
+
+    def record_guard(self, lease, kind, address):
+        with self.transaction() as db:
+            if not db.execute("""
+                SELECT 1 FROM external_read_task WHERE id=? AND token=? AND state='leased' AND lease_until>?
+            """, (lease.task_id, lease.token, self.clock())).fetchone():
+                raise PermissionError("Lease no longer owns subprocess admission")
+            db.execute("INSERT OR IGNORE INTO external_lease_guard VALUES (?, ?, ?)", (lease.token, kind, address))
+
+    def expired_execution(self):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN")
+            row = db.execute("""
+                SELECT id,external_read_task.token,lease_until,identity FROM external_read_task
+                JOIN external_lease_owner USING(token)
+                WHERE state IN ('leased','cancelling') AND lease_until<=?
+            """, (self.clock(),)).fetchone()
+            if row is None:
+                return None
+            guards = db.execute("""
+                SELECT kind,address FROM external_lease_guard WHERE token=? ORDER BY kind,address
+            """, (row["token"],)).fetchall()
+        return Lease(row["id"], row["token"], {}, None, row["lease_until"]), json.loads(row["identity"]), tuple(guards)
+
+    @staticmethod
+    def _clear_supervision(db, token):
+        db.execute("DELETE FROM external_lease_owner WHERE token=?", (token,))
+        db.execute("DELETE FROM external_lease_guard WHERE token=?", (token,))
 
     def finish(self, lease, *, state, document, delay=0):
         if state not in {"queued", "succeeded", "failed"} or delay < 0:
@@ -246,19 +289,24 @@ class TaskStore:
         with self.transaction() as db:
             if self._settle_cancelled(db, lease):
                 return True
-            return db.execute("""
+            changed = db.execute("""
                 UPDATE external_read_task SET state=?, ready=?, token=NULL, lease_until=NULL,
                     checkpoint=CASE WHEN ?='queued' THEN ? ELSE checkpoint END,
                     result=CASE WHEN ?!='queued' THEN ? ELSE NULL END
                 WHERE id=? AND token=? AND state='leased' AND lease_until>?
             """, (state, now + delay, state, body, state, body, lease.task_id, lease.token, now)).rowcount == 1
+            if changed:
+                self._clear_supervision(db, lease.token)
+            return changed
 
-    @staticmethod
-    def _settle_cancelled(db, lease):
-        return db.execute("""
+    def _settle_cancelled(self, db, lease):
+        changed = db.execute("""
             UPDATE external_read_task SET state='cancelled', token=NULL, lease_until=NULL,
                 checkpoint=NULL, result=NULL WHERE id=? AND token=? AND state='cancelling'
         """, (lease.task_id, lease.token)).rowcount == 1
+        if changed:
+            self._clear_supervision(db, lease.token)
+        return changed
 
     def recover(self, lease):
         """Call only after the supervisor has confirmed the leased execution stopped."""
@@ -266,10 +314,13 @@ class TaskStore:
         with self.transaction() as db:
             if self._settle_cancelled(db, lease):
                 return True
-            return db.execute("""
+            changed = db.execute("""
                 UPDATE external_read_task SET state=CASE WHEN expires<=? THEN 'expired' ELSE 'queued' END,
                     token=NULL, lease_until=NULL WHERE id=? AND token=? AND state='leased'
             """, (now, lease.task_id, lease.token)).rowcount == 1
+            if changed:
+                self._clear_supervision(db, lease.token)
+            return changed
 
     def cancel(self, namespace, task_id):
         """Cancel queued work and discard the result of an active lease when it settles."""
@@ -289,9 +340,15 @@ class TaskStore:
             ).fetchone() is not None
 
     def status(self, namespace, task_id):
-        with self.transaction() as db:
-            row = db.execute("SELECT state, result FROM external_read_task WHERE namespace=? AND id=? AND expires>?",
-                             (namespace, task_id, self.clock())).fetchone()
+        now = self.clock()
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            db.row_factory = sqlite3.Row
+            row = db.execute("""
+                SELECT state,result,lease_until FROM external_read_task WHERE namespace=? AND id=?
+                AND (expires>? OR state IN ('leased','cancelling'))
+            """, (namespace, task_id, now)).fetchone()
         if row is None:
             return None
+        if row["state"] in {"leased", "cancelling"} and row["lease_until"] <= now:
+            return {"state": row["state"], "result": {"reason": "waiting_for_verified_teardown"}}
         return {"state": row["state"], "result": json.loads(row["result"]) if row["result"] else None}

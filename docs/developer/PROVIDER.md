@@ -23,7 +23,7 @@ N02 读取由 Provider 和工具进程完成，无浏览器或前台窗口依赖
 
 B 站聊天读取经 ReadGateway 分发，按当前对话与规范链接检查权限，工具返回后再次复核。撤回期间取得的证据不会进入模型请求。
 
-只读后台执行器按持久租约执行切片。超时后等待处理器完成清理，再释放全局槽。执行器不自动恢复运行归属不明的租约，进程终止须先由运行时监督器确认。DSH 清理失败或无法核验结束时保留持久租约与执行槽，避免后续任务与残留进程重叠。
+外部后台执行器按持久租约执行切片。超时后等待处理器完成清理，再释放全局槽。崩溃恢复先核对同机的 PID 与创建时间，再验证记录的 Windows Job 或 Linux cgroup v2 已无旧进程。失效的 leased 任务恢复已保存检查点，cancelling 转为 cancelled。租约缺少证明、外部 cgroup 不匹配、或同一次 Linux 启动中存在未受 cgroup 约束的工具时，继续保留围栏。同机 Linux 已重启可确认旧进程无法存活；平台写入仍由原账本决定，只读对账不会重发。 [Windows Job](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects) · [Linux cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)
 
 ReadScheduler 提供单个可唤醒的调度循环；关闭时等待已领取切片完成或清理，队列中的后续工作仍可恢复。生产宿主接入前须配置持久权限验证和进程监督。
 
@@ -43,7 +43,7 @@ DSH 0.2.2-rc.5 的 sdk-minimal 探测使用 deepseek-official 路由。正常退
 
 主人可以在原私聊使用 /bili cancel <ID>。运行中的取消先持久化为 cancelling，执行器检测后取消切片并等待处理器清理，再丢弃结果并释放执行槽。进程崩溃后的回收仍需确认原执行已停止。关闭联网后依然可以取消已有任务。
 
-固定 BiliWhale 只读命令也通过受控进程树运行。Windows 使用 Job Object，Linux 使用独立进程组并在读取结束或超时后回收。无法证明异常停机前的进程树已清空时，持久租约依然保持围栏。
+固定 BiliWhale 命令沿用相同的受控进程树。Windows 在释放启动握手前将子进程加入带名称的 Job，Linux 在启动工具前进入已配置的 cgroup。配置有 cgroup 的 Linux 恢复只清理租约记录的工具子组。未配置 cgroup 时，进程组清理只用于当前执行者所见的退出和取消。
 
 B 站私信入站存储为已验身份、会话授权的归一化文本页提供事务推进游标与消息去重，并映射到既有 MessageEvent。正式宿主接入时仍需将确认回执绑定到入站接收结果。
 

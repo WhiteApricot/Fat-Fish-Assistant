@@ -2,7 +2,11 @@
 
 import ctypes as c
 from ctypes import wintypes as w
+import re
 import time
+from uuid import uuid4
+
+from fat_fish.external_platform.process_fence import record_guard
 
 
 class _BasicLimits(c.Structure):
@@ -38,10 +42,13 @@ WAIT_AND_LAUNCH = (
 
 
 class WindowsJob:
-    def __init__(self, pid):
+    @staticmethod
+    def _kernel():
         api = c.WinDLL("kernel32", use_last_error=True)
         api.CreateJobObjectW.argtypes = (c.c_void_p, w.LPCWSTR)
         api.CreateJobObjectW.restype = w.HANDLE
+        api.OpenJobObjectW.argtypes = (w.DWORD, w.BOOL, w.LPCWSTR)
+        api.OpenJobObjectW.restype = w.HANDLE
         api.SetInformationJobObject.argtypes = (w.HANDLE, c.c_int, c.c_void_p, w.DWORD)
         api.OpenProcess.argtypes = (w.DWORD, w.BOOL, w.DWORD)
         api.OpenProcess.restype = w.HANDLE
@@ -49,10 +56,20 @@ class WindowsJob:
         api.CloseHandle.argtypes = (w.HANDLE,)
         api.TerminateJobObject.argtypes = (w.HANDLE, w.UINT)
         api.QueryInformationJobObject.argtypes = (w.HANDLE, c.c_int, c.c_void_p, w.DWORD, c.c_void_p)
-        self._api = api
-        self._handle = api.CreateJobObjectW(None, None)
+        return api
+
+    def __init__(self, pid):
+        self._api = api = self._kernel()
+        name = "Global\\FFA-external-" + uuid4().hex
+        tracked = record_guard("windows_job", name)
+        c.set_last_error(0)
+        self._handle = api.CreateJobObjectW(None, name if tracked else None)
+        error = c.get_last_error()
         if not self._handle:
-            raise c.WinError(c.get_last_error())
+            raise c.WinError(error)
+        if tracked and error == 183:
+            self.close()
+            raise OSError("External Windows job name was already allocated")
         try:
             limits = _ExtendedLimits()
             limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -69,6 +86,25 @@ class WindowsJob:
         except BaseException:
             self.close()
             raise
+
+    @classmethod
+    def clean_previous(cls, name):
+        prefix = "Global\\FFA-external-"
+        if not name.startswith(prefix) or not re.fullmatch(r"[0-9a-f]{32}", name[len(prefix):]):
+            raise ValueError("Unexpected Windows job name")
+        api = cls._kernel()
+        handle = api.OpenJobObjectW(0x0004 | 0x0008, False, name)  # QUERY | TERMINATE
+        if not handle:
+            error = c.get_last_error()
+            if error == 2:  # Job objects are destroyed only after associated processes terminate.
+                return
+            raise c.WinError(error)
+        job = cls.__new__(cls)
+        job._api, job._handle = api, handle
+        try:
+            job.terminate_and_wait()
+        finally:
+            job.close()
 
     def terminate_and_wait(self):
         if not self._api.TerminateJobObject(self._handle, 1):
