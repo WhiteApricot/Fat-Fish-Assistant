@@ -84,15 +84,19 @@ class WhalePrivateReaderTests(unittest.IsolatedAsyncioTestCase):
             root = Path(directory)
             tools = root / "tools"
             (tools / "lib").mkdir(parents=True)
-            (root / "lib").mkdir()
             profile = root / "profile"
             (profile / ".bili-ai").mkdir(parents=True)
             (profile / ".bili-ai/credentials.json").write_text("{}", encoding="utf-8")
-            (root / "lib/auth.js").write_text("export const verifyAccount = async () => ({mid:'123'});",
-                                               encoding="utf-8")
-            (root / "package.json").write_text('{"type":"module"}', encoding="utf-8")
+            (tools / "lib/cred.mjs").write_text(
+                "export const loadCred = () => ({sessdata:'synthetic-not-a-cookie',bili_jct:'0'.repeat(32)});"
+                "export const looksLikeJct = () => true;", encoding="utf-8")
+            (tools / "lib/json-exact.mjs").write_text(
+                "export const exactJson = reply => reply.json();", encoding="utf-8")
             (tools / "lib/msgfeed.mjs").write_text("export const makeHeaders = () => ({});", encoding="utf-8")
-            (tools / "lib/traffic.mjs").write_text("export const guardedFetch = () => {};", encoding="utf-8")
+            (tools / "lib/traffic.mjs").write_text(
+                "export const guardedFetch = async (url, options) => {"
+                "if (!url.endsWith('/x/web-interface/nav') || options.redirect !== 'error') throw Error();"
+                "return Response.json({code:0,data:{isLogin:true,mid:123}});};", encoding="utf-8")
             (tools / "lib/dm-history.mjs").write_text(
                 "export const readHistory = async peer => {const row = "
                 "{sender:peer, type:1, key:'m', ts:4, text:'fixture'};"
@@ -238,17 +242,16 @@ class BiliDeliveryTests(unittest.IsolatedAsyncioTestCase):
             tools = root / "tools"
             profile = root / "profile"
             fixtures = {
-                "package.json": '{"type":"module"}',
-                "lib/auth.js": "export async function verifyAccount() { return {mid:'123'} }",
                 "tools/commands/dm.mjs": "",
-                "tools/lib/cred.mjs": '''export const loadCred = () => ({bili_jct:'0'.repeat(32)})
-export const missingForWrite = () => []
+                "tools/lib/cred.mjs": '''export const loadCred = () => ({sessdata:'synthetic-not-a-cookie',bili_jct:'0'.repeat(32)})
 export const looksLikeJct = () => true''',
                 "tools/lib/msgfeed.mjs": "export const makeHeaders = () => ({})",
                 "tools/lib/json-exact.mjs": "export const exactJson = response => response.json()",
                 "tools/lib/traffic.mjs": '''import { appendFileSync } from 'node:fs'
 import path from 'node:path'
 export async function guardedFetch(url, options) {
+  if (url === 'https://api.bilibili.com/x/web-interface/nav' && options.redirect === 'error')
+    return Response.json({code:0,data:{isLogin:true,mid:123}})
   if (url === 'https://api.bilibili.com/x/relation?fid=456')
     return new Response(JSON.stringify({code:0,data:{mid:456,attribute:6}}))
   if (url !== 'https://api.vc.bilibili.com/web_im/v1/web_im/send_msg' || options.method !== 'POST')
