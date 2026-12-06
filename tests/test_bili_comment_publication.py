@@ -58,6 +58,30 @@ class CommentPublicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await receipt(), "succeeded")
         self.publisher.submit.assert_awaited_once()
 
+    async def test_verified_readback_durably_hands_off_only_public_interaction_metadata(self):
+        origin = '["origin-room","owner-account"]'
+        self.version, self.digest = self.ledger.save(
+            "owner", "operation", comment_document(self.intent, "42", experience_origin=origin), previous_version=1,
+        )
+        self.approve()
+        self.publisher.read_public.return_value = None
+        self.assertEqual(await self.dispatch(), "unknown")
+        self.assertEqual(self.ledger.due_experiences(), [])
+        self.publisher.read_public.return_value = self.row
+        args = "owner", "operation", self.version, self.digest
+        self.assertEqual(await self.service.reconcile(*args, authorize=lambda: True), "succeeded")
+        reopened = PublicationStore(self.ledger.path, clock=lambda: self.timeline[0])
+        expected = ("operation", "owner", self.intent.target, origin, "60", "42", 100, True)
+        self.assertEqual(reopened.due_experiences(), [expected])
+        reopened.finish_experience("operation", retry=True)
+        self.assertEqual(reopened.due_experiences(), [])
+        self.timeline[0] += 60
+        self.assertEqual(reopened.due_experiences(), [expected])
+        reopened.finish_experience("operation")
+        self.assertEqual(await self.service.reconcile(*args, authorize=lambda: True), "succeeded")
+        self.assertEqual(reopened.due_experiences(), [])
+        self.publisher.submit.assert_awaited_once()
+
     async def test_missing_tool_credentials_do_not_consume_dispatch_again(self):
         self.approve()
         self.publisher.submit.side_effect = NotSubmitted("profile_of_tool")

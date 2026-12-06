@@ -48,6 +48,9 @@ class PublicationStore:
                     id TEXT PRIMARY KEY, version INTEGER NOT NULL, dynamic_id TEXT NOT NULL,
                     account TEXT NOT NULL, submitted_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS publication_experience (
+                    id TEXT PRIMARY KEY, ready REAL NOT NULL, expires REAL NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS publication_approval_event (
                     event TEXT PRIMARY KEY
                 );
@@ -195,11 +198,46 @@ class PublicationStore:
             raise ValueError("Verified evidence required")
         state = "succeeded" if succeeded else "failed"
         with self._transaction() as db:
-            return db.execute("""
+            row = db.execute("""
                 UPDATE publication SET state=?, evidence=?
                 WHERE id=? AND owner=? AND version=? AND digest=? AND state='unknown'
-            """, (state, evidence, operation, owner, version, digest)).rowcount == 1
+                RETURNING body
+            """, (state, evidence, operation, owner, version, digest)).fetchone()
+            if row is None:
+                return False
+            payload = json.loads(row["body"])
+            if succeeded and payload.get("kind") == "bilibili_comment" and payload.get("experience_origin"):
+                now = self.clock()
+                db.execute("""
+                    INSERT INTO publication_experience
+                    SELECT id, ?, ? FROM publication_submission WHERE id=? AND version=?
+                """, (now, now + 86400, operation, version))
+            return True
 
+
+    def due_experiences(self):
+        now = self.clock()
+        with self._transaction() as db:
+            db.execute("DELETE FROM publication_experience WHERE expires<=?", (now,))
+            rows = db.execute("""
+                SELECT p.id, p.owner, json_extract(p.body, '$.target') AS target,
+                    json_extract(p.body, '$.experience_origin') AS origin,
+                    json_type(p.body, '$.root') = 'text' AS reply,
+                    s.dynamic_id, s.account, s.submitted_at
+                FROM publication_experience x JOIN publication p USING(id)
+                JOIN publication_submission s USING(id, version)
+                WHERE x.ready<=? AND p.state='succeeded'
+                ORDER BY x.ready, x.id LIMIT 4
+            """, (now,)).fetchall()
+        return [(row["id"], row["owner"], row["target"], row["origin"], row["dynamic_id"],
+                 row["account"], row["submitted_at"], bool(row["reply"])) for row in rows]
+
+    def finish_experience(self, operation, *, retry=False):
+        with self._transaction() as db:
+            if retry:
+                db.execute("UPDATE publication_experience SET ready=? WHERE id=?", (self.clock() + 60, operation))
+            else:
+                db.execute("DELETE FROM publication_experience WHERE id=?", (operation,))
 
     def daily_policy(self, owner):
         with closing(sqlite3.connect(self.path, timeout=5)) as db:

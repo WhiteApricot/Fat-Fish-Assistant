@@ -10,8 +10,11 @@ from fat_fish.communication.model import NotSubmitted
 from fat_fish.external_platform.bili_comment_post import CommentIntent
 
 
-def comment_document(intent, account):
-    return {"kind": "bilibili_comment", "account": account, **asdict(intent)}
+def comment_document(intent, account, *, experience_origin=None):
+    payload = {"kind": "bilibili_comment", "account": account, **asdict(intent)}
+    if experience_origin is not None:
+        payload["experience_origin"] = experience_origin
+    return payload
 
 
 def comment_matches(row, intent, reply, account, submitted_at, now):
@@ -29,6 +32,7 @@ class CommentPublication:
 
     def _intent(self, payload):
         data = dict(payload)
+        data.pop("experience_origin", None)
         if data.pop("kind", None) != "bilibili_comment" or data.pop("account", None) != self.publisher.account:
             return None
         try:

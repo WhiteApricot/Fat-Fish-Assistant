@@ -113,7 +113,7 @@ class Mem0GatewayMemory:
     def authorize_source(self, reference, principal):
         try:
             authority = json.loads(reference)
-            if len(authority) == 5 and authority[0] == "bot-exploration":
+            if len(authority) == 5 and authority[0] in {"bot-exploration", "bot-interaction"}:
                 _, bot, owner, room_key, subject = authority
                 if (not bot or bot != os.getenv("FFA_BILI_BOT_UID") or principal != self.bot_experience_subject(bot)
                         or self.options().get("content_cards") is not True):
@@ -211,6 +211,51 @@ class Mem0GatewayMemory:
             receipt, scope, summary, subject, source_kind="content_read", role="confirmed",
             occurred_at=time.time(), source_ref=reference.url, delivery_ref=receipt, authorization_ref=auth_ref,
             card=ContentCard(label, summary, reference.url),
+        ))
+
+    async def flush_publication_experiences(self, ledger_path):
+        from fat_fish.external_platform.publication import PublicationStore
+
+        runtime = self.runtime
+        if runtime is None or not runtime.ready or not ledger_path.is_file():
+            return
+        ledger = await asyncio.to_thread(PublicationStore, ledger_path)
+        for observation in await asyncio.to_thread(ledger.due_experiences):
+            outcome = await self._record_publication_experience(runtime, *observation)
+            await asyncio.to_thread(ledger.finish_experience, observation[0], retry=outcome == "busy")
+
+    async def _record_publication_experience(self, runtime, operation, owner, target, origin,
+                                             reply_id, account, occurred, reply):
+        from fat_fish.integrations.bilibili_read import resolve
+
+        reference = resolve(target)
+        if reference is None or reference.url != target or reference.kind not in {"video", "dynamic"}:
+            return "denied"
+        if (self.settings.get("content_cards") is not True or account != os.getenv("FFA_BILI_BOT_UID")
+                or not isinstance(reply_id, str) or not re.fullmatch(r"[1-9][0-9]{0,23}", reply_id)):
+            return "denied"
+        try:
+            coordinates = json.loads(origin)
+            if not isinstance(coordinates, list) or len(coordinates) != 2:
+                return "denied"
+            room, actor = coordinates
+            if not isinstance(room, str) or not isinstance(actor, str):
+                return "denied"
+        except (TypeError, ValueError):
+            return "denied"
+        subject = self.bot_experience_subject(account)
+        access = key("bot-interaction", account, owner, room, actor)
+        if not await asyncio.to_thread(self.authorize_source, access, subject):
+            return "denied"
+        scope = self.public_scope(subject)
+        if not await runtime.enabled(scope):
+            return "denied"
+        receipt = hashlib.sha256(key("bot-interaction", account, operation, reply_id).encode()).hexdigest()
+        verb = "发布公开回复" if reply else "发布公开评论"
+        text = f"FFA {verb}，已独立核验。来源：{reference.url}"
+        return await runtime.submit(SourceEvent(
+            receipt, scope, text, subject, source_kind="public_activity", role="confirmed",
+            occurred_at=occurred, source_ref=reference.url, delivery_ref=receipt, authorization_ref=access,
         ))
 
     async def record_content_feedback(self, message, principal, target, text, authorize):

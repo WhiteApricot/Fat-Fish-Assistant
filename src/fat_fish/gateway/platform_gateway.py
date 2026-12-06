@@ -248,10 +248,15 @@ class PlatformGateway:
                     summarizer = configured_dsh(scratch_root=self.path.parent.resolve())
                 except ValueError:
                     logger.warning("FFA DSH launcher configuration is invalid")
+
+            async def publication_experiences():
+                await self.memory_bridge.flush_publication_experiences(self.path.with_name("ffa-external-operations.db"))
+
             self._external_reads = OwnerReadTasks(self.path.with_name("ffa-external-reads.db"),
                                                   self.communication, self.chat_settings.read,
                                                   summarizer=summarizer,
-                                                  memory_handoff=self.memory_bridge.exploration_completed)
+                                                  memory_handoff=self.memory_bridge.exploration_completed,
+                                                  maintenance=publication_experiences)
             self._external_reads.daily_summary = self._daily_summaries(self._external_reads)
         self._external_reads.scheduler.start()
         return self._external_reads
@@ -806,7 +811,9 @@ class PlatformGateway:
             def save():
                 if not authorized():
                     raise PermissionError("Owner admission changed")
-                ledger.save(principal, operation, comment_document(intent, uid), previous_version=0)
+                origin = (self.memory_bridge.authorization_ref(message)
+                          if self.memory_bridge.options().get("content_cards") is True else None)
+                ledger.save(principal, operation, comment_document(intent, uid, experience_origin=origin), previous_version=0)
 
             await asyncio.to_thread(save)
         elif action == "edit" and len(args) >= 4:
@@ -822,7 +829,10 @@ class PlatformGateway:
                 body = message.text.split(maxsplit=5)[-1]
                 intent = CommentIntent(values["target"], values["oid"], values["comment_type"], body,
                                        values["root"], values["parent"])
-                ledger.save(principal, operation, comment_document(intent, uid), previous_version=int(args[2]))
+                origin = (self.memory_bridge.authorization_ref(message)
+                          if self.memory_bridge.options().get("content_cards") is True else None)
+                ledger.save(principal, operation, comment_document(intent, uid, experience_origin=origin),
+                            previous_version=int(args[2]))
                 return True
 
             if int(args[2]) < 1 or not await asyncio.to_thread(edit):

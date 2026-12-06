@@ -107,6 +107,32 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(event.get_extra("_ffa_memory_evidence"))
         self.assertTrue(await self.bridge.reply_valid(event))
 
+    async def test_verified_interaction_uses_public_bot_subject_and_current_source(self):
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.core.identity import Role
+
+        message = self.event("公开回复").get_extra("_ffa_message_event")
+        self.bridge.settings["content_cards"] = True
+        current = SimpleNamespace(principal_id="principal", role=Role.OWNER)
+        permissions = SimpleNamespace(conversation=lambda *_: current)
+        self.bridge.gateway.communication = lambda: SimpleNamespace(permissions=permissions)
+        self.bridge.options = lambda: {"content_cards": True}
+        runtime = SimpleNamespace(enabled=AsyncMock(return_value=True), submit=AsyncMock(return_value="accepted"))
+        url = "https://www.bilibili.com/opus/1234"
+        origin = self.bridge.authorization_ref(message)
+        args = runtime, "op", "principal", url, origin, "60", "42", 100, True
+        with patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}):
+            self.assertEqual(await self.bridge._record_publication_experience(*args), "accepted")
+            item = runtime.submit.await_args.args[0]
+            self.assertEqual((item.scope.kind, item.principal, item.source_kind),
+                             ("public", self.bridge.bot_experience_subject("42"), "public_activity"))
+            self.assertEqual(item.source_ref, url)
+            self.assertIsNone(item.card)
+            self.assertIn("公开回复", item.text)
+            current.role = Role.MEMBER
+            self.assertEqual(await self.bridge._record_publication_experience(*args), "denied")
+        runtime.submit.assert_awaited_once()
+
     async def test_bili_feedback_only_submits_private_explicit_content_evidence(self):
         message = self.event("这条片子很好").get_extra("_ffa_message_event")
         group = self.event("这条片子很好", group=True).get_extra("_ffa_message_event")

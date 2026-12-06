@@ -10,12 +10,13 @@ logger = logging.getLogger(__name__)
 
 
 class ReadScheduler:
-    def __init__(self, executor: ReadExecutor, *, poll_interval: float = 1, enqueue_due=None):
+    def __init__(self, executor: ReadExecutor, *, poll_interval: float = 1, enqueue_due=None, maintenance=None):
         if not 0 < poll_interval <= 60:
             raise ValueError("External read poll interval must be bounded")
         self.executor = executor
         self.poll_interval = poll_interval
         self.enqueue_due = enqueue_due
+        self.maintenance = maintenance
         self._wake = asyncio.Event()
         self._stop = asyncio.Event()
         self._runner: asyncio.Task | None = None
@@ -40,12 +41,15 @@ class ReadScheduler:
         next_plan = 0.0
         while not self._stop.is_set():
             self._wake.clear()
-            if self.enqueue_due is not None and monotonic() >= next_plan:
+            if monotonic() >= next_plan:
                 next_plan = monotonic() + 30
                 try:
-                    await asyncio.to_thread(self.enqueue_due)
+                    if self.enqueue_due is not None:
+                        await asyncio.to_thread(self.enqueue_due)
+                    if self.maintenance is not None:
+                        await asyncio.wait_for(self.maintenance(), timeout=3)
                 except Exception as exc:
-                    logger.warning("External exploration plan unavailable (%s)", type(exc).__name__)
+                    logger.warning("External queue maintenance unavailable (%s)", type(exc).__name__)
             try:
                 claimed = await self.executor.run_once()
             except Exception:

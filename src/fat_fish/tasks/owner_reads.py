@@ -19,7 +19,7 @@ from fat_fish.tasks.store import TaskStore
 
 
 class OwnerReadTasks:
-    def __init__(self, path, runtime, settings, *, summarizer=None, memory_handoff=None):
+    def __init__(self, path, runtime, settings, *, summarizer=None, memory_handoff=None, maintenance=None):
         self.store = TaskStore(path)
         self.runtime = runtime
         self.settings = settings
@@ -27,7 +27,7 @@ class OwnerReadTasks:
         self.memory_handoff = memory_handoff
         self.daily_summary = None
         self.scheduler = ReadScheduler(ReadExecutor(self.store, self._slice, timeout=45),
-                                       enqueue_due=self.enqueue_due)
+                                       enqueue_due=self.enqueue_due, maintenance=maintenance)
 
     @staticmethod
     def namespace(message, principal):
