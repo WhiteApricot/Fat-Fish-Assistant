@@ -185,6 +185,69 @@ class DailyPolicyCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("独立核验", await command(reconcile, "reconcile-1"))
 
 
+    async def test_publication_file_preview_routes_to_current_private_owner_and_records_hash(self):
+        from contextlib import closing
+        import hashlib
+        from pathlib import Path
+        import re
+        import sqlite3
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.communication.model import Account, Capability, ChatKind, Conversation, ProviderId
+        from fat_fish.core.identity import Role as CoreRole
+        from fat_fish.gateway.platform_gateway import PlatformGateway
+
+        with tempfile.TemporaryDirectory() as root:
+            gateway = object.__new__(PlatformGateway)
+            gateway.path = Path(root) / "ffa.db"
+            gateway._send_command_receipt = AsyncMock(return_value="submitted")
+            owner = SimpleNamespace(role=CoreRole.OWNER, principal_id="owner")
+            provider = ProviderId("lark", "fixture")
+            room = Conversation(provider, "bot", ChatKind.PRIVATE, "actor", "actor")
+            actor = Account(provider, "actor")
+            document = {}
+            delivered = []
+
+            def render(directory, text, format):
+                document["text"] = text
+                path = Path(directory) / ("sample." + format)
+                path.write_bytes(text.encode("utf-8"))
+                return path
+
+            async def deliver(sender, target, outgoing, token, *, recheck):
+                self.assertEqual((sender, target), (actor, room))
+                self.assertTrue(recheck())
+                self.assertEqual(token, "bili-preview:" + ("file-preview" if not delivered else "retry-preview"))
+                path = Path(outgoing.media[0].reference)
+                self.assertEqual(outgoing.media[0].kind, "file")
+                self.assertEqual(path.read_text(encoding="utf-8"), document["text"])
+                delivered.append(path)
+                return len(delivered) > 1
+
+            runtime = SimpleNamespace(
+                authorize=lambda _: owner, send=deliver,
+                connections={provider: SimpleNamespace(provider=SimpleNamespace(capabilities={Capability.FILE}))},
+            )
+
+            async def command(text, event_id):
+                message = SimpleNamespace(text=text, event_id=event_id, media=(), conversation=room, sender=actor)
+                return await gateway._bili_command(runtime, message, owner, text.split(), object())
+
+            with patch("fat_fish.external_platform.publication_preview.render_publication_preview", side_effect=render):
+                self.assertIn("未确认完整预览送达", await command("/bili publish draft 中文\n第二行", "file-preview"))
+                confirm = re.search(r"/bili publish approve .*", document["text"]).group()
+                self.assertIn("尚未完成预览", await command(confirm, "denied"))
+                self.assertIsNone(await command("/bili publish preview file-preview word", "retry-preview"))
+                self.assertIn("中文\n第二行", document["text"])
+                self.assertIn("已记录", await command(confirm, "approved"))
+            gateway._send_command_receipt.assert_not_awaited()
+            self.assertTrue(all(not path.exists() for path in delivered))
+            with closing(sqlite3.connect(gateway.path.with_name("ffa-external-operations.db"))) as db:
+                self.assertEqual(db.execute("SELECT format, sha256 FROM publication_preview").fetchone(),
+                                 ("word", hashlib.sha256(document["text"].encode()).hexdigest()))
+
+
     async def test_comment_command_requires_owner_and_a_completed_comment_sample(self):
         from pathlib import Path
         from os import environ

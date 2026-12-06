@@ -4,6 +4,7 @@ from datetime import datetime, time as daytime, timedelta
 import hashlib
 import json
 import math
+import re
 import sqlite3
 import time
 from zoneinfo import ZoneInfo
@@ -25,6 +26,10 @@ class PublicationStore:
                 CREATE TABLE IF NOT EXISTS publication_version (
                     id TEXT NOT NULL, version INTEGER NOT NULL, body TEXT NOT NULL,
                     digest TEXT NOT NULL, PRIMARY KEY (id, version)
+                );
+                CREATE TABLE IF NOT EXISTS publication_preview (
+                    id TEXT NOT NULL, version INTEGER NOT NULL, format TEXT NOT NULL,
+                    sha256 TEXT NOT NULL, PRIMARY KEY (id, version, format, sha256)
                 );
                 CREATE TABLE IF NOT EXISTS publication_daily_policy (
                     owner TEXT PRIMARY KEY, revision INTEGER NOT NULL, timezone TEXT,
@@ -92,12 +97,21 @@ class PublicationStore:
             return None
         return {"version": row["version"], "digest": row["digest"], "payload": json.loads(row["body"])}
 
-    def previewed(self, owner, operation, version, digest):
+    def previewed(self, owner, operation, version, digest, *, artifact=None):
+        if artifact is not None:
+            format, sha256 = artifact
+            if format not in {"pdf", "word", "text"} or not re.fullmatch(r"[a-f0-9]{64}", sha256):
+                raise ValueError("Invalid publication preview receipt")
         with self._transaction() as db:
-            return db.execute("""
+            if not db.execute("""
                 UPDATE publication SET state='previewed'
                 WHERE id=? AND owner=? AND version=? AND digest=? AND state='draft'
-            """, (operation, owner, version, digest)).rowcount == 1
+                        """, (operation, owner, version, digest)).rowcount:
+                return False
+            if artifact is not None:
+                db.execute("INSERT INTO publication_preview VALUES (?, ?, ?, ?)",
+                           (operation, version, format, sha256))
+            return True
 
     def approve(self, owner, operation, version, digest, event, *, expires):
         if not event or not self.clock() < expires <= self.clock() + 300:

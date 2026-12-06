@@ -810,7 +810,7 @@ class PlatformGateway:
         from fat_fish.external_platform.publication import PublicationStore
 
         usage = ("/bili publish draft <正文>、/bili publish edit <ID> <当前版本> <正文>、"
-                 "/bili publish preview <ID>、/bili publish <approve|send|reconcile> <ID> <版本> <指纹>")
+                 "/bili publish preview <ID> [pdf|word|text]、/bili publish <approve|send|reconcile> <ID> <版本> <指纹>")
         principal = admission.principal_id
 
         def is_owner():
@@ -854,7 +854,10 @@ class PlatformGateway:
             previous = int(args[2])
             if previous < 1:
                 return usage
-        elif action != "preview" or len(args) != 2:
+        elif action != "preview" or len(args) not in {2, 3}:
+            return usage
+        format = args[2] if action == "preview" and len(args) == 3 else "pdf"
+        if format not in {"pdf", "word", "text"}:
             return usage
 
         def prepare():
@@ -879,11 +882,43 @@ class PlatformGateway:
         version, digest = draft["version"], draft["digest"]
         receipt = (f"B 站动态完整文本预览（公开，纯文本）\n草稿 {operation} · 版本 {version}\n"
                    f"{document['body']}\n\n确认命令：/bili publish approve {operation} {version} {digest}")
-        if await self._send_command_receipt(
-                event, None, receipt, management=True, authorized=lambda: asyncio.to_thread(is_owner)) != "submitted":
-            return f"未确认完整预览送达。请使用 /bili publish preview {operation} 重试。"
+        artifact = await self._deliver_publication_preview(runtime, message, event, format, receipt, is_owner)
+        if artifact is None:
+            return f"未确认完整预览送达。若会话中未收到，可使用 /bili publish preview {operation} 重新预览。"
         if await asyncio.to_thread(is_owner):
-            await asyncio.to_thread(ledger.previewed, principal, operation, version, digest)
+            await asyncio.to_thread(ledger.previewed, principal, operation, version, digest, artifact=artifact)
+        return None
+
+    async def _deliver_publication_preview(self, runtime, message, event, format, receipt, is_owner):
+        import hashlib
+        from tempfile import TemporaryDirectory
+
+        from fat_fish.communication.model import Media, Outgoing
+        from fat_fish.external_platform.publication_preview import PREVIEW_MIME, render_publication_preview
+
+        room = message.conversation
+        slot = getattr(runtime, "connections", {}).get(getattr(room, "provider", None))
+        if format != "text" and slot is not None and Capability.FILE in slot.provider.capabilities:
+            with TemporaryDirectory(prefix="ffa-bili-preview-", dir=self.path.parent) as folder:
+                try:
+                    path = await asyncio.to_thread(render_publication_preview, folder, receipt, format)
+                    preview_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+                except (ImportError, OSError, ValueError) as exc:
+                    logger.info("FFA publication file preview unavailable (%s)", type(exc).__name__)
+                else:
+                    media = Media("file", str(path), PREVIEW_MIME[format], path.name)
+                    try:
+                        confirmed = await runtime.send(
+                            message.sender, room, Outgoing("", (media,)),
+                            "bili-preview:" + message.event_id, recheck=is_owner,
+                        )
+                    except (LookupError, OSError, PermissionError, ValueError, RuntimeError) as exc:
+                        logger.info("FFA publication file preview not confirmed (%s)", type(exc).__name__)
+                        return None
+                    return (format, preview_sha) if confirmed else None
+        if await self._send_command_receipt(
+                event, None, receipt, management=True, authorized=lambda: asyncio.to_thread(is_owner)) == "submitted":
+            return "text", hashlib.sha256(receipt.encode()).hexdigest()
         return None
 
     @staticmethod

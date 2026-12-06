@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "target": "linux-x86_64-cp312-glibc2.39",
-  "base_sha256": "cab278b7d112337d575b05cdf6e7e9852e899d8ee0ac1795ae3d2b1193b63a3b",
+  "base_sha256": "d58757a60fca8c6509a43a08eb8a5019b891cfab1b72a3900cf3856c84c727b0",
   "omit": [
     "pywin32",
     "win32_setctime"
@@ -93,6 +93,14 @@
       "file": "markupsafe-3.0.4-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl",
       "sha256": "8e124f974786f831d6043728e38296969d3579db8896fe004682f5758e613581",
       "url": "https://files.pythonhosted.org/packages/4f/a7/aeedb5140afa41fc74c225e9184ab96723a6e873b6ee1c9fede7283456d8/markupsafe-3.0.4-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl",
+      "format": "wheel"
+    },
+    {
+      "name": "lxml",
+      "version": "6.1.3",
+      "file": "lxml-6.1.3-cp312-cp312-manylinux_2_26_x86_64.manylinux_2_28_x86_64.whl",
+      "sha256": "909f4e927bb051f7740d6367285fc60cdcfdaf0258c2dba4ff5ba7eadadc250c",
+      "url": "https://files.pythonhosted.org/packages/0a/20/e022dbc6b4753a9bc9fc5fb28a27163430c1731b9913997f6544c1b2518c/lxml-6.1.3-cp312-cp312-manylinux_2_26_x86_64.manylinux_2_28_x86_64.whl",
       "format": "wheel"
     },
     {
