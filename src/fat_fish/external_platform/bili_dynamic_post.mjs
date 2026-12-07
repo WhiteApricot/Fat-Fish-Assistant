@@ -1,24 +1,49 @@
-// Run the pinned platform publisher, guarding the exact outbound request.
+// Run the pinned dynamic publisher, fencing every write against the approved payload.
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import readline from 'node:readline'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-const [, , tools, uid] = process.argv
+const [, , tools, uid, scratch] = process.argv
 if (!path.isAbsolute(tools) || !/^[1-9][0-9]{0,23}$/.test(uid ?? '')) process.exit(2)
 const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
 const lines = input[Symbol.asyncIterator]()
 const send = frame => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n')
 const call = JSON.parse((await lines.next()).value)
-if (call.jsonrpc !== '2.0' || call.method !== 'publication/submit' || !Number.isSafeInteger(call.id)) process.exit(2)
+const image = call.method === 'publication/submit-image'
+if (call.jsonrpc !== '2.0' || (!image && call.method !== 'publication/submit') ||
+    !Number.isSafeInteger(call.id)) process.exit(2)
 const text = call.params?.body
-if (typeof text !== 'string') process.exit(2)
-if (!text.trim() || Buffer.byteLength(text) > 1500 || text.startsWith('--')) process.exit(2)
-const script = path.join(tools, 'commands', 'dynamic.mjs')
+if (typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > 1500 || text.startsWith('--')) process.exit(2)
+const script = path.join(tools, 'commands', image ? 'dynamic-image.mjs' : 'dynamic.mjs')
+const imagePath = image && path.isAbsolute(scratch ?? '') ? path.join(scratch, 'approved.png') : null
+const digest = data => createHash('sha256').update(data).digest('hex')
+if (image && (!imagePath || !/^[a-f0-9]{64}$/.test(call.params.sha256) ||
+    !Number.isSafeInteger(call.params.width) || !Number.isSafeInteger(call.params.height))) process.exit(2)
 const fetch = globalThis.fetch
 let loginCookie
-let attempt = false
+let upload
+let attemptedUpload = false
+let attemptedPublish = false
 let submitted = false
 let resultId
+
+async function authorize(stage) {
+  const id = image ? 'authorize-' + stage : 'authorize'
+  const params = image ? { uid, stage } : { uid }
+  send({ id, method: 'publication/authorize', params })
+  const allowed = JSON.parse((await lines.next()).value)
+  if (allowed.jsonrpc !== '2.0' || allowed.id !== id || allowed.result !== true)
+    throw new Error('Publication authorization revoked')
+  submitted = true
+}
+
+function approvedImageReference(value) {
+  return typeof value === 'string' &&
+    /^https:\/\/i[012]\.hdslb\.com\/bfs\/new_dyn\/[a-zA-Z0-9/_-]+\.(?:png|jpg|jpeg|webp)$/.test(value)
+}
+
 globalThis.fetch = async (address, options = {}) => {
   const url = new URL(address)
   const method = (options.method ?? 'GET').toUpperCase()
@@ -27,40 +52,64 @@ globalThis.fetch = async (address, options = {}) => {
   if (method === 'GET' && url.pathname === '/x/web-interface/nav') {
     const response = await fetch(address, { ...options, redirect: 'error' })
     const nav = await response.clone().json()
-    if (!cookie || nav.code !== 0 || nav.data?.isLogin !== true || String(nav.data.mid) !== uid)
+    if (!cookie || nav.code !== 0 || nav.data?.isLogin !== true || String(nav.data.mid) !== uid ||
+        (loginCookie && loginCookie !== cookie))
       throw new Error('Publication account mismatch')
     loginCookie = cookie
     return response
   }
-  if (method !== 'POST' || url.pathname !== '/x/dynamic/feed/create/dyn' || attempt ||
-      !loginCookie || loginCookie !== cookie) throw new Error('Unexpected publication request')
-  const body = JSON.parse(options.body)
-  const request = body.dyn_req
+  if (method !== 'POST' || !loginCookie || loginCookie !== cookie)
+    throw new Error('Unexpected publication request')
+
+  if (image && url.pathname === '/x/dynamic/feed/draw/upload_bfs') {
+    const form = options.body
+    const file = form instanceof FormData ? form.get('file_up') : null
+    if (attemptedUpload || !file || file.type !== 'image/png' || file.size < 32 || file.size > 1024 * 1024 ||
+        [...form.keys()].sort().join(',') !== 'category,csrf,file_up' || form.get('category') !== 'daily' ||
+        digest(Buffer.from(await file.arrayBuffer())) !== call.params.sha256)
+      throw new Error('Publication image mismatch')
+    attemptedUpload = true
+    await authorize('upload')
+    const response = await fetch(address, { ...options, redirect: 'error' })
+    const value = await response.clone().json()
+    const data = value.data
+    if (!response.ok || value.code !== 0 || !approvedImageReference(data?.image_url) ||
+        data.image_width !== call.params.width || data.image_height !== call.params.height ||
+        typeof data.img_size !== 'number' || !Number.isFinite(data.img_size) || data.img_size <= 0)
+      throw new Error('Publication image upload unconfirmed')
+    upload = { img_src: data.image_url, img_width: data.image_width, img_height: data.image_height,
+      img_size: data.img_size }
+    return response
+  }
+
+  if (url.pathname !== '/x/dynamic/feed/create/dyn' || attemptedPublish || (image && !upload))
+    throw new Error('Unexpected dynamic creation request')
+  const request = JSON.parse(options.body).dyn_req
   const contents = request?.content?.contents
-  if (request?.scene !== 1 || !Array.isArray(contents) || contents.length !== 1 ||
+  if (request?.scene !== (image ? 2 : 1) || !Array.isArray(contents) || contents.length !== 1 ||
       contents[0].type !== 1 || contents[0].raw_text !== text || contents[0].biz_id !== '' ||
-      Object.keys(request).sort().join(',') !== 'content,meta,scene')
+      Object.keys(request).sort().join(',') !== (image ? 'content,meta,pics,scene' : 'content,meta,scene') ||
+      (image && JSON.stringify(request.pics) !== JSON.stringify([upload])))
     throw new Error('Publication payload mismatch')
-  attempt = true
-  send({ id: 'authorize', method: 'publication/authorize', params: { uid } })
-  const allowed = JSON.parse((await lines.next()).value)
-  if (allowed.jsonrpc !== '2.0' || allowed.id !== 'authorize' || allowed.result !== true)
-    throw new Error('Publication authorization revoked')
-  submitted = true
+  if (image && (!/^\d+$/.test(url.searchParams.get('wts') ?? '') || !/^[a-f0-9]{32}$/.test(url.searchParams.get('w_rid') ?? '')))
+    throw new Error('Missing signed dynamic request')
+  attemptedPublish = true
+  await authorize('create')
   const response = await fetch(address, { ...options, redirect: 'error' })
   const result = await response.clone().json()
   const id = result.data?.dyn_id_str
   if (response.ok && result.code === 0 && typeof id === 'string' && /^[1-9][0-9]{0,23}$/.test(id)) resultId = id
   return response
 }
-process.argv = [process.execPath, script, 'post', '--text', text, '--go']
+process.argv = image ? [process.execPath, script, '--image', imagePath, '--text', text, '--go']
+  : [process.execPath, script, 'post', '--text', text, '--go']
 const exit = process.exit
 const finish = result => {
   input.close()
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }) + '\n', () => exit(0))
 }
 const finishTool = code => {
-  if (code === 0 && resultId) return finish({ id: resultId })
+  if (code === 0 && resultId) return finish(image ? { id: resultId, image: upload.img_src } : { id: resultId })
   if (!submitted) return finish({ status: 'not_submitted', reason: code === 3 ? 'profile_of_tool' : 'preflight' })
   exit(code === 0 ? 3 : code)
 }
@@ -74,6 +123,7 @@ process.exit = code => { throw new ToolExit(code) }
 console.log = () => {}
 console.error = () => {}
 try {
+  if (image && digest(readFileSync(imagePath)) !== call.params.sha256) throw Error('Unexpected image on disk')
   await import(pathToFileURL(script).href)
   finishTool(0)
 } catch (error) {

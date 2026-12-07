@@ -1,11 +1,13 @@
 """One-shot fixed BiliWhale publication bridge, for a trusted Core caller."""
 
 import asyncio
+import hashlib
 from pathlib import Path
 import re
 
 from fat_fish.communication.model import NotSubmitted
 from fat_fish.external_platform.dsh_stdio import DshProtocolError, DshStdio
+from fat_fish.external_platform.tool_scratch import tool_scratch
 from fat_fish.integrations.bilibili_read import whale_tool_environment
 
 
@@ -26,9 +28,24 @@ class WhaleTextPublisher:
         result = await self._request(bridge, "publication/submit", {"body": text}, authorize)
         return result.get("id") if result is not None else None
 
-    async def revise(self, payload, authorize):
-        from fat_fish.external_platform.tool_scratch import tool_scratch
+    async def submit_image(self, text, content, *, width, height, authorize):
+        if (not text.strip() or text.startswith("--") or len(text.encode("utf-8")) > 1500
+                or not isinstance(content, bytes) or not 32 <= len(content) <= 1024 * 1024
+                or not content.startswith(b"\x89PNG\r\n\x1a\n")
+                or type(width) is not int or type(height) is not int or not 1 <= min(width, height)
+                or max(width, height) > 1600 or content[12:16] != b"IHDR"
+                or int.from_bytes(content[16:20], "big") != width
+                or int.from_bytes(content[20:24], "big") != height
+                or not (self.tools / "commands" / "dynamic-image.mjs").is_file()):
+            raise NotSubmitted("preflight")
+        params = {"body": text, "sha256": hashlib.sha256(content).hexdigest(), "width": width, "height": height}
+        with tool_scratch("ffa-bili-publish-image-") as directory:
+            await asyncio.to_thread((Path(directory) / "approved.png").write_bytes, content)
+            return await self._request(Path(__file__).with_name("bili_dynamic_post.mjs"),
+                                       "publication/submit-image", params, authorize, directory,
+                                       stages=("upload", "create"), timeout=230)
 
+    async def revise(self, payload, authorize):
         deleting = payload["kind"] == "bilibili_dynamic_delete"
         script = "dynamic.mjs" if deleting else "edit-dynamic.mjs"
         if not (self.tools / "commands" / script).is_file():
@@ -40,31 +57,43 @@ class WhaleTextPublisher:
             method = "publication/delete" if deleting else "publication/edit"
             await self._request(bridge, method, params, authorize, directory)
 
-    async def _request(self, bridge, method, params, authorize, *args):
+    async def _request(self, bridge, method, params, authorize, *args, stages=(None,), timeout=25):
         if not (self.profile / ".bili-ai" / "credentials.json").is_file():
             raise NotSubmitted("profile_of_tool")
-        checked = False
+        checked = 0
 
         async def before_post(frame):
             nonlocal checked
-            if (checked or frame.get("id") != "authorize" or frame.get("method") != "publication/authorize"
-                    or frame.get("params") != {"uid": self.account}):
+            if checked >= len(stages):
+                raise PermissionError("Unexpected publication authorization request")
+            stage = stages[checked]
+            expected = {"uid": self.account}
+            frame_id = "authorize"
+            arguments = (self.account,)
+            if stage is not None:
+                expected["stage"] = stage
+                frame_id += "-" + stage
+                arguments += (stage,)
+            if (frame.get("id") != frame_id or frame.get("method") != "publication/authorize"
+                    or frame.get("params") != expected):
                 raise PermissionError("Unexpected publication authorization request")
             try:
-                await asyncio.to_thread(authorize, self.account)
+                await asyncio.to_thread(authorize, *arguments)
             except PermissionError:
-                raise NotSubmitted("revoked") from None
-            checked = True
+                if not checked:
+                    raise NotSubmitted("revoked") from None
+                raise OSError("Publication interrupted after a possible upload") from None
+            checked += 1
             return True
 
         try:
             async with DshStdio(["node", str(bridge), str(self.tools), self.account, *args],
                                  cwd=self.tools, env=whale_tool_environment(self.profile, writing=True),
-                                 timeout=25, reverse=before_post) as transport:
+                                 timeout=timeout, reverse=before_post) as transport:
                 result = await transport.call(method, params)
-        except DshProtocolError:
+        except (DshProtocolError, TimeoutError):
             raise OSError("Publication receipt unavailable") from None
         if isinstance(result, dict) and result.get("status") == "not_submitted" and not checked:
             reason = result.get("reason")
             raise NotSubmitted(reason if reason in ("profile_of_tool", "preflight") else "preflight")
-        return result if checked and isinstance(result, dict) else None
+        return result if checked == len(stages) and isinstance(result, dict) else None

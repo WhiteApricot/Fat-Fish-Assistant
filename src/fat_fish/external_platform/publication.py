@@ -48,6 +48,9 @@ class PublicationStore:
                     id TEXT PRIMARY KEY, version INTEGER NOT NULL, dynamic_id TEXT NOT NULL,
                     account TEXT NOT NULL, submitted_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS publication_image_submission (
+                    id TEXT PRIMARY KEY, version INTEGER NOT NULL, remote_image TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS publication_experience (
                     id TEXT PRIMARY KEY, ready REAL NOT NULL, expires REAL NOT NULL
                 );
@@ -279,15 +282,28 @@ class PublicationStore:
             return None
         return state
 
-    def remember_submission(self, owner, operation, version, digest, *, native_id, account, submitted_at):
+    def remember_submission(self, owner, operation, version, digest, *, native_id, account, submitted_at, remote_image=None):
         # The historical dynamic_id column stores native IDs for both operations.
         with self._transaction() as db:
-            return db.execute("""
+            saved = db.execute("""
                 INSERT INTO publication_submission
                 SELECT id, version, ?, ?, ? FROM publication
                 WHERE id=? AND owner=? AND version=? AND digest=? AND state='unknown'
                 ON CONFLICT(id) DO NOTHING
             """, (native_id, account, submitted_at, operation, owner, version, digest)).rowcount == 1
+            if saved and remote_image is not None:
+                db.execute("INSERT INTO publication_image_submission VALUES (?, ?, ?)",
+                           (operation, version, remote_image))
+            return saved
+
+    def pending_image_submission(self, owner, operation, version, digest):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            row = db.execute("""
+                SELECT remote_image FROM publication
+                JOIN publication_image_submission USING(id, version)
+                WHERE publication.id=? AND owner=? AND version=? AND digest=? AND state='unknown'
+            """, (operation, owner, version, digest)).fetchone()
+            return row[0] if row else None
 
     def pending_submission(self, owner, operation, version, digest):
         return self._submission(owner, operation, version, digest, "unknown")
