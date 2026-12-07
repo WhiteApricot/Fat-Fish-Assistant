@@ -43,7 +43,7 @@ DSH 0.2.2-rc.5 的 sdk-minimal 探测使用 deepseek-official 路由。正常退
 
 Linux 上启用媒体工具后，主人在原私聊可用 /bili frames <视频任务 ID> 提交短视频抽帧。来源须为已核验的单分 P、90 秒内视频。固定工具只可下载首个已核验 MP4，本次上限 12 MiB，抽帧请求按四处等间隔采样。片段和拼图留在暂存目录并清理；结构化证据保留采样请求和样本大小，状态为部分阅读。/bili media <视频任务 ID> 在同一下载内另采样起始 12 秒内的单声道音频，返回采样率、时长和信号电平。画面语义、声音内容和完整性需要其他证据。
 
-Linux 需要 systemd 工具子组，以及通过校验的 FFA_BILI_MEDIA_LAUNCHER 和 FFA_BILI_MEDIA_FFMPEG 绝对路径，分别提供同名 _SHA256 变量。受管实例的 bin/ffmpeg 可用于后者。启动器示例 examples/config/ffa-bili-ffmpeg-bwrap.sh 必须具有执行权限，它在无网络命名空间中只接触实例临时媒体工作区及 FFmpeg 依赖，工具无法访问 Bot 凭据。媒体切片不进入普通聊天或内容卡提交路径。
+Linux 需要 systemd 工具子组，以及通过校验的 FFA_BILI_MEDIA_LAUNCHER 和 FFA_BILI_MEDIA_FFMPEG 绝对路径，分别提供同名 _SHA256 变量。受管实例的 bin/ffmpeg 可用于后者。启动器示例 examples/config/ffa-bili-ffmpeg-bwrap.sh 必须具有执行权限，它在无网络命名空间中只接触实例临时媒体工作区及 FFmpeg 依赖，工具无法访问 Bot 凭据。媒体切片不进入普通聊天或内容卡提交路径。配置 `FFA_BILI_ENABLE_EXTERNAL_ASR=1` 和专用 `FFA_BILI_ASR_KEY` 后，主人可通过 `/bili transcribe <已读短单分P视频任务 ID> allow-upload` 明确同意一次 DeepSeek ASR 传输。实际匿名可播放才下载，使用固定签名和流控，沙箱只提取开头最多 12 秒单声道 WAV。权限在采样前、上传前和回执返回时复核。发送领占跨重启去重，遇到限流和不确定回执不自动重复提交。语音文本仍是部分且未经复核的证据，音频文件和字节不进入任务结果、DSH 或内容卡。
 
 主人私聊开启联网后可用 /bili read <链接> 提交持久只读任务，/bili status <ID> 查询同一会话结果。读取前后复核主人身份、会话联网许可和提交时的 Bot 账号，并随 FFA 关闭排空当前切片。换绑后旧账号的任务及其结果不可复用。旧日总结和自主探索可用既有账号字段恢复，升级前缺少账号记录的人工读取需重新提交。DSH 会话命名同时包含平台和 Bot 绑定。
 

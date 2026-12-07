@@ -51,6 +51,11 @@ class TaskStore:
             """)
 
             db.execute("""
+                CREATE TABLE IF NOT EXISTS external_audio_dispatch (
+                    task TEXT PRIMARY KEY
+                )
+            """)
+            db.execute("""
                 CREATE TABLE IF NOT EXISTS external_explore_plan (
                     bot TEXT PRIMARY KEY, revision INTEGER NOT NULL, enabled INTEGER NOT NULL, config TEXT NOT NULL
                 )
@@ -416,6 +421,16 @@ class TaskStore:
                     checkpoint=NULL, result=NULL
                 WHERE id=? AND namespace=? AND state IN ('queued','leased','cancelling')
             """, (task_id, namespace)).rowcount == 1
+
+    def claim_audio_dispatch(self, lease):
+        now = self.clock()
+        with self.transaction() as db:
+            return db.execute("""
+                INSERT OR IGNORE INTO external_audio_dispatch(task)
+                SELECT id FROM external_read_task WHERE id=? AND token=? AND state='leased'
+                AND lease_until>? AND expires>?
+                AND json_extract(payload, '$.audio_transcription.cid') IS NOT NULL
+            """, (lease.task_id, lease.token, now, now)).rowcount == 1
 
     def authorizes_effect(self, lease):
         now = self.clock()

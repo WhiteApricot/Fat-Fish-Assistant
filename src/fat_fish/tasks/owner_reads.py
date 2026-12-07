@@ -173,24 +173,37 @@ class OwnerReadTasks:
             raise ValueError("Creator activity requires verified creator metadata")
         return self._enqueue(message, principal, source["url"], creator=creator)
 
-    def submit_frames(self, message, principal, parent, *, include_audio=False):
-        from fat_fish.external_platform.bili_media import media_tools_configured
-
+    def _verified_media_part(self, message, principal, parent):
         status = self.status(message, principal, parent)
         result = status["result"] if status and status["state"] == "succeeded" else None
         source = result.get("source", {}) if result else {}
         metadata = result.get("metadata", {}) if result else {}
         pages = metadata.get("parts")
         duration = metadata.get("duration_seconds")
-        if (not media_tools_configured() or source.get("kind") != "video"
+        if (source.get("kind") != "video"
                 or not isinstance(pages, list) or len(pages) != 1 or type(duration) is not int
                 or not 1 <= duration <= 90 or not isinstance(pages[0], dict)
                 or pages[0].get("number") != 1 or not pages[0].get("cid")):
-            raise ValueError("Frames need a verified short, single-part video and admitted media tools")
-        frames = {"cid": pages[0]["cid"], "duration": duration}
+            raise ValueError("Media needs a verified short, single-part video")
+        return source["url"], {"cid": pages[0]["cid"], "duration": duration}
+
+    def submit_frames(self, message, principal, parent, *, include_audio=False):
+        from fat_fish.external_platform.bili_media import media_tools_configured
+
+        if not media_tools_configured():
+            raise ValueError("Admitted sandbox media tools required")
+        target, frames = self._verified_media_part(message, principal, parent)
         if include_audio:
             frames["include_audio"] = True
-        return self._enqueue(message, principal, source["url"], frames=frames)
+        return self._enqueue(message, principal, target, frames=frames)
+
+    def submit_audio_transcription(self, message, principal, parent):
+        from fat_fish.external_platform.bili_audio_transcription import audio_transcription_configured
+
+        if not audio_transcription_configured():
+            raise ValueError("External speech transcription disabled")
+        target, audio = self._verified_media_part(message, principal, parent)
+        return self._enqueue(message, principal, target, audio_transcription=audio)
 
     def submit_exploration(self, message, principal, target=None):
         if not self.authorized(message, principal):
@@ -553,6 +566,17 @@ class OwnerReadTasks:
             from fat_fish.external_platform.bili_creator_activity import read_creator_activity
 
             result = await read_creator_activity(creator)
+        elif audio := seed.get("audio_transcription"):
+            from fat_fish.external_platform.bili_audio_transcription import transcribe_public_video
+
+            def authorize_audio():
+                return read_granted() and self.store.authorizes_effect(lease)
+
+            result = await transcribe_public_video(
+                seed["target"], **audio, workspace=self.store.path.parent.resolve() / "ffa-public-audio",
+                authorize=authorize_audio,
+                claim=lambda: authorize_audio() and self.store.claim_audio_dispatch(lease),
+            )
         elif frames := seed.get("frames"):
             from fat_fish.external_platform.bili_media import read_video_frames
 
@@ -564,7 +588,8 @@ class OwnerReadTasks:
         if not await can_read():
             raise PermissionError("Owner external read grant changed")
         if (self.summarizer is not None and not any(key in seed for key in (
-                "comments", "thread", "subtitles", "search", "frames", "creator", "reply_candidates", "favorite_state"))
+                "comments", "thread", "subtitles", "search", "frames", "creator", "reply_candidates",
+                "favorite_state", "audio_transcription"))
                 and result.get("status") in {"partial", "complete"}
                 and result.get("authentication") != "verified_bot"):
             return ReadSlice({"summary_evidence": result}, resume_after=0)

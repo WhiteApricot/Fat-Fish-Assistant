@@ -85,6 +85,26 @@ class TaskStoreTests(unittest.TestCase):
             self.assertFalse(restarted.remember_watch_candidate(another, "42", "target", "notify"))
             self.assertTrue(restarted.remember_watch_candidate(another, "42", "another_target", "notify"))
 
+    def test_audio_upload_claim_is_fenced_and_survives_expired_execution(self):
+        with tempfile.TemporaryDirectory() as root:
+            now = [10]
+            path = Path(root) / "queue.db"
+            store = TaskStore(path, clock=lambda: now[0])
+            ordinary = store.submit("owner", "not-audio", {}, priority=1, expires=100)
+            lease = store.claim(5)
+            self.assertEqual(lease.task_id, ordinary)
+            self.assertFalse(store.claim_audio_dispatch(lease))
+            self.assertTrue(store.finish(lease, state="succeeded", document={}))
+            job = store.submit("owner", "speech", {"audio_transcription": {"cid": "99"}}, priority=1, expires=100)
+            lease = store.claim(5)
+            self.assertEqual(lease.task_id, job)
+            self.assertTrue(store.claim_audio_dispatch(lease))
+            self.assertFalse(store.claim_audio_dispatch(lease))
+            now[0] = 20
+            reopened = TaskStore(path, clock=lambda: now[0])
+            self.assertTrue(reopened.recover(lease))
+            self.assertFalse(reopened.claim_audio_dispatch(reopened.claim(5)))
+
     def test_in_flight_cancel_holds_slot_and_discards_late_artifact(self):
         with tempfile.TemporaryDirectory() as root:
             store = TaskStore(Path(root) / "queue.db", clock=lambda: 10)

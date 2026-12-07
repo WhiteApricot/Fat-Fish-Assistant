@@ -277,6 +277,55 @@ class BilibiliReadTests(unittest.TestCase):
         self.assertEqual(result["status"], "partial")
 
 
+class BilibiliAudioTranscriptionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_audio_is_bounded_partial_evidence_and_revocation_prevents_upload(self):
+        from io import BytesIO
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        import wave
+        from fat_fish.external_platform.bili_audio_transcription import transcribe_public_video
+
+        url = "https://www.bilibili.com/video/BV1FAke00000"
+        pcm = b"\x00\x01" * 32_000
+        live = [True]
+
+        async def transcribe(audio, *, allowed, timeout, retry_429):
+            self.assertTrue(allowed())
+            self.assertEqual(timeout, 12)
+            self.assertFalse(retry_429)
+            with wave.open(BytesIO(audio)) as media:
+                self.assertEqual((media.getnchannels(), media.getsampwidth(), media.getframerate()), (1, 2, 16_000))
+                self.assertEqual(media.getnframes(), 32_000)
+            return "fixture transcript"
+
+        model = AsyncMock(side_effect=transcribe)
+        scopes = dict(cid="99", duration=4, workspace=Path("private"), authorize=lambda: live[0], claim=lambda: True)
+        with patch.dict(os.environ, {"FFA_BILI_ASR_KEY": "fixture"}), patch(
+            "fat_fish.external_platform.bili_audio_transcription.audio_transcription_configured", return_value=True,
+        ), patch("fat_fish.external_platform.bili_audio_transcription._capture_audio", return_value=pcm) as capture, patch(
+            "fat_fish.external_platform.bili_audio_transcription.DeepSeekChatBot",
+            return_value=SimpleNamespace(transcribe_audio=model),
+        ):
+            result = await transcribe_public_video(url, **scopes)
+            self.assertEqual(result["status"], "partial")
+            self.assertEqual(result["audio"]["covered_seconds"], 2)
+            self.assertEqual(result["audio"]["text"], "fixture transcript")
+
+            def revoke(*_):
+                live[0] = False
+                return pcm
+
+            capture.side_effect = revoke
+            with self.assertRaises(PermissionError):
+                await transcribe_public_video(url, **scopes)
+            model.assert_awaited_once()
+            capture.side_effect = None
+            live[0] = True
+            refused = await transcribe_public_video(url, **{**scopes, "claim": lambda: False})
+            self.assertEqual(refused["status"], "unavailable")
+            model.assert_awaited_once()
+
+
 class BilibiliFavoriteReceiptTests(unittest.IsolatedAsyncioTestCase):
     async def test_requires_scoped_boolean_receipt_and_discards_a_changed_folder(self):
         import json

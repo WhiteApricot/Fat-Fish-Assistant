@@ -112,17 +112,11 @@ def _sample_audio(launcher, scratch, env):
     if len(files) != 1:
         return {"status": "unavailable", "reason": "未取得可核验的音频容器"}
     try:
-        sample = _run_read_process(
-            [str(launcher), "-loglevel", "error", "-i", str(files[0]), "-map", "0:a:0",
-             "-t", "12", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"],
-            cwd=scratch, env=env, timeout=6,
-        )
+        pcm = extract_audio_pcm(launcher, files[0], scratch, env)
     except (OSError, subprocess.TimeoutExpired):
-        return {"status": "unavailable", "reason": "未在预算内完成音频采样"}
-    if sample.returncode or not 0 < len(sample.stdout) <= 384_000 or len(sample.stdout) % 2:
-        return {"status": "unavailable", "reason": "音轨或音频采样不可用"}
-    count = len(sample.stdout) // 2
-    rms = sqrt(sum(value * value for (value,) in iter_unpack("<h", sample.stdout)) / count)
+        return {"status": "unavailable", "reason": "音轨不可用，或未在预算内完成音频采样"}
+    count = len(pcm) // 2
+    rms = sqrt(sum(value * value for (value,) in iter_unpack("<h", pcm)) / count)
     return {
         "status": "sampled",
         "sample_rate_hz": 16_000,
@@ -131,3 +125,14 @@ def _sample_audio(launcher, scratch, env):
         "rms_dbfs": round(20 * log10(rms / 32768), 2) if rms else None,
         "coverage": "零点开始的受限音频信号测量。未转写或识别声音含义。",
     }
+
+
+def extract_audio_pcm(launcher, source, scratch, env):
+    sample = _run_read_process(
+        [str(launcher), "-loglevel", "error", "-i", str(source), "-map", "0:a:0",
+         "-t", "12", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"],
+        cwd=scratch, env=env, timeout=6,
+    )
+    if sample.returncode or not 0 < len(sample.stdout) <= 384_000 or len(sample.stdout) % 2:
+        raise OSError("Audio track unavailable")
+    return sample.stdout

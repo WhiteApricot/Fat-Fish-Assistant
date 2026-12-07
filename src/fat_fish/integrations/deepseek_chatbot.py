@@ -63,7 +63,7 @@ class DeepSeekChatBot:
     def __init__(self, key):
         self.key = key
 
-    async def _request(self, method, path, *, allowed, timeout, json_body=None, fields=None):
+    async def _request(self, method, path, *, allowed, timeout, json_body=None, fields=None, retry_429=True):
         import aiohttp
 
         if not self.key:
@@ -84,7 +84,7 @@ class DeepSeekChatBot:
                                               headers={"Authorization": "Bearer " + self.key},
                                               allow_redirects=False) as response:
                         status = response.status
-                        if status == 429 and attempt == 0:
+                        if status == 429 and attempt == 0 and retry_429:
                             # A rejected rate-limited request can be resubmitted. Do not
                             # repeat an ambiguous timeout or a partially billed generation.
                             pass
@@ -141,11 +141,13 @@ class DeepSeekChatBot:
             with Path(path).open("rb") as source:
                 return source.read(ASR_MAX_BYTES + 1)
 
-        audio = await asyncio.to_thread(read_audio)
+        return await self.transcribe_audio(await asyncio.to_thread(read_audio), allowed=allowed)
+
+    async def transcribe_audio(self, audio, *, allowed, timeout=25, retry_429=True):
         if not audio or len(audio) > ASR_MAX_BYTES:
             raise DeepSeekError("audio exceeds size limit or is empty")
         ogg = audio.startswith(b"OggS")
-        result = await self._request("POST", "/v1/tools/asr", allowed=allowed, timeout=25, fields=[
+        result = await self._request("POST", "/v1/tools/asr", allowed=allowed, timeout=timeout, retry_429=retry_429, fields=[
             ("file", audio, {"filename": "voice.ogg" if ogg else "voice.wav",
                              "content_type": "audio/ogg" if ogg else "audio/wav"}),
         ])
