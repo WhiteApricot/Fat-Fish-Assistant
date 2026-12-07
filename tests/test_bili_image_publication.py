@@ -67,6 +67,9 @@ class ImagePublicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.pending_image_submission("owner", "fixture", self.version, self.digest), CDN)
         self.public_detail.return_value = self._detail(CDN)
         reopened = PublicationStore(self.path, clock=lambda: self.clock)
+        self.assertEqual(reopened.image_dispatch_stages("owner", "fixture", self.version, self.digest),
+                         ("upload", "create"))
+        self.assertEqual(reopened.image_dispatch_stages("other", "fixture", self.version, self.digest), ())
         service = ImagePublication(reopened, None, self.public_detail, "42")
         self.assertEqual(await service.reconcile("owner", "fixture", self.version, self.digest,
                                                  authorize=self._authorize), "succeeded")
@@ -89,6 +92,9 @@ class ImagePublicationTests(unittest.IsolatedAsyncioTestCase):
         self.owner = True
         self.assertEqual(await self._dispatch(service), "not_claimed")
         self.assertEqual(self.stages, ["upload"])
+        reopened = PublicationStore(self.path, clock=lambda: self.clock)
+        self.assertEqual(reopened.image_dispatch_stages("owner", "fixture", self.version, self.digest), ("upload",))
+        self.assertIsNone(reopened.release_image_stage("owner", "fixture", self.version, self.digest, "upload"))
         self.public_detail.assert_not_awaited()
 
     async def test_expired_asset_is_inaccessible_and_prevents_dispatch(self):
@@ -125,6 +131,45 @@ class ImagePublicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self._dispatch(service), "not_submitted")
         self.public_detail.assert_not_awaited()
 
+
+    async def test_only_upload_stage_cannot_be_mistaken_for_create_rejection(self):
+        from unittest.mock import patch
+        from fat_fish.external_platform.bili_dynamic_post import WhaleTextPublisher
+
+        home = self.path.parent
+        (home / "commands").mkdir()
+        (home / "commands/dynamic.mjs").touch()
+        (home / "commands/dynamic-image.mjs").touch()
+        (home / ".bili-ai").mkdir()
+        (home / ".bili-ai/credentials.json").touch()
+        publisher = WhaleTextPublisher(home, home, "42")
+        authorized = []
+
+        def transport(*args, reverse, **kwargs):
+            class Scope:
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *error):
+                    pass
+
+                async def call(self, method, params):
+                    if method != "publication/submit-image":
+                        raise AssertionError(method)
+                    await reverse({"id": "authorize-upload", "method": "publication/authorize",
+                                   "params": {"uid": "42", "stage": "upload"}})
+                    return {"status": "unknown", "platform": {"stage": "upload", "http": 200, "code": -111}}
+
+            return Scope()
+
+        with patch("fat_fish.external_platform.bili_dynamic_post.DshStdio", transport), patch(
+            "fat_fish.external_platform.bili_dynamic_post.whale_tool_environment", return_value={}
+        ), self.assertLogs("fat_fish.external_platform.bili_dynamic_post", level="INFO") as logs:
+            result = await publisher.submit_image("fixture", PNG, width=1, height=1,
+                                                   authorize=lambda *args: authorized.append(args))
+        self.assertIsNone(result)
+        self.assertEqual(authorized, [("42", "upload")])
+        self.assertIn("upload, HTTP 200, platform code -111", logs.output[0])
 
     async def test_fixed_bridge_only_classifies_authorized_csrf_rejection(self):
         from unittest.mock import patch

@@ -107,16 +107,19 @@ class WhaleTextPublisher:
         if isinstance(result, dict) and result.get("status") == "not_submitted" and not checked:
             reason = result.get("reason")
             raise NotSubmitted(reason if reason in ("profile_of_tool", "preflight") else "preflight")
-        if checked == len(stages) and isinstance(result, dict):
-            if result.get("status") == "unknown":
-                receipt = result.get("platform")
-                if (isinstance(receipt, dict) and type(receipt.get("http")) is int
-                        and type(receipt.get("code")) is int):
-                    if (method in {"publication/submit", "publication/submit-image"}
-                            and receipt["http"] == 200 and receipt["code"] == -111):
+        if checked and isinstance(result, dict) and result.get("status") == "unknown":
+            receipt = result.get("platform")
+            if isinstance(receipt, dict):
+                http, code = receipt.get("http"), receipt.get("code")
+                stage = stages[checked - 1] or "create"
+                if (receipt.get("stage", stage) == stage and type(http) is int and 100 <= http <= 599):
+                    platform_code = code if type(code) is int and abs(code) <= 2**31 else None
+                    if (stage == "create" and method in {"publication/submit", "publication/submit-image"}
+                            and http == 200 and platform_code == -111):
                         raise DynamicCsrfRejected
-                    logger.info("Bilibili publication needs reconciliation (HTTP %d, platform code %d)",
-                                receipt["http"], receipt["code"])
-                return None
+                    logger.info("Bilibili publication needs reconciliation (%s, HTTP %d, platform code %s)",
+                                stage, http, platform_code if platform_code is not None else "unknown")
+            return None
+        if checked == len(stages) and isinstance(result, dict):
             return result
         return None

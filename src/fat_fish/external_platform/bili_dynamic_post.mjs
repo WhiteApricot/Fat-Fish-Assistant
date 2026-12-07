@@ -74,7 +74,9 @@ globalThis.fetch = async (address, options = {}) => {
     attemptedUpload = true
     await authorize('upload')
     const response = await fetch(address, { ...options, redirect: 'error' })
+    platformReceipt = { http: response.status, code: null, stage: 'upload' }
     const value = await response.clone().json()
+    if (Number.isSafeInteger(value?.code)) platformReceipt.code = value.code
     const data = value.data
     if (!response.ok || value.code !== 0 || !approvedImageReference(data?.image_url) ||
         data.image_width !== call.params.width || data.image_height !== call.params.height ||
@@ -104,10 +106,13 @@ globalThis.fetch = async (address, options = {}) => {
   url.search = signWbi({ csrf }, wbiImages)
   attemptedPublish = true
   await authorize('create')
+  platformReceipt = null
   const response = await fetch(url.href, { ...options, body: JSON.stringify({ dyn_req: request }), redirect: 'error' })
   const { exactJson } = await import(pathToFileURL(path.join(tools, 'lib', 'json-exact.mjs')).href)
   const result = await exactJson(response.clone())
-  if (Number.isSafeInteger(result?.code)) platformReceipt = { http: response.status, code: result.code }
+  if (Number.isSafeInteger(result?.code)) {
+    platformReceipt = { http: response.status, code: result.code, ...(image ? { stage: 'create' } : {}) }
+  }
   const ids = [result.data?.dyn_id_str, result.data?.dyn_id]
     .filter(value => value !== undefined && value !== null)
     .map(value => typeof value === 'string' || Number.isSafeInteger(value) ? String(value) : '')

@@ -56,6 +56,10 @@ class PublicationStore:
                 );
                 CREATE INDEX IF NOT EXISTS publication_submission_scope_latest
                     ON publication_submission_scope(scope, claimed DESC);
+                CREATE TABLE IF NOT EXISTS publication_image_dispatch (
+                    id TEXT NOT NULL, version INTEGER NOT NULL, stage TEXT NOT NULL,
+                    released_at REAL NOT NULL, PRIMARY KEY (id, version, stage)
+                );
                 CREATE TABLE IF NOT EXISTS publication_image_submission (
                     id TEXT PRIMARY KEY, version INTEGER NOT NULL, remote_image TEXT NOT NULL
                 );
@@ -375,6 +379,34 @@ class PublicationStore:
         if require_live_manual and (state != "unknown" or expires is None or expires <= self.clock()):
             return None
         return state
+
+    def release_image_stage(self, owner, operation, version, digest, stage):
+        if stage not in {"upload", "create"}:
+            raise ValueError("Invalid image publication stage")
+        with self._transaction() as db:
+            now = self.clock()
+            result = db.execute("""
+                INSERT INTO publication_image_dispatch
+                SELECT id, version, ?, ? FROM publication
+                WHERE id=? AND owner=? AND version=? AND digest=? AND state='unknown' AND expires>?
+                  AND json_extract(body, '$.kind')='bilibili_dynamic_image'
+                  AND EXISTS (SELECT 1 FROM publication_image_asset a
+                              WHERE a.id=publication.id AND a.version=publication.version AND a.expires>?)
+                  AND (?='upload' OR EXISTS (SELECT 1 FROM publication_image_dispatch s
+                                             WHERE s.id=publication.id AND s.version=publication.version
+                                               AND s.stage='upload'))
+                ON CONFLICT(id, version, stage) DO NOTHING
+            """, (stage, now, operation, owner, version, digest, now, now, stage))
+            return now if result.rowcount == 1 else None
+
+    def image_dispatch_stages(self, owner, operation, version, digest):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            rows = db.execute("""
+                SELECT s.stage FROM publication_image_dispatch s JOIN publication p USING(id, version)
+                WHERE p.id=? AND p.owner=? AND p.version=? AND p.digest=?
+                ORDER BY CASE s.stage WHEN 'upload' THEN 0 ELSE 1 END
+            """, (operation, owner, version, digest)).fetchall()
+        return tuple(row[0] for row in rows)
 
     def remember_submission(self, owner, operation, version, digest, *, native_id, account, submitted_at, remote_image=None):
         # The historical dynamic_id column stores native IDs for both operations.

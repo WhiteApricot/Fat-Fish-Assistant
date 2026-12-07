@@ -141,11 +141,12 @@ class ImagePublication:
         def check(account, stage):
             expected = "upload" if not stages else "create"
             if (account != self.account or stage in stages or stage != expected or not authorize()
-                    or self.ledger.image_asset(owner, operation, version, digest) != content
-                    or self.ledger.operation_state(owner, operation, version, digest,
-                                                   require_live_manual=True) != "unknown"):
+                    or self.ledger.image_asset(owner, operation, version, digest) != content):
                 raise PermissionError("Publication authorization changed")
-            stages[stage] = self.ledger.clock()
+            released_at = self.ledger.release_image_stage(owner, operation, version, digest, stage)
+            if released_at is None:
+                raise PermissionError("Publication stage is no longer available")
+            stages[stage] = released_at
 
         try:
             receipt = await self.submit_image_checked(payload["body"], content, width=asset["width"],

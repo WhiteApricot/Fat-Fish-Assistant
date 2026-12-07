@@ -1281,6 +1281,12 @@ class PlatformGateway:
                         and re.fullmatch(r"[1-9][0-9]{0,23}", verified[1])):
                     return f"B 站公开动态已独立核验。https://www.bilibili.com/opus/{verified[1]}"
                 return "尚无与当前动态版本匹配的已核验回执。"
+            if status == "unknown" and image_operation and await asyncio.to_thread(is_owner):
+                stages = await asyncio.to_thread(ledger.image_dispatch_stages, principal, operation, version, args[3])
+                if stages == ("upload",):
+                    return "素材上传已放行，动态创建尚未放行。原操作待对账。"
+                if stages == ("upload", "create"):
+                    return "动态创建已放行，平台结果待核验。请用 /bili publish reconcile 对账。"
             return {
                 "not_submitted": "预检未提交。原操作不会重发。",
                 "failed": "平台结果已核验为失败。",
