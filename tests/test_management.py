@@ -91,7 +91,13 @@ class ManagementTest(unittest.TestCase):
         c.atomic(self.instance / "instance.json", {"schema": 1, "release": str(release)})
         private = self.instance / "private"
         c.atomic(private / "instance-identity.json", {"schema": 2, "mode": "verified"})
-        IdentityDirectory(private / "ffa-mem0-identities.sqlite3").owner_account()
+        from fat_fish.communication.model import Account, ProviderId
+
+        identities = IdentityDirectory(private / "ffa-mem0-identities.sqlite3")
+        issuer = Account(ProviderId("qq", "fixture"), "10")
+        identities.confirm_owner_challenge(issuer, identities.issue_owner_challenge(issuer))
+        target_account = Account(ProviderId("bilibili", "fixture"), "456")
+        identities.invite(issuer, issuer, target_account, context="fixture-bot")
 
         owner = Admission(authenticated=True, owner=True)
         policy = InteractionSettings(private / "ffa-external-policy.db")
@@ -140,6 +146,9 @@ class ManagementTest(unittest.TestCase):
         restored_access = BiliAccessStore(copied.path, "42")
         self.assertFalse(restored_access.resolve("99", authenticated=True, reachable=True)["may_reply"])
         copied_queue = TaskStore(restored / queue.path.name)
+        copied_identities = IdentityDirectory(restored / "ffa-mem0-identities.sqlite3")
+        self.assertFalse(copied_identities.scoped_invitation_peers("fixture-bot"))
+        self.assertEqual(identities.scoped_invitation_peers("fixture-bot"), ("456",))
         self.assertEqual(copied_queue.status("room", read)["state"], "queued")
         self.assertEqual(copied_queue.status("room", audio)["state"], "cancelled")
         self.assertEqual(copied_queue.status("room", recommendation)["state"], "cancelled")

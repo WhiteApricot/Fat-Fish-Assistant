@@ -25,6 +25,17 @@ try {
       throw new Error('Unverified relation')
     console.log(JSON.stringify({ bot: expectedBot, peer, bot_follows: [2, 6].includes(attribute),
       peer_follows: attribute === 6 || [2, 6].includes(incoming) }))
+  } else if (mode === 'binding') {
+    const { all } = await readHistory(peer, headers, {}, { baseline: true })
+    const { createHash } = await import('node:crypto')
+    const withdrawn = new Set(all.filter(row => row.sender === peer && row.type === 5).map(row => row.withdrawn))
+    const proofs = []
+    for (const row of all) {
+      if (row.sender !== peer || row.type !== 1 || withdrawn.has(row.key)) continue
+      const command = /^\/link[ \t]+([A-Za-z0-9_-]{43})$/.exec(row.text.trim())
+      if (command) proofs.push({digest: createHash('sha256').update(command[1]).digest('hex'), ts: row.ts})
+    }
+    console.log(JSON.stringify({ bot: expectedBot, peer, proofs }))
   } else if (mode === 'receipt') {
     const { all } = await readHistory(peer, headers, {}, { baseline: true })
     const row = all.find(item => item.sender === expectedBot && item.type === 1 && item.key === state.id)

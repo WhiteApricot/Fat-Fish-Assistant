@@ -158,3 +158,10 @@ class BiliAccessStore:
             "may_contact": may_dm(admission, conversation_granted=bool(row and row["dm_grant"]),
                                   reachable=reachable, proactive=True),
         }
+
+    def has_explicit_permissions(self, peer):
+        peer = self._uid(peer)
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            db.row_factory = sqlite3.Row
+            row = self._row(db, peer)
+            return bool(row and (row["explicit_read"] or row["dm_grant"] or row["recommend_grant"]))

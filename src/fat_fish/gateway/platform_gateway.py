@@ -321,6 +321,8 @@ class PlatformGateway:
             return "请在已认证的私聊中输入 /bili 指令。"
         if len(args) == 3 and args[0] == "share":
             return await self._bili_share(runtime, message, admission, args[1], args[2])
+        if args[:1] == ("bind",):
+            return await self._bili_bind(runtime, message, admission, args[1:])
         if args == ("recommend",):
             return await self._bili_recommend(runtime, message, admission, event)
         if args[:1] == ("recommend",):
@@ -2257,17 +2259,61 @@ class PlatformGateway:
         reader = WhalePrivateReader(tools=cli.parent, profile=profile, bot=bot)
         publisher = WhalePrivatePublisher(tools=cli.parent, profile=profile, bot=bot)
 
-        async def authorized(instance, bot, peer):
-            return (instance == address.instance and bot == uid and peer != uid and not self._stopping
+        def active():
+            return (not self._stopping
                     and os.getenv("FFA_BILI_ENABLE_PRIVATE_CHAT") == "1"
                     and os.getenv("FFA_BILI_BOT_UID") == uid)
+
+        async def authorized(instance, bot, peer):
+            return instance == address.instance and bot == uid and peer != uid and active()
 
         async def chat(message, admission, allowed):
             await self._handle_bili_dm(message, admission, allowed, publisher, reader)
 
         return BiliDmService(instance=address.instance, access=access,
                              inbox=BiliInbox(self.path.with_name("ffa-bilibili-inbox.db")),
-                             fetch_page=reader.fetch, authorize_scope=authorized, handle=chat)
+                             fetch_page=reader.fetch, authorize_scope=authorized, handle=chat,
+                             binding_reader=reader.binding_proofs, binding_enabled=active)
+
+    async def _bili_bind(self, runtime, message, admission, args):
+        action = args[0] if len(args) == 2 else "start"
+        peer = args[-1] if args else ""
+        if ((len(args) != 1 and (len(args) != 2 or action not in {"status", "cancel"}))
+                or not re.fullmatch(r"[1-9][0-9]{0,23}", peer)
+                or message.media or message.reply_to):
+            return "在 QQ 或飞书私聊使用 /bili bind B站UID，或 /bili bind status|cancel B站UID。"
+        if (message.conversation.provider.platform not in {"qq", "lark"}
+                or admission.role < Role.MEMBER):
+            return "请在本人获准的 QQ 或飞书私聊发起绑定。"
+        service = self._external_dm
+        bot = os.getenv("FFA_BILI_BOT_UID")
+        if (service is None or service.binding_reader is None or bot != service.access.bot or bot == peer
+                or self._stopping or os.getenv("FFA_BILI_ENABLE_PRIVATE_CHAT") != "1"):
+            return "此实例未启用可验证的 B 站 Bot 私信。"
+        provider = ProviderId("bilibili", service.instance)
+        slot = runtime.connections.get(provider)
+        if slot is None or not slot.enabled or slot.provider.bot != bot:
+            return "当前待绑定的 B 站 Bot 不可用。"
+        target = Account(provider, peer)
+
+        def bind():
+            actor = runtime.authorize(message)
+            if (actor is None or actor.principal_id != admission.principal_id or actor.role < Role.MEMBER
+                    or not slot.enabled or slot.provider.bot != bot or not service.binding_enabled()):
+                raise PermissionError("Binding account is no longer admitted")
+            if action == "cancel":
+                cancelled = runtime.identities.cancel_scoped_invitation(message.sender, target, service.binding_context)
+                return "已取消此账号的待验证绑定。" if cancelled else "当前没有这项待验证绑定。"
+            previous = runtime.identities.principal_id(target)
+            if previous == actor.principal_id:
+                return "该 B 站账号已验证并关联到当前身份。"
+            if action == "status":
+                return "该 B 站账号尚未关联到当前身份。"
+            if previous is not None or not service.binding_allowed(peer):
+                return "该 B 站账号已有身份或业务授权，请先在原渠道解除关联或请主人撤权。"
+            token = runtime.identities.invite(message.sender, message.sender, target, context=service.binding_context)
+            return f"请在 5 分钟内用指定 B 站账号向 Bot UID {bot} 私信。绑定验证码：/link {token}\n"
+        return await asyncio.to_thread(bind)
 
     async def _handle_bili_dm(self, message, admission, allowed, publisher, reader):
         from fat_fish.communication.model import NativeReplyReceipt

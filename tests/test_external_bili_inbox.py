@@ -33,6 +33,89 @@ class BiliInboxTests(unittest.TestCase):
             self.assertIsNone(inbox.cursor(**scope))
 
 
+class BiliIdentityBindingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_binding_only_polls_the_exact_peer_and_does_not_admit_ordinary_dm(self):
+        import hashlib
+        import re
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
+        from fat_fish.external_platform.bili_access import BiliAccessStore
+        from fat_fish.external_platform.bili_communication import BiliInboxProvider
+        from fat_fish.external_platform.bili_poller import BiliDmService
+        from fat_fish.gateway.platform_gateway import PlatformGateway
+        from fat_fish.memory.experience import contains_secret
+        from test_communication import ControlledProvider
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict("os.environ", {
+                "FFA_BILI_BOT_UID": "123", "FFA_BILI_ENABLE_PRIVATE_CHAT": "1"}):
+            root = Path(folder)
+            gateway = PlatformGateway(private=root)
+            runtime = gateway.communication()
+            identities = runtime.identities
+            qq = ProviderId("qq", "fixture")
+            address = ProviderId("bilibili", "fixture")
+            runtime.register(ControlledProvider(qq))
+            runtime.register(BiliInboxProvider(address, "123"))
+            await runtime.enable(qq)
+            await runtime.enable(address)
+            owner = Account(qq, "100")
+            identities.confirm_owner_challenge(owner, identities.issue_owner_challenge(owner))
+            room = Conversation(qq, "900", ChatKind.PRIVATE, "100", "native")
+            message = MessageEvent(room, owner, "bind", 0, "")
+            admission = runtime.authorize(message)
+            inbox = BiliInbox(root / "inbox.db")
+            access = BiliAccessStore(root / "policy.db", "123")
+            proofs = AsyncMock(return_value=())
+            ordinary = AsyncMock()
+            enabled = True
+            service = BiliDmService(instance="fixture", access=access, inbox=inbox, fetch_page=AsyncMock(),
+                                    authorize_scope=AsyncMock(return_value=True), handle=ordinary,
+                                    binding_reader=proofs, binding_enabled=lambda: enabled)
+            gateway._external_dm = service
+            result = await gateway._bili_command(runtime, message, admission, ("/bili", "bind", "456"), object())
+            token = re.search(r"/link ([A-Za-z0-9_-]{43})", result)[1]
+            self.assertTrue(contains_secret(result))
+            target = Account(address, "456")
+            self.assertIsNone(identities.principal_id(target))
+            with self.assertRaises(PermissionError):
+                identities.confirm_platform_link(target, token)
+            with self.assertRaises(PermissionError):
+                identities.confirm_scoped_invitation(Account(address, "999"), hashlib.sha256(token.encode()).hexdigest(),
+                                                      service.binding_context, identities.clock(), authorize=lambda: True)
+            digest = hashlib.sha256(token.encode()).hexdigest()
+            proofs.return_value = ({"digest": digest, "ts": int(identities.clock()) - 10},)
+            await service.poll_once(runtime)
+            self.assertIsNone(identities.principal_id(target))
+
+            async def revoke(**_):
+                nonlocal enabled
+                enabled = False
+                return ({"digest": digest, "ts": int(identities.clock())},)
+
+            proofs.side_effect = revoke
+            await service.poll_once(runtime)
+            self.assertIsNone(identities.principal_id(target))
+            enabled = True
+            proofs.side_effect = None
+            proofs.return_value = ({"digest": digest, "ts": int(identities.clock())},)
+            await service.poll_once(runtime)
+            self.assertEqual(identities.principal_id(target), identities.principal_id(owner))
+            self.assertFalse(identities.scoped_invitation_peers(service.binding_context))
+            await service.poll_once(runtime)
+            self.assertEqual(proofs.await_count, 3)
+            proofs.assert_awaited_with(bot="123", peer="456")
+            ordinary.assert_not_awaited()
+            service.fetch_page.assert_not_awaited()
+            self.assertIsNone(inbox.cursor("fixture", "123", "456"))
+            self.assertFalse(access.resolve("456", authenticated=True)["dm_granted"])
+            self.assertIn("已验证", await gateway._bili_bind(runtime, message, admission, ("status", "456")))
+            self.assertIn("绑定验证码", await gateway._bili_bind(runtime, message, admission, ("457",)))
+            self.assertIn("已取消", await gateway._bili_bind(runtime, message, admission, ("cancel", "457")))
+            self.assertFalse(identities.scoped_invitation_peers(service.binding_context))
+            access.change("458", "grant-read", authorize_owner=lambda: True)
+            self.assertIn("已有身份或业务授权", await gateway._bili_bind(runtime, message, admission, ("458",)))
+
+
 class BiliPollerTests(unittest.IsolatedAsyncioTestCase):
     async def test_baseline_then_withdrawal_and_late_page(self):
         from unittest.mock import AsyncMock
@@ -75,6 +158,7 @@ class BiliPollerTests(unittest.IsolatedAsyncioTestCase):
 
 class WhalePrivateReaderTests(unittest.IsolatedAsyncioTestCase):
     async def test_fixed_history_adapter_runs_with_offline_upstream_fixture(self):
+        import hashlib
         import shutil
         if not shutil.which("node"):
             self.skipTest("Node.js is required for the fixed-tool bridge fixture")
@@ -100,7 +184,10 @@ class WhalePrivateReaderTests(unittest.IsolatedAsyncioTestCase):
             (tools / "lib/dm-history.mjs").write_text(
                 "export const readHistory = async peer => {const row = "
                 "{sender:peer, type:1, key:'m', ts:4, text:'fixture'};"
-                "return {all:[row],messages:[row]};};", encoding="utf-8")
+                "const proof = {sender:peer,type:1,key:'proof',ts:5,text:'/link '+ 'a'.repeat(43)};"
+                "return {all:[row, proof, {...proof, key:'other', sender:'999'},"
+                "{...proof, key:'withdrawn'}, {sender:peer,type:5,key:'notice',ts:6,withdrawn:'withdrawn'}],"
+                "messages:[row]};};", encoding="utf-8")
             reader = WhalePrivateReader(tools=tools, profile=profile, bot="123")
             first = await reader.fetch(bot="123", peer="456", cursor=None)
             self.assertEqual(first.messages, ())
@@ -108,6 +195,8 @@ class WhalePrivateReaderTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(second.messages[0]["key"], "m")
             with self.assertRaises(PermissionError):
                 await reader.fetch(bot="999", peer="456", cursor=None)
+            self.assertEqual(await reader.binding_proofs(bot="123", peer="456"),
+                             ({"digest": hashlib.sha256(b"a"*43).hexdigest(), "ts": 5},))
 
 
 

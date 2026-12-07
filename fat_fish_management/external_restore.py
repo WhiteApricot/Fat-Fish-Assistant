@@ -27,11 +27,15 @@ def _change(path, tables):
                 UPDATE bili_access SET revision=revision+1, explicit_read=0,
                     dm_grant=0, mutual_until=0
             """ + recommendation)
+        if "invitations" in present and "context" in {
+                row[1] for row in db.execute("PRAGMA table_info(invitations)")}:
+            db.execute("DELETE FROM invitations WHERE context IS NOT NULL")
 
 
 def suspend_external_authority(private):
     """Retain receipts and read tasks while requiring fresh authority for external effects."""
 
+    _change(private / "ffa-mem0-identities.sqlite3", {})
     _change(private / "ffa-external-operations.db", {
         "publication": ("""
             UPDATE publication SET state='draft', approval=NULL, expires=NULL

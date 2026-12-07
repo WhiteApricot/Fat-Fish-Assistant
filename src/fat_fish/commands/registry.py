@@ -38,6 +38,7 @@ ROUTES = {
     'grouppersona': {'': {0}, 'help': {1}, 'set': {2}, 'reset': {1}},
     'personal': {'': {0}, 'help': {1}, '简短': {1}, '标准': {1}, '详细': {1}},
 }
+ROUTES["bili"]["bind"] = {2, 3}
 
 LOOKUP_ACTIONS = {
     "help": {"", "*"}, "history": {"", "all"}, "reminder": {"", "list", "show", "audio"},
@@ -56,6 +57,7 @@ def is_lookup(command):
         return True
     if command.name == "bili" and (command.args in {(), ("interact",), ("policy",), ("schedule",),
                                                      ("recommend", "status")} or command.args[:1] == ("status",)
+                                    or command.args[:2] == ("bind", "status")
                                     or len(command.args) == 2 and command.args[0] in {"access", "interest"}):
         return True
     if command.name == "websearch" and command.args == ("sources",):

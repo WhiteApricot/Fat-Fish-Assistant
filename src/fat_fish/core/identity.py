@@ -104,6 +104,9 @@ class IdentityDirectory:
                 PRIMARY KEY(room, address)
             );
         """)
+        invitation_fields = {row[1] for row in db.execute("PRAGMA table_info(invitations)")}
+        if "context" not in invitation_fields:
+            db.execute("ALTER TABLE invitations ADD COLUMN context TEXT")
 
     def require_native_access(self, provider):
         with self._native_access_lock:
@@ -416,7 +419,7 @@ class IdentityDirectory:
         with self.transaction() as db:
             return db.execute("SELECT max(rowid) FROM identity_audit").fetchone()[0]
 
-    def invite(self, actor, existing, target):
+    def invite(self, actor, existing, target, *, context=None):
         """Authorize an exact target. Give the secret only to the intended recipient."""
         with self.transaction(write=True) as db:
             issuer, authority = self._lookup(db, actor)
@@ -426,12 +429,22 @@ class IdentityDirectory:
                 raise PermissionError("Binding authorization required")
             if self._lookup(db, target)[0] is not None:
                 raise ValueError("Target already has an identity")
+            now = self.clock()
+            db.execute("DELETE FROM invitations WHERE expires<=?", (now,))
+            if context is not None:
+                active = db.execute(
+                    "SELECT address,issuer_address FROM invitations WHERE context=?", (context,)).fetchall()
+                same = (target.storage_key, actor.storage_key)
+                if (any(row[0] == same[0] or row[1] == same[1] for row in active if tuple(row) != same)
+                        or (len(active) >= 8 and not any(tuple(row) == same for row in active))):
+                    raise ValueError("Scoped binding challenge quota exhausted")
             token = secrets.token_urlsafe(32)
-            db.execute("DELETE FROM invitations WHERE expires <= ? OR (address=? AND issuer_address=?)",
-                       (self.clock(), target.storage_key, actor.storage_key))
-            db.execute("INSERT INTO invitations VALUES (?,?,?,?,?,?)",
-                       (self._digest(token), target.storage_key, principal, issuer, self.clock() + 300,
-                        actor.storage_key))
+            db.execute("DELETE FROM invitations WHERE address=? AND issuer_address=? AND context IS ?",
+                       (target.storage_key, actor.storage_key, context))
+            db.execute("""
+                INSERT INTO invitations(digest,address,person,issuer,expires,issuer_address,context)
+                VALUES (?,?,?,?,?,?,?)
+            """, (self._digest(token), target.storage_key, principal, issuer, now + 300, actor.storage_key, context))
             self._audit(db, "binding-issued", target.storage_key, actor=actor.storage_key,
                         principal=self._lookup_identity(db, existing)[2])
             return token
@@ -493,13 +506,40 @@ class IdentityDirectory:
         with self.transaction(write=True) as db:
             return self._confirm_exact_invitation(db, authenticated_target, self._digest(token))
 
-    def _confirm_exact_invitation(self, db, authenticated_target, digest):
-        row = db.execute("SELECT address, person, issuer, expires, issuer_address FROM invitations WHERE digest=?",
+    def scoped_invitation_peers(self, context):
+        with self.transaction() as db:
+            rows = db.execute("""
+                SELECT code.address FROM invitations code
+                JOIN identity_bindings b ON b.address=code.issuer_address AND b.revoked_at IS NULL
+                JOIN people p ON p.principal_id=b.principal_id
+                WHERE code.context=? AND code.expires>? AND p.id=code.issuer AND p.role>=?
+                ORDER BY code.expires, code.address LIMIT 8
+            """, (context, self.clock(), Role.MEMBER))
+            return tuple(json.loads(row[0])[2] for row in rows)
+
+    def cancel_scoped_invitation(self, issuer, target, context):
+        with self.transaction(write=True) as db:
+            return db.execute("""
+                DELETE FROM invitations WHERE issuer_address=? AND address=? AND context=?
+            """, (issuer.storage_key, target.storage_key, context)).rowcount == 1
+
+    def confirm_scoped_invitation(self, target, digest, context, occurred, *, authorize):
+        with self.transaction(write=True) as db:
+            if not authorize():
+                raise PermissionError("Scoped invitation authority changed")
+            return self._confirm_exact_invitation(db, target, digest, context=context, occurred=occurred)
+
+    def _confirm_exact_invitation(self, db, authenticated_target, digest, *, context=None, occurred=None):
+        row = db.execute("SELECT address, person, issuer, expires, issuer_address, context FROM invitations WHERE digest=?",
                          (digest,)).fetchone()
-        if row is None or row[0] != authenticated_target.storage_key or row[3] <= self.clock():
+        now = self.clock()
+        if (row is None or row[0] != authenticated_target.storage_key or row[3] <= now or row[5] != context
+                or (context is not None and not (type(occurred) in {int, float}
+                        and row[3] - 301 <= occurred <= now + 5))):
             raise PermissionError("Invalid or expired invitation")
         roles = dict(db.execute("SELECT id,role FROM people WHERE id IN (?,?)", (row[1], row[2])))
-        if roles.get(row[1], Role.BLOCKED) < Role.VISITOR or roles.get(row[2], Role.BLOCKED) < Role.VISITOR:
+        minimum = Role.MEMBER if context is not None else Role.VISITOR
+        if roles.get(row[1], Role.BLOCKED) < minimum or roles.get(row[2], Role.BLOCKED) < minimum:
             raise PermissionError("Binding authorization revoked")
         if not db.execute("""SELECT 1 FROM identity_bindings b JOIN people p USING(principal_id)
             WHERE b.address=? AND p.id=? AND b.revoked_at IS NULL""", (row[4], row[2])).fetchone():

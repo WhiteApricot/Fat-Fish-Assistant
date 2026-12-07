@@ -2,10 +2,11 @@
 
 import asyncio
 import logging
+import re
 import sqlite3
 from dataclasses import dataclass
 
-from fat_fish.communication.model import Account, ChatKind, Conversation, ProviderId
+from fat_fish.communication.model import Account, ChatKind, Conversation, ProviderId, key
 
 
 logger = logging.getLogger(__name__)
@@ -73,7 +74,8 @@ class BiliPrivatePoller:
 class BiliDmService:
     """Poll explicitly granted conversations through the ordinary inbound runtime."""
 
-    def __init__(self, *, instance, access, inbox, fetch_page, authorize_scope, handle, interval=30):
+    def __init__(self, *, instance, access, inbox, fetch_page, authorize_scope, handle, interval=30,
+                 binding_reader=None, binding_enabled=lambda: True):
         if not 5 <= interval <= 300:
             raise ValueError("Invalid Bilibili DM poll interval")
         self.instance = instance
@@ -82,6 +84,8 @@ class BiliDmService:
         self.fetch_page = fetch_page
         self.authorize_scope = authorize_scope
         self.handle = handle
+        self.binding_reader = binding_reader
+        self.binding_enabled = binding_enabled
         self.interval = interval
         self._runner = None
 
@@ -120,6 +124,44 @@ class BiliDmService:
                 await self._poll_peer(runtime, peer, revision)
             except (OSError, ValueError, sqlite3.Error):
                 logger.warning("Bilibili DM conversation unavailable")
+        if self.binding_reader is not None:
+            await self.poll_bindings(runtime)
+
+    @property
+    def binding_context(self):
+        return key("bilibili-private-binding", self.instance, self.access.bot)
+
+    def binding_allowed(self, peer):
+        return not self.access.has_explicit_permissions(peer)
+
+    async def poll_bindings(self, runtime):
+        address = ProviderId("bilibili", self.instance)
+        slot = runtime.connections.get(address)
+        bot = self.access.bot
+        if not self.binding_enabled() or slot is None or not slot.enabled or slot.provider.bot != bot:
+            return
+        context = self.binding_context
+        for peer in await asyncio.to_thread(runtime.identities.scoped_invitation_peers, context):
+            scope = {"instance": self.instance, "bot": bot, "peer": peer}
+            try:
+                if not await self.authorize_scope(**scope) or not await asyncio.to_thread(self.binding_allowed, peer):
+                    continue
+                proofs = await self.binding_reader(bot=bot, peer=peer)
+                if not slot.enabled or not await self.authorize_scope(**scope):
+                    continue
+                target = Account(address, peer)
+                for proof in proofs:
+                    try:
+                        await asyncio.to_thread(runtime.identities.confirm_scoped_invitation,
+                                                target, proof["digest"], context, proof["ts"],
+                                                authorize=lambda: self.binding_enabled() and slot.enabled
+                                                and slot.provider.bot == bot
+                                                and self.binding_allowed(peer))
+                    except (PermissionError, ValueError):
+                        continue
+                    break
+            except (OSError, ValueError, sqlite3.Error):
+                logger.warning("Bilibili private binding proof unavailable")
 
     async def _poll_peer(self, runtime, peer, revision):
         scope = {"instance": self.instance, "bot": self.access.bot, "peer": peer}
@@ -206,6 +248,20 @@ class WhalePrivateReader:
         return (payload.get("id") == ident and type(payload.get("ts")) is int
                 and timestamp <= payload["ts"] <= timestamp + 60
                 and payload.get("body_sha256") == hashlib.sha256(body.encode()).hexdigest())
+
+    async def binding_proofs(self, *, bot, peer):
+        from fat_fish.integrations.bilibili_read import _finish_blocking_read
+
+        if bot != self.bot:
+            raise PermissionError("Bilibili DM requested a different Bot")
+        payload = await _finish_blocking_read(self._request, peer, "", "binding")
+        proofs = payload.get("proofs")
+        if (not isinstance(proofs, list) or len(proofs) > 30 or any(
+                not isinstance(row, dict) or not isinstance(row.get("digest"), str)
+                or not re.fullmatch(r"[a-f0-9]{64}", row["digest"])
+                or type(row.get("ts")) not in {int, float} for row in proofs)):
+            raise ValueError("Invalid Bilibili binding proof")
+        return tuple(proofs)
 
     def _request(self, peer, cursor, mode):
         import json
