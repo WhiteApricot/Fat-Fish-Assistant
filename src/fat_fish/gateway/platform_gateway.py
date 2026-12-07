@@ -474,7 +474,7 @@ class PlatformGateway:
             tasks.scheduler.notify()
             return "B 站搜索已入队。发送 /bili results 查看候选。"
         if args in {("results",), ("results", "next"), ("results", "cancel")}:
-            from fat_fish.external_platform.bili_search import format_search_result
+            from fat_fish.external_platform.bili_search import format_search_result, format_video_candidates
 
             tasks = self._start_external_reads()
             if args[-1] == "next":
@@ -485,17 +485,19 @@ class PlatformGateway:
                 tasks.scheduler.notify()
                 return "下一页已入队。发送 /bili results 查看候选。"
             cancelling = args[-1] == "cancel"
-            snapshot = await asyncio.to_thread(tasks.latest_search, message, admission.principal_id,
+            snapshot = await asyncio.to_thread(tasks.latest_discovery, message, admission.principal_id,
                                                require_web=not cancelling)
             if snapshot is None:
-                return "当前私聊没有有效的 B 站搜索。"
+                return "当前私聊没有有效的 B 站候选查询。"
             if cancelling:
                 accepted = await asyncio.to_thread(tasks.cancel, message, admission.principal_id, snapshot["id"])
-                return "已接受取消最近的 B 站搜索。" if accepted else "最近的 B 站搜索已结束。"
-            if snapshot["result"]:
-                return (format_search_result(snapshot["result"])
-                        or "B 站搜索暂不可用。")
-            return f"搜索任务状态：{snapshot['state']}。"
+                return "已接受取消最近的候选查询。" if accepted else "最近的候选查询已结束。"
+            result = snapshot["result"]
+            if result:
+                if result.get("status") == "related":
+                    return format_video_candidates(result["items"], "B 站相关视频候选\n来源：" + result["anchor"])
+                return format_search_result(result) or "B 站候选查询暂不可用。"
+            return f"候选查询状态：{snapshot['state']}。"
         if len(args) == 2 and args[0] == "favorite-status":
             tasks = self._start_external_reads()
             try:
@@ -516,6 +518,14 @@ class PlatformGateway:
             tasks.scheduler.notify()
             action = "自主回复任务" if autonomous else "回复候选检查"
             return f"{action}已入队：{task}。使用 /bili status {task} 查看。"
+        if len(args) == 2 and args[0] == "related":
+            tasks = self._start_external_reads()
+            try:
+                await asyncio.to_thread(tasks.submit_related_videos, message, admission.principal_id, args[1])
+            except ValueError:
+                return "请提供明确的 B 站 BV 视频链接。"
+            tasks.scheduler.notify()
+            return "相关视频查询已入队。发送 /bili results 查看。"
         if len(args) == 2 and args[0] == "creator":
             tasks = self._start_external_reads()
             try:
@@ -595,7 +605,12 @@ class PlatformGateway:
                 return "当前会话没有可见的该任务。"
             if status["result"] is None:
                 return f"任务状态：{status['state']}。"
-            data = json.dumps(status["result"], ensure_ascii=False)
+            result = status["result"]
+            if result.get("status") == "related":
+                from fat_fish.external_platform.bili_search import format_video_candidates
+
+                return format_video_candidates(result["items"], "B 站相关视频候选\n来源：" + result["anchor"])
+            data = json.dumps(result, ensure_ascii=False)
             suffix = "\n（回执截断）" if len(data) > 1600 else ""
             return f"任务状态：{status['state']}。\n{data[:1600]}{suffix}"
 

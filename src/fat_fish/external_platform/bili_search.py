@@ -8,7 +8,9 @@ import re
 import subprocess
 import unicodedata
 
-from fat_fish.integrations.bilibili_read import _finish_blocking_read, _run_read_process, resolve, whale_tool_environment
+from fat_fish.integrations.bilibili_read import (
+    _finish_blocking_read, _run_read_process, resolve, whale_public_tool_environment, whale_tool_environment,
+)
 from fat_fish.external_platform.tool_scratch import tool_scratch
 from fat_fish.memory.experience import contains_secret
 
@@ -30,7 +32,11 @@ def format_search_result(result):
     if result.get("status") != "candidates":
         return None
     page = result.get("page", 1)
-    lines = [f"B 站搜索第 {page} 页，以下是候选。"]
+    return format_video_candidates(result.get("items", ()), f"B 站搜索第 {page} 页，以下是候选。", page=page)
+
+
+def format_video_candidates(items, heading, *, page=None):
+    lines = [heading]
 
     def field(value, limit):
         if not isinstance(value, str) or contains_secret(value):
@@ -39,7 +45,7 @@ def format_search_result(result):
         value = re.sub(r"https?://\S+", "[链接]", " ".join(value.split()), flags=re.I)
         return value[:limit]
 
-    for item in result.get("items", ())[:8]:
+    for item in items[:8]:
         if not isinstance(item, dict) or not isinstance(item.get("url"), str):
             continue
         reference = resolve(item["url"])
@@ -49,7 +55,7 @@ def format_search_result(result):
         detail = " · ".join(filter(None, (field(item.get("author"), 32), field(item.get("duration"), 12))))
         lines.append(f"{len(lines)}. {title}" + (f" · {detail}" if detail else "") + "\n" + reference.url)
     if len(lines) == 1:
-        return "这一页没有可展示的 B 站视频。"
+        return "没有可展示的 B 站视频候选。"
     lines.append("想读其中一条，请发送它的链接并说明要阅读。")
     if type(page) is int and 1 <= page < MAX_SEARCH_PAGE:
         lines.append("查下一页可用 /bili results next。")
@@ -161,3 +167,34 @@ async def search_videos(query, page=1):
     except (OSError, ValueError, subprocess.TimeoutExpired):
         result = None
     return result or {"status": "unavailable", "reason": "搜索失败或 Bot 身份未完成核验"}
+
+
+def _read_related(reference):
+    cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
+    if not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
+        raise ValueError("Fixed BiliWhale tool unavailable")
+    bridge = Path(__file__).with_name("bili_related_videos.mjs")
+    with tool_scratch("ffa-bili-related-") as folder:
+        result = _run_read_process(["node", str(bridge), str(cli.parent), reference.native_id],
+                                   cwd=folder, env=whale_public_tool_environment(folder))
+    if result.returncode or not 0 < len(result.stdout) <= 65_536:
+        raise OSError("Related video candidates unavailable")
+    document = json.loads(result.stdout)
+    if not isinstance(document, dict) or document.get("anchor") != reference.native_id:
+        raise ValueError("Related video anchor mismatch")
+    candidates = project_candidates(document, 1)
+    if candidates is None:
+        raise ValueError("Invalid related video results")
+    return {"status": "related", "anchor": reference.url, "items": [
+        item for item in candidates["items"] if item["url"].rstrip("/") != reference.url
+    ]}
+
+
+async def related_videos(target):
+    reference = resolve(target)
+    if not reference or reference.kind != "video" or not reference.native_id.startswith("BV"):
+        raise ValueError("Related videos require a canonical BV source")
+    try:
+        return await _finish_blocking_read(_read_related, reference)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {"status": "unavailable", "reason": "B 站相关视频暂不可用"}

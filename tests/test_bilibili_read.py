@@ -382,6 +382,17 @@ class BilibiliReadTests(unittest.TestCase):
         self.assertNotIn("untrusted.example", report)
         self.assertNotIn("other.example", report)
 
+    def test_related_candidates_are_discovery_and_show_their_source(self):
+        from fat_fish.external_platform.bili_search import format_video_candidates
+
+        anchor = "https://www.bilibili.com/video/BV11TCgz8EFb"
+        related = "https://www.bilibili.com/video/BV1i24P6rEmt"
+        report = format_video_candidates([{"title": "候选", "url": related}], "B 站相关视频候选\n来源：" + anchor)
+        self.assertIn(anchor, report)
+        self.assertIn(related, report)
+        self.assertIn("发送它的链接并说明要阅读", report)
+        self.assertNotIn("/bili results next", report)
+
     def test_bilibili_search_projects_only_public_candidate_metadata(self):
         from fat_fish.external_platform.bili_search import project_candidates, public_query
 
