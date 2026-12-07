@@ -412,12 +412,16 @@ class PlatformGateway:
             from zoneinfo import ZoneInfoNotFoundError
 
             tasks = self._start_external_reads()
+            if args[1:2] == ("on",) and not tasks.exploration_configured:
+                return "当前实例未配置隔离 DSH，无法开启 B 站定时探索。"
             try:
                 plan = await asyncio.to_thread(tasks.configure_schedule, message, admission.principal_id, args[1:])
             except (ValueError, ZoneInfoNotFoundError):
                 return "用法：/bili schedule [off|on <IANA 时区> <开始 HH:MM> <结束 HH:MM> <有时区的到期时间>]"
             if not plan or not plan["enabled"]:
                 return "B 站定时探索已关闭。"
+            if not tasks.exploration_configured:
+                return "已保留定时探索计划。当前实例未配置隔离 DSH，任务不会入队。"
             config = plan["config"]
             return (f"B 站定时探索修订 {plan['revision']}，每日 {config['starts']}–{config['stops']} "
                     f"（{config['timezone']}），窗口内最多入队一次。"

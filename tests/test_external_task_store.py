@@ -1163,6 +1163,11 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                 obj.store.clock = lambda: now[0]
                 return obj
 
+            unconfigured = OwnerReadTasks(path, lambda: runtime, lambda: config)
+            with self.assertRaisesRegex(ValueError, "DSH exploration runtime"):
+                unconfigured.configure_schedule(event, "owner", args)
+            self.assertIsNone(unconfigured.configure_schedule(event, "owner", ()))
+
             first = instance()
             first.configure_schedule(event, "owner", args)
             self.assertFalse(first.enqueue_due_exploration())

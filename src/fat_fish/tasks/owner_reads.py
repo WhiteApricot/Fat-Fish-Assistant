@@ -40,6 +40,10 @@ class OwnerReadTasks:
             enqueue_due=self.enqueue_due, maintenance=maintenance,
         )
 
+    @property
+    def exploration_configured(self):
+        return callable(getattr(self.summarizer, "choose", None))
+
     @staticmethod
     def namespace(message, principal):
         return key(message.conversation.storage_key, principal)
@@ -226,7 +230,7 @@ class OwnerReadTasks:
             raise PermissionError("Owner external reading is disabled")
         bot = os.getenv("FFA_BILI_BOT_UID")
         revision, topics = ChatSettings.external_interest_snapshot(self.settings(), "bot", bot, purpose="exploration")
-        if not bot or not topics or not callable(getattr(self.summarizer, "choose", None)):
+        if not bot or not topics or not self.exploration_configured:
             raise ValueError("Bot exploration needs explicitly enabled topics and DSH")
         topic = public_query(topics[int(message.event_id[:8], 16) % len(topics)])
         exploration = {"bot": bot, "revision": revision, "topic": topic}
@@ -252,6 +256,8 @@ class OwnerReadTasks:
             return self.store.plan(bot)
         if len(args) != 5 or args[0] != "on":
             raise ValueError("Invalid exploration schedule")
+        if not self.exploration_configured:
+            raise ValueError("DSH exploration runtime is not configured")
         _, tz_name, starts, stops, expiration = args
         zone = ZoneInfo(tz_name)
         if any(not re.fullmatch(r"[0-9]{2}:[0-9]{2}", value) for value in (starts, stops)):
@@ -282,7 +288,7 @@ class OwnerReadTasks:
 
     def enqueue_due_exploration(self):
         bot = os.getenv("FFA_BILI_BOT_UID")
-        if not bot or not callable(getattr(self.summarizer, "choose", None)):
+        if not bot or not self.exploration_configured:
             return False
         plan = self.store.plan(bot)
         if plan is None or not plan["enabled"]:
