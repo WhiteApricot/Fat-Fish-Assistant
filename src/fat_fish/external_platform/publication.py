@@ -174,7 +174,7 @@ class PublicationStore:
             db.execute("PRAGMA secure_delete=ON")
             db.execute("DELETE FROM publication_image_asset WHERE expires<=?", (self.clock(),))
 
-    def previewed(self, owner, operation, version, digest, *, artifact=None):
+    def previewed(self, owner, operation, version, digest, *, artifact=None, refresh=False):
         if artifact is not None:
             format, sha256 = artifact
             if format not in {"pdf", "word", "text"} or not re.fullmatch(r"[a-f0-9]{64}", sha256):
@@ -182,16 +182,17 @@ class PublicationStore:
         with self._transaction() as db:
             if not db.execute("""
                 UPDATE publication SET state='previewed'
-                WHERE id=? AND owner=? AND version=? AND digest=? AND state='draft'
+                WHERE id=? AND owner=? AND version=? AND digest=?
+                  AND (state='draft' OR (? AND state='previewed'))
                   AND ((json_extract(body, '$.kind') IS NOT 'bilibili_dynamic_image'
                         AND json_type(body, '$.original_image') IS NULL)
                        OR (? AND EXISTS (SELECT 1 FROM publication_image_asset AS asset
                                          WHERE asset.id=publication.id AND asset.version=publication.version
                                            AND asset.expires>?)))
-                        """, (operation, owner, version, digest, artifact is not None, self.clock())).rowcount:
+                        """, (operation, owner, version, digest, refresh, artifact is not None, self.clock())).rowcount:
                 return False
             if artifact is not None:
-                db.execute("INSERT INTO publication_preview VALUES (?, ?, ?, ?)",
+                db.execute("INSERT OR IGNORE INTO publication_preview VALUES (?, ?, ?, ?)",
                            (operation, version, format, sha256))
             return True
 

@@ -1,15 +1,28 @@
 // Retrieve one exact subtitle track using the pinned API and traffic helpers.
 import path from 'node:path'
-import fs from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
 
-const [, , tools, bvid, cid, language, uid] = process.argv
-if (!path.isAbsolute(tools) || !/^BV[A-Za-z0-9]{10}$/.test(bvid) || !/^\d{1,24}$/.test(cid) ||
-    !/^[A-Za-z0-9-]{1,24}$/.test(language) || !/^[1-9][0-9]{0,23}$/.test(uid)) process.exit(2)
+const [, , tools, bvid, cid, language, uid, ...bounds] = process.argv
+const languageCode = /^[A-Za-z0-9-]{1,24}$/
+if (!path.isAbsolute(tools) || !/^BV[A-Za-z0-9]{10}$/.test(bvid) || !/^[1-9][0-9]{0,23}$/.test(cid) ||
+    !languageCode.test(language ?? '') || !/^[1-9][0-9]{0,23}$/.test(uid)) process.exit(2)
+const [start, end] = bounds.map(Number)
+if (bounds.length && (bounds.length !== 2 || language === 'list' ||
+    !bounds.every(value => /^\d{1,7}$/.test(value)) || end > 1_000_000 || end <= start || end - start > 300)) {
+  process.exit(2)
+}
+const window = bounds.length ? { start_seconds: start, end_seconds: end } : null
 const lib = name => pathToFileURL(path.join(tools, 'lib', name)).href
 const { apiGet, signWbi } = await import(lib('bili-api.mjs'))
 const { guardedFetch } = await import(lib('traffic.mjs'))
-const cred = JSON.parse(await fs.readFile(path.join(process.env.USERPROFILE, '.bili-ai', 'credentials.json'), 'utf8'))
+const { loadCred } = await import(lib('cred.mjs'))
+let cred
+try {
+  cred = loadCred()
+} catch {
+  process.exit(3)
+}
+if (!cred.sessdata || Object.values(cred).some(value => /[;\r\n]/.test(value))) process.exit(3)
 const headers = { cookie: `SESSDATA=${cred.sessdata}; bili_jct=${cred.bili_jct}; buvid3=${cred.buvid3}` }
 const base = 'https://api.bilibili.com'
 const nav = await apiGet(base + '/x/web-interface/nav', headers, { noCache: true })
@@ -17,31 +30,57 @@ if (nav.code !== 0 || nav.data?.isLogin !== true || String(nav.data?.mid) !== ui
 const query = signWbi({ bvid, cid }, nav.data.wbi_img)
 const player = await apiGet(base + '/x/player/wbi/v2?' + query, headers)
 const tracks = player.data?.subtitle?.subtitles
-if (player.code !== 0 || !Array.isArray(tracks)) process.exit(3)
-const selected = tracks.find(track => track.lan === language)
-if (!selected) {
-  process.stdout.write(JSON.stringify({ status: 'track_unavailable', cid, language }))
-  process.exit(0)
+if (player.code !== 0 || !Array.isArray(tracks) ||
+    (player.data.cid != null && String(player.data.cid) !== cid) ||
+    (player.data.bvid != null && player.data.bvid !== bvid)) process.exit(3)
+function trackUrl(value) {
+  if (typeof value !== 'string' || !value.trim()) return null
+  try {
+    const url = new URL(value, 'https://www.bilibili.com/')
+    if (url.protocol === 'https:' && !url.username && !url.password && !url.port && !url.hash &&
+        ['.hdslb.com', '.bilibili.com'].some(suffix => url.hostname.endsWith(suffix))) return url
+  } catch {}
+  return null
 }
-const url = new URL(selected.subtitle_url, 'https://www.bilibili.com/')
-if (url.protocol !== 'https:' || url.username || url.password || url.port ||
-    !['.hdslb.com', '.bilibili.com'].some(suffix => url.hostname.endsWith(suffix))) process.exit(3)
-const response = await guardedFetch(url.href, { redirect: 'error', headers: {
-  referer: 'https://www.bilibili.com/video/' + bvid + '/',
-} })
-if (!response.ok || !response.body) process.exit(3)
-const reader = response.body.getReader()
-let size = 0
-const chunks = []
-while (true) {
-  const { value, done } = await reader.read()
-  if (done) break
-  size += value.byteLength
-  if (size > 2000000) {
-    await reader.cancel()
-    process.exit(3)
+const usable = tracks.slice(0, 128).filter(track => typeof track?.lan === 'string' && languageCode.test(track.lan))
+  .map(track => ({ lan: track.lan, url: trackUrl(track.subtitle_url) })).filter(track => track.url)
+const languages = [...new Set(usable.map(track => track.lan))]
+const identity = { bvid, cid, language, window, available_languages: languages.slice(0, 24),
+  track_list_truncated: tracks.length > 128 || languages.length > 24 }
+function send(result) {
+  process.stdout.write(JSON.stringify({ ...identity, ...result }))
+}
+const selected = usable.find(track => track.lan === language)
+if (language === 'list' || !selected) {
+  send({ status: language === 'list' ? 'tracks_listed' : 'track_unavailable' })
+} else {
+  await readTrack(selected.url)
+}
+
+async function readTrack(url) {
+  const response = await guardedFetch(url.href, { redirect: 'error', headers: {
+    referer: 'https://www.bilibili.com/video/' + bvid + '/',
+  } })
+  if (!response.ok || !response.body) process.exit(3)
+  const reader = response.body.getReader()
+  let size = 0
+  const chunks = []
+  while (true) {
+    const { value, done } = await reader.read()
+    if (done) break
+    size += value.byteLength
+    if (size > 2000000) {
+      await reader.cancel()
+      process.exit(3)
+    }
+    chunks.push(Buffer.from(value))
   }
-  chunks.push(Buffer.from(value))
+  const data = JSON.parse(Buffer.concat(chunks, size).toString('utf8'))
+  if (!Array.isArray(data.body)) process.exit(3)
+  const valid = row => row && typeof row.from === 'number' && typeof row.to === 'number' &&
+    0 <= row.from && row.from <= row.to && row.to <= 1_000_000 && typeof row.content === 'string'
+  if (!data.body.every(valid)) process.exit(3)
+  const matching = window ? data.body.filter(row => start <= row.from && row.to <= end) : data.body
+  const body = matching.map(row => ({ from: row.from, to: row.to, content: row.content }))
+  send({ status: window && !body.length ? 'empty_window' : 'sampled', body })
 }
-const data = JSON.parse(Buffer.concat(chunks, size).toString('utf8'))
-process.stdout.write(JSON.stringify({ status: 'sampled', cid, language, body: data.body }))

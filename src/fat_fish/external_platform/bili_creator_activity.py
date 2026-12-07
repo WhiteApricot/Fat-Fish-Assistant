@@ -59,6 +59,7 @@ async def read_creator_activity(creator, *, source_name=None):
     profile = {"id": creator, "url": "https://space.bilibili.com/" + creator}
     if name := _creator_name(source_name):
         profile["name"] = name
+    pagination = {"mode": "first_batch", "continuation": "unverified"}
     try:
         value = await _finish_blocking_read(_read, creator)
         if name := _creator_name(value.get("name")):
@@ -66,6 +67,12 @@ async def read_creator_activity(creator, *, source_name=None):
         rows = value.get("rows")
         if not isinstance(rows, list) or len(rows) > 6:
             raise ValueError("Invalid activity results")
+        received, examined = value.get("received"), value.get("examined")
+        if received is not None or examined is not None:
+            if (type(received) is not int or type(examined) is not int
+                    or not len(rows) <= examined <= min(30, received) <= 30 or received > 262_144):
+                raise ValueError("Invalid creator activity coverage")
+            pagination.update(received=received, examined=examined, sample_limited=examined < received)
         entries = {}
         for item in rows:
             if (not isinstance(item, dict) or not isinstance(item.get("id"), str)
@@ -78,11 +85,21 @@ async def read_creator_activity(creator, *, source_name=None):
                 entries.setdefault(reference.url, {"url": reference.url, "published_at": at, "platform_type": kind})
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return {"status": "partial" if source_name else "unavailable", "creator": profile,
+                "activity_status": "unavailable", "pagination": pagination,
                 "items": [], "coverage": "公开活动列表暂不可读。"}
-    return {
-        "status": "partial", "creator": profile, "items": list(entries.values()),
-        "coverage": "只显示首批可核验的公开活动链接。未读取正文。",
-    }
+    if entries:
+        status = "sampled"
+        coverage = "只显示首批可核验的公开活动链接。未读取正文。"
+        if pagination.get("sample_limited"):
+            coverage += "首批中还有条目未检查。"
+    elif received == 0:
+        status = "empty_first_batch"
+        coverage = "首批返回空列表，无法判断该创作者是否还有更早的活动。"
+    else:
+        status = "no_verified_items"
+        coverage = "首批未取得可核验的公开活动链接。"
+    return {"status": "partial", "creator": profile, "items": list(entries.values()),
+            "activity_status": status, "pagination": pagination, "coverage": coverage}
 
 
 def format_creator_activity(result):
@@ -98,6 +115,8 @@ def format_creator_activity(result):
         date = datetime.fromtimestamp(item["published_at"], timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
         lines.append(f"{date} · {labels.get(item['platform_type'], '公开动态')}\n" + item["url"])
     lines.append(result["coverage"])
+    if result.get("pagination", {}).get("continuation") == "unverified":
+        lines.append("后续分页暂不可用。")
     if result["items"]:
         lines.append("需要阅读某条动态时，请发送链接并说明要阅读。")
     return "\n\n".join(lines)

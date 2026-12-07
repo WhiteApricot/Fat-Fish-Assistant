@@ -12,12 +12,16 @@ endpoint.searchParams.set('host_mid', uid)
 const userSpace = 'https://space.bilibili.com/' + uid
 
 const realFetch = globalThis.fetch
+let requested = false
 globalThis.fetch = async (address, options = {}) => {
   const url = new URL(address)
   const headers = new Headers(options.headers)
-  if (url.href !== endpoint.href || (options.method ?? 'GET').toUpperCase() !== 'GET' ||
-      headers.has('cookie') || headers.has('authorization')) throw new Error('Unexpected space request')
-  const response = await realFetch(address, { ...options, redirect: 'error' })
+  if (requested || url.href !== endpoint.href || (options.method ?? 'GET').toUpperCase() !== 'GET' ||
+      headers.has('cookie') || headers.has('authorization') || headers.has('proxy-authorization')) {
+    throw new Error('Unexpected space request')
+  }
+  requested = true
+  const response = await realFetch(address, { ...options, redirect: 'error', credentials: 'omit' })
   if (!response.ok || !response.body) return response
   const stream = response.body.getReader()
   const cap = 262144
@@ -42,17 +46,22 @@ try {
   const raw = await exactJson(response)
   if (raw.code !== 0 || !Array.isArray(raw.data?.items)) process.exit(3)
   const rows = []
+  const seen = new Set()
+  let examined = 0
   let name
   for (const item of raw.data.items.slice(0, 30)) {
+    examined += 1
     const author = item?.modules?.module_author
-    if (String(author?.mid ?? '') !== uid || !canonical.test(item.id_str ?? '') ||
+    if (String(author?.mid ?? '') !== uid || typeof item?.id_str !== 'string' ||
+        !canonical.test(item.id_str) || seen.has(item.id_str) ||
         !Number.isSafeInteger(author.pub_ts) || author.pub_ts <= 0 ||
         !/^DYNAMIC_TYPE_[A-Z_]{1,30}$/.test(item.type ?? '')) continue
     if (!name && typeof author.name === 'string') name = author.name.slice(0, 120)
+    seen.add(item.id_str)
     rows.push({ id: item.id_str, published_at: author.pub_ts, type: item.type })
     if (rows.length === 6) break
   }
-  process.stdout.write(JSON.stringify({ creator: uid, rows, name }))
+  process.stdout.write(JSON.stringify({ creator: uid, rows, name, received: raw.data.items.length, examined }))
 } catch {
   process.exit(3)
 }

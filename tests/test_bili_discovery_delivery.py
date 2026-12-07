@@ -38,6 +38,30 @@ class BiliDiscoveryDeliveryTests(unittest.IsolatedAsyncioTestCase):
             store=SimpleNamespace(discovery_reply_origin=Mock(return_value=""), finish_discovery_reply=Mock()),
         )
 
+    async def test_bili_read_delivery_requires_original_dm_revision(self):
+        from fat_fish.communication.model import Account, Conversation, MessageEvent, ProviderId
+
+        address = ProviderId("bilibili", "direct")
+        room = Conversation(address, "123", ChatKind.PRIVATE, "789", "dm")
+        message = MessageEvent(room, Account(address, "789"), "101", 0, "")
+        admission = SimpleNamespace(principal_id="principal", role=Role.OWNER)
+        self.runtime.authorize = Mock(return_value=admission)
+        self.gateway._bili_read_dm_revision = Mock(return_value=3)
+        send = AsyncMock()
+        self.gateway._external_dm = SimpleNamespace(task_reply=send)
+        document = {"result": {"status": "partial", "summary": {"status": "generated", "text": "一段有出处的摘要。"},
+                               "source": {"url": "https://www.bilibili.com/video/BV11TCgz8EFb"}}}
+        await self.gateway._deliver_bili_dm_read(self.runtime, message, "principal", "dm:2", document, lambda: True)
+        send.assert_not_called()
+        await self.gateway._deliver_bili_dm_read(self.runtime, message, "principal", "dm:3", document, lambda: True)
+        self.assertEqual(send.await_args.args[1], message)
+        self.assertIn("证据仅覆盖部分内容", send.await_args.args[3])
+        fence = send.await_args.args[4]
+        self.assertTrue(fence())
+        self.gateway._bili_read_dm_revision.return_value = 4
+        self.assertFalse(fence())
+        self.runtime.send.assert_not_called()
+
     async def test_completes_and_replies_to_original_room_once(self):
         with patch("fat_fish.gateway.platform_gateway.asyncio.sleep", AsyncMock()):
             self.assertTrue(self.gateway._notify_bili_discovery(

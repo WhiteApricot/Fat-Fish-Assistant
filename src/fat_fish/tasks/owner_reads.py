@@ -24,11 +24,13 @@ from fat_fish.tasks.store import TaskStore
 
 class OwnerReadTasks:
     def __init__(self, path, runtime, settings, *, summarizer=None, memory_handoff=None, maintenance=None,
-                 autonomous_comments=None, autonomous_likes=None, autonomous_favorites=None, vision_provider=None):
+                 autonomous_comments=None, autonomous_likes=None, autonomous_favorites=None, vision_provider=None,
+                 dm_revision=None):
         self.store = TaskStore(path)
         self.runtime = runtime
         self.settings = settings
         self.vision_provider = vision_provider
+        self.dm_revision = dm_revision
         self.summarizer = summarizer
         self.memory_handoff = memory_handoff
         self.daily_summary = None
@@ -91,6 +93,12 @@ class OwnerReadTasks:
             raise ValueError("Unsupported Bilibili target")
         if not self.authorized(message, principal):
             raise PermissionError("Owner external reading is disabled")
+        if message.conversation.provider.platform == "bilibili":
+            revision = self.dm_revision(message, principal) if self.dm_revision else None
+            if revision is None:
+                raise PermissionError("Bilibili private read is disabled")
+            return self._enqueue(message, principal, reference.url, priority=1,
+                                 discovery_origin=f"dm:{revision}", dm_revision=revision)
         return self._enqueue(message, principal, reference.url)
 
     def submit_search(self, message, principal, query, *, discovery_origin=None):
@@ -196,7 +204,7 @@ class OwnerReadTasks:
             raise ValueError("Favorite state requires an admitted private folder and video")
         return self._enqueue(message, principal, intent.target, favorite_state={"aid": intent.oid, "folder": folder})
 
-    def submit_subtitles(self, message, principal, parent, *, part, language):
+    def submit_subtitles(self, message, principal, parent, *, part, language, start_seconds=None, end_seconds=None):
         if type(part) is not int or not 1 <= part <= 100 or not re.fullmatch(r"[A-Za-z0-9-]{1,24}", language):
             raise ValueError("Unsupported subtitle track")
         status = self.status(message, principal, parent)
@@ -204,11 +212,18 @@ class OwnerReadTasks:
         if not result or result.get("source", {}).get("kind") != "video":
             raise ValueError("No verified video task available")
         parts = result.get("metadata", {}).get("parts", ())
-        cid = next((item["cid"] for item in parts if item["number"] == part), None)
-        if not cid:
+        selected = next((item for item in parts if item["number"] == part), None)
+        if not selected or not selected.get("cid"):
             raise ValueError("Video part is outside verified metadata")
-        return self._enqueue(message, principal, result["source"]["url"],
-                             subtitles={"part": part, "cid": cid, "language": language})
+        options = {"part": part, "cid": selected["cid"], "language": language}
+        if start_seconds is not None or end_seconds is not None:
+            duration = selected.get("duration_seconds")
+            if (language == "list" or type(start_seconds) is not int or type(end_seconds) is not int
+                    or type(duration) is not int or not 0 <= start_seconds < end_seconds <= min(duration, 1_000_000)
+                    or end_seconds - start_seconds > 300):
+                raise ValueError("Subtitle window is outside the verified part or exceeds 300 seconds")
+            options.update(start_seconds=start_seconds, end_seconds=end_seconds)
+        return self._enqueue(message, principal, result["source"]["url"], subtitles=options)
 
 
     def submit_related_videos(self, message, principal, target, *, discovery_origin=None):
@@ -634,7 +649,10 @@ class OwnerReadTasks:
         plan = seed.get("exploration")
 
         def read_granted():
+            revision = seed.get("dm_revision")
             return (self._account_current(seed) and self.authorized(message, seed["principal"])
+                    and (revision is None or self.dm_revision is not None
+                         and self.dm_revision(message, seed["principal"]) == revision)
                     and (not plan or self._exploration_live(plan)))
 
         async def can_read():

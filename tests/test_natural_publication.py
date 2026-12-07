@@ -13,6 +13,46 @@ from fat_fish.gateway.publication_request import publication_request
 
 
 class NaturalPublicationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_word_mutates_draft_only_and_restarts_confirmation_after_edit(self):
+        from fat_fish.external_platform.publication import PublicationStore
+
+        private = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        gateway = PlatformGateway(private=private)
+        now = [40]
+        gateway.pending.clock = lambda: now[0]
+        gateway._deliver_publication_preview = AsyncMock(side_effect=[
+            ("pdf", "a" * 64), ("word", "b" * 64), ("word", "c" * 64)])
+        provider = ProviderId("qq", "instance")
+        sender = Account(provider, "owner")
+        room = Conversation(provider, "bot", ChatKind.PRIVATE, "owner", "owner")
+        owner = SimpleNamespace(role=Role.OWNER, principal_id="principal")
+        runtime = SimpleNamespace(authorize=lambda _: owner)
+        event = SimpleNamespace()
+        message = SimpleNamespace(conversation=room, sender=sender, event_id="draft", text="", media=())
+        await gateway._bili_publication_command(runtime, message, owner, ("draft",), event, generated="第一版。")
+        actor = owner.principal_id, sender.storage_key
+        original = gateway.pending.peek(actor, room.storage_key)
+        await gateway._bili_publication_command(runtime, message, owner, ("word",), event)
+        self.assertEqual(gateway.pending.peek(actor, room.storage_key)[2], original[2])
+        preview = gateway._deliver_publication_preview.await_args.kwargs["editable"]
+        self.assertEqual(preview.body, "第一版。")
+        now[0] += 91
+        self.assertIsNone(gateway.pending.peek(actor, room.storage_key))
+        message.media = (SimpleNamespace(kind="file"),)
+        message.event_id = "file"
+        importer = AsyncMock(return_value="第二版。\n另一段。")
+        with patch("fat_fish.gateway.publication_attachment.edited_publication_body", importer):
+            self.assertIsNone(await gateway._bili_publication_command(runtime, message, owner, ("import",), event))
+        self.assertEqual(importer.await_args.kwargs["version"], 1)
+        self.assertEqual(importer.await_args.kwargs["digest"], original[2][2])
+        active = gateway.pending.peek(actor, room.storage_key)
+        self.assertEqual(active[2][:2], ("draft", 2))
+        self.assertEqual(active[3], now[0] + 90)
+        ledger = PublicationStore(gateway.path.with_name("ffa-external-operations.db"))
+        self.assertEqual(ledger.draft(owner.principal_id, "draft")["payload"]["body"], "第二版。\n另一段。")
+        self.assertFalse(ledger.approve(owner.principal_id, "draft", 1, original[2][2], "old-confirm",
+                                        expires=ledger.clock() + 90))
+
     async def test_owner_drafts_and_revises_using_public_source_only(self):
         gateway = PlatformGateway(private=Path(self.enterContext(tempfile.TemporaryDirectory())))
         gateway._send_command_receipt = AsyncMock(return_value="submitted")

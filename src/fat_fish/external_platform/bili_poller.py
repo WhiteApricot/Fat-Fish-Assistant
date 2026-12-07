@@ -78,7 +78,8 @@ class BiliDmService:
     """Poll explicitly granted conversations through the ordinary inbound runtime."""
 
     def __init__(self, *, instance, access, inbox, fetch_page, authorize_scope, handle, interval=30,
-                 binding_reader=None, binding_receipt=None, binding_enabled=lambda: True, native=False):
+                 binding_reader=None, binding_receipt=None, binding_enabled=lambda: True, native=False,
+                 task_reply=None):
         if not 5 <= interval <= 300:
             raise ValueError("Invalid Bilibili DM poll interval")
         self.instance = instance
@@ -90,6 +91,7 @@ class BiliDmService:
         self.native = native
         self.binding_reader = binding_reader
         self.binding_receipt = binding_receipt
+        self.task_reply = task_reply
         self.binding_enabled = binding_enabled
         self.interval = interval
         self._runner = None

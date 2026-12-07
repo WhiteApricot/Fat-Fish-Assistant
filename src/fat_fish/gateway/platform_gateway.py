@@ -107,6 +107,7 @@ class PlatformGateway:
         self.pending = PendingActions()
         self._recent_bili_sources = OrderedDict()
         self._recent_bili_publications = OrderedDict()
+        self._editable_bili_word_previews = OrderedDict()
         self.commands = CommandRegistry({
             **dict.fromkeys(("persona", "privatepersona", "grouppersona", "globalpersona",
                              "personal", "websearch", "naturalcommand", "groupsettings"),
@@ -295,7 +296,8 @@ class PlatformGateway:
                                                   memory_handoff=self.memory_bridge.exploration_completed,
                                                   maintenance=publication_experiences, autonomous_comments=comments,
                                                   autonomous_likes=likes, autonomous_favorites=favorites,
-                                                  vision_provider=getattr(manager, "get_provider_by_id", None))
+                                                  vision_provider=getattr(manager, "get_provider_by_id", None),
+                                                  dm_revision=self._bili_read_dm_revision)
             self._external_reads.daily_summary = self._daily_summaries(self._external_reads)
             self._external_reads.recommendations = ScheduledRecommendations(
                 self._external_reads, self.memory_bridge,
@@ -487,6 +489,10 @@ class PlatformGateway:
                         await asyncio.to_thread(store.finish_discovery_reply, task_id)
                         return
                     if status["state"] in {"succeeded", "failed"}:
+                        if getattr(target.provider, "platform", None) == "bilibili":
+                            await self._deliver_bili_dm_read(runtime, message, principal, origin, status, allowed)
+                            await asyncio.to_thread(store.finish_discovery_reply, task_id)
+                            return
                         if await asyncio.to_thread(runtime.outbound_state, target, operation) is not None:
                             await asyncio.to_thread(store.finish_discovery_reply, task_id)
                             return
@@ -528,6 +534,38 @@ class PlatformGateway:
                     await asyncio.to_thread(store.finish_discovery_reply, task_id)
             except (OSError, RuntimeError, sqlite3.Error) as settle_error:
                 logger.info("FFA Bilibili discovery reply remains pending (%s)", type(settle_error).__name__)
+
+    async def _deliver_bili_dm_read(self, runtime, message, principal, origin, status, allowed):
+        service = self._external_dm
+        revision = await asyncio.to_thread(self._bili_read_dm_revision, message, principal)
+        if service is None or service.task_reply is None or revision is None or origin != f"dm:{revision}":
+            return
+        admission = await asyncio.to_thread(runtime.authorize, message)
+        if admission is None or admission.principal_id != principal:
+            return
+        result = status.get("result") or {}
+        summary = result.get("summary") or {}
+        source = (result.get("source") or {}).get("url")
+        from fat_fish.integrations.bilibili_read import resolve
+
+        ref = resolve(source) if isinstance(source, str) else None
+        coverage = ("已有完整正文或完整已核验素材" if result.get("status") == "complete"
+                    else "证据仅覆盖部分内容")
+        text = bili_plain_text(summary.get("text", "")) if summary.get("status") == "generated" else ""
+        if text and ref and not contains_secret(text):
+            body = f"【系统】B 站阅读结果（{coverage}）\n{text[:150]}\n{ref.url}"
+        elif ref and result.get("status") in {"partial", "complete"}:
+            body = f"【系统】已取得 B 站读取证据，暂未生成摘要。\n{ref.url}"
+        else:
+            body = "【系统】本次 B 站读取未取得可核验结果。"
+
+        def same_revision():
+            return allowed() and self._bili_read_dm_revision(message, principal) == revision
+
+        try:
+            await service.task_reply(runtime, message, admission, body, same_revision)
+        except (NotSubmitted, OSError):
+            logger.info("FFA Bilibili task reply was not independently confirmed")
 
     async def _bili_command(self, runtime, message, admission, words, event):
         from fat_fish.external_platform.interaction_settings import InteractionSettings
@@ -782,13 +820,18 @@ class PlatformGateway:
                 return "需要启用隔离媒体工具，并提供当前私聊已完成的单分 P、90 秒内的视频任务 ID。"
             tasks.scheduler.notify()
             return f"媒体采样已入队：{task}。使用 /bili status {task} 查看覆盖范围。"
-        if len(args) == 4 and args[0] == "subtitles":
+        if args[:1] == ("subtitles",):
+            usage = ("用法：/bili subtitles <当前私聊已完成的视频任务 ID> <分 P> <list|语言> "
+                     "[起始秒 结束秒]。时间窗须在该分 P 内，最长 300 秒。")
+            if len(args) not in {4, 6}:
+                return usage
             tasks = self._start_external_reads()
             try:
+                window = {} if len(args) == 4 else {"start_seconds": int(args[4]), "end_seconds": int(args[5])}
                 task = await asyncio.to_thread(tasks.submit_subtitles, message, admission.principal_id,
-                                               args[1], part=int(args[2]), language=args[3])
+                                               args[1], part=int(args[2]), language=args[3], **window)
             except ValueError:
-                return "请提供当前私聊已完成的视频任务 ID、其中的分 P 编号和字幕语言。"
+                return usage
             tasks.scheduler.notify()
             return f"字幕读取已入队：{task}。使用 /bili status {task} 查看。"
         if len(args) == 4 and args[0] == "thread":
@@ -828,8 +871,14 @@ class PlatformGateway:
                         return "联网权限已变化，本次未提交读取任务。"
                 if reference is None:
                     return "链接未能解析，请发送完整的 B 站视频、动态或专栏链接。"
-                task = await asyncio.to_thread(tasks.submit, message, admission.principal_id, reference.url)
-                tasks.scheduler.notify()
+                try:
+                    task = await asyncio.to_thread(tasks.submit, message, admission.principal_id, reference.url)
+                except PermissionError:
+                    return "当前私聊的外部读取或 B 站私信授权已变化。"
+                is_dm = message.conversation.provider.platform == "bilibili"
+                self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task, auto=is_dm)
+                if is_dm:
+                    return "B 站阅读已入队，完成后会回复到这个私聊。"
                 return f"读取已入队：{task}。使用 /bili status {task} 查看。"
             if args[0] == "cancel":
                 accepted = await asyncio.to_thread(tasks.cancel, message, admission.principal_id, args[1])
@@ -1531,6 +1580,7 @@ class PlatformGateway:
             args = ("edit", operation, str(version))
         if not instruction:
             return "请告诉我想发布什么，或希望怎样修改草稿。"
+        self._editable_bili_word_previews.pop((actor, room), None)
         self.pending.issue(actor, room, "bili-dynamic-preparing", (message.event_id,))
         preparing = self.pending.peek(actor, room)
 
@@ -1542,8 +1592,9 @@ class PlatformGateway:
             return "本次发布要求已变化或过期。"
         links = [url for url in URL.findall(instruction) if claims(url)]
         if links or (previous is None and needs_previous_source(instruction)):
-            recent = self._recent_bili_sources.get((*actor, room))
-            recent_url = recent[1] if recent and time.monotonic() - recent[0] < 600 else recent_history_source
+            recent_source = self._recent_bili_sources.get((*actor, room))
+            recent_url = (recent_source[1] if recent_source and time.monotonic() - recent_source[0] < 600
+                          else recent_history_source)
             source = (resolve(links[0]) if len(links) == 1 else
                       resolve(recent_url) if not links and recent_url else None)
             if source is None:
@@ -1575,7 +1626,8 @@ class PlatformGateway:
                                                     preparing=preparing, evidence=evidence, recent_images=recent)
 
     async def _bili_publication_command(self, runtime, message, admission, args, event, *, generated=None,
-                                        preparing=None, evidence=None, confirmed=False, recent_images=()):
+                                        preparing=None, evidence=None, confirmed=False, recent_images=(),
+                                        preview_format=None, ignore_word_attachment=False):
         from fat_fish.external_platform.image_publication import MAX_PUBLICATION_IMAGES, image_group_description
         from fat_fish.external_platform.publication import PublicationStore
         from fat_fish.gateway.publication_image import publication_image, publication_images
@@ -1602,6 +1654,41 @@ class PlatformGateway:
                 return "当前私聊没有本次运行中提交的动态可供核验。"
             args = ("reconcile", *latest)
             operation = args[1]
+        word_scope = (actor, room)
+        if action in {"word", "import"} and len(args) == 1:
+            latest = self.pending.peek(actor, room)
+            if not is_owner():
+                return usage
+            if action == "word" and not message.media and latest and latest[1] == "bili-dynamic":
+                operation, _, _, draft_evidence = latest[2]
+                return await self._bili_publication_command(
+                    runtime, message, admission, ("preview", operation, "word"), event, evidence=draft_evidence)
+            if action != "import" or event is None:
+                return usage
+
+            editable = self._editable_bili_word_previews.get(word_scope)
+            if editable is None or editable[0] <= time.monotonic() or (latest and latest[1:3] != editable[1][1:3]):
+                return "当前没有可导入的 Word 草稿，请先在原私聊生成 Word 预览。"
+            operation, previous, digest, draft_evidence = editable[1][2]
+
+            def still_current():
+                current = self.pending.peek(actor, room)
+                return (is_owner() and self._editable_bili_word_previews.get(word_scope) == editable
+                        and editable[0] > time.monotonic()
+                        and (current is None or current[1:3] == editable[1][1:3]))
+
+            from fat_fish.gateway.publication_attachment import edited_publication_body
+
+            try:
+                body = await edited_publication_body(
+                    event, still_current, operation=operation, version=previous, digest=digest)
+            except (OSError, PermissionError, ValueError, TimeoutError):
+                return "未能读取当前版本的 Word 编辑稿。请发送 FFA 生成的 Word 文件，并附 /bili publish import。"
+            if not still_current():
+                return "草稿已变化或过期，请重新预览后修改。"
+            return await self._bili_publication_command(
+                runtime, message, admission, ("edit", operation, str(previous)), event, generated=body,
+                evidence=draft_evidence, preview_format="word", ignore_word_attachment=True)
         if message.media and action not in {"draft", "edit"}:
             return usage
         if (action == "approve" or action == "send") and not confirmed:
@@ -1647,9 +1734,10 @@ class PlatformGateway:
                 return usage
         elif action != "preview" or len(args) not in {2, 3}:
             return usage
-        format = args[2] if action == "preview" and len(args) == 3 else "pdf"
+        format = preview_format or (args[2] if action == "preview" and len(args) == 3 else "pdf")
         if format not in {"pdf", "word", "text"}:
             return usage
+        self._editable_bili_word_previews.pop(word_scope, None)
         if preparing is None:
             self.pending.issue(actor, room, "bili-dynamic-preparing", (message.event_id,))
             preparing = self.pending.peek(actor, room)
@@ -1658,7 +1746,7 @@ class PlatformGateway:
             return is_owner() and self.pending.peek(actor, room) == preparing
 
         attachment = None
-        if recent_images or message.media:
+        if recent_images or (message.media and not ignore_word_attachment):
             if (len(message.media) > MAX_PUBLICATION_IMAGES or any(media.kind != "image" for media in message.media)):
                 return f"一次图文草稿最多 {MAX_PUBLICATION_IMAGES} 张图片，请将正文和图片放在同一条私聊消息。"
             try:
@@ -1726,17 +1814,32 @@ class PlatformGateway:
         subtitle = "".join(f"素材 {number} · {asset['width']}×{asset['height']}\n"
                            for number, asset in enumerate(assets, 1))
         account = f"发布账号 UID {document['account']}\n" if document.get("account") else ""
-        receipt = (f"{title}\n{account}{subtitle}{document['body']}\n\n"
-                   "请在 90 秒内发送 /confirm 发布，或 /cancel 取消。"
-                   "要修改可直接说「把这条动态改得更简短」。")
+        prefix = f"{title}\n{account}{subtitle}"
+        suffix = ("\n\n请在 90 秒内发送 /confirm 发布，或 /cancel 取消。"
+                  "要修改可直接说「把这条动态改得更简短」。")
+        if format == "word":
+            suffix += "\n修改 Word 正文后，请在原私聊发回原文件名的文档。若改过文件名，可随文件附 /bili publish import。"
+        elif format == "pdf":
+            suffix += "\n如需可编辑的 Word 预览，发送 /bili publish word。"
+        receipt = prefix + document["body"] + suffix
+        options = {"image": image}
+        if format == "word":
+            from fat_fish.external_platform.publication_preview import WordPublicationBody
+
+            options["editable"] = WordPublicationBody(operation, version, digest, prefix, document["body"], suffix)
         artifact = await self._deliver_publication_preview(runtime, message, event, format, receipt, preview_allowed,
-                                                          image=image)
+                                                          **options)
         if artifact is None:
             return "未确认完整预览送达。请重新提出发布要求。"
         if (await asyncio.to_thread(preview_allowed)
-                and await asyncio.to_thread(ledger.previewed, principal, operation, version, digest, artifact=artifact)
+                and await asyncio.to_thread(ledger.previewed, principal, operation, version, digest,
+                                            artifact=artifact, refresh=action == "preview")
                 and self.pending.peek(actor, room) == preparing):
             self.pending.issue(actor, room, "bili-dynamic", (operation, version, digest, evidence))
+            if artifact[0] == "word":
+                self._editable_bili_word_previews[word_scope] = (time.monotonic() + 1800, self.pending.peek(actor, room))
+                if len(self._editable_bili_word_previews) > 128:
+                    self._editable_bili_word_previews.popitem(last=False)
         return None
 
     async def _bili_dynamic_revision_command(self, runtime, message, admission, args, event, *, confirmed=False):
@@ -1879,7 +1982,8 @@ class PlatformGateway:
             self.pending.issue(actor, room, "bili-dynamic-revision", (operation, version, digest, None))
         return None
 
-    async def _deliver_publication_preview(self, runtime, message, event, format, receipt, is_owner, *, image=None):
+    async def _deliver_publication_preview(self, runtime, message, event, format, receipt, is_owner, *,
+                                           image=None, editable=None):
         import hashlib
         from tempfile import TemporaryDirectory
 
@@ -1893,6 +1997,8 @@ class PlatformGateway:
             with TemporaryDirectory(prefix="ffa-bili-preview-", dir=self.path.parent) as folder:
                 try:
                     options = {} if image is None else {"image": image}
+                    if editable is not None:
+                        options["editable"] = editable
                     path = await asyncio.to_thread(render_publication_preview, folder, receipt, format, **options)
                     preview_sha = hashlib.sha256(path.read_bytes()).hexdigest()
                 except (ImportError, OSError, ValueError) as exc:
@@ -2353,6 +2459,7 @@ class PlatformGateway:
             from fat_fish.external_platform.publication import PublicationStore
 
             operation, version, digest, _ = latest[2]
+            self._editable_bili_word_previews.pop((actor, scope), None)
             self.pending.consume_latest(actor, scope)
             principal = admission.principal_id
 
@@ -2432,7 +2539,8 @@ class PlatformGateway:
         if command == "/cancel":
             if args:
                 return "取消操作不接受参数。"
-            if self.pending.consume_latest(actor, scope) is None:
+            had_word_preview = self._editable_bili_word_previews.pop((actor, scope), None)
+            if self.pending.consume_latest(actor, scope) is None and not had_word_preview:
                 return "当前没有有效的待确认操作。"
             return "已取消待确认操作。"
         pending = self.pending.consume_latest(actor, scope) if not args else None
@@ -2624,6 +2732,12 @@ class PlatformGateway:
         service = self._external_dm
         return service is not None and service.memory_authorized(self.communication(), account, room, principal)
 
+    def _bili_read_dm_revision(self, message, principal):
+        service = self._external_dm
+        if service is None or not self.bili_memory_authorized(message.sender, message.conversation, principal):
+            return None
+        return service.live_dm(self.communication(), message.conversation.peer)
+
     async def _configured_provider(self, runtime, address, bot):
         slot = runtime.connections.get(address)
         if slot is not None:
@@ -2684,11 +2798,39 @@ class PlatformGateway:
             ident, timestamp = await publisher.reply(account.subject, body, allowed)
             return await reader.verify_reply(account.subject, ident, body, timestamp)
 
+        async def task_reply(runtime, message, admission, body, allowed):
+            from fat_fish.communication.model import NativeReplyReceipt
+
+            peer = message.conversation.peer
+            native = None
+
+            async def submit(authorize):
+                nonlocal native
+
+                async def fence():
+                    if not await asyncio.to_thread(allowed):
+                        return False
+                    try:
+                        authorize()
+                    except asyncio.CancelledError:
+                        return False
+                    return True
+
+                native = await publisher.reply(peer, body, fence)
+                return NativeReplyReceipt(native[0], False)
+
+            async def verify(receipt):
+                return (native is not None and receipt.message_id == native[0]
+                        and await reader.verify_reply(peer, native[0], body, native[1]))
+
+            return await runtime.reply(message, admission, "bili-read", submit, check_on_submit=True,
+                                       commit=allowed, verify_receipt=verify, persistent=True)
+
         return BiliDmService(instance=address.instance, access=access,
                              inbox=BiliInbox(self.path.with_name("ffa-bilibili-inbox.db")),
                              fetch_page=reader.fetch, authorize_scope=authorized, handle=chat,
                              binding_reader=reader.binding_proofs, binding_receipt=binding_receipt,
-                             binding_enabled=active, native=True, interval=15)
+                             binding_enabled=active, native=True, interval=15, task_reply=task_reply)
 
     async def _bili_bind(self, runtime, message, admission, args):
         if len(args) == 1:
@@ -2751,12 +2893,6 @@ class PlatformGateway:
                                        or self.context.get_platform_inst(address.instance) is not None))
                 if self._onebot_recovery is None and any(address.platform == "qq" for address in configured):
                     self._onebot_recovery = asyncio.create_task(self._recover_onebot())
-            if configured and (self.path.with_name("ffa-external-reads.db").exists()
-                               or self.path.with_name("ffa-dsh-runtime.json").is_file()
-                               or (sys.platform.startswith("linux") and os.getenv("FFA_DSH_READONLY_LAUNCHER"))
-                               or (os.getenv("FFA_BILI_ENABLE_TEXT_PUBLICATION") == "1"
-                                   and self.path.with_name("ffa-external-operations.db").exists())):
-                self._start_external_reads()
             if self._external_dm is None:
                 try:
                     self._external_dm = self._configured_bili_dm(configured)
@@ -2764,6 +2900,12 @@ class PlatformGateway:
                     logger.warning("Bilibili private chat setup unavailable (%s)", type(exc).__name__)
             if self._external_dm is not None:
                 self._external_dm.start(self.communication())
+            if configured and (self.path.with_name("ffa-external-reads.db").exists()
+                               or self.path.with_name("ffa-dsh-runtime.json").is_file()
+                               or (sys.platform.startswith("linux") and os.getenv("FFA_DSH_READONLY_LAUNCHER"))
+                               or (os.getenv("FFA_BILI_ENABLE_TEXT_PUBLICATION") == "1"
+                                   and self.path.with_name("ffa-external-operations.db").exists())):
+                self._start_external_reads()
         except (AttributeError, KeyError, OSError, PermissionError, TypeError, ValueError, sqlite3.Error) as exc:
             logger.warning("FFA provider initialization skipped (%s)", type(exc).__name__)
 
@@ -3595,6 +3737,13 @@ class PlatformGateway:
 
             if private and admission.role == Role.OWNER:
                 from fat_fish.external_platform.bili_search import natural_search_query
+
+                actor = (admission.principal_id, message.sender.storage_key)
+                editable = self._editable_bili_word_previews.get((actor, message.conversation.storage_key))
+                if not words and editable and editable[0] > time.monotonic() and not message.reply_to:
+                    files = [part for part in event.get_messages() if type(part).__name__ == "File"]
+                    if len(files) == 1 and files[0].name == "bilibili-preview.docx":
+                        words = ["/bili", "publish", "import"]
 
                 expected = await self._natural_bili_page(runtime, message, admission.principal_id, event)
                 if expected is not None:

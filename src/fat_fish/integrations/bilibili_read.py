@@ -828,13 +828,19 @@ def _run_read_process(argv, *, cwd, env, timeout=10):
 
 
 
-async def read_target_subtitles(target, *, part, cid, language):
+async def read_target_subtitles(target, *, part, cid, language, start_seconds=None, end_seconds=None):
     reference = resolve(target)
     uid = os.getenv("FFA_BILI_BOT_UID", "")
     if (reference is None or reference.kind != "video" or not reference.native_id.startswith("BV")
             or not re.fullmatch(r"[1-9][0-9]{0,23}", cid)
             or not re.fullmatch(r"[A-Za-z0-9-]{1,24}", language)):
         raise ValueError("Invalid subtitle request")
+    window = None
+    if start_seconds is not None or end_seconds is not None:
+        if (language == "list" or type(start_seconds) is not int or type(end_seconds) is not int
+                or not 0 <= start_seconds < end_seconds <= 1_000_000 or end_seconds - start_seconds > 300):
+            raise ValueError("Invalid subtitle time window")
+        window = {"start_seconds": start_seconds, "end_seconds": end_seconds}
 
     def read_track():
         cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
@@ -844,24 +850,46 @@ async def read_target_subtitles(target, *, part, cid, language):
                 or not re.fullmatch(r"[1-9][0-9]{0,23}", uid)):
             return None
         bridge = Path(__file__).parent.parent / "external_platform" / "bili_subtitle_part.mjs"
-        result = _run_read_process(["node", str(bridge), str(cli.parent), reference.native_id, cid, language, uid],
-                                   cwd=cli.parent, env=whale_tool_environment(home))
+        argv = ["node", str(bridge), str(cli.parent), reference.native_id, cid, language, uid]
+        if window is not None:
+            argv.extend((str(start_seconds), str(end_seconds)))
+        result = _run_read_process(argv, cwd=cli.parent, env=whale_tool_environment(home))
         if result.returncode or len(result.stdout) > 2_100_000:
             return None
         data = json.loads(result.stdout)
-        if not isinstance(data, dict) or data.get("cid") != cid or data.get("language") != language:
+        if (not isinstance(data, dict) or data.get("bvid") != reference.native_id or data.get("cid") != cid
+                or data.get("language") != language or data.get("window") != window):
             return None
-        if data.get("status") == "track_unavailable":
-            return {"status": "track_unavailable"}
-        if data.get("status") == "sampled" and (track := project_subtitle_track(data, language)):
-            return {"status": "partial", "subtitles": track}
+        languages = data.get("available_languages")
+        truncated = data.get("track_list_truncated")
+        if (not isinstance(languages, list) or len(languages) > 24 or type(truncated) is not bool
+                or any(not isinstance(item, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,24}", item) for item in languages)
+                or len(set(languages)) != len(languages)):
+            return None
+        result = {"available_languages": languages, "track_list_truncated": truncated}
+        status = data.get("status")
+        if status == "tracks_listed" and language == "list":
+            return {"status": status, **result}
+        if status == "track_unavailable" and language != "list":
+            return {"status": status, **result}
+        if status == "empty_window" and window is not None and data.get("body") == []:
+            return {"status": status, **result}
+        if status == "sampled" and language != "list" and (track := project_subtitle_track(data, language)):
+            if window is not None and any(
+                row["from"] < start_seconds or row["to"] > end_seconds for row in data["body"]
+            ):
+                return None
+            return {"status": "partial", **result, "subtitles": track}
         return None
 
     try:
         result = await _finish_blocking_read(read_track)
+    except BiliTrafficPaused:
+        result = {"status": "unavailable", "reason": "B 站处于读取冷却期，未请求字幕"}
     except (OSError, ValueError, subprocess.TimeoutExpired):
         result = None
     return {"source": asdict(reference), "part": part, "cid": cid, "requested_language": language,
+            **({"requested_window": window} if window is not None else {}),
             **(result or {"status": "unavailable", "reason": "指定分 P 的字幕读取失败或身份未核验"})}
 
 
