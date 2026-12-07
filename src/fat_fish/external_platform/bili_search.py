@@ -16,6 +16,18 @@ from fat_fish.memory.experience import contains_secret
 
 
 MAX_SEARCH_PAGE = 3
+_SEARCH_FAILURES = {
+    "bot_auth": "B 站 Bot 登录缺失或已失效，未执行搜索。",
+    "bot_mismatch": "B 站 Bot 登录账号与配置不一致，未执行搜索。",
+    "action_required": "B 站 Bot 当前需要人工处理登录或验证，已暂停搜索。",
+    "rate_limited": "B 站请求受限或处于读取退避期，已暂停本次搜索。",
+    "platform_rejected": "B 站拒绝了本次请求，未返回搜索结果。",
+    "tool_unavailable": "B 站搜索工具暂不可用，未取得搜索结果。",
+}
+
+
+def _search_unavailable(error="tool_unavailable"):
+    return {"status": "unavailable", "error": error, "reason": _SEARCH_FAILURES[error]}
 _SEARCH_REQUEST = re.compile(
     r"^(?:请|麻烦)?\s*(?:帮我|替我|给我)?\s*(?:在|去)?\s*(?:B\s*站|哔哩哔哩)"
     r"\s*(?:搜索|搜一搜|搜一下|搜)\s*[:：]?\s*(.+)$", re.I)
@@ -152,21 +164,29 @@ async def search_videos(query, page=1):
         profile = Path(os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "")
         account = os.getenv("FFA_BILI_BOT_UID", "")
         if (cli.name != "bili.mjs" or not cli.is_absolute() or not cli.is_file()
-                or not profile.is_absolute() or not (profile / ".bili-ai" / "credentials.json").is_file()
-                or not re.fullmatch(r"[1-9][0-9]{0,23}", account)):
+                or not profile.is_absolute() or not re.fullmatch(r"[1-9][0-9]{0,23}", account)):
             return None
+        if not (profile / ".bili-ai" / "credentials.json").is_file():
+            return _search_unavailable("bot_auth")
         bridge = Path(__file__).with_name("bili_search.mjs")
         run = _run_read_process(["node", str(bridge), str(cli.parent), account, str(page), query],
                                 cwd=cli.parent, env=whale_tool_environment(profile))
         if run.returncode or not 0 < len(run.stdout) < 65536:
             return None
-        return project_candidates(json.loads(run.stdout), page)
+        document = json.loads(run.stdout)
+        if isinstance(document, dict) and set(document) == {"page", "error"}:
+            error = document["error"]
+            if (type(document["page"]) is int and document["page"] == page
+                    and isinstance(error, str) and error in _SEARCH_FAILURES):
+                return _search_unavailable(error)
+            return None
+        return project_candidates(document, page)
 
     try:
         result = await _finish_blocking_read(search)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         result = None
-    return result or {"status": "unavailable", "reason": "搜索失败或 Bot 身份未完成核验"}
+    return result or _search_unavailable()
 
 
 def _read_related(reference):

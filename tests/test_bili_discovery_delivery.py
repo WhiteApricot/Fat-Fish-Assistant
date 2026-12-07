@@ -75,6 +75,6 @@ class BiliDiscoveryDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 self.runtime, self.message, admission, ("/bili", "search", "query"), object())
             second = await self.gateway._bili_command(
                 self.runtime, self.message, admission, ("/bili", "results", "next"), object())
-        self.assertNotIn("/bili results", first)
-        self.assertNotIn("/bili results", second)
+        self.assertIsNone(first)
+        self.assertIsNone(second)
         self.assertEqual([call.args[-1] for call in schedule.call_args_list], ["first", "second"])

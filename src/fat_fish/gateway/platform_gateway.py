@@ -533,7 +533,7 @@ class PlatformGateway:
             except ValueError:
                 return "请提供不含链接或敏感内容的公开搜索关键词。"
             auto = self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task)
-            return "B 站搜索已入队，完成后会在这里回复。" if auto else "B 站搜索已入队。可用 /bili results 查看。"
+            return None if auto else "B 站搜索已入队。可用 /bili results 查看。"
         if args in {("results",), ("results", "next"), ("results", "cancel")}:
             tasks = self._start_external_reads()
             if args[-1] == "next":
@@ -542,7 +542,7 @@ class PlatformGateway:
                 except ValueError:
                     return "没有可继续的搜索页。可先用 /bili results 查看最近一次搜索。"
                 auto = self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task)
-                return "下一页已入队，完成后会在这里回复。" if auto else "下一页已入队。可用 /bili results 查看。"
+                return None if auto else "下一页已入队。可用 /bili results 查看。"
             cancelling = args[-1] == "cancel"
             snapshot = await asyncio.to_thread(tasks.latest_discovery, message, admission.principal_id,
                                                require_web=not cancelling)
@@ -579,7 +579,7 @@ class PlatformGateway:
             except ValueError:
                 return "请提供明确的 B 站 BV 视频链接。"
             auto = self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task)
-            return "相关视频查询已入队，完成后会在这里回复。" if auto else "相关视频查询已入队。可用 /bili results 查看。"
+            return None if auto else "相关视频查询已入队。可用 /bili results 查看。"
         if len(args) == 2 and args[0] == "creator":
             tasks = self._start_external_reads()
             try:
@@ -587,7 +587,7 @@ class PlatformGateway:
             except ValueError:
                 return "请提供 B 站视频、动态、创作者主页链接，或当前私聊已核验的读取任务。"
             auto = self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task)
-            return "创作者公开活动读取已入队，完成后会在这里回复。" if auto else "创作者公开活动读取已入队。可用 /bili results 查看。"
+            return None if auto else "创作者公开活动读取已入队。可用 /bili results 查看。"
         if args[:1] == ("vision",):
             if len(args) != 3 or args[2] != "allow-upload" or message.media:
                 return "用法：/bili vision <已读视频任务 ID> allow-upload。该命令允许将公开视频的四张抽样图片发送给配置的视觉模型。"
