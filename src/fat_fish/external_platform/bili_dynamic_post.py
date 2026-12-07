@@ -55,6 +55,25 @@ class WhaleTextPublisher:
                                        "publication/submit-image", params, authorize, directory,
                                        stages=("upload", "create"), timeout=230)
 
+    async def submit_images(self, text, images, *, authorize):
+        from fat_fish.external_platform.image_publication import MAX_PUBLICATION_IMAGES, image_description
+
+        if (not text.strip() or text.startswith("--") or len(text.encode("utf-8")) > 1500
+                or not 2 <= len(images) <= MAX_PUBLICATION_IMAGES
+                or not (self.tools / "commands" / "dynamic-image.mjs").is_file()):
+            raise NotSubmitted("preflight")
+        assets = [image_description(content) for content in images]
+        if not all(assets):
+            raise NotSubmitted("preflight")
+        params = {"body": text, **assets[0], "assets": assets}
+        with tool_scratch("ffa-bili-publish-images-") as directory:
+            for index, content in enumerate(images):
+                file = "approved.png" if index == 0 else f"approved-{index + 1}.png"
+                await asyncio.to_thread((Path(directory) / file).write_bytes, content)
+            return await self._request(Path(__file__).with_name("bili_dynamic_post.mjs"),
+                                       "publication/submit-image", params, authorize, directory,
+                                       stages=("upload",) * len(images) + ("create",), timeout=230)
+
     async def revise(self, payload, authorize):
         deleting = payload["kind"] == "bilibili_dynamic_delete"
         script = "dynamic.mjs" if deleting else "edit-dynamic.mjs"

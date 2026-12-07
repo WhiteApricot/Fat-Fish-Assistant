@@ -87,26 +87,31 @@ class OneBotCommunication(AstrBotCommunication):
     async def send_checked(self, target, message, allowed):
         if not message.media:
             return await super().send_checked(target, message, allowed)
+        from fat_fish.external_platform.image_publication import MAX_PUBLICATION_IMAGES
+
         if (target.kind is not ChatKind.PRIVATE or self.outbound_origin(target) is None
                 or qq_id(target.peer) is None or qq_id(self.bot) is None or message.mentions
-                or len(message.media) != 1 or not await self.healthy()):
+                or len(message.media) > MAX_PUBLICATION_IMAGES or not await self.healthy()):
             raise NotSubmitted("Invalid OneBot private image route")
-        image = message.media[0]
-        if image.kind != "image" or not image.reference or not Path(image.reference).is_absolute():
-            raise NotSubmitted("Expected a local OneBot preview image")
+        def read_images():
+            images = []
+            for image in message.media:
+                if image.kind != "image" or not image.reference or not Path(image.reference).is_absolute():
+                    raise NotSubmitted("Expected a local OneBot preview image")
+                with Path(image.reference).open("rb") as stream:
+                    data = stream.read(1024 * 1024 + 1)
+                if not 0 < len(data) <= 1024 * 1024:
+                    raise NotSubmitted("OneBot image exceeds delivery size")
+                images.append(data)
+            return images
 
-        def read_image():
-            with Path(image.reference).open("rb") as stream:
-                return stream.read(1024 * 1024 + 1)
-
-        data = await asyncio.to_thread(read_image)
-        if not 0 < len(data) <= 1024 * 1024:
-            raise NotSubmitted("OneBot image exceeds delivery size")
+        images = await asyncio.to_thread(read_images)
         adapter = self.context.platform_instance()
         if adapter is None or not allowed():
             raise NotSubmitted("OneBot image delivery revoked")
         segments = [{"type": "text", "data": {"text": message.text}}] if message.text else []
-        segments.append({"type": "image", "data": {"file": "base64://" + base64.b64encode(data).decode("ascii")}})
+        segments.extend({"type": "image", "data": {"file": "base64://" + base64.b64encode(data).decode("ascii")}}
+                        for data in images)
         receipt = await asyncio.wait_for(adapter.get_client().call_action(
             "send_private_msg", user_id=int(target.peer), self_id=int(self.bot), message=segments,
         ), timeout=12)

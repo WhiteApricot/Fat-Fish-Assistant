@@ -13,21 +13,26 @@ PREVIEW_MIME = {
 
 def render_publication_preview(directory, text, format, *, image=None):
     """Render locally. Missing optional renderers are handled by the caller."""
+    from fat_fish.external_platform.image_publication import unpack_images
+
+    pictures = unpack_images(image)
+    if image is not None and not pictures:
+        raise ValueError("Invalid preview images")
     directory = Path(directory)
     if format == "pdf":
         path = directory / "bilibili-preview.pdf"
-        _pdf(path, text, image)
+        _pdf(path, text, pictures)
     elif format == "word":
         path = directory / "bilibili-preview.docx"
-        _word(path, text, image)
+        _word(path, text, pictures)
     else:
         raise ValueError("Unsupported publication preview format")
-    if not 0 < path.stat().st_size <= (2 * 1024 * 1024 if image else 256 * 1024):
+    if not 0 < path.stat().st_size <= (5 * 1024 * 1024 if image else 256 * 1024):
         raise ValueError("Publication preview exceeds the file size budget")
     return path
 
 
-def _pdf(path, text, image):
+def _pdf(path, text, pictures):
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.styles import ParagraphStyle
     from reportlab.pdfbase import pdfmetrics
@@ -43,22 +48,22 @@ def _pdf(path, text, image):
     style = ParagraphStyle("Publication", fontName=font, fontSize=11, leading=16, wordWrap="CJK")
     content = [Paragraph(escape(line).replace(" ", "&#160;"), style) if line else Spacer(1, 10)
                for line in text.split("\n")]
-    if image:
-        width, height = _print_size(image)
-        content.append(Image(BytesIO(image), width=width, height=height))
+    for picture in pictures:
+        width, height = _print_size(picture)
+        content.append(Image(BytesIO(picture), width=width, height=height))
     SimpleDocTemplate(str(path), pagesize=A4, title="Bilibili publication preview").build(content)
 
 
-def _word(path, text, image):
+def _word(path, text, pictures):
     from docx import Document
     from docx.shared import Pt
 
     document = Document()
     for line in text.split("\n"):
         document.add_paragraph(line)
-    if image:
-        width, height = _print_size(image)
-        document.add_picture(BytesIO(image), width=Pt(width), height=Pt(height))
+    for picture in pictures:
+        width, height = _print_size(picture)
+        document.add_picture(BytesIO(picture), width=Pt(width), height=Pt(height))
     document.save(path)
 
 

@@ -19,12 +19,17 @@ if (typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > 1500 |
 const script = path.join(tools, 'commands', image ? 'dynamic-image.mjs' : 'dynamic.mjs')
 const imagePath = image && path.isAbsolute(scratch ?? '') ? path.join(scratch, 'approved.png') : null
 const digest = data => createHash('sha256').update(data).digest('hex')
-if (image && (!imagePath || !/^[a-f0-9]{64}$/.test(call.params.sha256) ||
-    !Number.isSafeInteger(call.params.width) || !Number.isSafeInteger(call.params.height))) process.exit(2)
+const assets = image ? (call.params.assets ?? [{ sha256: call.params.sha256,
+  width: call.params.width, height: call.params.height }]) : []
+if (image && (!imagePath || !Array.isArray(assets) || assets.length < 1 || assets.length > 3 ||
+    assets.some(asset => !asset || !/^[a-f0-9]{64}$/.test(asset.sha256) ||
+      ![asset.width, asset.height].every(side => Number.isSafeInteger(side) && side >= 1 && side <= 1600))))
+  process.exit(2)
+let files
 const fetch = globalThis.fetch
 let loginCookie
 let wbiImages
-let upload
+const uploads = []
 let attemptedUpload = false
 let attemptedPublish = false
 let submitted = false
@@ -69,25 +74,33 @@ globalThis.fetch = async (address, options = {}) => {
     const file = form instanceof FormData ? form.get('file_up') : null
     if (attemptedUpload || !file || file.type !== 'image/png' || file.size < 32 || file.size > 1024 * 1024 ||
         [...form.keys()].sort().join(',') !== 'category,csrf,file_up' || form.get('category') !== 'daily' ||
-        digest(Buffer.from(await file.arrayBuffer())) !== call.params.sha256)
+        digest(Buffer.from(await file.arrayBuffer())) !== assets[0].sha256)
       throw new Error('Publication image mismatch')
     attemptedUpload = true
-    await authorize('upload')
-    const response = await fetch(address, { ...options, redirect: 'error' })
-    platformReceipt = { http: response.status, code: null, stage: 'upload' }
-    const value = await response.clone().json()
-    if (Number.isSafeInteger(value?.code)) platformReceipt.code = value.code
-    const data = value.data
-    if (!response.ok || value.code !== 0 || !approvedImageReference(data?.image_url) ||
-        data.image_width !== call.params.width || data.image_height !== call.params.height ||
-        typeof data.img_size !== 'number' || !Number.isFinite(data.img_size) || data.img_size <= 0)
-      throw new Error('Publication image upload unconfirmed')
-    upload = { img_src: data.image_url, img_width: data.image_width, img_height: data.image_height,
-      img_size: data.img_size }
-    return response
+    let firstResponse
+    for (const [index, asset] of assets.entries()) {
+      const body = new FormData()
+      body.append('file_up', index === 0 ? file : new Blob([files[index]], { type: 'image/png' }), 'upload.png')
+      body.append('category', 'daily')
+      body.append('csrf', form.get('csrf'))
+      await authorize('upload')
+      const response = await fetch(address, { ...options, body, redirect: 'error' })
+      if (index === 0) firstResponse = response
+      platformReceipt = { http: response.status, code: null, stage: 'upload' }
+      const value = await response.clone().json()
+      if (Number.isSafeInteger(value?.code)) platformReceipt.code = value.code
+      const data = value.data
+      if (!response.ok || value.code !== 0 || !approvedImageReference(data?.image_url) ||
+          data.image_width !== asset.width || data.image_height !== asset.height ||
+          typeof data.img_size !== 'number' || !Number.isFinite(data.img_size) || data.img_size <= 0)
+        throw new Error('Publication image upload unconfirmed')
+      uploads.push({ img_src: data.image_url, img_width: data.image_width, img_height: data.image_height,
+        img_size: data.img_size })
+    }
+    return firstResponse
   }
 
-  if (url.pathname !== '/x/dynamic/feed/create/dyn' || attemptedPublish || (image && !upload))
+  if (url.pathname !== '/x/dynamic/feed/create/dyn' || attemptedPublish || (image && uploads.length !== assets.length))
     throw new Error('Unexpected dynamic creation request')
   const body = JSON.parse(options.body)
   const csrf = /(?:^|;\s*)bili_jct=([a-fA-F0-9]{32})(?:;|$)/.exec(loginCookie)?.[1]
@@ -98,12 +111,13 @@ globalThis.fetch = async (address, options = {}) => {
   if (request?.scene !== (image ? 2 : 1) || !Array.isArray(contents) || contents.length !== 1 ||
       contents[0].type !== 1 || contents[0].raw_text !== text || contents[0].biz_id !== '' ||
       Object.keys(request).sort().join(',') !== (image ? 'content,meta,pics,scene' : 'content,meta,scene') ||
-      (image && JSON.stringify(request.pics) !== JSON.stringify([upload])))
+      (image && JSON.stringify(request.pics) !== JSON.stringify([uploads[0]])))
     throw new Error('Publication payload mismatch')
   if (image && (!/^\d+$/.test(url.searchParams.get('wts') ?? '') || !/^[a-f0-9]{32}$/.test(url.searchParams.get('w_rid') ?? '')))
     throw new Error('Missing signed dynamic request')
   const { signWbi } = await import(pathToFileURL(path.join(tools, 'lib', 'bili-api.mjs')).href)
   url.search = signWbi({ csrf }, wbiImages)
+  if (image) request.pics = uploads
   attemptedPublish = true
   await authorize('create')
   platformReceipt = null
@@ -128,7 +142,12 @@ const finish = result => {
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }) + '\n', () => exit(0))
 }
 const finishTool = code => {
-  if (code === 0 && resultId) return finish(image ? { id: resultId, image: upload.img_src } : { id: resultId })
+  if (code === 0 && resultId) {
+    const receipt = { id: resultId }
+    if (image && uploads.length === 1) receipt.image = uploads[0].img_src
+    if (image && uploads.length > 1) receipt.images = uploads.map(upload => upload.img_src)
+    return finish(receipt)
+  }
   if (!submitted) return finish({ status: 'not_submitted', reason: code === 3 ? 'profile_of_tool' : 'preflight' })
   if (platformReceipt) return finish({ status: 'unknown', platform: platformReceipt })
   exit(code === 0 ? 3 : code)
@@ -143,7 +162,16 @@ process.exit = code => { throw new ToolExit(code) }
 console.log = () => {}
 console.error = () => {}
 try {
-  if (image && digest(readFileSync(imagePath)) !== call.params.sha256) throw Error('Unexpected image on disk')
+  if (image) {
+    files = assets.map((asset, index) => {
+      const filename = index === 0 ? imagePath : path.join(scratch, 'approved-' + (index + 1) + '.png')
+      const content = readFileSync(filename)
+      if (content.length < 32 || content.length > 1024 * 1024 || digest(content) !== asset.sha256 ||
+          content.readUInt32BE(16) !== asset.width || content.readUInt32BE(20) !== asset.height)
+        throw Error('Unexpected image on disk')
+      return content
+    })
+  }
   await import(pathToFileURL(script).href)
   finishTool(0)
 } catch (error) {

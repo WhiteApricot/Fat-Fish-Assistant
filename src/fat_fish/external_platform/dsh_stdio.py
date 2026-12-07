@@ -150,6 +150,20 @@ class DshStdio:
         process = self._process
         if process is None:
             return
+        cleanup = asyncio.create_task(self._terminate(process))
+        interrupted = False
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                interrupted = True
+        if cleanup.cancelled():
+            raise ProcessCleanupUnconfirmed("DSH cleanup task was interrupted")
+        cleanup.result()
+        if interrupted:
+            raise asyncio.CancelledError
+
+    async def _terminate(self, process):
         try:
             process.stdin.close()
             try:

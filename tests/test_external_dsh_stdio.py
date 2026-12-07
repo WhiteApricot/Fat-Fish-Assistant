@@ -47,6 +47,47 @@ class DshStdioTests(unittest.IsolatedAsyncioTestCase):
 
 
 
+    async def test_repeated_cancellation_waits_for_one_descendant_cleanup(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+
+        fixture = (
+            'import json, subprocess, sys\n'
+            'request = json.loads(sys.stdin.readline())\n'
+            'child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])\n'
+            'print(json.dumps(dict(jsonrpc="2.0",id=request["id"],result=child.pid)),flush=True)\n'
+            'child.wait()\n'
+        )
+        with tempfile.TemporaryDirectory() as cwd:
+            async with DshStdio((sys.executable, "-u", "-c", fixture), cwd=cwd, env=os.environ) as sdk:
+                self.assertGreater(await sdk.call("initialize"), 0)
+                terminating = asyncio.Event()
+                may_finish = asyncio.Event()
+                terminate = sdk._terminate
+
+                async def delayed(process):
+                    terminating.set()
+                    await may_finish.wait()
+                    await terminate(process)
+
+                sdk._terminate = AsyncMock(side_effect=delayed)
+                close = asyncio.create_task(sdk.close())
+                try:
+                    await asyncio.wait_for(terminating.wait(), 2)
+                    close.cancel()
+                    await asyncio.sleep(0)
+                    close.cancel()
+                    await asyncio.sleep(0)
+                    self.assertFalse(close.done())
+                finally:
+                    may_finish.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(close, 5)
+                self.assertIsNone(sdk._process)
+                with self.assertRaises(DshProtocolError):
+                    await sdk.call("initialize")
+                sdk._terminate.assert_awaited_once()
+
     async def test_sdk_shutdown_waits_for_acknowledgement_and_exit(self):
         fixture = (
             'import json, sys\n'

@@ -1,4 +1,4 @@
-"""Version-bound single-image dynamics with independent anonymous read-back."""
+"""Version-bound image dynamics with independent anonymous read-back."""
 
 import asyncio
 import hashlib
@@ -13,6 +13,9 @@ from fat_fish.integrations.bilibili_read import dynamic_timestamp
 from fat_fish.memory.experience import contains_secret
 
 
+MAX_PUBLICATION_IMAGES = 3
+_IMAGE_BUNDLE = b"FFA-PNG-1\0"
+
 _ID = re.compile(r"[1-9][0-9]{0,23}")
 _CDN = re.compile(r"https://i[012]\.hdslb\.com/bfs/new_dyn/[a-zA-Z0-9/_-]+\.(?:png|jpg|jpeg|webp)")
 
@@ -26,6 +29,40 @@ def image_description(content):
     if not 1 <= min(width, height) or max(width, height) > 1600:
         return None
     return {"sha256": hashlib.sha256(content).hexdigest(), "width": width, "height": height}
+
+
+def pack_images(images):
+    if not 1 <= len(images) <= MAX_PUBLICATION_IMAGES or any(image_description(item) is None for item in images):
+        raise ValueError("Invalid publication image group")
+    if len(images) == 1:
+        return images[0]
+    return _IMAGE_BUNDLE + bytes([len(images)]) + b"".join(
+        len(item).to_bytes(4, "big") + item for item in images)
+
+
+def unpack_images(content):
+    if image_description(content) is not None:
+        return (content,)
+    if not isinstance(content, bytes) or not content.startswith(_IMAGE_BUNDLE) or len(content) <= len(_IMAGE_BUNDLE):
+        return ()
+    position = len(_IMAGE_BUNDLE) + 1
+    count = content[position - 1]
+    if not 2 <= count <= MAX_PUBLICATION_IMAGES:
+        return ()
+    images = []
+    for _ in range(count):
+        length = int.from_bytes(content[position:position + 4], "big")
+        position += 4
+        item = content[position:position + length]
+        if len(item) != length or image_description(item) is None:
+            return ()
+        images.append(item)
+        position += length
+    return tuple(images) if position == len(content) else ()
+
+
+def image_group_description(content):
+    return [image_description(item) for item in unpack_images(content)]
 
 
 def public_image_url(value):
@@ -61,7 +98,7 @@ def _mapping(parent, key):
     return value if isinstance(value, dict) else {}
 
 
-def public_single_image_snapshot(detail, *, dynamic_id, account):
+def public_image_snapshot(detail, *, dynamic_id, account):
     if not isinstance(detail, dict) or type(detail.get("code")) is not int or detail["code"] != 0:
         return None
     item = _mapping(_mapping(detail, "data"), "item")
@@ -85,15 +122,27 @@ def public_single_image_snapshot(detail, *, dynamic_id, account):
         entries = opus.get("pics")
     else:
         return None
-    if not isinstance(entries, list) or len(entries) != 1 or not isinstance(entries[0], dict):
+    if not isinstance(entries, list) or not 1 <= len(entries) <= MAX_PUBLICATION_IMAGES:
         return None
-    picture = entries[0]
-    src = picture.get("src")
-    url = picture.get("url")
-    if src and url and src != url:
-        return None
-    image = {"url": src or url, "width": picture.get("width"), "height": picture.get("height")}
-    return (body, published, image) if valid_public_image(image) else None
+    images = []
+    for picture in entries:
+        if not isinstance(picture, dict):
+            return None
+        src, url = picture.get("src"), picture.get("url")
+        if src and url and src != url:
+            return None
+        image = {"url": src or url, "width": picture.get("width"), "height": picture.get("height")}
+        if not valid_public_image(image):
+            return None
+        images.append(image)
+    return body, published, images
+
+
+def public_single_image_snapshot(detail, *, dynamic_id, account):
+    snapshot = public_image_snapshot(detail, dynamic_id=dynamic_id, account=account)
+    if snapshot and len(snapshot[2]) == 1:
+        return snapshot[0], snapshot[1], snapshot[2][0]
+    return None
 
 
 def valid_public_image(image):
@@ -103,11 +152,12 @@ def valid_public_image(image):
 
 
 class ImagePublication:
-    def __init__(self, ledger, submit_image_checked, read_public_detail, account):
+    def __init__(self, ledger, submit_image_checked, read_public_detail, account, *, submit_images_checked=None):
         if not isinstance(account, str) or not _ID.fullmatch(account):
             raise ValueError("Invalid bound publication account")
         self.ledger = ledger
         self.submit_image_checked = submit_image_checked
+        self.submit_images_checked = submit_images_checked
         self.read_public_detail = read_public_detail
         self.account = account
 
@@ -116,41 +166,50 @@ class ImagePublication:
                 or payload["kind"] != "bilibili_dynamic_image" or payload["account"] != self.account
                 or payload["audience"] != "public" or not isinstance(payload["body"], str)
                 or not payload["body"].strip() or not isinstance(payload["media"], list)
-                or len(payload["media"]) != 1 or not isinstance(payload["media"][0], dict)):
+                or not 1 <= len(payload["media"]) <= MAX_PUBLICATION_IMAGES):
             return None
-        asset = payload["media"][0]
-        if (set(asset) != {"sha256", "width", "height"} or not isinstance(asset["sha256"], str)
-                or not re.fullmatch(r"[a-f0-9]{64}", asset["sha256"])
-                or any(type(asset[axis]) is not int or not 1 <= asset[axis] <= 1600
-                       for axis in ("width", "height"))):
-            return None
-        return asset
+        for asset in payload["media"]:
+            if (not isinstance(asset, dict) or set(asset) != {"sha256", "width", "height"}
+                    or not isinstance(asset["sha256"], str) or not re.fullmatch(r"[a-f0-9]{64}", asset["sha256"])
+                    or any(type(asset[axis]) is not int or not 1 <= asset[axis] <= 1600
+                           for axis in ("width", "height"))):
+                return None
+        return payload["media"]
 
     async def dispatch_manual(self, owner, operation, version, digest, *, content, authorize):
         candidate = await asyncio.to_thread(self.ledger.draft, owner, operation)
         if not candidate or candidate["version"] != version or candidate["digest"] != digest:
             return "not_claimed"
-        asset = self._asset(candidate["payload"])
-        if asset is None or asset != image_description(content):
+        assets = self._asset(candidate["payload"])
+        if not assets or assets != image_group_description(content) or (len(assets) > 1 and self.submit_images_checked is None):
             return "not_claimed"
         payload = await asyncio.to_thread(self.ledger.claim, owner, operation, version, digest, authorize=authorize)
         if payload is None:
             return "not_claimed"
         stages = {}
+        uploaded = 0
 
         def check(account, stage):
-            expected = "upload" if not stages else "create"
-            if (account != self.account or stage in stages or stage != expected or not authorize()
+            nonlocal uploaded
+            expected = "upload" if uploaded < len(assets) else "create"
+            if (account != self.account or "create" in stages or stage != expected or not authorize()
                     or self.ledger.image_asset(owner, operation, version, digest) != content):
                 raise PermissionError("Publication authorization changed")
-            released_at = self.ledger.release_image_stage(owner, operation, version, digest, stage)
-            if released_at is None:
-                raise PermissionError("Publication stage is no longer available")
-            stages[stage] = released_at
+            if stage not in stages:
+                released_at = self.ledger.release_image_stage(owner, operation, version, digest, stage)
+                if released_at is None:
+                    raise PermissionError("Publication stage is no longer available")
+                stages[stage] = released_at
+            if stage == "upload":
+                uploaded += 1
 
         try:
-            receipt = await self.submit_image_checked(payload["body"], content, width=asset["width"],
-                                                      height=asset["height"], authorize=check)
+            if len(assets) == 1:
+                asset = assets[0]
+                receipt = await self.submit_image_checked(payload["body"], content, width=asset["width"],
+                                                          height=asset["height"], authorize=check)
+            else:
+                receipt = await self.submit_images_checked(payload["body"], unpack_images(content), authorize=check)
         except DynamicCsrfRejected as error:
             if "create" not in stages:
                 return "unknown"
@@ -169,9 +228,12 @@ class ImagePublication:
             return "unknown"
         if "create" not in stages or not isinstance(receipt, dict):
             return "unknown"
-        native_id, image = receipt.get("id"), receipt.get("image")
-        if not isinstance(native_id, str) or not _ID.fullmatch(native_id) or not public_image_url(image):
+        native_id = receipt.get("id")
+        images = [receipt.get("image")] if len(assets) == 1 else receipt.get("images")
+        if (not isinstance(native_id, str) or not _ID.fullmatch(native_id) or not isinstance(images, list)
+                or len(images) != len(assets) or not all(map(public_image_url, images))):
             return "unknown"
+        image = images[0] if len(images) == 1 else json.dumps(images, separators=(",", ":"))
         if not await asyncio.to_thread(self.ledger.remember_submission, owner, operation, version, digest,
                                        native_id=native_id, account=self.account, submitted_at=stages["create"],
                                        remote_image=image):
@@ -188,31 +250,40 @@ class ImagePublication:
         if not pending or pending[2] != self.account:
             return "unknown"
         payload, native_id, account, submitted_at = pending
-        asset = self._asset(payload)
+        assets = self._asset(payload)
         image = await asyncio.to_thread(self.ledger.pending_image_submission, owner, operation, version, digest)
-        if asset is None or image is None:
+        if not assets or not image:
+            return "unknown"
+        try:
+            urls = [image] if len(assets) == 1 else json.loads(image)
+        except (TypeError, ValueError):
+            return "unknown"
+        if not isinstance(urls, list) or len(urls) != len(assets) or not all(map(public_image_url, urls)):
             return "unknown"
         try:
             response = await self.read_public_detail(native_id)
         except (OSError, ValueError):
             return "unknown"
         now = self.ledger.clock()
-        if not self._matches(response, native_id, payload["body"], image, asset, submitted_at, now):
+        if not self._matches(response, native_id, payload["body"], urls, assets, submitted_at, now):
             return "unknown"
         if not authorize():
             raise PermissionError("Publication receipt access revoked")
+        proof = ({"image": urls[0], **assets[0]} if len(assets) == 1
+                 else {"images": [{"url": url, **asset} for url, asset in zip(urls, assets, strict=True)]})
         evidence = json.dumps({"dynamic": native_id, "account": account, "checked_at": now,
                                "body_sha256": hashlib.sha256(payload["body"].encode()).hexdigest(),
-                               "image": image, **asset}, ensure_ascii=False)
+                               **proof}, ensure_ascii=False)
         settled = await asyncio.to_thread(self.ledger.settle, owner, operation, version, digest,
                                           succeeded=True, evidence="bili:" + evidence)
         return "succeeded" if settled else "unknown"
 
-    def _matches(self, response, native_id, body, image, asset, submitted_at, now):
-        snapshot = public_single_image_snapshot(response, dynamic_id=native_id, account=self.account)
+    def _matches(self, response, native_id, body, urls, assets, submitted_at, now):
+        snapshot = public_image_snapshot(response, dynamic_id=native_id, account=self.account)
         if not snapshot:
             return False
-        caption, published, picture = snapshot
-        expected = {"url": image, "width": asset["width"], "height": asset["height"]}
-        return (caption == body and picture == expected
+        caption, published, pictures = snapshot
+        expected = [{"url": url, "width": asset["width"], "height": asset["height"]}
+                    for url, asset in zip(urls, assets, strict=True)]
+        return (caption == body and pictures == expected
                 and math.floor(submitted_at) <= published <= math.floor(now))

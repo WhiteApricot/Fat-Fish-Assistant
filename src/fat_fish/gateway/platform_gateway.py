@@ -1273,7 +1273,7 @@ class PlatformGateway:
 
     async def _bili_publication_command(self, runtime, message, admission, args, event, *, generated=None,
                                         preparing=None, evidence=None, confirmed=False):
-        from fat_fish.external_platform.image_publication import image_description
+        from fat_fish.external_platform.image_publication import MAX_PUBLICATION_IMAGES, image_group_description
         from fat_fish.external_platform.publication import PublicationStore
         from fat_fish.gateway.publication_image import publication_image
 
@@ -1356,14 +1356,16 @@ class PlatformGateway:
 
         attachment = None
         if message.media:
-            if len(message.media) != 1 or message.media[0].kind != "image":
-                return "一次图文草稿支持一张图片，请将正文和图片放在同一条私聊消息。"
+            if (len(message.media) > MAX_PUBLICATION_IMAGES or any(media.kind != "image" for media in message.media)):
+                return f"一次图文草稿最多 {MAX_PUBLICATION_IMAGES} 张图片，请将正文和图片放在同一条私聊消息。"
             try:
                 attachment = await publication_image(event, message.conversation.provider.platform, is_owner)
+                if len(image_group_description(attachment)) != len(message.media):
+                    raise ValueError("Incomplete publication attachments")
             except PermissionError:
                 raise
             except (TimeoutError, ImportError, OSError, ValueError):
-                return "未能读取当前私聊的图片。请使用一张受支持的 PNG、JPEG 或 WebP 图片。"
+                return "未能读取当前私聊的图片。请使用受支持的 PNG、JPEG 或 WebP 图片。"
 
         def prepare():
             if not preview_allowed():
@@ -1389,7 +1391,7 @@ class PlatformGateway:
                 if attached is not None:
                     if not re.fullmatch(r"[1-9][0-9]{0,23}", document["account"] or ""):
                         raise ValueError("Bound Bilibili account missing")
-                    document.update(kind="bilibili_dynamic_image", media=[image_description(attached)])
+                    document.update(kind="bilibili_dynamic_image", media=image_group_description(attached))
                 ledger.save(principal, operation, document, previous_version=previous, image=attached)
             draft = ledger.draft(principal, operation)
             image = None
@@ -1406,16 +1408,16 @@ class PlatformGateway:
         document = draft["payload"]
         shape = set(document) - {"account", "kind"}
         image_operation = document.get("kind") == "bilibili_dynamic_image"
-        asset = image_description(image)
+        assets = image_group_description(image)
         if (shape != {"body", "audience", "media"} or document["audience"] != "public"
                 or not isinstance(document["body"], str) or document.get("kind") not in {None, "bilibili_dynamic_image"}
-                or (image_operation and (asset is None or document["media"] != [asset]))
+                or (image_operation and (not assets or document["media"] != assets))
                 or (not image_operation and document["media"] != [])):
             return "此会话无法完整预览该草稿的素材或受众。"
         version, digest = draft["version"], draft["digest"]
         title = "B 站动态完整图文预览（公开）" if image_operation else "B 站动态完整文本预览（公开，纯文本）"
-        subtitle = (f"素材 1 · {asset['width']}×{asset['height']}\n"
-                    if image_operation else "")
+        subtitle = "".join(f"素材 {number} · {asset['width']}×{asset['height']}\n"
+                           for number, asset in enumerate(assets, 1))
         account = f"发布账号 UID {document['account']}\n" if document.get("account") else ""
         receipt = (f"{title}\n{account}{subtitle}{document['body']}\n\n"
                    "请在 90 秒内发送 /confirm 发布，或 /cancel 取消。"
@@ -1575,6 +1577,7 @@ class PlatformGateway:
         from tempfile import TemporaryDirectory
 
         from fat_fish.communication.model import Media, Outgoing
+        from fat_fish.external_platform.image_publication import unpack_images
         from fat_fish.external_platform.publication_preview import PREVIEW_MIME, render_publication_preview
 
         room = message.conversation
@@ -1602,12 +1605,17 @@ class PlatformGateway:
             if slot is None or Capability.IMAGE not in slot.provider.capabilities:
                 return None
             with TemporaryDirectory(prefix="ffa-bili-image-preview-", dir=self.path.parent) as folder:
-                path = Path(folder) / "approved.png"
-                await asyncio.to_thread(path.write_bytes, image)
-                media = Media("image", str(path), "image/png", path.name)
+                images = unpack_images(image)
+                if not images:
+                    return None
+                media = []
+                for number, picture in enumerate(images, 1):
+                    path = Path(folder) / f"approved-{number}.png"
+                    await asyncio.to_thread(path.write_bytes, picture)
+                    media.append(Media("image", str(path), "image/png", path.name))
                 try:
                     confirmed = await runtime.send(
-                        message.sender, room, Outgoing(receipt, (media,)),
+                        message.sender, room, Outgoing(receipt, tuple(media)),
                         "bili-preview:" + message.event_id, recheck=is_owner,
                     )
                 except (LookupError, OSError, PermissionError, ValueError, RuntimeError) as exc:
@@ -1645,7 +1653,8 @@ class PlatformGateway:
             reader = WhalePublicDynamicReader(cli.parent)
             publisher = WhaleTextPublisher(cli.parent, os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "", uid) if for_send else None
             if image:
-                return ImagePublication(ledger, publisher.submit_image if publisher else None, reader.read, uid)
+                return ImagePublication(ledger, publisher.submit_image if publisher else None, reader.read, uid,
+                                        submit_images_checked=publisher.submit_images if publisher else None)
             return TextPublication(ledger, publisher.submit if publisher else None, reader.read_text_detail, uid)
         except ValueError:
             return None

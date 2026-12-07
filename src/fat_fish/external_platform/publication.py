@@ -105,13 +105,16 @@ class PublicationStore:
     def save(self, owner, operation, payload, *, previous_version, image=None):
         if isinstance(payload, dict) and (
                 payload.get("kind") == "bilibili_dynamic_image" or "original_image" in payload):
-            from fat_fish.external_platform.image_publication import image_description
+            from fat_fish.external_platform.image_publication import image_description, image_group_description
 
-            asset = image_description(image)
-            expected = (payload.get("media") == [asset] if payload.get("kind") == "bilibili_dynamic_image"
-                        else payload.get("kind") in {"bilibili_dynamic_edit", "bilibili_dynamic_delete"}
-                        and payload.get("preview_asset") == asset)
-            if asset is None or not expected:
+            if payload.get("kind") == "bilibili_dynamic_image":
+                assets = image_group_description(image)
+                expected = bool(assets) and payload.get("media") == assets
+            else:
+                asset = image_description(image)
+                expected = (asset is not None and payload.get("kind") in {"bilibili_dynamic_edit", "bilibili_dynamic_delete"}
+                            and payload.get("preview_asset") == asset)
+            if not expected:
                 raise ValueError("Publication image does not match the version")
         elif image is not None:
             raise ValueError("Unexpected publication image")

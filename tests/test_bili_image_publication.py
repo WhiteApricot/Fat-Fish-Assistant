@@ -75,6 +75,47 @@ class ImagePublicationTests(unittest.IsolatedAsyncioTestCase):
                                                  authorize=self._authorize), "succeeded")
         self.assertEqual(self.stages, ["upload", "create"])
 
+    async def test_ordered_multi_image_publication_reconciles_only_exact_sequence(self):
+        from io import BytesIO
+        from PIL import Image
+        from fat_fish.external_platform.image_publication import image_group_description, pack_images
+
+        output = BytesIO()
+        Image.new("RGB", (2, 1), "blue").save(output, "PNG")
+        images = (PNG, output.getvalue())
+        content = pack_images(images)
+        self.payload["media"] = image_group_description(content)
+        self.version, self.digest = self.store.save("owner", "fixture", self.payload,
+                                                    previous_version=self.version, image=content)
+        self._approve()
+        other = CDN.replace("verified", "second")
+
+        async def submit(body, pictures, *, authorize):
+            self.assertEqual(pictures, images)
+            for stage in ("upload", "upload", "create"):
+                authorize("42", stage)
+                self.stages.append(stage)
+            return {"id": NATIVE, "images": [CDN, other]}
+
+        multi = AsyncMock(side_effect=submit)
+        single = AsyncMock()
+        service = ImagePublication(self.store, single, self.public_detail, "42", submit_images_checked=multi)
+        self.assertEqual(await self._dispatch(service, pack_images(images[::-1])), "not_claimed")
+        result = self._detail(CDN)
+        pictures = result["data"]["item"]["modules"]["module_dynamic"]["major"]["draw"]["items"]
+        pictures.insert(0, {"src": other, "width": 2, "height": 1})
+        self.public_detail.return_value = result
+        self.assertEqual(await self._dispatch(service, content), "unknown")
+        self.assertEqual(await self._dispatch(service, content), "not_claimed")
+        pictures.reverse()
+        reopened = PublicationStore(self.path, clock=lambda: self.clock)
+        service = ImagePublication(reopened, None, self.public_detail, "42")
+        self.assertEqual(await service.reconcile("owner", "fixture", self.version, self.digest,
+                                                 authorize=self._authorize), "succeeded")
+        self.assertEqual(self.stages, ["upload", "upload", "create"])
+        single.assert_not_awaited()
+        multi.assert_awaited_once()
+
     async def test_revocation_after_upload_preserves_unknown_without_create(self):
         async def revoke_after_upload(body, content, *, width, height, authorize):
             authorize("42", "upload")
@@ -229,15 +270,18 @@ class ImagePublicationCommandTests(unittest.IsolatedAsyncioTestCase):
         runtime = SimpleNamespace(authorize=lambda _: owner, connections={provider: slot})
         delivered = []
         attachment = Media("image", "fixture")
+        from fat_fish.external_platform.image_publication import pack_images
+
         replacement = PNG + b"distinct test bytes"
-        source = AsyncMock(side_effect=[PNG, replacement])
+        bundle = pack_images((replacement, PNG))
+        source = AsyncMock(side_effect=[PNG, bundle])
 
         async def deliver(actor, target, outgoing, token, *, recheck):
             self.assertEqual((actor, target), (sender, room))
             self.assertTrue(recheck())
-            path = Path(outgoing.media[0].reference)
-            self.assertTrue(path.exists())
-            delivered.append((path, path.read_bytes(), outgoing.text))
+            paths = [Path(media.reference) for media in outgoing.media]
+            self.assertTrue(all(path.exists() for path in paths))
+            delivered.append((paths, [path.read_bytes() for path in paths], outgoing.text))
             return len(delivered) > 1
 
         runtime.send = AsyncMock(side_effect=deliver)
@@ -252,18 +296,18 @@ class ImagePublicationCommandTests(unittest.IsolatedAsyncioTestCase):
                 "fat_fish.gateway.publication_image.publication_image", new=source):
             result = await command("/bili publish draft 完整正文", "draft", (attachment,))
             self.assertIn("未确认完整预览送达", result)
-            self.assertEqual(delivered[0][1], PNG)
+            self.assertEqual(delivered[0][1], [PNG])
             self.assertIn("/confirm", delivered[0][2])
             self.assertIn("尚未完成", await command("/confirm", "early-confirm"))
             self.assertIsNone(await command("/bili publish preview draft text", "full-preview"))
-            self.assertIsNone(await command("/bili publish edit draft 1 新版", "replace", (attachment,)))
-            self.assertEqual(delivered[2][1], replacement)
-            self.assertFalse(any(path.exists() for path, _, _ in delivered))
+            self.assertIsNone(await command("/bili publish edit draft 1 新版", "replace", (attachment, attachment)))
+            self.assertEqual(delivered[2][1], [replacement, PNG])
+            self.assertFalse(any(path.exists() for paths, _, _ in delivered for path in paths))
             self.assertNotIn("SHA-256", delivered[2][2])
             dispatch = AsyncMock(return_value="unknown")
             gateway._bili_image_publication = lambda ledger, for_send: SimpleNamespace(dispatch_manual=dispatch)
             self.assertIn("不会重发", await command("/confirm", "effect"))
-            self.assertEqual(dispatch.await_args.kwargs["content"], replacement)
+            self.assertEqual(dispatch.await_args.kwargs["content"], bundle)
             self.assertEqual(dispatch.await_args.args[2], 2)
         gateway._send_command_receipt.assert_not_awaited()
 
