@@ -156,33 +156,38 @@ class DailyPolicyCommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_publication_requires_acknowledged_preview_and_exact_revision(self):
         from os import environ
         from pathlib import Path
-        import re
         import tempfile
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch
-        from fat_fish.communication.model import ChatKind
+        from fat_fish.communication.model import Account, ChatKind, Conversation, ProviderId
         from fat_fish.core.identity import Role as CoreRole
         from fat_fish.external_platform.publication import PublicationStore
         from fat_fish.gateway.platform_gateway import PlatformGateway
 
         with tempfile.TemporaryDirectory() as root:
-            gateway = object.__new__(PlatformGateway)
-            gateway.path = Path(root) / "ffa.db"
+            gateway = PlatformGateway(private=Path(root))
             gateway._send_command_receipt = AsyncMock(return_value="unknown")
+            now = [0]
+            gateway.pending.clock = lambda: now[0]
             owner = SimpleNamespace(role=CoreRole.OWNER, principal_id="owner")
-            room = SimpleNamespace(kind=ChatKind.PRIVATE)
+            provider = ProviderId("qq", "fixture")
+            actor = Account(provider, "actor")
+            room = Conversation(provider, "bot", ChatKind.PRIVATE, "actor", "actor")
             runtime = SimpleNamespace(authorize=lambda _: owner)
 
-            async def command(text, event_id):
-                msg = SimpleNamespace(text=text, event_id=event_id, media=(), conversation=room)
-                return await gateway._bili_command(runtime, msg, owner, text.split(), object())
+            async def command(text, event_id, sender=actor):
+                msg = SimpleNamespace(text=text, event_id=event_id, media=(), conversation=room, sender=sender)
+                event = SimpleNamespace(get_extra=lambda *args: None)
+                method = gateway._role_command if text in {"/confirm", "/cancel"} else gateway._bili_command
+                return await method(runtime, msg, owner, text.split(), event)
 
             result = await command("/bili publish draft 第一行\n第二行", "draft-1")
             self.assertIn("未确认完整预览送达", result)
             preview = gateway._send_command_receipt.await_args.args[2]
             self.assertIn("第一行\n第二行", preview)
-            original = re.search(r"/bili publish approve .*", preview).group()
-            self.assertIn("尚未完成预览", await command(original, "approval-1"))
+            self.assertIn("/confirm", preview)
+            self.assertNotIn("draft-1", preview)
+            self.assertIn("尚未完成", await command("/confirm", "approval-1"))
 
             async def owner_revoked_at_delivery(event, command, text, *, management, authorized):
                 runtime.authorize = lambda _: None
@@ -193,28 +198,28 @@ class DailyPolicyCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("未确认完整预览送达", await command("/bili publish preview draft-1", "revoked"))
             runtime.authorize = lambda _: owner
             gateway._send_command_receipt.side_effect = None
-            self.assertIn("尚未完成预览", await command(original, "approval-after-revocation"))
+            self.assertIn("尚未完成", await command("/confirm", "approval-after-revocation"))
             gateway._send_command_receipt.return_value = "submitted"
             self.assertIsNone(await command("/bili publish preview draft-1", "preview-1"))
-            self.assertIn("已记录", await command(original, "approval-2"))
             self.assertIsNone(await command("/bili publish edit draft-1 1 新版正文", "edit-1"))
-            self.assertIn("已经修改", await command(original, "approval-3"))
             revised = gateway._send_command_receipt.await_args.args[2]
             self.assertIn("新版正文", revised)
-            self.assertIn("版本 2", revised)
-            approved = re.search(r"/bili publish approve .*", revised).group()
-            self.assertIn("已记录", await command(approved, "approval-4"))
-            send = approved.replace(" publish approve ", " publish send ")
-            self.assertIn("尚未启用", await command(send, "send-0"))
+            self.assertNotIn("draft-1", revised)
+            self.assertIn("没有待确认", await command("/confirm", "different-sender", Account(provider, "other")))
+            now[0] = 90
+            self.assertIn("已过期", await command("/confirm", "expired"))
+            self.assertIsNone(await command("/bili publish draft 最终预览", "draft-2"))
+            dispatch = AsyncMock(return_value="unknown")
+            receipt = AsyncMock(return_value="succeeded")
             gateway._bili_text_publication = lambda ledger, for_send: SimpleNamespace(
-                dispatch_manual=AsyncMock(return_value="unknown"),
-                reconcile=AsyncMock(return_value="succeeded"),
-            )
-            self.assertIn("不要重发", await command(send, "send-1"))
-            reconcile = approved.replace(" publish approve ", " publish reconcile ")
+                dispatch_manual=dispatch, reconcile=receipt)
+            self.assertIn("不会重发", await command("/confirm", "confirm-1"))
+            self.assertIn("已过期", await command("/confirm", "duplicate"))
+            dispatch.assert_awaited_once()
+            reconcile = "/bili publish reconcile"
             self.assertIn("尚无与当前动态版本匹配", await command(reconcile, "reconcile-1"))
-            _, _, _, operation, version, content_hash = approved.split()
-            args = ("owner", operation, int(version), content_hash)
+            args = dispatch.await_args.args
+            self.assertEqual(args[:3], ("owner", "draft-2", 1))
             actual = PublicationStore(gateway.path.with_name("ffa-external-operations.db"))
             self.assertIsNotNone(actual.claim(*args, authorize=lambda: True))
             self.assertTrue(actual.remember_submission(*args, native_id="111", account="42",
@@ -230,7 +235,6 @@ class DailyPolicyCommandTests(unittest.IsolatedAsyncioTestCase):
         from contextlib import closing
         import hashlib
         from pathlib import Path
-        import re
         import sqlite3
         import tempfile
         from types import SimpleNamespace
@@ -240,8 +244,7 @@ class DailyPolicyCommandTests(unittest.IsolatedAsyncioTestCase):
         from fat_fish.gateway.platform_gateway import PlatformGateway
 
         with tempfile.TemporaryDirectory() as root:
-            gateway = object.__new__(PlatformGateway)
-            gateway.path = Path(root) / "ffa.db"
+            gateway = PlatformGateway(private=Path(root))
             gateway._send_command_receipt = AsyncMock(return_value="submitted")
             owner = SimpleNamespace(role=CoreRole.OWNER, principal_id="owner")
             provider = ProviderId("lark", "fixture")
@@ -273,15 +276,17 @@ class DailyPolicyCommandTests(unittest.IsolatedAsyncioTestCase):
 
             async def command(text, event_id):
                 message = SimpleNamespace(text=text, event_id=event_id, media=(), conversation=room, sender=actor)
-                return await gateway._bili_command(runtime, message, owner, text.split(), object())
+                event = SimpleNamespace(get_extra=lambda *args: None)
+                method = gateway._role_command if text == "/confirm" else gateway._bili_command
+                return await method(runtime, message, owner, text.split(), event)
 
             with patch("fat_fish.external_platform.publication_preview.render_publication_preview", side_effect=render):
                 self.assertIn("未确认完整预览送达", await command("/bili publish draft 中文\n第二行", "file-preview"))
-                confirm = re.search(r"/bili publish approve .*", document["text"]).group()
-                self.assertIn("尚未完成预览", await command(confirm, "denied"))
+                self.assertIn("/confirm", document["text"])
+                self.assertIn("尚未完成", await command("/confirm", "denied"))
                 self.assertIsNone(await command("/bili publish preview file-preview word", "retry-preview"))
                 self.assertIn("中文\n第二行", document["text"])
-                self.assertIn("已记录", await command(confirm, "approved"))
+                self.assertIn("尚未启用", await command("/confirm", "approved"))
             gateway._send_command_receipt.assert_not_awaited()
             self.assertTrue(all(not path.exists() for path in delivered))
             with closing(sqlite3.connect(gateway.path.with_name("ffa-external-operations.db"))) as db:

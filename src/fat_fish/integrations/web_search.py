@@ -220,6 +220,11 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
                 except LookupError:
                     return "当前平台或所需的专用读取能力不可用。"
                 payload = json.loads(evidence)
+                remember = event.get_extra("_ffa_remember_bili_source")
+                if (remember and route.platform == "bilibili" and explicit_link_read(current_text) and allowed()
+                        and payload.get("status") in {"partial", "complete"}
+                        and payload.get("source", {}).get("url") == reference.url):
+                    remember(reference.url)
                 body = payload.get("text")
                 if (route.platform == "bilibili" and on_read is not None and explicit_link_read(current_text) and allowed()
                         and reference.kind == "dynamic" and payload.get("status") == "complete"

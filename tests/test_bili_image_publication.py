@@ -167,7 +167,6 @@ class ImagePublicationTests(unittest.IsolatedAsyncioTestCase):
 class ImagePublicationCommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_complete_preview_replacement_and_exact_dispatch(self):
         import os
-        import re
         from types import SimpleNamespace
         from unittest.mock import patch
         from fat_fish.communication.model import Account, Capability, ChatKind, Conversation, Media, ProviderId
@@ -175,8 +174,7 @@ class ImagePublicationCommandTests(unittest.IsolatedAsyncioTestCase):
         from fat_fish.gateway.platform_gateway import PlatformGateway
 
         folder = self.enterContext(tempfile.TemporaryDirectory())
-        gateway = object.__new__(PlatformGateway)
-        gateway.path = Path(folder) / "ffa.db"
+        gateway = PlatformGateway(private=Path(folder))
         gateway._send_command_receipt = AsyncMock(return_value="submitted")
         owner = SimpleNamespace(role=Role.OWNER, principal_id="owner")
         provider = ProviderId("qq", "fixture")
@@ -201,29 +199,25 @@ class ImagePublicationCommandTests(unittest.IsolatedAsyncioTestCase):
 
         async def command(text, event_id, media=()):
             msg = SimpleNamespace(text=text, event_id=event_id, media=media, conversation=room, sender=sender)
-            return await gateway._bili_command(runtime, msg, owner, text.split(), object())
-
-        def confirm(index):
-            return re.search(r"/bili publish approve .*", delivered[index][2]).group()
+            event = SimpleNamespace(get_extra=lambda *args: None)
+            method = gateway._role_command if text == "/confirm" else gateway._bili_command
+            return await method(runtime, msg, owner, text.split(), event)
 
         with patch.dict(os.environ, {"FFA_BILI_BOT_UID": "42"}), patch(
                 "fat_fish.gateway.publication_image.publication_image", new=source):
             result = await command("/bili publish draft 完整正文", "draft", (attachment,))
             self.assertIn("未确认完整预览送达", result)
             self.assertEqual(delivered[0][1], PNG)
-            self.assertIn("尚未完成预览", await command(confirm(0), "early-confirm"))
+            self.assertIn("/confirm", delivered[0][2])
+            self.assertIn("尚未完成", await command("/confirm", "early-confirm"))
             self.assertIsNone(await command("/bili publish preview draft text", "full-preview"))
-            self.assertIn("已记录", await command(confirm(1), "confirm"))
             self.assertIsNone(await command("/bili publish edit draft 1 新版", "replace", (attachment,)))
             self.assertEqual(delivered[2][1], replacement)
             self.assertFalse(any(path.exists() for path, _, _ in delivered))
-            self.assertIn("已经修改", await command(confirm(1), "stale-confirm"))
-            self.assertIn("已记录", await command(confirm(2), "current-confirm"))
-            send = confirm(2).replace(" publish approve ", " publish send ")
-            self.assertIn("尚未启用", await command(send, "disabled"))
+            self.assertNotIn("SHA-256", delivered[2][2])
             dispatch = AsyncMock(return_value="unknown")
             gateway._bili_image_publication = lambda ledger, for_send: SimpleNamespace(dispatch_manual=dispatch)
-            self.assertIn("不要重发", await command(send, "effect"))
+            self.assertIn("不会重发", await command("/confirm", "effect"))
             self.assertEqual(dispatch.await_args.kwargs["content"], replacement)
             self.assertEqual(dispatch.await_args.args[2], 2)
         gateway._send_command_receipt.assert_not_awaited()
