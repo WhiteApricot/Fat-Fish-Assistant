@@ -208,6 +208,39 @@ class DshEvidenceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(broker.delivered)
             self.assertFalse(endpoint.exists())
 
+    async def test_initialize_timeout_logs_phase_and_closes_without_exposing_evidence(self):
+        import asyncio
+        from contextlib import asynccontextmanager
+        from fat_fish.external_platform.dsh_evidence import DshEvidenceSummarizer
+        from fat_fish.external_platform.dsh_sessions import SessionScope
+
+        stages = []
+
+        class Fixture:
+            async def call(self, method, params=None, *, notify=None):
+                stages.append(method)
+                await asyncio.Event().wait()
+
+        @asynccontextmanager
+        async def runtime(scope):
+            try:
+                yield Fixture(), "/isolated-fixture"
+            finally:
+                stages.append("closed")
+
+        async def authorize():
+            return True
+
+        scope = SessionScope("runtime", "owner", "room", "task")
+        service = DshEvidenceSummarizer(runtime, model="synthetic", timeout=0.05)
+        with self.assertLogs("fat_fish.external_platform.dsh_evidence", level="INFO") as records:
+            result = await service.summarize(scope, {"url": "https://example.com/fixture"}, authorize)
+        self.assertEqual(result, {"status": "unavailable", "reason": "runtime_unavailable"})
+        self.assertEqual(stages, ["initialize", "closed"])
+        self.assertIn("phase=initialize", records.output[0])
+        self.assertIn("error=TimeoutError", records.output[0])
+        self.assertNotIn("https://example.com/fixture", records.output[0])
+
     async def test_evidence_summary_uses_committed_turn_without_replacing_evidence(self):
         from contextlib import asynccontextmanager
         from fat_fish.external_platform.dsh_evidence import DshEvidenceSummarizer

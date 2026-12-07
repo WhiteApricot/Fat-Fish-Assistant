@@ -2,11 +2,16 @@
 
 import asyncio
 import json
+import logging
+from time import monotonic
 
 from fat_fish.external_platform.dsh_evidence_broker import ScopedEvidence, TOOL_NAME
 from fat_fish.external_platform.dsh_sessions import DshReadSessions
 from fat_fish.external_platform.dsh_stdio import DshProtocolError, DshRpcError
 from fat_fish.memory.experience import contains_secret
+
+
+logger = logging.getLogger(__name__)
 
 
 class DshEvidenceSummarizer:
@@ -113,16 +118,23 @@ class DshEvidenceSummarizer:
         if not await authorize():
             raise PermissionError("DSH evidence scope revoked")
 
+        started = monotonic()
+        phase = "launch"
+
         async def run():
+            nonlocal phase
             options = {"evidence": evidence} if evidence is not None else {}
             async with self.open_runtime(scope, **options) as (transport, cwd):
+                phase = "initialize"
                 sessions = DshReadSessions(transport, authorize=lambda _: authorize())
                 await sessions.initialize(cwd=str(cwd), model=self.model, provider=self.provider)
+                phase = "turn"
                 receipt = await sessions.turn(scope, prompt)
                 if evidence is not None and not evidence.delivered:
                     raise DshProtocolError("DSH did not use the scoped evidence")
                 tool = (TOOL_NAME, evidence.payload.decode("utf-8")) if evidence is not None else None
                 text = receipt.assistant_text(required_tool=tool)
+                phase = "shutdown"
                 await transport.shutdown()
                 return text
 
@@ -130,7 +142,9 @@ class DshEvidenceSummarizer:
             text = await asyncio.wait_for(run(), self.timeout)
         except PermissionError:
             raise
-        except (OSError, DshProtocolError, DshRpcError, ValueError):
+        except (OSError, DshProtocolError, DshRpcError, ValueError) as error:
+            logger.info("FFA DSH read unavailable (phase=%s, elapsed=%.3fs, error=%s)",
+                        phase, monotonic() - started, type(error).__name__)
             return None
         if not await authorize():
             raise PermissionError("DSH evidence scope revoked")

@@ -12,6 +12,11 @@
   disabled: true
 - id: deepseek-llm-api-extensions
   disabled: true
+# These remote adapters wait for the disabled extension service during SDK boot.
+- id: session-log-deepseek
+  disabled: true
+- id: plugin-package-inventory-deepseek
+  disabled: true
 - id: terminal-bash
   disabled: true
 - id: terminal-pwsh
