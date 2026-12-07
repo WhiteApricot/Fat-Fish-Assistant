@@ -107,7 +107,7 @@ async function run() {
   let attempt = false
   let submitted = false
   let detailVerified = false
-  let resultOk = false
+  let platform = null
   console.log = () => {}
   console.error = () => {}
   process.exit = () => { throw new Error('Fixed revision command exited') }
@@ -151,8 +151,11 @@ async function run() {
       }
       submitted = true
       const response = await fetch(address, { ...options, redirect: 'error' })
+      platform = { http: response.status }
       const receipt = await response.clone().json()
-      resultOk = response.ok && receipt.code === 0
+      if (Number.isInteger(receipt?.code) && Math.abs(receipt.code) <= 2 ** 31) {
+        platform.code = receipt.code
+      }
       return response
     }
 
@@ -171,6 +174,8 @@ async function run() {
   } catch {
     // The tool can exit after either a preflight rejection or an attempted request.
   }
-  if (submitted) finish({ status: resultOk ? 'accepted' : 'unknown' })
-  else finish({ status: 'not_submitted', reason: 'preflight' })
+  if (submitted) {
+    const accepted = platform?.http >= 200 && platform.http < 300 && platform.code === 0
+    finish({ status: accepted ? 'accepted' : 'unknown', platform })
+  } else finish({ status: 'not_submitted', reason: 'preflight' })
 }

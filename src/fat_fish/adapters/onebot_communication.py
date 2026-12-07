@@ -47,6 +47,9 @@ class OneBotCommunication(AstrBotCommunication):
     def filter_recalled_history(self, room, inputs, messages):
         return self.retractions.filter_history(room, inputs, messages) if self.retractions else messages
 
+    def tracks_merged_history(self, room, inputs, message):
+        return bool(self.retractions and self.retractions.tracks_history(room, inputs, message))
+
     async def reconcile_retractions(self, event, message, *, force=False):
         if self.retractions:
             await self.retractions.reconcile(message)

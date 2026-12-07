@@ -3039,6 +3039,14 @@ class PlatformGateway:
 
             event.set_extra("_ffa_filter_recalled_history", native_history)
 
+        tracks_history = getattr(slot.provider, "tracks_merged_history", None)
+        if tracks_history is not None and source_message.conversation.kind is ChatKind.PRIVATE:
+            def track_merged_history(current):
+                return bool(turn and len(turn.items) > 1 and allowed() and
+                            tracks_history(source_message.conversation, [item.message for item in turn.items], current))
+
+            event.set_extra("_ffa_track_merged_history", track_merged_history)
+
         submitted = False
         completed = False
         sequence = 0

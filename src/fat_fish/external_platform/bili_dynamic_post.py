@@ -126,6 +126,17 @@ class WhaleTextPublisher:
         if isinstance(result, dict) and result.get("status") == "not_submitted" and not checked:
             reason = result.get("reason")
             raise NotSubmitted(reason if reason in ("profile_of_tool", "preflight") else "preflight")
+        if checked and method in {"publication/edit", "publication/delete"}:
+            action = method.rsplit("/", 1)[-1]
+            receipt = result.get("platform") if isinstance(result, dict) else None
+            if isinstance(receipt, dict) and type(receipt.get("http")) is int and 100 <= receipt["http"] <= 599:
+                code = receipt.get("code")
+                platform_code = code if type(code) is int and abs(code) <= 2**31 else "unavailable"
+                logger.info("Bilibili dynamic %s response (HTTP %d, platform code %s)",
+                            action, receipt["http"], platform_code)
+            else:
+                logger.info("Bilibili dynamic %s authorized without a platform HTTP receipt", action)
+            return result if isinstance(result, dict) else None
         if checked and isinstance(result, dict) and result.get("status") == "unknown":
             receipt = result.get("platform")
             if isinstance(receipt, dict):

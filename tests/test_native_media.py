@@ -92,6 +92,36 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await resolve_quote_thread(event, reply), ("", []))
                 event.bot.call_action.assert_awaited_once_with("get_msg", message_id=-42)
 
+    async def test_qq_private_quote_of_one_image_does_not_imply_two_images(self):
+        from fat_fish.adapters.qq_quote import resolve_quote_thread
+        from plugins.fat_fish_guard.main import FatFishGuard
+
+        reply = Reply(id="42")
+        event = NativeEvent(platform="aiocqhttp", parts=[reply])
+        quoted_image = "https://gchat.qpic.cn/quoted"
+        other_image = "https://gchat.qpic.cn/other"
+
+        def row(message_id, timestamp, url):
+            return {"message_id": message_id, "message_type": "private", "time": timestamp,
+                    "sender": {"user_id": 32}, "message": [{"type": "image", "data": {"url": url}}]}
+
+        direct = row(42, 20, quoted_image)
+        neighbor = row(41, 10, other_image)
+        event.bot.call_action = AsyncMock(side_effect=[direct, {"messages": [neighbor, direct]}])
+        quote, images = await resolve_quote_thread(event, reply, author_allowed=lambda user: user == "32")
+        self.assertEqual(images, [quoted_image])
+        self.assertEqual(event.get_extra("_ffa_qq_quote_image_counts"), (1, 0))
+        event.set_extra("_ffa_quoted_context", quote)
+
+        for attached in ([], [quoted_image]):
+            with self.subTest(attached=len(attached)):
+                request = SimpleNamespace(prompt="这两张图是什么？", system_prompt="", image_urls=attached)
+                await FatFishGuard.apply_personal_preference(None, event, request)
+                self.assertIn("直接引用含 1 张图", request.system_prompt)
+                self.assertIn(f"本轮预处理合计准备了 {len(attached)} 张图", request.system_prompt)
+                self.assertIn("附近聊天文字与用户说的图片数量不能证明另有图片", request.system_prompt)
+                self.assertEqual(request.image_urls, attached)
+
     async def test_qq_quote_only_uses_matching_group_history(self):
         from fat_fish.adapters.qq_quote import resolve_quote_thread
 
@@ -121,6 +151,56 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
 
         event.bot.call_action = AsyncMock(return_value=dict(quoted, group_id=11))
         self.assertEqual(await resolve_quote_thread(event, reply), ("", []))
+
+    async def test_merged_private_qq_retains_text_only_with_all_recall_links(self):
+        from astrbot.core.agent.message import ImageURLPart, Message, TextPart
+        from fat_fish.adapters.onebot_retraction import OneBotRetractions
+        from fat_fish.communication.model import MessageRetraction
+        from plugins.fat_fish_guard.main import FatFishGuard
+        from test_communication import QQ
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        ledger = OneBotRetractions(QQ, "900", SimpleNamespace(private_dir=root))
+        sources = [convert(NativeEvent(platform="aiocqhttp", instance=QQ.instance, sender="31", ident=ident))
+                   for ident in ("-42", "-43")]
+        room = sources[0].conversation
+        previous = Message(role="assistant", content="Previous")
+        user = Message(role="user", content=[
+            TextPart(text="Please describe the images"),
+            ImageURLPart(image_url={"url": "https://example.test/image"}),
+        ])
+        answer = Message(role="assistant", content="The images compare two models.")
+        ledger.track(sources[0])
+
+        async def save_merged(extra=None, track=True):
+            event = NativeEvent()
+            event.set_extra("_ffa_original_input", sources[-1])
+            event.set_extra("_ffa_platform_admission", object())
+            event.set_extra("_ffa_filter_recalled_history",
+                            lambda messages: ledger.filter_history(room, sources, messages))
+            if track:
+                event.set_extra("_ffa_track_merged_history",
+                                lambda message: ledger.tracks_history(room, sources, message))
+            if extra:
+                event.set_extra(extra, True)
+            context = SimpleNamespace(messages=[previous, user])
+            await FatFishGuard.track_chat_request(None, event, context)
+            context.messages.append(answer)
+            response = SimpleNamespace(completion_text=answer.content, result_chain=None)
+            await FatFishGuard.track_usage(None, event, context, response)
+            return context.messages
+
+        self.assertEqual(await save_merged(), [previous])
+        ledger.track(sources[1])
+        self.assertEqual(await save_merged(track=False), [previous])
+        for extra in ("_ffa_reply_superseded", "_ffa_persona_denied", "_ffa_memory_regenerated"):
+            self.assertEqual(await save_merged(extra), [previous])
+        retained = await save_merged()
+        self.assertEqual(retained, [previous, Message(role="user", content="Please describe the images"), answer])
+        ledger._mark(MessageRetraction(room, sources[0].sender, sources[0].message_id))
+        next_user = Message(role="user", content="Next question")
+        self.assertEqual(ledger.filter_history(room, (), [*retained, next_user]), [previous, next_user])
+        self.assertEqual(await save_merged(), [previous])
 
     async def test_denied_persona_is_removed_from_native_agent_history(self):
         from astrbot.core.agent.message import Message

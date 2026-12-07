@@ -13,9 +13,10 @@ async def resolve_quote_thread(event, reply, formatter=None, *, author_allowed=N
     incomplete = False
     verified_private_ids = None
     own_quote = None
+    direct_images = 0
     # The adapter resolves only the immediate parent; nested Reply has an ID.
     async def walk():
-        nonlocal current, budget, incomplete, verified_private_ids, own_quote
+        nonlocal current, budget, incomplete, verified_private_ids, own_quote, direct_images
         for depth in range(QUOTE_DEPTH):
             ident = str(getattr(current, 'id', ''))
             if not ident or ident in seen:
@@ -86,6 +87,8 @@ async def resolve_quote_thread(event, reply, formatter=None, *, author_allowed=N
                         ref=data.get('url') or data.get('file')
                         if ref: images.append(ref)
                     elif kind == 'reply': parent=Reply(id=str(data.get('id', '')))
+            if depth == 0:
+                direct_images = len(set(images))
             raw_text = ''.join(texts).strip()
             if sensitive_information(raw_text):
                 return False
@@ -143,4 +146,6 @@ async def resolve_quote_thread(event, reply, formatter=None, *, author_allowed=N
                     collection.append(('机器人' if author == str(event.get_self_id()) else '用户', text))
         except (OSError, RuntimeError, ValueError, AttributeError, TypeError, StopIteration, TimeoutError):
             pass
+    if event.is_private_chat():
+        event.set_extra("_ffa_qq_quote_image_counts", (direct_images, len(set(images)) - direct_images))
     return with_neighbors('<quote_thread>'+note+'\n'+body+'</quote_thread>', before, after), images
