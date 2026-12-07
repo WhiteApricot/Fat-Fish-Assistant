@@ -127,6 +127,8 @@ Linux 宿主可配置 FFA_DSH_READONLY_LAUNCHER 与 FFA_DSH_READONLY_LAUNCHER_SH
 
 Windows 可以显式指定 FFA_DSH_WSL_DISTRO 和 FFA_DSH_WSL_UID（客体内的非 root UID），并将启动器路径和 SHA256 配置为已验收的 Ubuntu 客体版本。WSL 模式只接收已准入的公开提示证据。冷启动预算使用 FFA_DSH_WSL_COLD_SECONDS，默认 115 秒，可设为 90 至 115 秒。模型回合继续使用 FFA_DSH_SLICE_SECONDS 的 18 至 40 秒，协议退出限 8 秒，另为 Windows 进程、管道和客体单元清理预留 55 秒。就绪和实际使用 DSH 的切片沿用同一个持久重任务租约。普通聊天、普通平台读取及已审批操作保留各自路径和限时。每项任务使用独立客体单元并确认清场。冷启动握手只验证 SDK 协议、进程及租约，启用真实模型前还需完成模型与授权边界验收。
 
+可在实例私有目录建立 ffa-dsh-runtime.json 持久启用运行时。必填字段为 version（1）、enabled（true）、runtime（linux 或 wsl）、launcher（绝对路径）和 sha256（固定启动器摘要）。WSL 另须提供 wsl_distro 和非 root 整数 wsl_uid。model、slice_seconds、cold_seconds 和 Linux 的 scoped_evidence 可按需填写。use_instance_deepseek_key 为 true 时只读取实例已有 private/deepseek-key.txt。配置文件不接受内联密钥。显式指定启动器的环境变量配置优先于文件，停用文件配置可设置 enabled 为 false。主机与文件模式不匹配时，DSH 保持不可用，平台读取按现有路径降级。
+
 探索只在 Provider 声明完整阅读时，将证据交给另一个持久切片复用 N01 Content Card 与关联记忆。卡片主体是从 Bot 命名空间及执行账号派生的独立 UUID，来源授权复验主人身份及当前 Bot。未自动授予任何聊天会话召回权。当前指定视频属于部分材料，不产生 Bot 经历卡。
 
 主人及具备推荐授权的获准用户可用 `/bili recommend` 从已读 Bot 内容卡获得一条推荐。匹配使用本地已启用的用户兴趣、卡片元数据及既有有效记忆索引，兴趣不发送给 B 站或模型。读完后生成的短摘要随推荐发出。视频只读取字幕时，显示摘要依据为公开字幕。旧卡缺少摘要时仍可推荐标题和链接。推荐默认按需。本人可在 QQ／飞书私聊用 `/bili recommend on <IANA 时区> <开始 HH:MM> <结束 HH:MM> <带时区到期时间>` 订阅原会话，最长 31 天。订阅独立于阅读计划和 B 站互动授权。队列按窗口检查当前账号和兴趣，计划撤销、授权消失、兴趣关闭或卡片失效将阻止发送。主动推荐每天和滚动 24 小时最多一条。跨 QQ／飞书及按需推荐共用 Principal 与规范链接去重。排序前排除已提交及待对账的同一收件人链接，以便继续选出其它匹配内容。结果未知时保留占位和额度，确认送达才创建原收件人的分享回执。关闭用 `/bili recommend off`。

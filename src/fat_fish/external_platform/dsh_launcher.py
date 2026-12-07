@@ -12,6 +12,7 @@ import tempfile
 
 from fat_fish.external_platform.dsh_evidence import DshEvidenceSummarizer
 from fat_fish.external_platform.dsh_evidence_broker import write_tool_overlay
+from fat_fish.external_platform.dsh_runtime_profile import profile_settings
 from fat_fish.external_platform.dsh_sessions import DshReadSessions, SessionScope
 from fat_fish.external_platform.dsh_stdio import DshStdio
 
@@ -75,24 +76,28 @@ class DshLauncher:
 
 def configured_dsh(*, scratch_root):
     """Load an audited Linux launcher, optionally hosted by WSL on Windows."""
-    distro = os.getenv("FFA_DSH_WSL_DISTRO") if sys.platform == "win32" else None
+    environment_override = (os.getenv("FFA_DSH_READONLY_LAUNCHER")
+                            or os.getenv("FFA_DSH_READONLY_LAUNCHER_SHA256")
+                            or (sys.platform == "win32" and os.getenv("FFA_DSH_WSL_DISTRO")))
+    get = os.getenv if environment_override else profile_settings(scratch_root, sys.platform).get
+    distro = get("FFA_DSH_WSL_DISTRO") if sys.platform == "win32" else None
     if not sys.platform.startswith("linux") and not distro:
         return None
-    launcher = os.getenv("FFA_DSH_READONLY_LAUNCHER")
-    digest = os.getenv("FFA_DSH_READONLY_LAUNCHER_SHA256")
+    launcher = get("FFA_DSH_READONLY_LAUNCHER")
+    digest = get("FFA_DSH_READONLY_LAUNCHER_SHA256")
     if not launcher and not digest and not distro:
         return None
     if not launcher or not digest:
         raise ValueError("Incomplete DSH launcher configuration")
-    model = os.getenv("FFA_DSH_MODEL", "deepseek-v4-flash")
+    model = get("FFA_DSH_MODEL", "deepseek-v4-flash")
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", model):
         raise ValueError("Invalid DSH model identifier")
-    key = os.getenv("FFA_DSH_MODEL_API_KEY")
-    budget = os.getenv("FFA_DSH_SLICE_SECONDS", "18")
+    key = get("FFA_DSH_MODEL_API_KEY")
+    budget = get("FFA_DSH_SLICE_SECONDS", "18")
     if not re.fullmatch(r"[0-9]{2}", budget) or not 18 <= int(budget) <= 40:
         raise ValueError("DSH slice budget must be between 18 and 40 seconds")
     timeout = int(budget)
-    scoped = os.getenv("FFA_DSH_SCOPED_EVIDENCE", "0")
+    scoped = get("FFA_DSH_SCOPED_EVIDENCE", "0")
     if scoped not in {"0", "1"}:
         raise ValueError("Invalid DSH scoped evidence setting")
     wsl_timing = None
@@ -101,10 +106,10 @@ def configured_dsh(*, scratch_root):
 
         if scoped == "1":
             raise ValueError("WSL DSH requires public prompt evidence")
-        cold = os.getenv("FFA_DSH_WSL_COLD_SECONDS", "115")
+        cold = get("FFA_DSH_WSL_COLD_SECONDS", "115")
         if not re.fullmatch(r"[0-9]{2,3}", cold):
             raise ValueError("Invalid Windows DSH cold budget")
-        runtime = DshWslLauncher(distro, os.getenv("FFA_DSH_WSL_UID", ""), launcher, digest,
+        runtime = DshWslLauncher(distro, get("FFA_DSH_WSL_UID", ""), launcher, digest,
                                  model_key=key, scratch_root=scratch_root, rpc_timeout=timeout, cold_timeout=int(cold))
         wsl_timing = runtime.timing
     else:
