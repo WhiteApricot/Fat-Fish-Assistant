@@ -370,14 +370,18 @@ class PlatformGateway:
                 return "请提供不含链接或敏感内容的公开搜索关键词。"
             tasks.scheduler.notify()
             return f"搜索已入队：{task}。使用 /bili status {task} 查看候选。"
-        if len(args) == 2 and args[0] == "reply-candidates":
+        if len(args) == 2 and args[0] in {"reply-candidates", "reply-auto"}:
             tasks = self._start_external_reads()
+            autonomous = args[0] == "reply-auto"
             try:
-                task = await asyncio.to_thread(tasks.submit_reply_candidates, message, admission.principal_id, args[1])
+                task = await asyncio.to_thread(tasks.submit_reply_candidates, message, admission.principal_id,
+                                               args[1], autonomous=autonomous)
             except ValueError:
-                return "请提供当前私聊中已绑定评论坐标的视频或动态任务 ID。"
+                return ("需要已核验的目标、开启互动总闸和可用 DSH。"
+                        if autonomous else "请提供当前私聊中已绑定评论坐标的视频或动态任务 ID。")
             tasks.scheduler.notify()
-            return f"回复候选检查已入队：{task}。使用 /bili status {task} 查看。"
+            action = "自主回复任务" if autonomous else "回复候选检查"
+            return f"{action}已入队：{task}。使用 /bili status {task} 查看。"
         if len(args) == 2 and args[0] == "creator":
             tasks = self._start_external_reads()
             try:
@@ -442,7 +446,7 @@ class PlatformGateway:
             return f"任务状态：{status['state']}。\n{data[:1600]}{suffix}"
 
         if args not in {(), ("interact",), ("interact", "on"), ("interact", "off")}:
-            return "用法：/bili interact [on|off]、/bili read <链接>、/bili search <公开关键词>、/bili comments <视频任务 ID> <页码> [hot|time]、/bili thread <样本任务 ID> <根评论 ID> <页码>、/bili subtitles <视频任务 ID> <分 P> <语言>、/bili creator <任务 ID>、/bili reply-candidates <任务 ID>、/bili <frames|media> <视频任务 ID>、/bili status <任务 ID>、/bili cancel <任务 ID>、/bili feedback <B 站链接> <评价>、/bili policy"
+            return "用法：/bili interact [on|off]、/bili read <链接>、/bili search <公开关键词>、/bili comments <视频任务 ID> <页码> [hot|time]、/bili thread <样本任务 ID> <根评论 ID> <页码>、/bili subtitles <视频任务 ID> <分 P> <语言>、/bili creator <任务 ID>、/bili <reply-candidates|reply-auto> <任务 ID>、/bili <frames|media> <视频任务 ID>、/bili status <任务 ID>、/bili cancel <任务 ID>、/bili feedback <B 站链接> <评价>、/bili policy"
         enabled = args[-1] == "on" if len(args) == 2 else None
 
         def apply():

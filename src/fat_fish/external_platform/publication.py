@@ -55,6 +55,12 @@ class PublicationStore:
                     id TEXT PRIMARY KEY, account TEXT NOT NULL, target TEXT NOT NULL,
                     revision INTEGER NOT NULL, reserved REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS publication_autonomous_reply (
+                    id TEXT PRIMARY KEY, account TEXT NOT NULL, actor_hash TEXT NOT NULL,
+                    target TEXT NOT NULL, root TEXT NOT NULL, revision INTEGER NOT NULL, reserved REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS publication_autonomous_reply_window
+                    ON publication_autonomous_reply(account, reserved);
                 CREATE TABLE IF NOT EXISTS publication_approval_event (
                     event TEXT PRIMARY KEY
                 );
@@ -153,10 +159,12 @@ class PublicationStore:
             return json.loads(row["body"]) if row else None
 
 
-    def claim_autonomous_comment(self, owner, operation, payload, *, revision, authorize):
-        """Reserve one externally authorized public comment under the single Bot's rolling quota."""
+    def claim_autonomous_comment(self, owner, operation, payload, *, revision, authorize, reply_actor=None):
+        """Reserve one authorized public comment or reply atomically with its rolling quota."""
+        root, parent = payload.get("root"), payload.get("parent")
         if (type(revision) is not int or revision < 1 or payload.get("kind") != "bilibili_comment"
-                or payload.get("root") is not None or payload.get("parent") is not None):
+                or (reply_actor is None and (root is not None or parent is not None))
+                or (reply_actor is not None and (not root or not parent or not re.fullmatch(r"[0-9a-f]{64}", reply_actor)))):
             raise ValueError("Invalid autonomous comment policy claim")
         body, digest = self._encode_payload(owner, operation, payload)
         account, target = payload["account"], payload["target"]
@@ -164,7 +172,15 @@ class PublicationStore:
             if not authorize() or self._unknown_comments(db, account):
                 return None
             now = self.clock()
-            if db.execute("""
+            if reply_actor is not None:
+                quota = db.execute("""
+                    SELECT count(*), max(c.actor_hash=? OR (c.target=? AND c.root=?))
+                    FROM publication_autonomous_reply c JOIN publication p USING(id)
+                    WHERE c.account=? AND c.reserved>? AND p.state!='not_submitted'
+                """, (reply_actor, target, root, account, now - 86_400)).fetchone()
+                if quota[0] >= 3 or quota[1]:
+                    return None
+            elif db.execute("""
                 SELECT 1 FROM publication_autonomous_comment c JOIN publication p USING(id)
                 WHERE c.account=? AND p.state!='not_submitted'
                 AND (c.reserved>? OR (c.target=? AND c.reserved>?))
@@ -176,8 +192,12 @@ class PublicationStore:
             """, (operation, owner, body, digest)).rowcount:
                 return None
             db.execute("INSERT INTO publication_version VALUES (?, 1, ?, ?)", (operation, body, digest))
-            db.execute("INSERT INTO publication_autonomous_comment VALUES (?, ?, ?, ?, ?)",
-                       (operation, account, target, revision, now))
+            if reply_actor is None:
+                db.execute("INSERT INTO publication_autonomous_comment VALUES (?, ?, ?, ?, ?)",
+                           (operation, account, target, revision, now))
+            else:
+                db.execute("INSERT INTO publication_autonomous_reply VALUES (?, ?, ?, ?, ?, ?, ?)",
+                           (operation, account, reply_actor, target, root, revision, now))
         return 1, digest
 
     @staticmethod

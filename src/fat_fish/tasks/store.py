@@ -332,6 +332,14 @@ class TaskStore:
                 WHERE id=? AND namespace=? AND state IN ('queued','leased','cancelling')
             """, (task_id, namespace)).rowcount == 1
 
+    def authorizes_effect(self, lease):
+        now = self.clock()
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            return db.execute("""
+                SELECT 1 FROM external_read_task WHERE id=? AND token=? AND state='leased'
+                AND lease_until>? AND expires>?
+            """, (lease.task_id, lease.token, now, now)).fetchone() is not None
+
     def cancellation_requested(self, lease):
         with closing(sqlite3.connect(self.path, timeout=5)) as db:
             return db.execute(

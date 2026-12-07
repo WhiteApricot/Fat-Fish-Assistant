@@ -50,10 +50,10 @@ class CommentPublication:
             return "not_claimed"
         return await self._dispatch(owner, operation, version, digest, intent, authorize=authorize, manual=True)
 
-    async def dispatch_autonomous(self, owner, operation, intent, *, revision, experience_origin, authorize):
+    async def dispatch_autonomous(self, owner, operation, intent, *, revision, experience_origin, authorize, reply_actor=None):
         payload = comment_document(intent, self.publisher.account, experience_origin=experience_origin)
         claim = await asyncio.to_thread(self.ledger.claim_autonomous_comment, owner, operation, payload,
-                                        revision=revision, authorize=authorize)
+                                        revision=revision, authorize=authorize, reply_actor=reply_actor)
         if claim is None:
             return {"state": "not_claimed"}
         version, digest = claim

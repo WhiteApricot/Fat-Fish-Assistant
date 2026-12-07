@@ -102,7 +102,7 @@ class OwnerReadTasks:
         return self._enqueue(message, principal, result["source"]["url"],
                              thread={"aid": aid, "root": root, "page": page, **options})
 
-    def submit_reply_candidates(self, message, principal, parent):
+    def submit_reply_candidates(self, message, principal, parent, *, autonomous=False):
         from fat_fish.external_platform.bili_comment_post import CommentIntent
 
         status = self.status(message, principal, parent)
@@ -112,8 +112,15 @@ class OwnerReadTasks:
         coords = ({"oid": metadata.get("aid"), "type": 1} if source.get("kind") == "video"
                   else metadata.get("comment_target") or {})
         intent = CommentIntent(source.get("url"), coords.get("oid"), coords.get("type"), "read-only")
-        return self._enqueue(message, principal, intent.target,
-                             reply_candidates={"oid": intent.oid, "comment_type": intent.comment_type})
+        options = {"oid": intent.oid, "comment_type": intent.comment_type}
+        if autonomous:
+            service = self.autonomous_comments
+            revision = service.revision() if service is not None else None
+            if revision is None or not callable(getattr(self.summarizer, "suggest_reply", None)):
+                raise ValueError("Autonomous replies need an enabled interaction grant and DSH")
+            return self._enqueue(message, principal, intent.target, reply_candidates=options,
+                                 reply_auto_revision=revision, priority=3)
+        return self._enqueue(message, principal, intent.target, reply_candidates=options)
 
     def submit_subtitles(self, message, principal, parent, *, part, language):
         if type(part) is not int or not 1 <= part <= 100 or not re.fullmatch(r"[A-Za-z0-9-]{1,24}", language):
@@ -303,6 +310,42 @@ class OwnerReadTasks:
             priority=priority, expires=self.store.clock() + 1800,
         )
 
+    async def _autonomous_reply_slice(self, lease, message, scope, authorize):
+        from fat_fish.external_platform.bili_reply_candidates import read_reply_candidates
+
+        seed = lease.payload
+        revision = seed["reply_auto_revision"]
+        service = self.autonomous_comments
+        run = getattr(self.summarizer, "suggest_reply", None)
+
+        def allowed():
+            return authorize() and self.store.authorizes_effect(lease)
+
+        async def may_reply():
+            return (service is not None and await asyncio.to_thread(allowed) and
+                    await asyncio.to_thread(service.revision) == revision)
+
+        if not callable(run) or not await may_reply():
+            return ReadSlice({"status": "revoked"})
+        coords = seed["reply_candidates"]
+        checkpoint = lease.checkpoint or {}
+        if "proposal" in checkpoint:
+            result = await service.submit_reply(message, seed["principal"], seed["target"], coords,
+                                                checkpoint["proof"], checkpoint["proposal"], revision, allowed)
+            return ReadSlice(result)
+        if "proof" in checkpoint:
+            proposal = await run(scope, checkpoint["proof"]["candidate"], may_reply)
+            if not proposal or not await may_reply():
+                return ReadSlice({"status": "skipped"})
+            return ReadSlice({"proof": checkpoint["proof"], "proposal": proposal}, resume_after=0)
+        observed = await read_reply_candidates(seed["target"], **coords, include_proof=True)
+        if not await may_reply():
+            return ReadSlice({"status": "revoked"})
+        proof = next((entry for entry in observed.get("proofs", ()) if not entry["candidate"]["truncated"]), None)
+        if proof is None:
+            return ReadSlice({"status": observed["status"]}, failed=observed["status"] == "unavailable")
+        return ReadSlice({"proof": proof}, resume_after=0)
+
     async def _slice(self, lease):
         seed = lease.payload
         if "daily_summary" in seed:
@@ -325,6 +368,8 @@ class OwnerReadTasks:
             raise PermissionError("Owner external read grant changed")
         session_scope = SessionScope(key(address.platform, address.instance, self._platform_account()), seed["principal"],
                                      room.storage_key, lease.task_id)
+        if "reply_auto_revision" in seed:
+            return await self._autonomous_reply_slice(lease, message, session_scope, read_granted)
         if lease.checkpoint and "comment_proposal" in lease.checkpoint:
             checkpoint = lease.checkpoint
             interaction = (await self.autonomous_comments.submit(

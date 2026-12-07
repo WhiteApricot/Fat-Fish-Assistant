@@ -63,7 +63,19 @@ async def _verified_candidate(publisher, intent, coordinates, now):
             "text": text.strip()[:300], "truncated": len(text.strip()) > 300}
 
 
-async def read_reply_candidates(target, *, oid, comment_type):
+async def revalidate_reply_candidate(publisher, intent, proof):
+    """Recheck the initial notice against exact public evidence before a policy write."""
+    if not isinstance(proof, dict) or not isinstance(proof.get("candidate"), dict):
+        return False
+    try:
+        async with asyncio.timeout(22):
+            verified = await _verified_candidate(publisher, intent, proof.get("notice"), int(time.time()))
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+    return verified is not None and verified == proof["candidate"]
+
+
+async def read_reply_candidates(target, *, oid, comment_type, include_proof=False):
     try:
         intent = CommentIntent(target, oid, comment_type, "read-only")
         cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
@@ -74,11 +86,15 @@ async def read_reply_candidates(target, *, oid, comment_type):
         async with asyncio.timeout(34):
             coordinates = await _finish_blocking_read(_notification_coordinates, publisher, intent)
             items = {}
+            proofs = {}
             now = int(time.time())
             for row in coordinates:
                 candidate = await _verified_candidate(publisher, intent, row, now)
                 if candidate is not None:
-                    items.setdefault(candidate["comment_id"], candidate)
+                    ident = candidate["comment_id"]
+                    items.setdefault(ident, candidate)
+                    if include_proof:
+                        proofs.setdefault(ident, {"notice": row, "candidate": candidate})
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return {"status": "unavailable", "reason": "无法核验 Bot 通知及对应的公开评论"}
     return {
@@ -87,5 +103,6 @@ async def read_reply_candidates(target, *, oid, comment_type):
         "source": asdict(resolve(intent.target)),
         "comment_target": {"oid": intent.oid, "type": intent.comment_type},
         "items": list(items.values()),
+        **({"proofs": list(proofs.values())} if include_proof else {}),
         "coverage": "最多核验两条近 24 小时候选。只取公开回读正文。结果不代表全部通知。",
     }

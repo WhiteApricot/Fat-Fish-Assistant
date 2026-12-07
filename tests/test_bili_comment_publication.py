@@ -83,6 +83,50 @@ class ReplyCandidateEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hit["thread_root"], "29")
 
 
+class AutonomousReplyDispatchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_changed_proof_does_not_claim_and_unknown_never_replays(self):
+        from os import environ
+        from fat_fish.external_platform.autonomous_comments import AutonomousComments
+
+        with TemporaryDirectory() as folder:
+            directory = Path(folder)
+            cli = directory / "bili.mjs"
+            cli.touch()
+            options = {"FFA_BILI_WHALE_CLI": str(cli), "FFA_BILI_BOT_UID": "42",
+                       "FFA_BILI_ENABLE_COMMENT_PUBLICATION": "1"}
+            settings = SimpleNamespace(apply=lambda _: SimpleNamespace(revision=7, enabled=True))
+            service = AutonomousComments(directory / "ledger.db", settings)
+
+            async def send(intent, authorize):
+                self.assertEqual((intent.root, intent.parent), ("20", "25"))
+                await asyncio.to_thread(authorize, "42")
+                return "67"
+
+            publisher = SimpleNamespace(account="42", submit=AsyncMock(side_effect=send),
+                                        read_public=AsyncMock(return_value=None))
+            candidate = {"thread_root": "20", "comment_id": "25", "trigger": "direct_reply"}
+            proof = {"candidate": candidate, "notice": {"author": "46"}}
+            event = SimpleNamespace(conversation=SimpleNamespace(storage_key="conversation"),
+                                    sender=SimpleNamespace(subject="owner-sender"))
+            coords = {"oid": "81", "comment_type": 11}
+            url = "https://www.bilibili.com/opus/1234"
+            with patch.dict(environ, options), patch(
+                "fat_fish.external_platform.autonomous_comments.WhaleCommentPublisher", return_value=publisher
+            ), patch("fat_fish.external_platform.autonomous_comments.revalidate_reply_candidate",
+                     AsyncMock(side_effect=[False, True, True])):
+                async def execute():
+                    return await service.submit_reply(event, "owner", url, coords, proof,
+                                                      "谢谢你的细节补充", 7, lambda: True)
+
+                self.assertEqual(await execute(), {"state": "evidence_changed"})
+                publisher.submit.assert_not_awaited()
+                unknown = await execute()
+                self.assertEqual(unknown["state"], "unknown")
+                self.assertEqual(await execute(), {"state": "not_claimed"})
+                publisher.submit.assert_awaited_once()
+                self.assertTrue(PublicationStore(service.operations).has_unresolved_comments("42"))
+
+
 class CommentPublicationTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         folder = TemporaryDirectory()
@@ -181,6 +225,35 @@ class CommentPublicationTests(unittest.IsolatedAsyncioTestCase):
                                              authorize=lambda: True)
         self.assertEqual(proof, "succeeded")
         self.assertEqual(self.ledger.due_experiences()[0][0], "automatic")
+
+    async def test_autonomous_reply_reserves_by_actor_thread_and_operation(self):
+        from dataclasses import replace
+        actor = "a" * 64
+        payload = comment_document(self.intent, "42")
+        claim = self.ledger.claim_autonomous_comment(
+            "owner", "auto-reply", payload, revision=5, authorize=lambda: True, reply_actor=actor,
+        )
+        self.assertIsNotNone(claim)
+        version, digest = claim
+        self.assertTrue(self.ledger.settle("owner", "auto-reply", version, digest, succeeded=True, evidence="fixture"))
+        cases = [
+            ("another-thread", replace(self.intent, root="81", parent="82"), actor),
+            ("same-thread", replace(self.intent, parent="84"), "b" * 64),
+            ("auto-reply", self.intent, "c" * 64),
+        ]
+        for key, intent, author in cases:
+            with self.subTest(key=key):
+                self.assertIsNone(self.ledger.claim_autonomous_comment(
+                    "owner", key, comment_document(intent, "42"), revision=5, authorize=lambda: True, reply_actor=author,
+                ))
+        self.timeline[0] += 86_400
+        self.assertIsNone(self.ledger.claim_autonomous_comment(
+            "owner", "auto-reply", payload, revision=5, authorize=lambda: True, reply_actor=actor,
+        ))
+        self.assertIsNotNone(self.ledger.claim_autonomous_comment(
+            "owner", "next-day", comment_document(replace(self.intent, parent="84"), "42"),
+            revision=5, authorize=lambda: True, reply_actor=actor,
+        ))
 
     async def test_missing_tool_credentials_do_not_consume_dispatch_again(self):
         self.approve()
