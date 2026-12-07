@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
 import unittest
 
 from fat_fish.external_platform.dsh_bili_settings import BiliSettingsMailbox, SettingsRequest
@@ -13,7 +14,7 @@ class DesktopSettingsTests(unittest.TestCase):
         self.box = BiliSettingsMailbox(self.root)
 
     def request(self, section, action, values):
-        data = {"id": "a" * 32, "section": section, "action": action, "values": values}
+        data = {"id": "a" * 32, "section": section, "action": action, "values": values, "created_at": time.time()}
         self.box.request.write_text(json.dumps(data), encoding="utf-8")
         return data
 
@@ -29,6 +30,16 @@ class DesktopSettingsTests(unittest.TestCase):
             with self.subTest(forbidden=forbidden), self.assertRaises(ValueError):
                 SettingsRequest.parse(self.request(*forbidden))
 
+    def test_command_queued_for_an_offline_instance_expires_without_replay(self):
+        data = self.request("interaction", "on", [])
+        data["created_at"] -= 31
+        self.box.request.write_text(json.dumps(data), encoding="utf-8")
+        self.assertIsNone(self.box.claim())
+        receipt = json.loads((self.root / "result.json").read_bytes())
+        self.assertFalse(receipt["ok"])
+        self.assertEqual(receipt["id"], "a" * 32)
+        self.assertIn("过期", receipt["message"])
+
     def test_uncertain_crash_claim_is_never_reexecuted(self):
         self.request("interaction", "off", [])
         self.assertIsNotNone(self.box.claim())
@@ -42,5 +53,38 @@ class DesktopSettingsTests(unittest.TestCase):
         features = {"私信": True}
         self.box.state(status, features)
         self.assertEqual(json.loads((self.root / "state.json").read_bytes()), {"status": status, "features": features})
-        data = {"id": "a" * 32, "section": "access", "action": "grant-dm", "values": ["123"]}
+        data = {"id": "a" * 32, "section": "access", "action": "grant-dm", "values": ["123"], "created_at": time.time()}
         self.assertEqual(SettingsRequest.parse(data).command, ("access", "123", "grant-dm"))
+
+class DesktopOwnerRouteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_restore_unique_verified_qq_owner_before_any_message(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from fat_fish.communication.model import Account, ProviderId
+        from fat_fish.core.identity import Role
+        from fat_fish.gateway.platform_gateway import PlatformGateway
+
+        private = Path(self.enterContext(TemporaryDirectory()))
+        gateway = PlatformGateway(private=private)
+        address = ProviderId("qq", "fixture")
+        owner = Account(address, "555")
+        admission = SimpleNamespace(principal_id="owner", role=Role.OWNER)
+        refreshed = set()
+
+        async def refresh(account, room, identities):
+            self.assertEqual((account, room.peer, room.thread), (owner, "555", "555"))
+            refreshed.add(room.storage_key)
+
+        slot = SimpleNamespace(enabled=True, provider=SimpleNamespace(bot="333", refresh_delivery_access=refresh))
+        runtime = SimpleNamespace(
+            identities=SimpleNamespace(owner_account=lambda: owner, principal_id=lambda _: "owner",
+                                       accounts_for=lambda *_: (owner,)),
+            connections={address: slot}, ready_for_push=AsyncMock(return_value=True),
+            authorize=lambda event: admission if event.conversation.storage_key in refreshed else None,
+        )
+        message, result = await gateway._settings_owner_source(runtime, "request-1")
+        self.assertEqual((message.sender, result), (owner, admission))
+        self.assertEqual(message.message_id, "request-1")
+        runtime.identities.accounts_for = lambda *_: (owner, Account(address, "777"))
+        self.assertIsNone(await gateway._settings_owner_source(runtime, "request-2"))

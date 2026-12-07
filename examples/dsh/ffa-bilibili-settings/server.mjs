@@ -30,11 +30,11 @@ export function browserRequestAllowed(req, connection) {
       && req.headers['content-type']?.split(';')[0] === 'application/json');
 }
 
-function readSafe(directory, name) {
+function readSafe(directory, name, maxAgeMs = Infinity) {
   const target = path.join(directory, name);
   try {
     const stat = fs.lstatSync(target);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 16384) return null;
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 16384 || Date.now() - stat.mtimeMs > maxAgeMs) return null;
     return JSON.parse(fs.readFileSync(target, 'utf8'));
   } catch {
     return null;
@@ -54,7 +54,7 @@ function enqueue(dir, request) {
   const id = randomBytes(16).toString('hex');
   const temporary = path.join(dir, '.' + id);
   try {
-    fs.writeFileSync(temporary, JSON.stringify({ ...request, id }), { flag: 'wx', mode: 0o600 });
+    fs.writeFileSync(temporary, JSON.stringify({ ...request, id, created_at: Date.now() / 1000 }), { flag: 'wx', mode: 0o600 });
     fs.renameSync(temporary, target);
   } finally {
     if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
@@ -75,8 +75,12 @@ export default {
             return respond(res, 403, { ok: false, error: '仅允许已认证的本机 DSH 设置页。' });
           }
           const dir = localDirectory();
+          const state = readSafe(dir, 'state.json', 25000);
           if (req.method === 'GET') {
-            return respond(res, 200, { ok: true, state: readSafe(dir, 'state.json'), result: readSafe(dir, 'result.json') });
+            return respond(res, 200, { ok: true, state, result: readSafe(dir, 'result.json') });
+          }
+          if (!state?.status || state.status.owner) {
+            return respond(res, 409, { ok: false, error: '未能核验在用 FFA 的主人私聊，请稍后刷新。' });
           }
           const chunks = [];
           let total = 0;

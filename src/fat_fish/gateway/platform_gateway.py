@@ -110,6 +110,7 @@ class PlatformGateway:
         self._editable_bili_word_previews = OrderedDict()
         self._desktop_bili_settings_runner = None
         self._desktop_bili_owner_message = None
+        self._desktop_bili_native_probe = 0.0
         self.commands = CommandRegistry({
             **dict.fromkeys(("persona", "privatepersona", "grouppersona", "globalpersona",
                              "personal", "websearch", "naturalcommand", "groupsettings"),
@@ -2955,24 +2956,40 @@ class PlatformGateway:
             event.stop_event()
             logger.warning("Bilibili shared chat pipeline timed out")
 
-    def _settings_owner_source(self, runtime, event_id):
-        account = runtime.identities.owner_account()
+    async def _settings_owner_source(self, runtime, event_id):
+        account = await asyncio.to_thread(runtime.identities.owner_account)
         if account is None:
             return None
+        principal = await asyncio.to_thread(runtime.identities.principal_id, account)
         latest = self._desktop_bili_owner_message
         if latest is not None:
-            candidates = [latest]
-        else:
-            candidates = []
-        slot = runtime.connections.get(account.provider)
-        if slot and slot.enabled and account.provider.platform == "qq":
-            room = Conversation(account.provider, slot.provider.bot, ChatKind.PRIVATE, account.subject, account.subject)
-            candidates.append(MessageEvent(room, account, event_id, 0, ""))
-        principal = runtime.identities.principal_id(account)
-        for source in candidates:
-            current = runtime.authorize(source)
+            current = await asyncio.to_thread(runtime.authorize, latest)
             if current and current.role == Role.OWNER and current.principal_id == principal:
-                return replace(source, message_id=event_id, text="", media=()), current
+                return replace(latest, message_id=event_id, text="", media=()), current
+        qq_accounts = []
+        for address, slot in tuple(runtime.connections.items()):
+            if address.platform == "qq" and slot.enabled:
+                peers = await asyncio.to_thread(runtime.identities.accounts_for, principal, address)
+                qq_accounts.extend((peer, slot) for peer in peers)
+        if len(qq_accounts) != 1:
+            return None
+        peer, slot = qq_accounts[0]
+        room = Conversation(peer.provider, slot.provider.bot, ChatKind.PRIVATE, peer.subject, peer.subject)
+        source = MessageEvent(room, peer, event_id, 0, "")
+        current = await asyncio.to_thread(runtime.authorize, source)
+        if current is None:
+            refresh = getattr(slot.provider, "refresh_delivery_access", None)
+            now = time.monotonic()
+            if refresh is None or now < self._desktop_bili_native_probe or not await runtime.ready_for_push(room):
+                return None
+            self._desktop_bili_native_probe = now + 60
+            try:
+                await asyncio.wait_for(refresh(peer, room, runtime.identities), timeout=4)
+            except (LookupError, OSError, RuntimeError, ValueError):
+                return None
+            current = await asyncio.to_thread(runtime.authorize, source)
+        if current and current.role == Role.OWNER and current.principal_id == principal:
+            return source, current
         return None
 
     async def _desktop_bili_settings(self, mailbox):
@@ -2998,8 +3015,8 @@ class PlatformGateway:
                 request = await asyncio.to_thread(mailbox.claim)
                 now = time.monotonic()
                 if request or now >= next_status:
-                    source = await asyncio.to_thread(self._settings_owner_source, runtime,
-                                                     request.request_id if request else "dsh-settings-status")
+                    source = await self._settings_owner_source(
+                        runtime, request.request_id if request else "dsh-settings-status")
                     if request:
                         if source is None:
                             await asyncio.to_thread(mailbox.finish, request, False, "没有可用的主人私聊授权。")

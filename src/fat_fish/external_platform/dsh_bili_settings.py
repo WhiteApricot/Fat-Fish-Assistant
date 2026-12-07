@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import stat
 import tempfile
+import time
 
 
 _MAX_BYTES = 8192
@@ -31,11 +32,14 @@ class SettingsRequest:
 
     @classmethod
     def parse(cls, body):
-        if type(body) is not dict or set(body) != {"id", "section", "action", "values"}:
+        if type(body) is not dict or set(body) != {"id", "section", "action", "values", "created_at"}:
             raise ValueError("Invalid desktop settings request")
         ident, section, action, values = (body[key] for key in ("id", "section", "action", "values"))
         if not all(isinstance(item, str) for item in (ident, section, action)):
             raise ValueError("Invalid desktop settings selectors")
+        created = body["created_at"]
+        if type(created) not in {int, float} or not -5 <= time.time() - created <= 30:
+            raise ValueError("Desktop settings request expired")
         allowed = _SECTIONS.get(section, {}).get(action)
         if (not _REQUEST.fullmatch(ident) or allowed is None or type(values) is not list
                 or not allowed[0] <= len(values) <= allowed[1]
@@ -98,12 +102,15 @@ class BiliSettingsMailbox:
             self.request.rename(self.processing)
         except FileNotFoundError:
             return None
+        body = None
         try:
-            body = SettingsRequest.parse(self._read(self.processing))
+            body = self._read(self.processing)
+            return SettingsRequest.parse(body)
         except (OSError, ValueError):
-            self.finish(None, False, "设置请求无效。")
+            ident = body.get("id") if isinstance(body, dict) else None
+            invalid = SettingsRequest(ident, "", ()) if isinstance(ident, str) and _REQUEST.fullmatch(ident) else None
+            self.finish(invalid, False, "设置请求无效或已过期，请刷新当前设置。")
             return None
-        return body
 
     def finish(self, request, ok, message):
         self._publish("result.json", {"id": request.request_id if request else None, "ok": ok, "message": message})
