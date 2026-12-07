@@ -297,24 +297,34 @@ class BiliDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
 
 
-    async def test_ordinary_reply_uses_existing_persona_and_fenced_native_ledger(self):
+    async def test_bili_ingress_uses_shared_chat_memory_and_native_ledger(self):
+        import asyncio
+        import hashlib
         from contextlib import ExitStack
-        from pathlib import Path
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch
-        from fat_fish.communication.model import Account, ProviderId
+        from fat_fish.communication.model import Account, ChatKind, Conversation, NativeReplyReceipt, ProviderId
         from fat_fish.external_platform.bili_access import BiliAccessStore
         from fat_fish.external_platform.bili_communication import BiliInboxProvider
         from fat_fish.external_platform.bili_poller import BiliDmService, BiliPrivatePage
         from fat_fish.gateway.platform_gateway import PlatformGateway
+        from fat_fish.memory.runtime import Evidence
+        from test_communication import NativeEvent
 
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
             path = Path(tmp)
             gateway = PlatformGateway(private=path)
             runtime = gateway.communication()
-            owner = Account(ProviderId("qq", "fixture"), "100")
-            runtime.identities.confirm_owner_challenge(owner, runtime.identities.issue_owner_challenge(owner))
+            qq = ProviderId("qq", "fixture")
+            owner = Account(qq, "100")
+            directory = runtime.identities
+            directory.confirm_owner_challenge(owner, directory.issue_owner_challenge(owner))
+            principal = directory.principal_id(owner)
             address = ProviderId("bilibili", "fixture")
+            peer = Account(address, "456")
+            token = directory.invite(owner, owner, peer, context="fixture")
+            directory.confirm_scoped_invitation(peer, hashlib.sha256(token.encode()).hexdigest(), "fixture",
+                                                directory.clock(), authorize=lambda: True)
             runtime.register(BiliInboxProvider(address, "123"))
             await runtime.enable(address)
             runtime.seen.open()
@@ -323,62 +333,100 @@ class BiliDeliveryTests(unittest.IsolatedAsyncioTestCase):
             access = BiliAccessStore(path / "policy.db", "123")
             fetch = AsyncMock(return_value=BiliPrivatePage("123", "456", "initial", ()))
             reader = SimpleNamespace(verify_reply=AsyncMock(return_value=False))
+            publisher = SimpleNamespace(reply=AsyncMock(return_value=("987", 100)))
+            qq_room = Conversation(qq, "900", ChatKind.PRIVATE, "100", "100")
+            scope = gateway.memory_bridge.scope(qq_room, principal)
+            memory = SimpleNamespace(
+                enabled=AsyncMock(return_value=True),
+                recall=AsyncMock(return_value=(Evidence("m", "QQ 保存的验收偏好", "e", "private", 1, True,
+                                                        scope.namespace, 1),)),
+                evidence_active=AsyncMock(return_value=True),
+                submit=AsyncMock(),
+            )
+            gateway.memory_bridge.runtime = memory
+            staged, shared = [], []
 
-            async def send(peer, text, allowed):
-                self.assertEqual((peer, text), ("456", "合成回复"))
-                self.assertTrue(await allowed())
-                return "987", 100
+            def create(message, publisher, reader, done):
+                event = NativeEvent(platform="bilibili", instance="fixture", sender="456", bot="123",
+                                    ident=message.message_id, text=message.text, thread="123/456")
+                event.set_extra("_ffa_bili_native_completion", done)
+                staged.append(message)
 
-            publisher = SimpleNamespace(reply=AsyncMock(side_effect=send))
-            recorded = []
+                async def send(result, allowed):
+                    self.assertTrue(await allowed(preflight=True))
+                    self.assertTrue(await allowed())
+                    ident, stamp = await publisher.reply("456", result, allowed)
+                    event.native_reply = ident, result, stamp
+                    return NativeReplyReceipt(ident, False)
+
+                async def verify(receipt):
+                    self.assertEqual(receipt.message_id, event.native_reply[0])
+                    return await reader.verify_reply("456", *event.native_reply)
+
+                event.fenced_send = send
+                event.verify_fenced_reply = verify
+                return event
+
+            async def downstream(event):
+                request = SimpleNamespace(system_prompt="")
+                await gateway.memory_bridge.augment(event, request)
+                self.assertIn("QQ 保存的验收偏好", request.system_prompt)
+                self.assertEqual(event.get_extra("_ffa_platform_admission").principal_id, principal)
+                shared.append(request)
+                await event.send("合成回复")
+
+            pipelines = []
+
+            def enqueue(event):
+                pipelines.append(asyncio.create_task(gateway.run(event, lambda: downstream(event))))
+
+            gateway.context = SimpleNamespace(get_event_queue=lambda: SimpleNamespace(put_nowait=enqueue))
 
             async def chat(message, admission, allowed):
-                recorded.append(message)
-                await gateway._handle_bili_dm(message, admission, allowed, publisher, reader)
+                await gateway._dispatch_bili_chat(message, admission, allowed, publisher, reader)
 
-            service = BiliDmService(instance="fixture", access=access, inbox=inbox,
-                                    fetch_page=fetch, authorize_scope=AsyncMock(return_value=True), handle=chat)
-            access.change("456", "grant-dm", authorize_owner=lambda: True)
-            await service.poll_once(runtime)
-            rows = (dict(sender="456", type=1, key="first", ts=1, text="合成私信"),)
-            fetch.return_value = BiliPrivatePage("123", "456", "fresh", rows)
-            with patch("fat_fish.gateway.platform_gateway.render", AsyncMock(return_value="合成回复")) as render:
+            service = BiliDmService(instance="fixture", access=access, inbox=inbox, fetch_page=fetch,
+                                    authorize_scope=AsyncMock(return_value=True), handle=chat, native=True)
+            gateway._external_dm = service
+            with patch("fat_fish.adapters.bili_astrbot_native.create_chat_event", side_effect=create):
+                self.assertIsNone(access.dm_revision("456"))
+                await service.poll_once(runtime)
+                self.assertIsNotNone(access.dm_revision("456"))
+                fetch.return_value = BiliPrivatePage("123", "456", "fresh",
+                                                     (dict(sender="456", type=1, key="first", ts=1, text="普通验收私信"),))
                 await service.poll_once(runtime)
                 await service.poll_once(runtime)
-                render.assert_awaited_once()
-                self.assertIn("123/bilibili/456", render.await_args.args[1])
+                event = staged[0]
+                reply_scope = "reply:" + event.conversation.storage_key
+                self.assertEqual(runtime.seen.delivery(reply_scope, event.event_id + ":1"), "uncertain")
+                publisher.reply.assert_awaited_once()
+                memory.submit.assert_not_awaited()
+                self.assertEqual(inbox.pending("fixture", "123", "456"), [])
+
+                reader.verify_reply.return_value = True
+                fetch.return_value = BiliPrivatePage("123", "456", "matched",
+                                                     (dict(sender="456", type=1, key="second", ts=2, text="记忆验收信息"),))
+                await service.poll_once(runtime)
+                await asyncio.gather(*pipelines)
+                event = staged[-1]
+                self.assertEqual(runtime.seen.delivery(reply_scope, event.event_id + ":1"), "submitted")
+                self.assertEqual(len(shared), 2)
+                self.assertEqual(memory.recall.await_args.args[1], (scope,))
+                memory.submit.assert_awaited_once()
+                self.assertEqual(memory.submit.await_args.args[0].scope, scope)
+                self.assertTrue(gateway.memory_bridge.authorize_source(
+                    gateway.memory_bridge.authorization_ref(event), principal))
+
+                access.change("456", "grant-read", authorize_owner=lambda: True)
+                access.change("456", "revoke-dm", authorize_owner=lambda: True)
+                await service.poll_once(runtime)
+                self.assertIsNone(access.dm_revision("456"))
+                self.assertIsNone(inbox.cursor("fixture", "123", "456"))
+                self.assertTrue(access.resolve("456", authenticated=True)["may_read"])
+                self.assertFalse(gateway.memory_bridge.authorize_source(
+                    gateway.memory_bridge.authorization_ref(event), principal))
             self.assertIsNone(gateway._external_reads)
-            self.assertEqual(len(recorded), 1)
-            event = recorded[0]
-            scope = "reply:" + event.conversation.storage_key
-            self.assertEqual(runtime.seen.delivery(scope, event.event_id + ":1"), "uncertain")
-            reader.verify_reply.assert_awaited_once_with("456", "987", "合成回复", 100)
-            publisher.reply.assert_awaited_once()
-            self.assertEqual(inbox.pending("fixture", "123", "456"), [])
-
-            async def verify(peer, ident, text, timestamp):
-                event = recorded[-1]
-                self.assertEqual(runtime.seen.delivery(scope, event.event_id + ":1"), "uncertain")
-                return True
-
-            reader.verify_reply.side_effect = verify
-            fetch.return_value = BiliPrivatePage("123", "456", "matched",
-                                                 (dict(sender="456", type=1, key="second", ts=2, text="合成私信"),))
-            with patch("fat_fish.gateway.platform_gateway.render", AsyncMock(return_value="合成回复")):
-                await service.poll_once(runtime)
-            self.assertEqual(runtime.seen.delivery(scope, recorded[-1].event_id + ":1"), "submitted")
-
-            async def render_after_revoke(*args, **kwargs):
-                access.change("456", "revoke", authorize_owner=lambda: True)
-                return "合成回复"
-
-            fetch.return_value = BiliPrivatePage("123", "456", "revoking",
-                                                 (dict(sender="456", type=1, key="third", ts=3, text="合成私信"),))
-            with patch("fat_fish.gateway.platform_gateway.render", AsyncMock(side_effect=render_after_revoke)):
-                await service.poll_once(runtime)
-            self.assertEqual(publisher.reply.await_count, 2)
             await runtime.stop_all()
-
 
     async def test_dm_publisher_checks_immediately_before_the_bound_submit(self):
         import shutil

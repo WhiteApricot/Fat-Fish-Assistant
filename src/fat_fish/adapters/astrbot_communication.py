@@ -11,9 +11,9 @@ ADAPTER_ID = "astrbot"
 
 
 def filter_native_lark_chat_log(record):
-    """Suppress the native event outline, which includes private commands and IDs."""
+    """Suppress private-platform event outlines, including one-time binding commands."""
     return not (getattr(record, "category", None) == "user_chat"
-                and getattr(record, "platform_type", None) == "lark")
+                and getattr(record, "platform_type", None) in {"lark", "bilibili"})
 
 
 def provider_id(event):
@@ -74,7 +74,8 @@ def convert(event):
     kind = ChatKind.PRIVATE if event.is_private_chat() else ChatKind.GROUP
     peer = sender.subject if kind is ChatKind.PRIVATE else _id(event.get_group_id())
     native_session = event.get_session_id() if hasattr(event, "get_session_id") else getattr(event, "session_id", peer)
-    conversation = Conversation(provider, _id(event.get_self_id()), kind, peer, _id(native_session or peer))
+    thread = "dm" if provider.platform == "bilibili" and kind is ChatKind.PRIVATE else _id(native_session or peer)
+    conversation = Conversation(provider, _id(event.get_self_id()), kind, peer, thread)
     legacy = event.get_platform_name() == ONEBOT_NAME
     if legacy:
         from fat_fish.integrations.forwards import recover_forward_components

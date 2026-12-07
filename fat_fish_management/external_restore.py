@@ -23,10 +23,11 @@ def _change(path, tables):
         if "bili_access" in present:
             fields = {row[1] for row in db.execute("PRAGMA table_info(bili_access)")}
             recommendation = ", recommend_grant=0" if "recommend_grant" in fields else ""
+            bindings = ", chat_binding='', dm_suspended=1" if "dm_suspended" in fields else ""
             db.execute("""
                 UPDATE bili_access SET revision=revision+1, explicit_read=0,
                     dm_grant=0, mutual_until=0
-            """ + recommendation)
+            """ + recommendation + bindings)
         if "invitations" in present and "context" in {
                 row[1] for row in db.execute("PRAGMA table_info(invitations)")}:
             db.execute("DELETE FROM invitations WHERE context IS NOT NULL")

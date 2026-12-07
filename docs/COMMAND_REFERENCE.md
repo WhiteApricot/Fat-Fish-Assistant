@@ -14,7 +14,7 @@
 | --- | --- |
 | 主人初始化 | 私聊 `/owner`，同一账号发送 `/owner 验证码` |
 | 邀请绑定 | `/invite`，在另一个平台的机器人私聊发送 `/link 邀请码` |
-| 绑定指定账号 | 在获准的私聊发送 `/invite bilibili <B站UID>`，在 5 分钟内用指定账号向提示的机器人发送 `/link 邀请码`。验证成功会回复到发送 `/link` 的 B 站私聊，回执仍受平台私信限制。可在发起处使用 `/invite bilibili <B站UID> status` 查询，或用 `/invite bilibili <B站UID> cancel` 取消。旧的 `/bili bind` 仍兼容。完成绑定只验证身份，普通私信另行授权。 |
+| 绑定指定账号 | 在获准的私聊发送 `/invite bilibili <B站UID>`，在 5 分钟内用指定账号向提示的机器人发送 `/link 邀请码`。验证成功会回复到发送 `/link` 的 B 站私聊，回执仍受平台私信限制。可在发起处使用 `/invite bilibili <B站UID> status` 查询，或用 `/invite bilibili <B站UID> cancel` 取消。旧的 `/bili bind` 仍兼容。有聊天准入的已绑定账号默认可在 B 站私聊，回复仍受平台可达性限制。主人可用 `/bili access <B站UID> revoke-dm` 单独关闭。 |
 | 解绑 | `/unlink 平台 实例 账号` |
 | 角色 | `/role`，管理者可在私聊申请 `/role grant 平台 实例 账号 member` |
 | 群准入 | 主人可在群内 @机器人并发送 `/whitelist add` 或 `/whitelist remove`。私聊也支持 `/whitelist list`、`/whitelist add 群号` 和 `/whitelist remove 群号`。 |

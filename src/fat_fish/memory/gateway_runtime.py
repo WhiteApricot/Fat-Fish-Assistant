@@ -143,7 +143,10 @@ class Mem0GatewayMemory:
             platform, instance, bot, kind, peer, thread = json.loads(room_key)
             provider = ProviderId(platform, instance)
             room = Conversation(provider, bot, ChatKind(kind), peer, thread)
-            current = self.gateway.communication().permissions.conversation(Account(provider, subject), room)
+            account = Account(provider, subject)
+            if platform == "bilibili" and owner is None:
+                return self.gateway.bili_memory_authorized(account, room, principal)
+            current = self.gateway.communication().permissions.conversation(account, room)
             if owner is not None:
                 return bool(current and current.principal_id == owner and current.role == Role.OWNER
                             and room.kind is ChatKind.PRIVATE)

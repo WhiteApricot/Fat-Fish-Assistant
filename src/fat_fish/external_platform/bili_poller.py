@@ -45,7 +45,7 @@ class BiliPrivatePoller:
 
 
 
-    async def deliver_ready(self, *, instance, bot, peer, runtime, handle):
+    async def deliver_ready(self, *, instance, bot, peer, runtime, handle, native=False):
         """Deliver only via the ordinary CommunicationRuntime ingress ledger."""
         scope = {"instance": instance, "bot": bot, "peer": peer}
         if not await self.authorize(**scope):
@@ -61,10 +61,13 @@ class BiliPrivatePoller:
                     raise PermissionError("Bilibili DM was withdrawn or revoked")
                 await handle(message, admission)
 
-            await runtime.receive(event, handoff)
+            if native:
+                await handoff(event, await asyncio.to_thread(runtime.authorize, event))
+            else:
+                await runtime.receive(event, handoff)
             # A boolean return alone does not prove a durable completion.
             state = await asyncio.to_thread(runtime.seen.delivery, "ingress", event.event_id)
-            if state != "completed":
+            if state != "completed" and not (native and state in {"unknown", "uncertain"}):
                 continue
             if await asyncio.to_thread(self.inbox.acknowledge, event):
                 delivered += 1
@@ -75,7 +78,7 @@ class BiliDmService:
     """Poll explicitly granted conversations through the ordinary inbound runtime."""
 
     def __init__(self, *, instance, access, inbox, fetch_page, authorize_scope, handle, interval=30,
-                 binding_reader=None, binding_receipt=None, binding_enabled=lambda: True):
+                 binding_reader=None, binding_receipt=None, binding_enabled=lambda: True, native=False):
         if not 5 <= interval <= 300:
             raise ValueError("Invalid Bilibili DM poll interval")
         self.instance = instance
@@ -84,6 +87,7 @@ class BiliDmService:
         self.fetch_page = fetch_page
         self.authorize_scope = authorize_scope
         self.handle = handle
+        self.native = native
         self.binding_reader = binding_reader
         self.binding_receipt = binding_receipt
         self.binding_enabled = binding_enabled
@@ -117,6 +121,12 @@ class BiliDmService:
             self.inbox.bind_grant(instance=self.instance, bot=self.access.bot, peer=peer, revision=revision)
 
     async def poll_once(self, runtime):
+        if self.native:
+            def sync():
+                bindings = runtime.identities.verified_chat_bindings(self.binding_provider)
+                self.access.sync_chat_bindings(bindings)
+
+            await asyncio.to_thread(sync)
         closed = await asyncio.to_thread(self.access.closed_dm_grants)
         for peer, revision in closed:
             await asyncio.to_thread(self.inbox.bind_grant, instance=self.instance, bot=self.access.bot,
@@ -181,6 +191,24 @@ class BiliDmService:
                 available=lambda peer: self.binding_enabled() and self.binding_allowed(peer),
                 receipt=self.binding_receipt)
 
+    def live_dm(self, runtime, peer):
+        row = self.access.dm_state(peer)
+        if row is None:
+            return None
+        revision, binding = row
+        if binding and runtime.identities.verified_chat_bindings(self.binding_provider).get(peer) != binding:
+            return None
+        return revision
+
+    def memory_authorized(self, runtime, account, room, principal):
+        slot = runtime.connections.get(self.binding_provider)
+        current, role = runtime.identities.resolve_principal(account)
+        return (room.kind is ChatKind.PRIVATE and room.provider == account.provider == self.binding_provider
+                and room.bot == self.binding_bot and room.peer == account.subject and room.thread == "dm"
+                and slot is not None and slot.enabled and slot.provider.bot == room.bot
+                and self.binding_enabled() and current == principal and role.value >= 0
+                and self.live_dm(runtime, room.peer) is not None)
+
     async def _poll_peer(self, runtime, peer, revision):
         scope = {"instance": self.instance, "bot": self.access.bot, "peer": peer}
         address = ProviderId("bilibili", self.instance)
@@ -191,7 +219,7 @@ class BiliDmService:
         room = Conversation(address, self.access.bot, ChatKind.PRIVATE, peer, "dm")
 
         async def authorize(**candidate):
-            live = await asyncio.to_thread(self.access.dm_revision, peer)
+            live = await asyncio.to_thread(self.live_dm, runtime, peer)
             return (candidate == scope and slot.enabled and live == revision
                     and await self.authorize_scope(**scope))
 
@@ -202,6 +230,9 @@ class BiliDmService:
         poller = BiliPrivatePoller(self.inbox, fetch_page=self.fetch_page, authorize=authorize)
         await poller.poll(**scope, grant_revision=revision)
         async def handle(message, admission):
+            if admission is None:
+                return
+
             async def can_reply():
                 if not await authorize(**scope):
                     return False
@@ -220,7 +251,7 @@ class BiliDmService:
         await asyncio.to_thread(runtime.identities.observe, account)
         runtime.identities.set_native_access(account, room, allowed=True)
         try:
-            await poller.deliver_ready(**scope, runtime=runtime, handle=handle)
+            await poller.deliver_ready(**scope, runtime=runtime, handle=handle, native=self.native)
         finally:
             runtime.identities.set_native_access(account, room, allowed=False)
 
