@@ -3337,6 +3337,15 @@ class PlatformGateway:
                 return None
             if timeline is not None:
                 timeline.mark("ready")
+            if private:
+                memory_source = await self.memory_bridge.source_lookup(event, message, admission, allowed)
+                if memory_source is not None:
+                    event.set_extra("_ffa_reply_is_command", True)
+                    if await asyncio.to_thread(allowed):
+                        await self._send_command_receipt(event, None, memory_source, management=True)
+                    event.stop_event()
+                    completed = True
+                    return None
             result = await downstream()
             management = event.get_extra("_ffa_management_turn")
             if (event.get_extra("_ffa_management_followup") and event.get_extra("_ffa_agent_finished")

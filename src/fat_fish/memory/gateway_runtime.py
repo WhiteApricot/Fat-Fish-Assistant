@@ -30,6 +30,21 @@ _QUESTION = re.compile(
 )
 
 
+_MEMORY_RECALL_QUESTION = re.compile(
+    r"^(?:请(?:告诉我|回忆)|你(?:还)?(?:记得|知道)|我(?:刚才|先前|之前)?在[^。！？?]{1,15}(?:说过|告诉))"
+    r"[^。！？?]*(?:什么|哪些|哪个|哪一|吗)[？?]"
+)
+_MEMORY_ORIGIN_QUESTION = re.compile(
+    r"(?:在哪(?:个|一)?(?:平台|聊天)|哪个平台).{0,8}(?:记录|记下|提到|说过)"
+    r"|(?:记忆|记录).{0,8}(?:来源平台|来自哪个平台)"
+)
+
+
+def _asks_memory_origin(text):
+    return bool(_MEMORY_ORIGIN_QUESTION.search(text)
+                and re.search(r"记忆|记得|记下|告诉|说过|以前|之前|刚才|上次", text))
+
+
 _SYNOPSIS_LINE = re.compile(r"^(?:内容概括|正文内容要点|正文要点|内容要点|视频内容概括|字幕内容概括)\s*[：:]\s*(.+)$")
 
 
@@ -378,6 +393,7 @@ class Mem0GatewayMemory:
                 if (message.sender != turn_message.sender or message.conversation != turn_message.conversation
                         or not text or message.reply_to or message.media or text.startswith("/")
                         or event.get_extra("_ffa_material") or _REPORTED.search(text) or _QUESTION.search(text)
+                        or _MEMORY_RECALL_QUESTION.search(text) or _asks_memory_origin(text)
                         or sensitive_information(text)):
                     continue
                 if not await asyncio.to_thread(allowed) or not await runtime.enabled(scope):
@@ -454,6 +470,30 @@ class Mem0GatewayMemory:
             )
         except Exception as exc:
             logger.warning("FFA memory recall skipped (%s)", type(exc).__name__)
+
+    async def source_lookup(self, event, message, admission, allowed):
+        if (not _asks_memory_origin(message.text) or message.media
+                or message.text.lstrip().startswith("/") or sensitive_information(message.text)):
+            return None
+        runtime = self.runtime
+        scope = self.scope(message.conversation, admission.principal_id)
+        try:
+            if runtime is None or not await asyncio.to_thread(allowed) or not await runtime.enabled(scope):
+                return "当前无法确认这些记忆的记录平台。"
+            evidence = await runtime.recall(message.text, (scope,), principal=admission.principal_id,
+                                            purpose="private_chat", automatic=True)
+            evidence = tuple(item for item in evidence if item.source_kind == "chat")
+            if not evidence or not await asyncio.to_thread(allowed) or not await runtime.evidence_active(evidence):
+                return "没有找到可确认来源的相关记忆。"
+            selected = tuple(evidence[:2])
+            event.set_extra("_ffa_memory_evidence", selected)
+            return "匹配到的记忆记录：\n" + "\n".join(
+                f"{item.text[:65]} · 记录平台：{_RECORDED_PLATFORMS.get(item.recorded_platform, '无法确认')}"
+                for item in selected
+            )
+        except Exception as exc:
+            logger.warning("FFA memory source lookup unavailable (%s)", type(exc).__name__)
+            return "当前无法确认这些记忆的记录平台。"
 
     async def reply_valid(self, event):
         evidence = event.get_extra("_ffa_memory_evidence")

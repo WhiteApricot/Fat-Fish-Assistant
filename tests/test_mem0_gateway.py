@@ -113,6 +113,18 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
                                              ["/memory", "search", "桂花茶"])
         self.assertIn("记录平台：B 站", response)
         self.assertIn("记录平台：无法确认", response)
+        question = self.event("请分别说明这些记忆在哪个平台记录。")
+        query = question.get_extra("_ffa_message_event")
+        lookup = await self.bridge.source_lookup(question, query, question.get_extra("_ffa_platform_admission"),
+                                                 lambda: True)
+        self.assertIn("记录平台：无法确认", lookup)
+        self.assertIn("记录平台：B 站", lookup)
+        unrelated = self.event("这段视频在哪个平台记录？")
+        self.assertIsNone(await self.bridge.source_lookup(unrelated, unrelated.get_extra("_ffa_message_event"),
+                                                        unrelated.get_extra("_ffa_platform_admission"), lambda: True))
+        await self.bridge.sent(self.event("我在 QQ 告诉过你的验收代号是什么？请再说一句。"))
+        await self.bridge.sent(question)
+        self.assertEqual(self.bridge.runtime.events, [])
 
     async def test_revoked_evidence_blocks_later_send(self):
         event = self.event("我喜欢什么")

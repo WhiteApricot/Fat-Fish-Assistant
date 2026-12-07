@@ -757,7 +757,8 @@ class MemoryRuntime:
                                              card["id"] if card else None, card["version"] if card else None,
                                              score if type(score) in (int, float) and math.isfinite(score) else None,
                                              semantic if finite else None,
-                                             recorded_platform=_recorded_platform(row["authorization_ref"])))
+                                             recorded_platform=_recorded_platform(row["authorization_ref"])
+                                             if row["direct"] else None))
                     remaining -= len(value.encode())
                     if len(evidence) >= self.top_k:
                         break

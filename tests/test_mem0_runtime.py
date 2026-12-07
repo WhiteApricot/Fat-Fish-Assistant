@@ -206,6 +206,10 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
                                               authorization_ref=source))
         recorded, = await self.evidence("recorded message")
         self.assertEqual(recorded.recorded_platform, "bilibili")
+        with self.runtime._db(True) as db:
+            db.execute("UPDATE publication SET direct=0 WHERE memory=?", (recorded.memory_id,))
+        inferred, = await self.evidence("recorded message")
+        self.assertIsNone(inferred.recorded_platform)
         await self.runtime.submit(SourceEvent("legacy", self.scope, "legacy message", "principal"))
         hits = await self.evidence("legacy message")
         self.assertIsNone(next(hit for hit in hits if hit.text == "legacy message").recorded_platform)

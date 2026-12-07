@@ -338,7 +338,7 @@ class BiliDeliveryTests(unittest.IsolatedAsyncioTestCase):
             scope = gateway.memory_bridge.scope(qq_room, principal)
             memory = SimpleNamespace(
                 enabled=AsyncMock(return_value=True),
-                recall=AsyncMock(return_value=(Evidence("m", "QQ 保存的验收偏好", "e", "private", 1, True,
+                recall=AsyncMock(return_value=(Evidence("m", "QQ 保存的验收偏好", "e", "chat", 1, True,
                                                         scope.namespace, 1),)),
                 evidence_active=AsyncMock(return_value=True),
                 submit=AsyncMock(),
@@ -416,6 +416,15 @@ class BiliDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(memory.submit.await_args.args[0].scope, scope)
                 self.assertTrue(gateway.memory_bridge.authorize_source(
                     gateway.memory_bridge.authorization_ref(event), principal))
+
+                source_question = dict(sender="456", type=1, key="source", ts=3,
+                                       text="刚才的记忆在哪个平台记录？")
+                fetch.return_value = BiliPrivatePage("123", "456", "source", (source_question,))
+                await service.poll_once(runtime)
+                await asyncio.gather(*pipelines)
+                self.assertEqual(len(shared), 2)
+                self.assertIn("记录平台：无法确认", publisher.reply.await_args.args[1])
+                memory.submit.assert_awaited_once()
 
                 access.change("456", "grant-read", authorize_owner=lambda: True)
                 access.change("456", "revoke-dm", authorize_owner=lambda: True)
