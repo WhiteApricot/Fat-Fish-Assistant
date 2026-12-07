@@ -278,6 +278,7 @@ class PlatformGateway:
             async def publication_experiences():
                 from fat_fish.external_platform.publication import PublicationStore
 
+                await self._recover_bili_discovery()
                 ledger = await asyncio.to_thread(PublicationStore, operations)
                 await asyncio.to_thread(ledger.expire_image_assets)
                 await self.memory_bridge.flush_publication_experiences(operations)
@@ -414,12 +415,38 @@ class PlatformGateway:
             return previous.task_id
         return None
 
-    def _notify_bili_discovery(self, tasks, runtime, message, principal, task_id):
+    @staticmethod
+    def _capture_discovery_origin(runtime, message):
+        room = message.conversation
+        slot = runtime.connections.get(room.provider)
+        if slot is None or not slot.enabled or room.kind is not ChatKind.PRIVATE:
+            return None
+        outbound = getattr(slot.provider, "outbound_origin", None)
+        if outbound is None:
+            return ""  # The provider can send to the verified room without a host origin.
+        origin = outbound(room)
+        expected = f"{room.provider.instance}:FriendMessage:{room.thread}"
+        return origin if origin == expected else None
+
+    async def _recover_bili_discovery(self):
+        if self._stopping or self._external_reads is None:
+            return
+        tasks = self._external_reads
+        entries = await asyncio.to_thread(lambda: list(tasks.recoverable_discovery_replies()))
+        runtime = self.communication()
+        for task_id, message, principal in entries:
+            if self._stopping or len(self._discovery_replies) >= 16:
+                break
+            self._notify_bili_discovery(tasks, runtime, message, principal, task_id, auto=True)
+
+    def _notify_bili_discovery(self, tasks, runtime, message, principal, task_id, *, auto):
         tasks.scheduler.notify()
+        if not auto:
+            return False
         if task_id in self._discovery_replies:
             return True
         if len(self._discovery_replies) >= 16:
-            return False
+            return True  # The durable outbox will be picked up by maintenance.
         worker = asyncio.create_task(self._deliver_bili_discovery(tasks, runtime, message, principal, task_id))
         self._discovery_replies[task_id] = worker
         worker.add_done_callback(lambda _: self._discovery_replies.pop(task_id, None))
@@ -430,25 +457,59 @@ class PlatformGateway:
 
         target = message.conversation
         account = tasks._platform_account()
+        operation = "bili-discovery:" + task_id
+        store = tasks.store
 
-        def allowed():
-            if self._stopping or account != tasks._platform_account() or not tasks.authorized(message, principal):
-                return False
+        def permission_current():
             slot = runtime.connections.get(target.provider)
             recalled = getattr(slot.provider, "is_recalled", None) if slot else None
-            return slot is not None and (recalled is None or not recalled(message))
+            return (account == tasks._platform_account() and tasks.authorized(message, principal)
+                    and (recalled is None or not recalled(message)))
+
+        def allowed():
+            return (not self._stopping and permission_current()
+                    and store.discovery_reply_origin(task_id) is not None)
 
         try:
             async with asyncio.timeout(1800):
-                while await asyncio.to_thread(allowed):
-                    await asyncio.sleep(1)
+                while not self._stopping:
+                    origin = await asyncio.to_thread(store.discovery_reply_origin, task_id)
+                    if origin is None:
+                        return
+                    slot = runtime.connections.get(target.provider)
+                    if slot is None or not slot.enabled:
+                        return  # Maintenance may resume once the verified adapter is available.
+                    if not await asyncio.to_thread(permission_current):
+                        await asyncio.to_thread(store.finish_discovery_reply, task_id)
+                        return
                     status = await asyncio.to_thread(tasks.status, message, principal, task_id)
                     if not status or status["state"] in {"cancelled", "expired"}:
+                        await asyncio.to_thread(store.finish_discovery_reply, task_id)
                         return
                     if status["state"] in {"succeeded", "failed"}:
+                        if await asyncio.to_thread(runtime.outbound_state, target, operation) is not None:
+                            await asyncio.to_thread(store.finish_discovery_reply, task_id)
+                            return
+                        if not await runtime.ready_for_push(target):
+                            return
+                        outbound = getattr(slot.provider, "outbound_origin", None)
+                        if outbound is not None:
+                            expected = f"{target.provider.instance}:FriendMessage:{target.thread}"
+                            if origin != expected or outbound(target) not in {None, origin}:
+                                return
+                            if outbound(target) is None:
+                                refresh = getattr(slot.provider, "refresh_delivery_access", None)
+                                if refresh is not None:
+                                    await refresh(message.sender, target, runtime.identities)
+                                if not await asyncio.to_thread(permission_current):
+                                    await asyncio.to_thread(store.finish_discovery_reply, task_id)
+                                    return
+                                slot.provider.observe(target, origin)
                         text = self._format_bili_discovery(status)
                         delivered = await runtime.send(message.sender, target, Outgoing("【系统】" + text),
-                                                       "bili-discovery:" + task_id, recheck=allowed)
+                                                       operation, recheck=allowed)
+                        # False means the transport already holds the same operation key.
+                        await asyncio.to_thread(store.finish_discovery_reply, task_id)
                         if delivered:
                             self._remember_bili_page(message, principal, task_id, status)
                             result = status.get("result") or {}
@@ -459,8 +520,14 @@ class PlatformGateway:
                                 self._record_command((principal, target.storage_key), ("/bili", "search"),
                                                      f"{title}结果已送达（{detail}）。")
                         return
+                    await asyncio.sleep(1)
         except (LookupError, OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
             logger.info("FFA Bilibili discovery result delivery unconfirmed (%s)", type(exc).__name__)
+            try:
+                if await asyncio.to_thread(runtime.outbound_state, target, operation) is not None:
+                    await asyncio.to_thread(store.finish_discovery_reply, task_id)
+            except (OSError, RuntimeError, sqlite3.Error) as settle_error:
+                logger.info("FFA Bilibili discovery reply remains pending (%s)", type(settle_error).__name__)
 
     async def _bili_command(self, runtime, message, admission, words, event):
         from fat_fish.external_platform.interaction_settings import InteractionSettings
@@ -612,22 +679,27 @@ class PlatformGateway:
             return f"探索已入队：{task}。使用 /bili status {task} 查看。"
         if len(args) >= 2 and args[0] == "search":
             tasks = self._start_external_reads()
+            origin = self._capture_discovery_origin(runtime, message)
             try:
-                task = await asyncio.to_thread(tasks.submit_search, message, admission.principal_id, " ".join(args[1:]))
+                task = await asyncio.to_thread(tasks.submit_search, message, admission.principal_id, " ".join(args[1:]),
+                                               discovery_origin=origin)
             except ValueError:
                 return "请提供不含链接或敏感内容的公开搜索关键词。"
-            auto = self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task)
+            auto = self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task,
+                                              auto=origin is not None)
             return None if auto else "B 站搜索已入队。可用 /bili results 查看。"
         if args in {("results",), ("results", "next"), ("results", "cancel")}:
             tasks = self._start_external_reads()
             if args[-1] == "next":
+                origin = self._capture_discovery_origin(runtime, message)
                 try:
                     expected = event.get_extra("_ffa_bili_expected_page") if hasattr(event, "get_extra") else None
-                    kwargs = {"expected_task": expected} if expected is not None else {}
-                    task = await asyncio.to_thread(tasks.submit_next_search, message, admission.principal_id, **kwargs)
+                    task = await asyncio.to_thread(tasks.submit_next_search, message, admission.principal_id,
+                                                   expected_task=expected, discovery_origin=origin)
                 except ValueError:
                     return "没有可继续的搜索页。可先用 /bili results 查看最近一次搜索。"
-                auto = self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task)
+                auto = self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task,
+                                                  auto=origin is not None)
                 return None if auto else "下一页已入队。可用 /bili results 查看。"
             cancelling = args[-1] == "cancel"
             snapshot = await asyncio.to_thread(tasks.latest_discovery, message, admission.principal_id,
@@ -661,19 +733,25 @@ class PlatformGateway:
             return f"{action}已入队：{task}。使用 /bili status {task} 查看。"
         if len(args) == 2 and args[0] == "related":
             tasks = self._start_external_reads()
+            origin = self._capture_discovery_origin(runtime, message)
             try:
-                task = await asyncio.to_thread(tasks.submit_related_videos, message, admission.principal_id, args[1])
+                task = await asyncio.to_thread(tasks.submit_related_videos, message, admission.principal_id, args[1],
+                                               discovery_origin=origin)
             except ValueError:
                 return "请提供明确的 B 站 BV 视频链接。"
-            auto = self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task)
+            auto = self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task,
+                                              auto=origin is not None)
             return None if auto else "相关视频查询已入队。可用 /bili results 查看。"
         if len(args) == 2 and args[0] == "creator":
             tasks = self._start_external_reads()
+            origin = self._capture_discovery_origin(runtime, message)
             try:
-                task = await asyncio.to_thread(tasks.submit_creator_activity, message, admission.principal_id, args[1])
+                task = await asyncio.to_thread(tasks.submit_creator_activity, message, admission.principal_id, args[1],
+                                               discovery_origin=origin)
             except ValueError:
                 return "请提供 B 站视频、动态、创作者主页链接，或当前私聊已核验的读取任务。"
-            auto = self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task)
+            auto = self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task,
+                                              auto=origin is not None)
             return None if auto else "创作者公开活动读取已入队。可用 /bili results 查看。"
         if args[:1] == ("vision",):
             if len(args) != 3 or args[2] != "allow-upload" or message.media:
@@ -2674,6 +2752,7 @@ class PlatformGateway:
                 if self._onebot_recovery is None and any(address.platform == "qq" for address in configured):
                     self._onebot_recovery = asyncio.create_task(self._recover_onebot())
             if configured and (self.path.with_name("ffa-external-reads.db").exists()
+                               or self.path.with_name("ffa-dsh-runtime.json").is_file()
                                or (sys.platform.startswith("linux") and os.getenv("FFA_DSH_READONLY_LAUNCHER"))
                                or (os.getenv("FFA_BILI_ENABLE_TEXT_PUBLICATION") == "1"
                                    and self.path.with_name("ffa-external-operations.db").exists())):

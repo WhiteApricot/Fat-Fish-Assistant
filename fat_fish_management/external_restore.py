@@ -64,6 +64,7 @@ def suspend_external_authority(private):
             "UPDATE external_recommendation_plan SET config=NULL, revision=revision+1 WHERE config IS NOT NULL",
         ),
         "external_share_offer": ("DELETE FROM external_share_offer",),
+        "external_discovery_delivery": ("DELETE FROM external_discovery_delivery",),
         "external_read_task": ("""
             UPDATE external_read_task SET state='cancelled', checkpoint=NULL, result=NULL
             WHERE state IN ('queued','leased','cancelling') AND (

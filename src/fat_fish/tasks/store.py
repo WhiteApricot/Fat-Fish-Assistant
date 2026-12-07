@@ -44,6 +44,12 @@ class TaskStore:
             """)
 
             db.execute("""
+                CREATE TABLE IF NOT EXISTS external_discovery_delivery (
+                    task TEXT PRIMARY KEY, origin TEXT NOT NULL
+                )
+            """)
+
+            db.execute("""
                 CREATE TABLE IF NOT EXISTS external_lease_owner (
                     token TEXT PRIMARY KEY, identity TEXT NOT NULL
                 )
@@ -405,22 +411,57 @@ class TaskStore:
             db.execute("BEGIN IMMEDIATE")
             yield db
 
-    def submit(self, namespace, dedupe, payload, *, priority, expires):
+    def submit(self, namespace, dedupe, payload, *, priority, expires, discovery_origin=None):
         now = self.clock()
         if not namespace or not dedupe or expires <= now or priority not in {1, 2, 3}:
             raise ValueError("Invalid task admission")
+        if discovery_origin is not None and (not isinstance(discovery_origin, str)
+                or len(discovery_origin) > 300 or any(char in discovery_origin for char in "\r\n")):
+            raise ValueError("Invalid discovery reply origin")
         body = json.dumps(payload, sort_keys=True, allow_nan=False)
         with self.transaction() as db:
-            db.execute("""
+            inserted = db.execute("""
                 INSERT INTO external_read_task(id, namespace, dedupe, payload, priority,
                     created, ready, expires, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued')
                 ON CONFLICT(namespace, dedupe) DO NOTHING
-            """, (uuid4().hex, namespace, dedupe, body, priority, now, now, expires))
+            """, (uuid4().hex, namespace, dedupe, body, priority, now, now, expires)).rowcount
             row = db.execute("SELECT id, payload FROM external_read_task WHERE namespace=? AND dedupe=?",
                              (namespace, dedupe)).fetchone()
             if row["payload"] != body:
                 raise ValueError("Task dedupe key already identifies another payload")
+            if inserted and discovery_origin is not None:
+                db.execute("INSERT INTO external_discovery_delivery(task,origin) VALUES (?,?)",
+                           (row["id"], discovery_origin))
             return row["id"]
+
+    def discovery_reply_origin(self, task_id):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            row = db.execute("""
+                SELECT origin FROM external_discovery_delivery d JOIN external_read_task t ON d.task=t.id
+                WHERE t.id=? AND t.expires>? AND t.state IN ('queued','leased','succeeded','failed')
+            """, (task_id, self.clock())).fetchone()
+        return row[0] if row else None
+
+    def pending_discovery_replies(self):
+        now = self.clock()
+        with self.transaction() as db:
+            db.execute("""
+                DELETE FROM external_discovery_delivery
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM external_read_task t WHERE t.id=external_discovery_delivery.task
+                    AND t.expires>? AND t.state NOT IN ('cancelled','expired')
+                )
+            """, (now,))
+            rows = db.execute("""
+                SELECT t.id,t.namespace,t.payload FROM external_discovery_delivery d JOIN external_read_task t ON d.task=t.id
+                WHERE t.state IN ('succeeded','failed') AND t.expires>?
+                ORDER BY t.created,t.rowid LIMIT 16
+            """, (now,)).fetchall()
+        return [(row["id"], row["namespace"], json.loads(row["payload"])) for row in rows]
+
+    def finish_discovery_reply(self, task_id):
+        with self.transaction() as db:
+            db.execute("DELETE FROM external_discovery_delivery WHERE task=?", (task_id,))
 
     def completed_exploration_videos(self, bot):
         with closing(sqlite3.connect(self.path, timeout=5)) as db:
@@ -564,14 +605,19 @@ class TaskStore:
             return changed
 
     def cancel(self, namespace, task_id):
-        """Cancel queued work and discard the result of an active lease when it settles."""
+        """Cancel queued work or an undelivered result in the same namespace."""
         with self.transaction() as db:
-            return db.execute("""
+            dropped = db.execute("""
+                DELETE FROM external_discovery_delivery
+                WHERE task=? AND EXISTS (SELECT 1 FROM external_read_task WHERE id=? AND namespace=?)
+            """, (task_id, task_id, namespace)).rowcount
+            stopped = db.execute("""
                 UPDATE external_read_task
                 SET state=CASE WHEN state='queued' THEN 'cancelled' ELSE 'cancelling' END,
                     checkpoint=NULL, result=NULL
                 WHERE id=? AND namespace=? AND state IN ('queued','leased','cancelling')
-            """, (task_id, namespace)).rowcount == 1
+            """, (task_id, namespace)).rowcount
+            return bool(dropped or stopped)
 
     def claim_media_dispatch(self, lease, purpose):
         if purpose not in {"audio_transcription", "vision_analysis"}:

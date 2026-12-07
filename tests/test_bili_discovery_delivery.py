@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,8 +20,9 @@ class BiliDiscoveryDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.message = SimpleNamespace(conversation=self.room, sender=self.sender, reply_to=None, media=(), text="")
         self.recalled = Mock(return_value=False)
         self.runtime = SimpleNamespace(
-            connections={"qq": SimpleNamespace(provider=SimpleNamespace(is_recalled=self.recalled))},
+            connections={"qq": SimpleNamespace(enabled=True, provider=SimpleNamespace(is_recalled=self.recalled))},
             send=AsyncMock(return_value=True),
+            outbound_state=Mock(return_value=None), ready_for_push=AsyncMock(return_value=True),
         )
         self.tasks = SimpleNamespace(
             _platform_account=lambda: "bot",
@@ -33,15 +35,16 @@ class BiliDiscoveryDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 }},
             ]),
             scheduler=SimpleNamespace(notify=Mock()),
+            store=SimpleNamespace(discovery_reply_origin=Mock(return_value=""), finish_discovery_reply=Mock()),
         )
 
     async def test_completes_and_replies_to_original_room_once(self):
         with patch("fat_fish.gateway.platform_gateway.asyncio.sleep", AsyncMock()):
             self.assertTrue(self.gateway._notify_bili_discovery(
-                self.tasks, self.runtime, self.message, "principal", "task"))
+                self.tasks, self.runtime, self.message, "principal", "task", auto=True))
             job = self.gateway._discovery_replies["task"]
             self.assertTrue(self.gateway._notify_bili_discovery(
-                self.tasks, self.runtime, self.message, "principal", "task"))
+                self.tasks, self.runtime, self.message, "principal", "task", auto=True))
             self.assertIs(self.gateway._discovery_replies["task"], job)
             await job
         self.runtime.send.assert_awaited_once()
@@ -140,6 +143,93 @@ class BiliDiscoveryDeliveryTests(unittest.IsolatedAsyncioTestCase):
             classifier.assert_awaited_once_with(self.gateway.context, event.unified_msg_origin,
                                                 self.message.text, quoted=True)
 
+    async def test_pending_discovery_reopens_after_restart_but_never_replays_transport_claim(self):
+        from fat_fish.communication.model import Account, Conversation, MessageEvent, ProviderId
+        from fat_fish.gateway.dedup import SeenMessages
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        root = Path(self.folder)
+        address = ProviderId("qq", "fixture")
+        room = Conversation(address, "99", ChatKind.PRIVATE, "42", "42")
+        actor = Account(address, "42")
+        owner = SimpleNamespace(role=Role.OWNER, principal_id="owner")
+        origin = "fixture:FriendMessage:42"
+        routes = {}
+        provider = SimpleNamespace(outbound_origin=routes.get, observe=Mock(side_effect=routes.__setitem__),
+                                   is_recalled=Mock(side_effect=lambda message: message.message_id == "4"))
+        seen = SeenMessages(root / "sent.sqlite3")
+        self.addCleanup(seen.close)
+        runtime = SimpleNamespace(connections={address: SimpleNamespace(enabled=True, provider=provider)},
+                                  authorize=lambda _: owner, ready_for_push=AsyncMock(return_value=False),
+                                  outbound_state=lambda target, op: seen.delivery("outbound:" + target.storage_key, op))
+        delivered = []
+
+        async def send(sender, target, outgoing, operation, *, recheck):
+            self.assertEqual((sender, target), (actor, room))
+            self.assertTrue(recheck())
+            if not seen.begin_delivery("outbound:" + target.storage_key, operation):
+                return False
+            delivered.append((operation, outgoing.text))
+            seen.finish_delivery("outbound:" + target.storage_key, operation, "submitted")
+            return True
+
+        runtime.send = AsyncMock(side_effect=send)
+
+        def tasks():
+            return OwnerReadTasks(root / "queue.sqlite3", lambda: runtime,
+                                  lambda: {"global_features": {"webresearch": True}})
+
+        first = tasks()
+        events = [MessageEvent(room, actor, str(index), 0, "") for index in (1, 2, 3, 4)]
+        old, new, unknown, _ = [first.submit_search(message, "owner", "测试候选", discovery_origin=route)
+                                for message, route in zip(events, (None, origin, origin, origin))]
+        self.assertEqual(first.submit_search(events[0], "owner", "测试候选", discovery_origin=origin), old)
+        result = {"status": "candidates", "page": 1,
+                  "items": [{"title": "候选", "url": "https://www.bilibili.com/video/BV1i24P6rEmt"}]}
+        for _ in events:
+            lease = first.store.claim(10)
+            self.assertTrue(first.store.finish(lease, state="succeeded", document=result))
+        self.assertTrue(seen.begin_delivery("outbound:" + room.storage_key, "bili-discovery:" + unknown))
+        self.assertTrue(seen.finish_delivery("outbound:" + room.storage_key, "bili-discovery:" + unknown, "unknown"))
+
+        reopened = tasks()
+        self.gateway.runtime = runtime
+        self.gateway._external_reads = reopened
+        with patch.object(self.gateway, "communication", return_value=runtime):
+            await self.gateway._recover_bili_discovery()
+            await asyncio.gather(*self.gateway._discovery_replies.values())
+            runtime.send.assert_not_awaited()
+            self.assertEqual([task for task, _, _ in reopened.store.pending_discovery_replies()], [new])
+            runtime.ready_for_push.return_value = True
+            await self.gateway._recover_bili_discovery()
+            await asyncio.gather(*self.gateway._discovery_replies.values())
+        self.assertEqual([op for op, _ in delivered], ["bili-discovery:" + new])
+        self.assertEqual(reopened.store.pending_discovery_replies(), [])
+        runtime.send.assert_awaited_once()
+        provider.observe.assert_called_once_with(room, origin)
+        self.assertEqual({call.args[0].message_id for call in provider.is_recalled.call_args_list}, {"2", "3", "4"})
+
+    async def test_discovery_outbox_is_suppressed_on_cancel_expiry_and_snapshot_restore(self):
+        from fat_fish.tasks.store import TaskStore
+        from fat_fish_management.external_restore import suspend_external_authority
+
+        root = Path(self.folder)
+        clock = [100.0]
+        store = TaskStore(root / "ffa-external-reads.db", clock=lambda: clock[0])
+        tasks = [store.submit("owner", name, {"search": name}, priority=2, expires=expires, discovery_origin="")
+                 for name, expires in (("cancel", 400), ("expire", 120), ("restore", 400))]
+        for _ in tasks:
+            lease = store.claim(10)
+            self.assertTrue(store.finish(lease, state="succeeded", document={"status": "candidates"}))
+        self.assertFalse(store.cancel("unrelated", tasks[0]))
+        self.assertTrue(store.cancel("owner", tasks[0]))
+        self.assertEqual(store.status("owner", tasks[0])["state"], "succeeded")
+        clock[0] = 130
+        self.assertEqual([task for task, _, _ in store.pending_discovery_replies()], [tasks[2]])
+        suspend_external_authority(root)
+        self.assertEqual(store.pending_discovery_replies(), [])
+        self.assertEqual(store.status("owner", tasks[2])["state"], "succeeded")
+
     async def test_search_and_next_page_attach_auto_delivery(self):
         self.tasks.submit_search = Mock(return_value="first")
         self.tasks.submit_next_search = Mock(return_value="second")
@@ -152,7 +242,9 @@ class BiliDiscoveryDeliveryTests(unittest.IsolatedAsyncioTestCase):
             next_event = SimpleNamespace(get_extra=lambda key: {"_ffa_bili_expected_page": "first"}.get(key))
             second = await self.gateway._bili_command(
                 self.runtime, self.message, admission, ("/bili", "results", "next"), next_event)
-        self.tasks.submit_next_search.assert_called_once_with(self.message, "principal", expected_task="first")
+        self.tasks.submit_search.assert_called_once_with(self.message, "principal", "query", discovery_origin="")
+        self.tasks.submit_next_search.assert_called_once_with(self.message, "principal", expected_task="first",
+                                                            discovery_origin="")
         self.assertIsNone(first)
         self.assertIsNone(second)
         self.assertEqual([call.args[-1] for call in schedule.call_args_list], ["first", "second"])

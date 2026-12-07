@@ -93,10 +93,10 @@ class OwnerReadTasks:
             raise PermissionError("Owner external reading is disabled")
         return self._enqueue(message, principal, reference.url)
 
-    def submit_search(self, message, principal, query):
+    def submit_search(self, message, principal, query, *, discovery_origin=None):
         if not self.authorized(message, principal):
             raise PermissionError("Owner external search is disabled")
-        return self._enqueue(message, principal, None, search=public_query(query))
+        return self._enqueue(message, principal, None, search=public_query(query), discovery_origin=discovery_origin)
 
     def latest_discovery(self, message, principal, *, require_web=True):
         if not self.authorized(message, principal, require_web=require_web):
@@ -104,7 +104,7 @@ class OwnerReadTasks:
         snapshot = self.store.latest_discovery(self.namespace(message, principal))
         return snapshot if snapshot and self._account_current(snapshot["seed"]) else None
 
-    def submit_next_search(self, message, principal, *, expected_task=None):
+    def submit_next_search(self, message, principal, *, expected_task=None, discovery_origin=None):
         previous = self.latest_discovery(message, principal)
         if (not previous or (expected_task is not None and previous["id"] != expected_task)
                 or previous["state"] != "succeeded" or not previous["result"]
@@ -114,7 +114,8 @@ class OwnerReadTasks:
         page = seed.get("search_page", 1)
         if type(page) is not int or not 1 <= page < MAX_SEARCH_PAGE:
             raise ValueError("No further search pages")
-        return self._enqueue(message, principal, None, search=public_query(seed["search"]), search_page=page + 1)
+        return self._enqueue(message, principal, None, search=public_query(seed["search"]), search_page=page + 1,
+                             discovery_origin=discovery_origin)
 
     def submit_comments(self, message, principal, parent, *, page, sort):
         if type(page) is not int or not 1 <= page <= 3 or sort not in {"hot", "time"}:
@@ -210,24 +211,26 @@ class OwnerReadTasks:
                              subtitles={"part": part, "cid": cid, "language": language})
 
 
-    def submit_related_videos(self, message, principal, target):
+    def submit_related_videos(self, message, principal, target, *, discovery_origin=None):
         if not self.authorized(message, principal):
             raise PermissionError("Related video discovery is disabled")
         reference = bilibili_read.resolve(target)
         if not reference or reference.kind != "video" or not reference.native_id.startswith("BV"):
             raise ValueError("Related videos require a Bilibili BV link")
-        return self._enqueue(message, principal, reference.url, related=True)
+        return self._enqueue(message, principal, reference.url, related=True, discovery_origin=discovery_origin)
 
-    def submit_creator_activity(self, message, principal, reference):
+    def submit_creator_activity(self, message, principal, reference, *, discovery_origin=None):
         from fat_fish.external_platform.bili_creator_activity import creator_space_uid
 
         if not self.authorized(message, principal):
             raise PermissionError("Creator reading is disabled")
         if uid := creator_space_uid(reference):
-            return self._enqueue(message, principal, "https://space.bilibili.com/" + uid, creator=uid)
+            return self._enqueue(message, principal, "https://space.bilibili.com/" + uid, creator=uid,
+                                 discovery_origin=discovery_origin)
         source_ref = bilibili_read.resolve(reference)
         if source_ref and source_ref.kind in {"video", "dynamic"}:
-            return self._enqueue(message, principal, source_ref.url, creator_from_source=True)
+            return self._enqueue(message, principal, source_ref.url, creator_from_source=True,
+                                 discovery_origin=discovery_origin)
         status = self.status(message, principal, reference)
         result = status["result"] if status and status["state"] == "succeeded" else None
         source = result.get("source", {}) if result else {}
@@ -236,7 +239,8 @@ class OwnerReadTasks:
                 or not re.fullmatch(r"[1-9][0-9]{0,23}", creator)):
             raise ValueError("Creator activity requires verified creator metadata")
         source_name = result.get("metadata", {}).get("author")
-        return self._enqueue(message, principal, source["url"], creator=creator, creator_name=source_name)
+        return self._enqueue(message, principal, source["url"], creator=creator, creator_name=source_name,
+                             discovery_origin=discovery_origin)
 
     def _verified_media_part(self, message, principal, parent):
         status = self.status(message, principal, parent)
@@ -481,13 +485,20 @@ class OwnerReadTasks:
             return ReadSlice(result, failed=result.get("status") == "unavailable")
         return ReadSlice({"candidates": result["items"]}, resume_after=0)
 
-    def _enqueue(self, message, principal, target, *, priority=2, **options):
+    def recoverable_discovery_replies(self):
+        for task, namespace, seed in self.store.pending_discovery_replies():
+            message = self._source_message(seed)
+            principal = seed["principal"]
+            if message.conversation.kind is ChatKind.PRIVATE and namespace == self.namespace(message, principal):
+                yield task, message, principal
+
+    def _enqueue(self, message, principal, target, *, priority=2, discovery_origin=None, **options):
         return self.store.submit(
             self.namespace(message, principal), message.event_id,
             {"room": message.conversation.storage_key, "sender": message.sender.subject,
              "message": message.message_id, "principal": principal, "target": target,
              "platform_account": self._platform_account(), **options},
-            priority=priority, expires=self.store.clock() + 1800,
+            priority=priority, expires=self.store.clock() + 1800, discovery_origin=discovery_origin,
         )
 
     async def _autonomous_reply_slice(self, lease, message, scope, authorize):
