@@ -338,6 +338,17 @@ class DailyPolicyCommandTests(unittest.IsolatedAsyncioTestCase):
             with patch.dict(environ, {"FFA_BILI_ENABLE_COMMENT_PUBLICATION": "0"}):
                 self.assertIn("尚未开启", await command(confirmation.replace(" approve ", " send "), "send"))
 
+            sample["result"] = {
+                "purpose": "reply_candidates", "status": "sampled",
+                "source": {"kind": "dynamic", "url": "https://www.bilibili.com/opus/1234"},
+                "comment_target": {"oid": "88", "type": 11},
+                "items": [{"comment_id": "77", "thread_root": "72", "trigger": "direct_reply"}],
+            }
+            self.assertIn("只能用于", await command("/bili comment draft sample 内容", "wrong-action"))
+            self.assertIsNone(await command(text, "candidate-draft"))
+            preview = gateway._send_command_receipt.await_args.args[2]
+            self.assertIn("回复根评论 72 · 目标评论 77", preview)
+
 
 class BiliAccessTests(unittest.IsolatedAsyncioTestCase):
     async def test_owner_refreshes_mutual_status_without_granting_dm_or_binding(self):

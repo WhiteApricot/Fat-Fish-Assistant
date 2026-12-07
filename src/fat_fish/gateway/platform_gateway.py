@@ -837,11 +837,16 @@ class PlatformGateway:
             if not coords and source.get("kind") == "video":
                 coords = {"oid": result.get("metadata", {}).get("aid"), "type": 1}
             root = parent = None
+            candidates = sample.get("purpose") == "reply_candidates"
+            if candidates and action != "reply":
+                return "回复候选任务只能用于起草对应的回复。"
             if action == "reply":
                 parent = args[2]
-                if sample.get("status") != "sampled" or not any(item["id"] == parent for item in sample.get("items", ())):
+                id_field = "comment_id" if candidates else "id"
+                match = next((item for item in sample.get("items", ()) if item.get(id_field) == parent), None)
+                if sample.get("status") != "sampled" or match is None:
                     return "评论 ID 必须来自本次已核验的评论样本。"
-                root = sample.get("root") or parent
+                root = match.get("thread_root") if candidates else sample.get("root") or parent
             body = message.text.split(maxsplit=4 if action == "draft" else 5)[-1]
             try:
                 intent = CommentIntent(source.get("url"), coords.get("oid"), coords.get("type"), body, root, parent)

@@ -1,7 +1,7 @@
 """Inspect recent Bot notifications by corroborating exact public thread coordinates."""
 
 import asyncio
-from dataclasses import replace
+from dataclasses import asdict, replace
 import json
 import os
 from pathlib import Path
@@ -9,7 +9,7 @@ import subprocess
 import time
 
 from fat_fish.external_platform.bili_comment_post import CommentIntent, WhaleCommentPublisher, public_comment_point
-from fat_fish.integrations.bilibili_read import _finish_blocking_read, _run_read_process, whale_tool_environment
+from fat_fish.integrations.bilibili_read import _finish_blocking_read, _run_read_process, resolve, whale_tool_environment
 from fat_fish.memory.experience import sensitive_information
 
 
@@ -81,5 +81,11 @@ async def read_reply_candidates(target, *, oid, comment_type):
                     items.setdefault(candidate["comment_id"], candidate)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return {"status": "unavailable", "reason": "无法核验 Bot 通知及对应的公开评论"}
-    return {"status": "sampled" if items else "empty_snapshot", "target": target, "items": list(items.values()),
-            "coverage": "最多核验两条近 24 小时候选。只取公开回读正文。结果不代表全部通知。"}
+    return {
+        "status": "sampled" if items else "empty_snapshot",
+        "purpose": "reply_candidates",
+        "source": asdict(resolve(intent.target)),
+        "comment_target": {"oid": intent.oid, "type": intent.comment_type},
+        "items": list(items.values()),
+        "coverage": "最多核验两条近 24 小时候选。只取公开回读正文。结果不代表全部通知。",
+    }
