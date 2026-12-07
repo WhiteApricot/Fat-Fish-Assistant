@@ -208,12 +208,24 @@ class Mem0GatewayMemory:
                 label = next((line.strip()[:100] for line in content.splitlines() if line.strip()), None)
         if not isinstance(label, str) or len(label.encode()) > 400 or sensitive_information(label):
             label = "B 站公开内容"
+        label = " ".join(label.split())
         if reference.kind == "video":
             count = len(result.get("subtitle_parts") or ())
             scope_note = f"全部 {count} 个分 P" if count > 1 else "首分 P"
             summary = f"FFA 自主阅读了《{label}》{scope_note}的公开字幕，未核验画面、音频或互动区。来源：{reference.url}"
         else:
             summary = f"FFA 完成自主阅读《{label}》。来源：{reference.url}"
+        reading_summary = result.get("summary")
+        if isinstance(reading_summary, dict) and reading_summary.get("status") == "generated":
+            from fat_fish.external_platform.bili_plain_text import bili_plain_text
+
+            model_text = reading_summary.get("text")
+            if isinstance(model_text, str) and not sensitive_information(model_text):
+                synopsis = " ".join(bili_plain_text(model_text).split())
+                if len(synopsis) > 140:
+                    synopsis = synopsis[:137].rstrip() + "…"
+                if synopsis:
+                    summary += "\n内容概括：" + synopsis
         receipt = hashlib.sha256(key("bot-exploration", task, reference.url).encode()).hexdigest()
         auth_ref = key("bot-exploration", bot, principal, message.conversation.storage_key, message.sender.subject)
         return await runtime.submit(SourceEvent(

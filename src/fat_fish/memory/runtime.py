@@ -87,6 +87,7 @@ class Evidence:
     card_version: int | None = None
     score: float | None = None
     semantic_score: float | None = None
+    synopsis: str | None = None
 
 
 @dataclass(frozen=True)
@@ -829,9 +830,10 @@ class MemoryRuntime:
                    and (point.get("metadata") or {}).get("card_id") == row["id"]
                    and point.get("expiration_date") == row["expires"] for point in points):
             return None
+        _, _, synopsis = row["summary"].partition("\n内容概括：")
         return Evidence(row["memory"], row["title"], row["event"], "content_read", row["occurred"],
                         True, scope.namespace, row["revision"], source_ref=row["url"],
-                        card_id=row["id"], card_version=row["version"])
+                        card_id=row["id"], card_version=row["version"], synopsis=synopsis or None)
 
     async def daily_read_cards(self, scope, start, end):
         """Read bounded, indexed public experiences within the given local-day interval."""

@@ -1217,7 +1217,8 @@ class ScheduledRecommendationTests(unittest.IsolatedAsyncioTestCase):
         config = {"external_interests": {"user": {"principal": {
             "enabled": True, "revision": 3, "topics": {"动画小剧场": {}}
         }}}}
-        proof = SimpleNamespace(memory_id="memo", event_id="evt", revision=1, card_id="card", card_version=2)
+        proof = SimpleNamespace(memory_id="memo", event_id="evt", revision=1, card_id="card", card_version=2,
+                                synopsis="主角通过公开字幕讲述第一次探险。")
 
         for case in ("success", "lark_success", "revoked", "last_mile_revoked", "unknown"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as folder, patch.dict(
@@ -1239,6 +1240,7 @@ class ScheduledRecommendationTests(unittest.IsolatedAsyncioTestCase):
                         raise PermissionError("Fixture revoked before send")
                     self.assertTrue(proactive and recheck())
                     self.assertIn(target, outgoing.text)
+                    self.assertIn("内容概括（依据公开字幕）：主角通过公开字幕讲述第一次探险。", outgoing.text)
                     if case == "unknown":
                         raise ConnectionError("fixture uncertain")
                     return True

@@ -178,7 +178,7 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
                 message = self.event("/bili explore").get_extra("_ffa_message_event")
                 doc = {"origin": "bot_exploration", "status": "complete", "metadata": {"title": "公开素材"},
                        "reading_mode": "public_subtitles", "authentication": "anonymous",
-                       "summary": {"status": "generated"},
+                       "summary": {"status": "generated", "text": "**字幕描述**了一段太空漫游。"},
                        "source": {"kind": "video", "native_id": "BV1FAke00000",
                                   "url": "https://www.bilibili.com/video/BV1FAke00000"}}
 
@@ -228,6 +228,7 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(previous_day, ())
                 fit = await self.bridge.recommend_read_experiences("42", ("公开素材",))
                 self.assertEqual(fit[0][0], doc["source"]["url"])
+                self.assertEqual(fit[0][2].synopsis, "字幕描述了一段太空漫游。")
                 self.assertEqual(await self.bridge.recommend_read_experiences("42", ("其他主题",)), ())
                 user = self.bridge.scope(message.conversation, "principal")
                 self.assertEqual(await runtime.recall("公开素材", (user,), principal="principal",

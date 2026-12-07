@@ -6,6 +6,7 @@ import re
 from zoneinfo import ZoneInfo
 
 from fat_fish.communication.model import Capability, NotSubmitted, Outgoing, key
+from fat_fish.integrations.bilibili_read import resolve
 from fat_fish.tasks.executor import ReadSlice
 
 
@@ -29,7 +30,15 @@ async def deliver_recommendation(store, memory, recipient, bot, topics, authoriz
         if not await allowed():
             await asyncio.to_thread(store.settle_recommendation, recipient, target, token, submitted=False)
             raise PermissionError("Recommendation evidence is no longer deliverable")
-        receipt = f"已读内容推荐 · {title}\n{target}\n分享编号 {token}"
+        lines = [f"已读内容推荐 · {title}"]
+        if synopsis := getattr(evidence, "synopsis", None):
+            reference = resolve(target)
+            if reference and reference.kind == "video":
+                lines.append("内容概括（依据公开字幕）：" + synopsis)
+            else:
+                lines.append("内容概括：" + synopsis)
+        lines.extend((target, f"分享编号 {token}"))
+        receipt = "\n".join(lines)
         status = await deliver(receipt, token, allowed, evidence, runtime)
         if status in {"submitted", "not_submitted"}:
             proof = {"bot": bot, "memory_id": evidence.memory_id, "event_id": evidence.event_id,
