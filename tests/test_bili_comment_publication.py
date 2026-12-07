@@ -129,7 +129,7 @@ class AutonomousReplyDispatchTests(unittest.IsolatedAsyncioTestCase):
 
 class FavoritePublicationTests(unittest.IsolatedAsyncioTestCase):
     async def test_receipt_unknown_blocks_further_writes_and_can_reconcile_exact_membership(self):
-        from fat_fish.external_platform.favorite_publication import FavoriteIntent, FavoritePublication
+        from fat_fish.external_platform.video_interaction_publication import FavoriteIntent, VideoInteractionPublication
 
         url = "https://www.bilibili.com/video/BV1FAke00000"
         intent = FavoriteIntent(url, "80", "74", "保留这个资料作为未来查阅")
@@ -145,7 +145,7 @@ class FavoritePublicationTests(unittest.IsolatedAsyncioTestCase):
 
             writer = SimpleNamespace(account="42", add=AsyncMock(side_effect=network),
                                      membership=AsyncMock(return_value={"status": "absent"}))
-            favorites = FavoritePublication(ledger, writer)
+            favorites = VideoInteractionPublication(ledger, writer, "bilibili_favorite")
             state = await favorites.add("owner", "event", intent, authorize=owner)
             self.assertEqual(state["status"], "unknown")
             self.assertEqual(await favorites.add("owner", "retry", intent, authorize=owner), {"status": "not_claimed"})
@@ -166,7 +166,7 @@ class FavoritePublicationTests(unittest.IsolatedAsyncioTestCase):
             writer.add.assert_awaited_once()
 
     async def test_after_crash_marks_only_unapproved_preflight_as_unsubmitted(self):
-        from fat_fish.external_platform.favorite_publication import FavoritePublication
+        from fat_fish.external_platform.video_interaction_publication import VideoInteractionPublication
 
         now = [100]
         with TemporaryDirectory() as root:
@@ -174,11 +174,11 @@ class FavoritePublicationTests(unittest.IsolatedAsyncioTestCase):
             authorizes = lambda: True
             payload = {"kind": "bilibili_favorite", "account": "42", "target": "https://www.bilibili.com/video/BV1FAke00000",
                        "aid": "80", "folder": "74", "reason": "测试收藏理由足够长"}
-            version, digest = ledger.claim_favorite("owner", "before-auth", payload, authorize=authorizes)
-            self.assertEqual(ledger.unresolved_favorite("owner", "42", "74"), ("before-auth", version, digest))
-            self.assertIsNone(ledger.unresolved_favorite("owner", "42", "75"))
+            version, digest = ledger.claim_video_interaction("owner", "before-auth", payload, authorize=authorizes)
+            self.assertEqual(ledger.unresolved_video_interaction("owner", "42", "bilibili_favorite", "74"), ("before-auth", version, digest))
+            self.assertIsNone(ledger.unresolved_video_interaction("owner", "42", "bilibili_favorite", "75"))
             writer = SimpleNamespace(account="42", membership=AsyncMock())
-            service = FavoritePublication(ledger, writer)
+            service = VideoInteractionPublication(ledger, writer, "bilibili_favorite")
             args = "owner", "before-auth", version, digest
             self.assertEqual(await service.reconcile(*args, folder="74", authorize=authorizes), "unknown")
             now[0] = 161
@@ -187,20 +187,50 @@ class FavoritePublicationTests(unittest.IsolatedAsyncioTestCase):
             writer.membership.assert_not_awaited()
 
     async def test_already_present_records_no_new_submission(self):
-        from fat_fish.external_platform.favorite_publication import FavoriteIntent, FavoritePublication
+        from fat_fish.external_platform.video_interaction_publication import FavoriteIntent, VideoInteractionPublication
 
         intent = FavoriteIntent("https://www.bilibili.com/video/BV1FAke00000", "80", "74", "这是一段测试理由")
         with TemporaryDirectory() as root:
             ledger = PublicationStore(Path(root) / "ledger.db")
             writer = SimpleNamespace(account="42", add=AsyncMock(return_value="already_present"),
                                      membership=AsyncMock())
-            favorites = FavoritePublication(ledger, writer)
+            favorites = VideoInteractionPublication(ledger, writer, "bilibili_favorite")
             result = await favorites.add("owner", "event", intent, authorize=lambda: True)
             self.assertEqual(result["status"], "already_present")
             self.assertIsNone(ledger.pending_submission("owner", "event", result["version"], result["fingerprint"]))
             self.assertEqual(ledger.operation_state("owner", "event", result["version"], result["fingerprint"]),
                              "not_submitted")
             writer.membership.assert_not_awaited()
+
+
+class VideoLikePublicationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_affirmative_exact_like_receipt_settles_and_freeze_is_independent(self):
+        from fat_fish.external_platform.video_interaction_publication import VideoInteractionPublication, VideoLikeIntent
+
+        target = "https://www.bilibili.com/video/BV1FAke00000"
+        intent = VideoLikeIntent(target, "80")
+        with TemporaryDirectory() as root:
+            ledger = PublicationStore(Path(root) / "ledger.db", clock=lambda: 100)
+
+            async def send(_, authorize):
+                await asyncio.to_thread(authorize)
+                return "submitted"
+
+            writer = SimpleNamespace(account="42", add=AsyncMock(side_effect=send),
+                                     membership=AsyncMock(return_value={"status": "unconfirmed", "target": target}))
+            likes = VideoInteractionPublication(ledger, writer, "bilibili_video_like")
+            response = await likes.add("owner", "like-event", intent, authorize=lambda: True)
+            self.assertEqual(response["status"], "unknown")
+            pending = ledger.unresolved_video_interaction("owner", "42", "bilibili_video_like", None)
+            self.assertEqual(pending, ("like-event", response["version"], response["fingerprint"]))
+            self.assertEqual(await likes.add("owner", "repeat", intent, authorize=lambda: True), {"status": "not_claimed"})
+            self.assertIsNotNone(ledger.claim_video_interaction("owner", "favorite", {
+                "kind": "bilibili_favorite", "account": "42", "target": target, "folder": "74",
+            }, authorize=lambda: True))
+            self.assertEqual(await likes.reconcile("owner", *pending, folder=None, authorize=lambda: True), "unknown")
+            writer.membership.return_value = {"status": "present", "target": target}
+            self.assertEqual(await likes.reconcile("owner", *pending, folder=None, authorize=lambda: True), "succeeded")
+            writer.add.assert_awaited_once()
 
 
 class CommentPublicationTests(unittest.IsolatedAsyncioTestCase):

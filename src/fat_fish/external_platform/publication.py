@@ -61,6 +61,7 @@ class PublicationStore:
                 );
                 CREATE INDEX IF NOT EXISTS publication_autonomous_reply_window
                     ON publication_autonomous_reply(account, reserved);
+                -- Historical table name, shared by explicitly authorized video interactions.
                 CREATE TABLE IF NOT EXISTS publication_favorite (
                     id TEXT PRIMARY KEY, account TEXT NOT NULL, target TEXT NOT NULL, claimed REAL NOT NULL
                 );
@@ -163,9 +164,10 @@ class PublicationStore:
             return json.loads(row["body"]) if row else None
 
 
-    def claim_favorite(self, owner, operation, payload, *, authorize):
-        if payload.get("kind") != "bilibili_favorite":
-            raise ValueError("Expected favorite operation")
+    def claim_video_interaction(self, owner, operation, payload, *, authorize):
+        kind = payload.get("kind")
+        if kind not in {"bilibili_favorite", "bilibili_video_like"}:
+            raise ValueError("Expected video interaction")
         body, digest = self._encode_payload(owner, operation, payload)
         account, target = payload["account"], payload["target"]
         with self._transaction() as db:
@@ -176,8 +178,8 @@ class PublicationStore:
                 SELECT count(CASE WHEN c.claimed>? THEN 1 END),
                     max(p.state='unknown' OR (c.target=? AND c.claimed>?))
                 FROM publication_favorite c JOIN publication p USING(id)
-                WHERE c.account=? AND p.state!='not_submitted'
-            """, (now - 86_400, target, now - 30 * 86_400, account)).fetchone()
+                WHERE c.account=? AND json_extract(p.body,'$.kind')=? AND p.state!='not_submitted'
+            """, (now - 86_400, target, now - 30 * 86_400, account, kind)).fetchone()
             if quota[0] >= 3 or quota[1]:
                 return None
             if not db.execute("""
@@ -188,26 +190,27 @@ class PublicationStore:
             db.execute("INSERT INTO publication_favorite VALUES (?, ?, ?, ?)", (operation, account, target, now))
         return 1, digest
 
-    def unresolved_favorite(self, owner, account, folder):
+    def unresolved_video_interaction(self, owner, account, kind, folder):
         with closing(sqlite3.connect(self.path, timeout=5)) as db:
             return db.execute("""
                 SELECT p.id,p.version,p.digest FROM publication p JOIN publication_favorite c USING(id)
-                WHERE p.owner=? AND c.account=? AND p.state='unknown' AND json_extract(p.body,'$.folder')=?
+                WHERE p.owner=? AND c.account=? AND p.state='unknown'
+                  AND json_extract(p.body,'$.kind')=? AND json_extract(p.body,'$.folder') IS ?
                 LIMIT 1
-            """, (owner, account, folder)).fetchone()
+            """, (owner, account, kind, folder)).fetchone()
 
-    def close_abandoned_favorite(self, owner, operation, version, digest, *, account, folder, authorize):
+    def close_abandoned_video_interaction(self, owner, operation, version, digest, *, kind, account, folder, authorize):
         with self._transaction() as db:
             if not authorize():
                 return False
             return db.execute("""
                 UPDATE publication SET state='not_submitted', evidence='preflight'
                 WHERE owner=? AND id=? AND version=? AND digest=? AND state='unknown'
-                  AND json_extract(body,'$.folder')=?
+                  AND json_extract(body,'$.kind')=? AND json_extract(body,'$.folder') IS ?
                   AND EXISTS(SELECT 1 FROM publication_favorite c
                              WHERE c.id=publication.id AND c.account=? AND c.claimed<=?)
                   AND NOT EXISTS(SELECT 1 FROM publication_submission s WHERE s.id=publication.id)
-            """, (owner, operation, version, digest, folder, account, self.clock() - 60)).rowcount == 1
+            """, (owner, operation, version, digest, kind, folder, account, self.clock() - 60)).rowcount == 1
 
     def claim_autonomous_comment(self, owner, operation, payload, *, revision, authorize, reply_actor=None):
         """Reserve one authorized public comment or reply atomically with its rolling quota."""

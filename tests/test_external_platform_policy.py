@@ -382,7 +382,7 @@ class FavoriteCommandTests(unittest.IsolatedAsyncioTestCase):
             env = {"FFA_BILI_WHALE_CLI": str(tool), "FFA_BILI_WHALE_PROFILE_DIR": root,
                    "FFA_BILI_BOT_UID": "42", "FFA_BILI_FAVORITE_FOLDER_ID": "74", "FFA_BILI_ENABLE_FAVORITE_PUBLICATION": "1"}
             with patch.dict(environ, env), patch(
-                "fat_fish.external_platform.favorite_publication.FavoritePublication.add", mock
+                "fat_fish.external_platform.video_interaction_publication.VideoInteractionPublication.add", mock
             ):
                 text = "/bili favorite add parent 这个视频值得复看"
                 self.assertIn("主人", await command(text, denied))
@@ -394,6 +394,12 @@ class FavoriteCommandTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((args[2].target, args[2].aid, args[2].folder, args[2].reason),
                                  (url, "88", "74", "这个视频值得复看"))
                 self.assertIn("没有待对账", await command("/bili favorite pending"))
+                self.assertIn("实例能力", await command("/bili like add parent"))
+                with patch.dict(environ, {"FFA_BILI_ENABLE_LIKE_PUBLICATION": "1"}):
+                    self.assertIn("近期点赞", await command("/bili like add parent"))
+                    self.assertEqual(mock.await_args.args[2].target, url)
+                    self.assertEqual(mock.await_args.args[2].aid, "88")
+                    self.assertFalse(hasattr(mock.await_args.args[2], "folder"))
 
 
 class BiliAccessTests(unittest.IsolatedAsyncioTestCase):
