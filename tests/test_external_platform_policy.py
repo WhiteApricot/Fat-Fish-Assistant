@@ -778,7 +778,10 @@ class ShareCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("来源失效", await gateway._bili_command(runtime, event, admission, words, object()))
             self.assertFalse(attempts)
             evidence_active[0] = True
-            self.assertIn("所选渠道投递", await gateway._bili_command(runtime, event, admission, words, object()))
+            shorthand = "/bili share lark".split()
+            self.assertIn("没有发给当前身份", await gateway._bili_command(
+                runtime, impostor, runtime.authorize(impostor), shorthand, object()))
+            self.assertIn("所选渠道投递", await gateway._bili_command(runtime, event, admission, shorthand, object()))
             self.assertEqual(attempts, [(target, url)])
             self.assertIn("原渠道", await gateway._bili_command(runtime, event, admission, words[:3]+["qq"], object()))
             self.assertEqual(attempts, [(target, url)])
@@ -847,6 +850,8 @@ class ShareCommandTests(unittest.IsolatedAsyncioTestCase):
                                                            "77", authorize=lambda: True, publisher=dm, reader=history),
                              "unknown")
             history.verify_reply.assert_awaited_once_with("77", "56789", dm_url, 100)
+            self.assertEqual(store.latest_share_token("principal", pending_dm=True), dm_token)
+            self.assertIsNone(store.latest_share_token("other", pending_dm=True))
 
             restored = ShareDispatch(None, TaskStore(store.path, clock=lambda: 101))
             history.verify_reply.reset_mock()
@@ -861,3 +866,5 @@ class ShareCommandTests(unittest.IsolatedAsyncioTestCase):
                              "submitted")
             history.verify_reply.assert_awaited_once_with("77", "56789", dm_url, 100)
             dm.reply.assert_awaited_once()
+            self.assertIsNone(store.latest_share_token("principal", pending_dm=True))
+            self.assertEqual(restored.store.latest_share_token("principal"), dm_token)

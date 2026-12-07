@@ -37,7 +37,7 @@ async def deliver_recommendation(store, memory, recipient, bot, topics, authoriz
                 lines.append("内容概括（依据公开字幕）：" + synopsis)
             else:
                 lines.append("内容概括：" + synopsis)
-        lines.extend((target, f"分享编号 {token}"))
+        lines.extend((target, "分享这条：/bili share <渠道>"))
         receipt = "\n".join(lines)
         status = await deliver(receipt, token, allowed, evidence, runtime)
         if status in {"submitted", "not_submitted"}:

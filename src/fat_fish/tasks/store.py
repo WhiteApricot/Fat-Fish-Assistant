@@ -194,6 +194,18 @@ class TaskStore:
                     db.execute("DELETE FROM external_recommendation_day WHERE recipient=? AND token=?",
                                (recipient, token))
 
+    def latest_share_token(self, recipient, *, pending_dm=False):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            row = db.execute("""
+                SELECT offer.token FROM external_share_offer AS offer
+                JOIN external_recommendation AS rec USING(token,recipient)
+                LEFT JOIN external_share_operation AS operation ON operation.token=offer.token
+                WHERE offer.recipient=? AND rec.state='submitted' AND offer.expires>?
+                  AND (?=0 OR (operation.channel='bilibili_dm' AND operation.state='unknown'))
+                ORDER BY offer.expires DESC, offer.rowid DESC LIMIT 1
+            """, (recipient, self.clock(), pending_dm)).fetchone()
+        return row[0] if row else None
+
     def share_offer(self, token, recipient):
         with closing(sqlite3.connect(self.path, timeout=5)) as db:
             row = db.execute("""

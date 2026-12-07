@@ -327,6 +327,10 @@ class PlatformGateway:
         args = tuple(words[1:])
         if isinstance(event, _ManagementEvent) or message.conversation.kind is not ChatKind.PRIVATE:
             return "请在已认证的私聊中输入 /bili 指令。"
+        if args == ("share", "reconcile"):
+            return await self._bili_share(runtime, message, admission, None, "bilibili_dm", reconcile=True)
+        if len(args) == 2 and args[0] == "share":
+            return await self._bili_share(runtime, message, admission, None, args[1])
         if len(args) == 3 and args[0] == "share":
             return await self._bili_share(runtime, message, admission, args[1], args[2])
         if len(args) == 4 and args[:2] == ("share", "reconcile") and args[3] == "bilibili_dm":
@@ -655,12 +659,17 @@ class PlatformGateway:
         actor = await self._refresh_share_actor(runtime, message, principal)
         if actor.role is ExternalRole.VISITOR:
             return "分享需要主人的授权或已验证的 B 站获准身份。"
-        if not re.fullmatch(r"[0-9a-f]{32}", token):
+        if token is not None and not re.fullmatch(r"[0-9a-f]{32}", token):
             return "请提供当前推送回执中的有效编号。"
         path = self.path.with_name("ffa-external-reads.db")
         if not path.exists():
             return "当前没有可用的推送回执。"
         store = await asyncio.to_thread(TaskStore, path)
+        if token is None:
+            token = await asyncio.to_thread(store.latest_share_token, principal, pending_dm=reconcile)
+            if token is None:
+                return ("当前身份没有仍可核验的 B 站私信分享。" if reconcile
+                        else "没有发给当前身份的有效推送回执。")
         offer = await asyncio.to_thread(store.share_offer, token, principal)
         if offer is None:
             return "没有发给当前身份的有效推送回执。"
@@ -737,7 +746,7 @@ class PlatformGateway:
             except ValueError:
                 return "B 站私信工具配置不可用。"
             if result == "unknown" and not reconcile:
-                return "B 站私信投递结果待对账。可在推送有效期内使用 /bili share reconcile " + token + " bilibili_dm。"
+                return "B 站私信投递结果待对账。可在推送有效期内使用 /bili share reconcile 只读核验。"
         else:
             from fat_fish.external_platform.bili_comment_post import CommentIntent, WhaleCommentPublisher
             from fat_fish.external_platform.interaction_settings import InteractionSettings
@@ -783,7 +792,7 @@ class PlatformGateway:
         return {
             "submitted": "已通过所选渠道投递给当前推送接收者。",
             "not_submitted": "所选渠道在提交前拒绝了本次投递。",
-            "unknown": "所选渠道的投递结果待对账，请保留推送编号。",
+            "unknown": "所选渠道的投递结果待对账，已保留原渠道和接收者。",
             "already_chosen": "此推送已有分享操作，已保留原渠道和接收者。",
         }[result]
 
