@@ -311,6 +311,83 @@ class ImagePublicationCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(dispatch.await_args.args[2], 2)
         gateway._send_command_receipt.assert_not_awaited()
 
+    async def test_natural_draft_can_reference_two_separate_recent_image_messages(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from fat_fish.communication.model import Account, ChatKind, Conversation, ProviderId
+        from fat_fish.core.identity import Role
+        from fat_fish.gateway.platform_gateway import PlatformGateway
+        from fat_fish.gateway.publication_image import RecentPublicationImages
+        from fat_fish.gateway.publication_request import publication_request
+
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        gateway = PlatformGateway(private=Path(folder))
+        now = [1000]
+        cache = RecentPublicationImages(clock=lambda: now[0])
+        gateway._recent_publication_images = cache
+        gateway._bili_publication_command = AsyncMock(return_value="preview")
+        provider = ProviderId("qq", "fixture")
+        room = Conversation(provider, "bot", ChatKind.PRIVATE, "actor", "actor")
+        sender = Account(provider, "actor")
+        command = "用刚刚我们聊过的两张漫画发个 B 站动态"
+        message = SimpleNamespace(conversation=room, sender=sender, event_id="command", media=())
+        owner = SimpleNamespace(role=Role.OWNER, principal_id="owner")
+        event = SimpleNamespace(get_extra=lambda *_: None, unified_msg_origin="test")
+        actor = ("owner", sender.storage_key)
+        scope = actor, room.storage_key
+        refs = ("https://gchat.qpic.cn/first", "https://gchat.qpic.cn/second")
+        cache.remember(scope, "first-message", (refs[0],))
+        cache.remember(scope, "second-message", (refs[1],))
+        cache.remember((actor, "other-room"), "private", ("https://gchat.qpic.cn/other",))
+        cache.remember(scope, "second-message", (refs[1],))
+        self.assertEqual(publication_request("发一条 B 站动态，写一句今晚收工的感想。"),
+                         ("draft", "写一句今晚收工的感想"))
+        draft = AsyncMock(return_value="看漫画时记下的一点想法。")
+        with patch("fat_fish.gateway.platform_gateway.generate_publication", draft), patch(
+            "fat_fish.gateway.platform_gateway.publication_history", AsyncMock(return_value=((), None)),
+        ):
+            response = await gateway._natural_bili_publication(
+                None, message, owner, event, publication_request(command), lambda: True)
+            self.assertEqual(response, "preview")
+            self.assertEqual(draft.await_args.kwargs["attachments"], 2)
+            self.assertEqual(gateway._bili_publication_command.await_args.kwargs["recent_images"], refs)
+            now[0] += 901
+            response = await gateway._natural_bili_publication(
+                None, message, owner, event, publication_request(command), lambda: True)
+            self.assertIn("重新发送", response)
+            self.assertEqual(draft.await_count, 1)
+
+    async def test_natural_draft_accepts_images_without_assuming_visual_analysis(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from fat_fish.communication.model import Account, ChatKind, Conversation, Media, ProviderId
+        from fat_fish.core.identity import Role
+        from fat_fish.gateway.platform_gateway import PlatformGateway
+
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        gateway = PlatformGateway(private=Path(folder))
+        gateway._bili_publication_command = AsyncMock(return_value="preview")
+        provider = ProviderId("qq", "fixture")
+        room = Conversation(provider, "bot", ChatKind.PRIVATE, "actor", "actor")
+        sender = Account(provider, "actor")
+        message = SimpleNamespace(conversation=room, sender=sender, event_id="test",
+                                  media=(Media("image", "first"), Media("image", "second")))
+        owner = SimpleNamespace(role=Role.OWNER, principal_id="owner")
+        event = SimpleNamespace(get_extra=lambda *_: None, unified_msg_origin="test")
+        draft = AsyncMock(return_value="晚安，今天就到这里。")
+        with patch("fat_fish.gateway.platform_gateway.generate_publication", draft), patch(
+            "fat_fish.gateway.platform_gateway.publication_history", AsyncMock(return_value=((), None)),
+        ):
+            response = await gateway._natural_bili_publication(
+                None, message, owner, event, ("draft", "配上这两张图，写一句晚安"), lambda: True)
+            self.assertEqual(response, "preview")
+            self.assertEqual(draft.await_args.kwargs["attachments"], 2)
+            self.assertEqual(gateway._bili_publication_command.await_args.args[1].media, message.media)
+            response = await gateway._natural_bili_publication(
+                None, message, owner, event, ("draft", "说说看到之后的感想"), lambda: True)
+            self.assertIn("当前模型无法看图", response)
+            self.assertEqual(draft.await_count, 1)
+
     async def test_onebot_preview_requires_native_message_id_and_uses_current_route(self):
         from types import SimpleNamespace
         from fat_fish.adapters.onebot_communication import OneBotCommunication

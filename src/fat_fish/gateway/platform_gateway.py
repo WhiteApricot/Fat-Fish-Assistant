@@ -88,7 +88,10 @@ class PlatformGateway:
         self._onebot_pending = set()
         self._onebot_recovery = None
         self.participation = Participation()
+        from fat_fish.gateway.publication_image import RecentPublicationImages
+
         self.group_media = GroupMedia()
+        self._recent_publication_images = RecentPublicationImages()
         self.participation.salt = secrets.token_hex(32)
         self.pending = PendingActions()
         self._recent_bili_sources = OrderedDict()
@@ -1249,7 +1252,9 @@ class PlatformGateway:
             self._remember_bili_source(message, admission.principal_id, source.url)
 
     async def _natural_bili_publication(self, runtime, message, admission, event, request, allowed):
+        from fat_fish.external_platform.image_publication import MAX_PUBLICATION_IMAGES
         from fat_fish.external_platform.publication import PublicationStore
+        from fat_fish.gateway.publication_request import needs_image_observation, publication_image_reference
         from fat_fish.integrations.bilibili_read import claims, read_target, resolve
         from fat_fish.integrations.web_search import URL
 
@@ -1258,8 +1263,20 @@ class PlatformGateway:
         room = message.conversation.storage_key
         actor = (principal, message.sender.storage_key)
         if (message.conversation.kind is not ChatKind.PRIVATE or admission.role != Role.OWNER
-                or event.get_extra("_ffa_material") or message.media or not await asyncio.to_thread(allowed)):
-            return "请由主人在已认证的私聊中发送文字发布要求。"
+                or event.get_extra("_ffa_material") or not await asyncio.to_thread(allowed)):
+            return "请由主人在已认证的私聊中发送发布要求。"
+        if len(message.media) > MAX_PUBLICATION_IMAGES or any(media.kind != "image" for media in message.media):
+            return f"图文草稿最多可附 {MAX_PUBLICATION_IMAGES} 张图片。"
+        recent = ()
+        wants_recent, count = publication_image_reference(instruction)
+        if wants_recent and not message.media:
+            if count is not None and not 1 <= count <= MAX_PUBLICATION_IMAGES:
+                return f"一次图文草稿最多可附 {MAX_PUBLICATION_IMAGES} 张图片。"
+            recent = self._recent_publication_images.resolve((actor, room), count)
+            if not recent:
+                return "当前私聊里没有足够的近期图片，请重新发送要附的图。"
+        if message.media and needs_image_observation(instruction):
+            return "我能附上这些图片，但当前模型无法看图。请简述画面，或告诉我正文想表达什么。"
         prior = self.pending.peek(actor, room)
         evidence = None
         previous = None
@@ -1308,20 +1325,21 @@ class PlatformGateway:
         if not await asyncio.to_thread(current):
             return "本次发布要求已变化或过期。"
         body = await generate_publication(self.context, event.unified_msg_origin, instruction, evidence=evidence,
-                                          previous=previous["payload"]["body"] if previous else None, chat=chat)
+                                          previous=previous["payload"]["body"] if previous else None, chat=chat,
+                                          attachments=len(message.media) or len(recent))
         if not await asyncio.to_thread(current):
             return "本次发布要求已变化或过期。"
         if body is None:
             self.pending.consume_latest(actor, room)
             return "这次未能生成可用的动态草稿，请换一种说法再试。"
         return await self._bili_publication_command(runtime, message, admission, args, event, generated=body,
-                                                    preparing=preparing, evidence=evidence)
+                                                    preparing=preparing, evidence=evidence, recent_images=recent)
 
     async def _bili_publication_command(self, runtime, message, admission, args, event, *, generated=None,
-                                        preparing=None, evidence=None, confirmed=False):
+                                        preparing=None, evidence=None, confirmed=False, recent_images=()):
         from fat_fish.external_platform.image_publication import MAX_PUBLICATION_IMAGES, image_group_description
         from fat_fish.external_platform.publication import PublicationStore
-        from fat_fish.gateway.publication_image import publication_image
+        from fat_fish.gateway.publication_image import publication_image, publication_images
 
         usage = "可以直接说「发一条动态，写写你读完这个视频的感想」。审阅预览后用 /confirm 发布。"
         principal = admission.principal_id
@@ -1401,12 +1419,16 @@ class PlatformGateway:
             return is_owner() and self.pending.peek(actor, room) == preparing
 
         attachment = None
-        if message.media:
+        if recent_images or message.media:
             if (len(message.media) > MAX_PUBLICATION_IMAGES or any(media.kind != "image" for media in message.media)):
                 return f"一次图文草稿最多 {MAX_PUBLICATION_IMAGES} 张图片，请将正文和图片放在同一条私聊消息。"
             try:
-                attachment = await publication_image(event, message.conversation.provider.platform, is_owner)
-                if len(image_group_description(attachment)) != len(message.media):
+                platform = message.conversation.provider.platform
+                if recent_images:
+                    attachment = await publication_images(recent_images, platform, preview_allowed)
+                else:
+                    attachment = await publication_image(event, platform, preview_allowed)
+                if len(image_group_description(attachment)) != (len(recent_images) or len(message.media)):
                     raise ValueError("Incomplete publication attachments")
             except PermissionError:
                 raise
@@ -1530,7 +1552,7 @@ class PlatformGateway:
                 if enabled_flag is None or os.getenv(enabled_flag) != "1":
                     return "此实例尚未开启该动态变更，或没有可用草稿。"
                 adapter = WhaleTextPublisher(cli.parent, os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "", uid)
-            service = DynamicRevision(ledger, reader.read, adapter.revise if adapter is not None else None,
+            service = DynamicRevision(ledger, reader.read_text_detail, adapter.revise if adapter is not None else None,
                                       account=uid, read_image=reader.read_image)
         except ValueError:
             return "尚未配置独立 Bot 动态工具。"
@@ -3318,6 +3340,17 @@ class PlatformGateway:
                 if query := natural_search_query(message.text):
                     words = ["/bili", "search", query]
 
+            if (private and admission.role == Role.OWNER and message.conversation.provider.platform == "qq"
+                    and message.media and all(part.kind == "image" for part in message.media)
+                    and not event.get_extra("_ffa_material") and not message.reply_to
+                    and await asyncio.to_thread(allowed)):
+                from fat_fish.gateway.publication_image import native_publication_images
+
+                refs = native_publication_images(event)
+                if len(refs) == len(message.media):
+                    actor = (admission.principal_id, message.sender.storage_key)
+                    self._recent_publication_images.remember((actor, message.conversation.storage_key),
+                                                             message.event_id, refs)
             request = publication_request(message.text)
             if request is not None and private:
                 event.stop_event()
