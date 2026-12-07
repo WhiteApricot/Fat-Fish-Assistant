@@ -24,6 +24,25 @@ class TaskStoreTests(unittest.TestCase):
             self.assertFalse(store.recover(first))
             self.assertTrue(restarted.finish(second, state="succeeded", document={"ok": True}))
 
+    def test_readiness_claim_is_reserved_and_uses_the_same_slot(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = TaskStore(Path(root) / "queue.db", clock=lambda: 10)
+            ordinary = store.submit("owner", "read", {"runtime_readiness": True}, priority=1, expires=200)
+            store.schedule_readiness()
+            read = store.claim(50)
+            self.assertEqual(read.task_id, ordinary)
+            self.assertFalse(read.runtime_readiness)
+            self.assertEqual(read.deadline, 60)
+            self.assertIsNone(store.claim(50, readiness_seconds=80))
+            self.assertTrue(store.finish(read, state="queued", document={}))
+            readiness = store.claim(50, readiness_seconds=80)
+            self.assertTrue(readiness.runtime_readiness)
+            self.assertEqual(readiness.deadline, 90)
+            self.assertIsNone(store.claim(50))
+            self.assertFalse(store.cancel("owner", readiness.task_id))
+            self.assertTrue(store.finish(readiness, state="succeeded", document={}))
+            self.assertEqual(store.claim(50, readiness_seconds=80).task_id, ordinary)
+
     def test_priority_checkpoint_and_namespaced_cancel(self):
         with tempfile.TemporaryDirectory() as root:
             store = TaskStore(Path(root) / "queue.db", clock=lambda: 10)
@@ -123,6 +142,72 @@ class TaskStoreTests(unittest.TestCase):
 
 
 class ReadExecutorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_scheduler_cancels_readiness_and_holds_slot_until_cleanup(self):
+        import asyncio
+        from fat_fish.tasks.executor import ReadExecutor
+        from fat_fish.tasks.scheduler import ReadScheduler
+
+        began, cleaning, release = (asyncio.Event() for _ in range(3))
+        budgets = []
+
+        async def prepare(budget):
+            budgets.append(budget)
+            began.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaning.set()
+                await release.wait()
+
+        async def handle(lease):
+            self.fail("An external task ran during readiness or shutdown")
+
+        with tempfile.TemporaryDirectory() as root:
+            store = TaskStore(Path(root) / "queue.db")
+            task = store.submit("owner", "read", {}, priority=1, expires=store.clock() + 120)
+            scheduler = ReadScheduler(ReadExecutor(store, handle, timeout=45, prepare_runtime=prepare))
+            scheduler.start()
+            await asyncio.wait_for(began.wait(), 3)
+            closing = asyncio.create_task(scheduler.close())
+            try:
+                await asyncio.wait_for(cleaning.wait(), 3)
+                self.assertIsNone(await asyncio.to_thread(store.claim, 50))
+                self.assertEqual(budgets, [75])
+                self.assertEqual((await asyncio.to_thread(store.status, "owner", task))["state"], "queued")
+            finally:
+                release.set()
+                await asyncio.wait_for(closing, 3)
+            self.assertEqual((await asyncio.to_thread(store.claim, 50)).task_id, task)
+
+    async def test_readiness_failure_keeps_platform_reads_available(self):
+        import asyncio
+        from fat_fish.tasks.executor import ReadExecutor, ReadSlice
+        from fat_fish.tasks.scheduler import ReadScheduler
+
+        finished = asyncio.Event()
+        calls = []
+
+        async def prepare(_):
+            calls.append("readiness")
+            raise TimeoutError("synthetic readiness failure")
+
+        async def handle(lease):
+            calls.append("read")
+            finished.set()
+            return ReadSlice({"result": "from provider"})
+
+        with tempfile.TemporaryDirectory() as root:
+            store = TaskStore(Path(root) / "queue.db")
+            task = store.submit("owner", "read", {}, priority=1, expires=store.clock() + 120)
+            scheduler = ReadScheduler(ReadExecutor(store, handle, timeout=45, prepare_runtime=prepare))
+            scheduler.start()
+            try:
+                await asyncio.wait_for(finished.wait(), 3)
+            finally:
+                await asyncio.wait_for(scheduler.close(), 3)
+            self.assertEqual(calls, ["readiness", "read"])
+            self.assertEqual(store.status("owner", task)["state"], "succeeded")
+
 
 
     async def test_windows_crash_reclaims_only_after_the_named_job_drains(self):

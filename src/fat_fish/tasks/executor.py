@@ -2,6 +2,8 @@
 
 import asyncio
 from dataclasses import dataclass
+import logging
+from time import monotonic
 from typing import Awaitable, Callable
 
 from fat_fish.external_platform.process_fence import prior_stopped, track_processes, worker_identity
@@ -16,16 +18,21 @@ class ReadSlice:
     failed: bool = False
 
 
+_READINESS_BUDGET = 75
+logger = logging.getLogger(__name__)
+
+
 class ReadExecutor:
     """Handlers must wait for their I/O or subprocess tree to stop before returning."""
 
     def __init__(self, store: TaskStore, handler: Callable[[Lease], Awaitable[ReadSlice]],
-                 *, timeout: float = 20):
+                 *, timeout: float = 20, prepare_runtime=None):
         if not 0 < timeout < 300:
             raise ValueError("External read timeout must be bounded")
         self.store = store
         self.handler = handler
         self.timeout = timeout
+        self.prepare_runtime = prepare_runtime if callable(prepare_runtime) else None
         self.worker = worker_identity()
 
     async def run_once(self) -> bool:
@@ -38,14 +45,18 @@ class ReadExecutor:
             raise
 
     async def _run_once(self):
-        lease = await asyncio.to_thread(self.store.claim, self.timeout + 5, worker=self.worker)
+        options = {"worker": self.worker}
+        if self.prepare_runtime is not None:
+            options["readiness_seconds"] = _READINESS_BUDGET + 5
+        lease = await asyncio.to_thread(self.store.claim, self.timeout + 5, **options)
         if lease is None:
             if not await asyncio.to_thread(self._recover_expired):
                 return False
-            lease = await asyncio.to_thread(self.store.claim, self.timeout + 5, worker=self.worker)
+            lease = await asyncio.to_thread(self.store.claim, self.timeout + 5, **options)
             if lease is None:
                 return False
-        remaining = min(self.timeout, lease.deadline - self.store.clock())
+        budget = _READINESS_BUDGET if lease.runtime_readiness else self.timeout
+        remaining = min(budget, lease.deadline - self.store.clock())
         try:
             if remaining <= 0:
                 raise TimeoutError
@@ -62,6 +73,8 @@ class ReadExecutor:
             raise
         except Exception as error:
             reason = "timeout" if isinstance(error, TimeoutError) else "read_failed"
+            if lease.runtime_readiness and not isinstance(error, _ReadCancelled):
+                logger.warning("FFA DSH SDK readiness unavailable (%s)", type(error).__name__)
             finished = await asyncio.to_thread(self.store.finish, lease, state="failed",
                                                document={"reason": reason})
         if not finished:
@@ -81,8 +94,16 @@ class ReadExecutor:
             return False
         return stopped and self.store.recover(lease)
 
+    async def _warm_runtime(self, timeout):
+        started = monotonic()
+        ready = await self.prepare_runtime(timeout)
+        status = "ready" if ready else "unavailable"
+        logger.info("FFA DSH SDK readiness %s (elapsed=%.3fs)", status, monotonic() - started)
+        return ReadSlice({"status": status}, failed=not ready)
+
     async def _run_slice(self, lease, timeout):
-        handler = asyncio.create_task(asyncio.wait_for(self.handler(lease), timeout))
+        operation = self._warm_runtime(timeout) if lease.runtime_readiness else self.handler(lease)
+        handler = asyncio.create_task(asyncio.wait_for(operation, timeout))
         try:
             while True:
                 done, _ = await asyncio.wait({handler}, timeout=0.25)

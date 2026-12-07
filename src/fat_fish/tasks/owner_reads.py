@@ -31,8 +31,11 @@ class OwnerReadTasks:
         self.daily_summary = None
         self.autonomous_comments = autonomous_comments
         self.autonomous_likes = autonomous_likes
-        self.scheduler = ReadScheduler(ReadExecutor(self.store, self._slice, timeout=45),
-                                       enqueue_due=self.enqueue_due, maintenance=maintenance)
+        prepare_runtime = getattr(summarizer, "prepare_runtime", None)
+        self.scheduler = ReadScheduler(
+            ReadExecutor(self.store, self._slice, timeout=45, prepare_runtime=prepare_runtime),
+            enqueue_due=self.enqueue_due, maintenance=maintenance,
+        )
 
     @staticmethod
     def namespace(message, principal):

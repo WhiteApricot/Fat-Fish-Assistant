@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import sqlite3
+import sys
 from pathlib import Path
 import time
 from contextlib import nullcontext
@@ -2176,6 +2177,7 @@ class PlatformGateway:
                 if self._onebot_recovery is None and any(address.platform == "qq" for address in configured):
                     self._onebot_recovery = asyncio.create_task(self._recover_onebot())
             if configured and (self.path.with_name("ffa-external-reads.db").exists()
+                               or (sys.platform.startswith("linux") and os.getenv("FFA_DSH_READONLY_LAUNCHER"))
                                or (os.getenv("FFA_BILI_ENABLE_TEXT_PUBLICATION") == "1"
                                    and self.path.with_name("ffa-external-operations.db").exists())):
                 self._start_external_reads()

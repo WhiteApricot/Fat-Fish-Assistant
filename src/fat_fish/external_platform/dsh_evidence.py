@@ -15,7 +15,8 @@ logger = logging.getLogger(__name__)
 
 
 class DshEvidenceSummarizer:
-    def __init__(self, open_runtime, *, model, provider="deepseek-official", scoped_evidence=False, timeout=18):
+    def __init__(self, open_runtime, *, model, provider="deepseek-official", scoped_evidence=False, timeout=18,
+                 prepare_runtime=None):
         # The trusted host supplies an async context manager yielding an OS-isolated
         # transport and cwd. No Agent or task payload can choose the launcher.
         self.open_runtime = open_runtime
@@ -23,6 +24,7 @@ class DshEvidenceSummarizer:
         self.provider = provider
         self.scoped_evidence = scoped_evidence
         self.timeout = timeout
+        self.prepare_runtime = prepare_runtime
 
     async def summarize(self, scope, document, authorize):
         if contains_secret(document):

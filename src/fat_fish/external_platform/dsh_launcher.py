@@ -1,6 +1,7 @@
 """Opt-in boundary for a pinned, externally isolated DSH launcher."""
 
 from contextlib import AsyncExitStack, asynccontextmanager
+from functools import partial
 import hashlib
 import hmac
 import os
@@ -11,6 +12,7 @@ import tempfile
 
 from fat_fish.external_platform.dsh_evidence import DshEvidenceSummarizer
 from fat_fish.external_platform.dsh_evidence_broker import write_tool_overlay
+from fat_fish.external_platform.dsh_sessions import DshReadSessions, SessionScope
 from fat_fish.external_platform.dsh_stdio import DshStdio
 
 
@@ -28,7 +30,9 @@ class DshLauncher:
             raise ValueError("DSH launcher requires an absolute path and pinned SHA256")
 
     @asynccontextmanager
-    async def open(self, scope, *, evidence=None):
+    async def open(self, scope, *, evidence=None, readiness_timeout=None):
+        if readiness_timeout is not None and evidence is not None:
+            raise ValueError("DSH readiness cannot receive task evidence")
         path = self.executable.resolve(strict=True)
         with path.open("rb") as stream:
             actual = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -42,7 +46,7 @@ class DshLauncher:
             cwd.mkdir()
             home.mkdir()
             env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "DSH_HOME": str(home), "LANG": "C.UTF-8"}
-            if self.model_key:
+            if self.model_key and readiness_timeout is None:
                 env["DEEPSEEK_API_KEY"] = self.model_key
             async with AsyncExitStack() as stack:
                 reverse = None
@@ -51,8 +55,22 @@ class DshLauncher:
                     patch = write_tool_overlay(patch, root, socket_path)
                     reverse = lambda frame: evidence.approve(frame, scope)
                 argv = [str(path), str(root), str(patch), scope.session_id]
-                transport = await stack.enter_async_context(DshStdio(argv, cwd=cwd, env=env, timeout=self.rpc_timeout, reverse=reverse))
+                timeout = self.rpc_timeout if readiness_timeout is None else readiness_timeout
+                transport = await stack.enter_async_context(DshStdio(argv, cwd=cwd, env=env, timeout=timeout, reverse=reverse))
                 yield transport, cwd
+
+    async def prepare(self, budget, *, model):
+        """Verify SDK readiness without opening a session or passing a model credential."""
+        scope = SessionScope("ffa", "system", "runtime", "startup")
+
+        async def deny_turn(_):
+            return False
+
+        async with self.open(scope, readiness_timeout=budget) as (transport, cwd):
+            sessions = DshReadSessions(transport, authorize=deny_turn)
+            await sessions.initialize(cwd=str(cwd), model=model)
+            await transport.shutdown()
+        return True
 
 
 def configured_dsh(*, scratch_root):
@@ -77,4 +95,5 @@ def configured_dsh(*, scratch_root):
     scoped = os.getenv("FFA_DSH_SCOPED_EVIDENCE", "0")
     if scoped not in {"0", "1"}:
         raise ValueError("Invalid DSH scoped evidence setting")
-    return DshEvidenceSummarizer(runtime.open, model=model, scoped_evidence=scoped == "1", timeout=timeout)
+    return DshEvidenceSummarizer(runtime.open, model=model, scoped_evidence=scoped == "1", timeout=timeout,
+                                 prepare_runtime=partial(runtime.prepare, model=model))

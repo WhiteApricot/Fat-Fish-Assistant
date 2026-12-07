@@ -33,11 +33,23 @@ class ReadScheduler:
     async def close(self):
         self._stop.set()
         self._wake.set()
+        if self.executor.prepare_runtime is not None:
+            try:
+                await asyncio.to_thread(self.executor.store.cancel_readiness)
+            except Exception as exc:
+                logger.warning("DSH readiness cancellation unavailable (%s)", type(exc).__name__)
         runner = self._runner
         if runner is not None:
             await asyncio.shield(runner)
 
     async def _run(self):
+        if self.executor.prepare_runtime is not None and not self._stop.is_set():
+            try:
+                await asyncio.to_thread(self.executor.store.schedule_readiness)
+                if self._stop.is_set():
+                    await asyncio.to_thread(self.executor.store.cancel_readiness)
+            except Exception as exc:
+                logger.warning("DSH readiness scheduling unavailable (%s)", type(exc).__name__)
         next_plan = 0.0
         while not self._stop.is_set():
             self._wake.clear()

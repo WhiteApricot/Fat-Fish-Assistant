@@ -12,6 +12,9 @@ class ShareQuotaExceeded(PermissionError):
     """The public share budget is fully reserved or already used."""
 
 
+_READINESS_NAMESPACE = "ffa.system.dsh-readiness"
+
+
 @dataclass(frozen=True)
 class Lease:
     task_id: str
@@ -19,6 +22,7 @@ class Lease:
     payload: dict
     checkpoint: dict | None
     deadline: float
+    runtime_readiness: bool = False
 
 
 class TaskStore:
@@ -314,9 +318,29 @@ class TaskStore:
                 raise ValueError("Task dedupe key already identifies another payload")
             return row["id"]
 
-    def claim(self, lease_seconds, *, worker=None):
-        if lease_seconds <= 0:
-            raise ValueError("Lease must have a positive lifetime")
+    def schedule_readiness(self):
+        now = self.clock()
+        with self.transaction() as db:
+            db.execute("""
+                INSERT INTO external_read_task(id, namespace, dedupe, payload, priority,
+                    created, ready, expires, state)
+                VALUES (?, ?, 'startup', '{}', 1, ?, ?, ?, 'queued')
+                ON CONFLICT(namespace, dedupe) DO UPDATE SET
+                    created=excluded.created, ready=excluded.ready, expires=excluded.expires,
+                    state='queued', checkpoint=NULL, result=NULL
+                WHERE external_read_task.state NOT IN ('leased', 'cancelling')
+            """, (uuid4().hex, _READINESS_NAMESPACE, now, now, now + 180))
+
+    def cancel_readiness(self):
+        with self.transaction() as db:
+            db.execute("""
+                UPDATE external_read_task SET state=CASE WHEN state='queued' THEN 'cancelled' ELSE 'cancelling' END
+                WHERE namespace=? AND state IN ('queued', 'leased')
+            """, (_READINESS_NAMESPACE,))
+
+    def claim(self, lease_seconds, *, worker=None, readiness_seconds=None):
+        if lease_seconds <= 0 or (readiness_seconds is not None and not 0 < readiness_seconds <= 85):
+            raise ValueError("Lease must have a bounded positive lifetime")
         now = self.clock()
         with self.transaction() as db:
             db.execute("""
@@ -327,19 +351,22 @@ class TaskStore:
                 return None
             row = db.execute("""
                 SELECT * FROM external_read_task WHERE state='queued' AND ready<=?
-                ORDER BY max(1, priority - cast((? - created) / 300 AS INTEGER)), created, id
+                  AND (? OR namespace!=?)
+                ORDER BY (namespace=?) DESC, max(1, priority - cast((? - created) / 300 AS INTEGER)), created, id
                 LIMIT 1
-            """, (now, now)).fetchone()
+            """, (now, readiness_seconds is not None, _READINESS_NAMESPACE, _READINESS_NAMESPACE, now)).fetchone()
             if not row:
                 return None
             token = uuid4().hex
+            readiness = row["namespace"] == _READINESS_NAMESPACE
+            deadline = min(now + (readiness_seconds if readiness else lease_seconds), row["expires"])
             db.execute("UPDATE external_read_task SET state='leased', token=?, lease_until=? WHERE id=?",
-                       (token, min(now + lease_seconds, row["expires"]), row["id"]))
+                       (token, deadline, row["id"]))
             if worker is not None:
                 db.execute("INSERT INTO external_lease_owner VALUES (?, ?)", (token, json.dumps(worker, allow_nan=False)))
             return Lease(row["id"], token, json.loads(row["payload"]),
                          json.loads(row["checkpoint"]) if row["checkpoint"] else None,
-                         min(now + lease_seconds, row["expires"]))
+                         deadline, runtime_readiness=readiness)
 
     def record_guard(self, lease, kind, address):
         with self.transaction() as db:

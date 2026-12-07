@@ -352,6 +352,46 @@ class DshLauncherTests(unittest.IsolatedAsyncioTestCase):
             with patch.dict(os.environ, {"FFA_DSH_SLICE_SECONDS": "41"}), self.assertRaises(ValueError):
                 configured_dsh(scratch_root=os.getcwd())
 
+    async def test_readiness_uses_fresh_home_and_no_model_credential_or_session(self):
+        import hashlib
+        from pathlib import Path
+        from unittest.mock import patch
+        from fat_fish.external_platform.dsh_launcher import DshLauncher
+
+        calls = []
+        spawned = {}
+
+        class Transport:
+            def __init__(self, argv, *, cwd, env, timeout, reverse):
+                spawned.update(path=cwd, env=env, timeout=timeout, reverse=reverse)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                calls.append("closed")
+
+            async def call(self, method, params):
+                calls.append(method)
+                self_state = {"serverInfo": {"name": "deepseek-harness-sdk-runtime"}}
+                return self_state
+
+            async def shutdown(self):
+                calls.append("shutdown")
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "launcher"
+            path.write_bytes(b"trusted")
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            runtime = DshLauncher(path, digest, model_key="fixture-key", scratch_root=Path(root))
+            with patch("fat_fish.external_platform.dsh_launcher.DshStdio", Transport):
+                self.assertTrue(await runtime.prepare(75, model="fixture"))
+            self.assertEqual(calls, ["initialize", "shutdown", "closed"])
+            self.assertNotIn("DEEPSEEK_API_KEY", spawned["env"])
+            self.assertIsNone(spawned["reverse"])
+            self.assertEqual(spawned["timeout"], 75)
+            self.assertFalse(spawned["path"].exists())
+
     async def test_launcher_is_pinned_and_receives_only_a_temporary_home(self):
         import hashlib
         import tempfile
