@@ -96,9 +96,12 @@ class DailySummaries:
                 return ReadSlice({"status": "verified", "operation": operation}, resume_after=90)
             return ReadSlice({"status": "unknown", "operation": operation, "checks": retries},
                              resume_after=90 * retries if retries < 3 else None)
-        if len(attempts) >= policy["quota"] or any(row["state"] == "not_submitted" for row in attempts):
-            reason = "preflight_paused" if any(row["state"] == "not_submitted" for row in attempts) else "daily_quota"
-            return ReadSlice({"status": "paused", "reason": reason})
+        if any(row["state"] == "failed" for row in attempts):
+            return ReadSlice({"status": "paused", "reason": "platform_rejected"})
+        if any(row["state"] == "not_submitted" for row in attempts):
+            return ReadSlice({"status": "paused", "reason": "preflight_paused"})
+        if len(attempts) >= policy["quota"]:
+            return ReadSlice({"status": "paused", "reason": "daily_quota"})
         _, start, end, _, _ = self._window(policy, self.ledger.clock())
         used = {source for row in attempts for source in row["payload"].get("daily_sources", ())}
         cards = await self.memory.daily_bot_readings(bot, start, end)
@@ -131,5 +134,7 @@ class DailySummaries:
             return ReadSlice({"status": result, "operation": operation, "reason": "authorization_evidence_or_pending"})
         if result == "not_submitted":
             return ReadSlice({"status": result, "operation": operation, "reason": "preflight_paused"})
+        if result == "failed":
+            return ReadSlice({"status": result, "operation": operation, "reason": "platform_rejected"})
         delay = 90 if result == "unknown" or len(attempts) + 1 < policy["quota"] else None
         return ReadSlice({"status": result, "operation": operation}, resume_after=delay)

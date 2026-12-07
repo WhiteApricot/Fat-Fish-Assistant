@@ -8,6 +8,7 @@ import math
 import re
 
 from fat_fish.communication.model import NotSubmitted
+from fat_fish.external_platform.bili_dynamic_post import DynamicCsrfRejected
 from fat_fish.integrations.bilibili_read import dynamic_timestamp
 from fat_fish.memory.experience import contains_secret
 
@@ -149,6 +150,12 @@ class ImagePublication:
         try:
             receipt = await self.submit_image_checked(payload["body"], content, width=asset["width"],
                                                       height=asset["height"], authorize=check)
+        except DynamicCsrfRejected as error:
+            if "create" not in stages:
+                return "unknown"
+            settled = await asyncio.to_thread(self.ledger.settle, owner, operation,
+                                              version, digest, succeeded=False, evidence=error.evidence)
+            return "failed" if settled else "unknown"
         except NotSubmitted as error:
             if stages:
                 return "unknown"

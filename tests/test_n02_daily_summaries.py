@@ -100,6 +100,25 @@ class DailySummariesTests(unittest.IsolatedAsyncioTestCase):
         self.receipt.assert_not_awaited()
         self.assertFalse(self.received)
 
+    async def test_confirmed_csrf_rejection_pauses_the_daily_schedule(self):
+        from fat_fish.external_platform.bili_dynamic_post import DynamicCsrfRejected
+
+        async def rejected(_, check):
+            await asyncio.to_thread(check, "42")
+            raise DynamicCsrfRejected
+
+        self.grant(quota=2)
+        self.post.side_effect = rejected
+        self.worker.enqueue()
+        self.assertTrue(await self.executor.run_once())
+        self.assertIsNone(self.ledger.unresolved_daily("owner", "42"))
+        self.now += 120
+        self.grant(scopes=("summary", "highlight"), quota=2)
+        self.worker.enqueue()
+        self.assertTrue(await self.executor.run_once())
+        self.post.assert_awaited_once()
+        self.receipt.assert_not_awaited()
+
     async def test_unknown_receipt_only_rechecks_and_respects_persisted_budget(self):
         self.receipt.side_effect = None
         self.receipt.return_value = {"code": -1}

@@ -7,6 +7,7 @@ import re
 
 from fat_fish.agents.bili_whale import verified_text_dynamic
 from fat_fish.communication.model import NotSubmitted
+from fat_fish.external_platform.bili_dynamic_post import DynamicCsrfRejected
 
 
 class TextPublication:
@@ -78,6 +79,12 @@ class TextPublication:
 
         try:
             dynamic_id = await self.submit_text_checked(text, check)
+        except DynamicCsrfRejected as error:
+            if submitted_at is None:
+                return "unknown"
+            settled = await asyncio.to_thread(self.ledger.settle, owner, operation,
+                                              version, digest, succeeded=False, evidence=error.evidence)
+            return "failed" if settled else "unknown"
         except NotSubmitted as error:
             if submitted_at is not None:
                 return "unknown"

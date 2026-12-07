@@ -15,6 +15,12 @@ from fat_fish.integrations.bilibili_read import whale_tool_environment
 logger = logging.getLogger(__name__)
 
 
+class DynamicCsrfRejected(Exception):
+    """Bilibili explicitly refused the authorized create request."""
+
+    evidence = '{"endpoint":"dynamic_create","http":200,"code":-111}'
+
+
 class WhaleTextPublisher:
     def __init__(self, tools, profile, account):
         self.tools = Path(tools)
@@ -106,6 +112,9 @@ class WhaleTextPublisher:
                 receipt = result.get("platform")
                 if (isinstance(receipt, dict) and type(receipt.get("http")) is int
                         and type(receipt.get("code")) is int):
+                    if (method in {"publication/submit", "publication/submit-image"}
+                            and receipt["http"] == 200 and receipt["code"] == -111):
+                        raise DynamicCsrfRejected
                     logger.info("Bilibili publication needs reconciliation (HTTP %d, platform code %d)",
                                 receipt["http"], receipt["code"])
                 return None

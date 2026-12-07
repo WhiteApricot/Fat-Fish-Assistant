@@ -102,12 +102,66 @@ class ImagePublicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.store.image_asset("owner", "fixture", self.version, self.digest))
         self.assertEqual(self.stages, [])
 
+    async def test_only_create_stage_can_settle_an_explicit_csrf_rejection(self):
+        from fat_fish.external_platform.bili_dynamic_post import DynamicCsrfRejected
+
+        async def rejected(body, content, *, width, height, authorize):
+            authorize("42", "upload")
+            authorize("42", "create")
+            raise DynamicCsrfRejected
+
+        self._approve()
+        submit = AsyncMock(side_effect=rejected)
+        service = ImagePublication(self.store, submit, self.public_detail, "42")
+        self.assertEqual(await self._dispatch(service), "failed")
+        self.assertEqual(await self._dispatch(service), "not_claimed")
+        submit.assert_awaited_once()
+        self.public_detail.assert_not_awaited()
+
     async def test_preflight_tool_rejection_can_be_classified_without_attempt(self):
         self._approve()
         service = ImagePublication(self.store, AsyncMock(side_effect=NotSubmitted("preflight")),
                                    self.public_detail, "42")
         self.assertEqual(await self._dispatch(service), "not_submitted")
         self.public_detail.assert_not_awaited()
+
+
+    async def test_fixed_bridge_only_classifies_authorized_csrf_rejection(self):
+        from unittest.mock import patch
+        from fat_fish.external_platform.bili_dynamic_post import DynamicCsrfRejected, WhaleTextPublisher
+
+        home = self.path.parent
+        (home / "commands").mkdir()
+        (home / "commands/dynamic.mjs").touch()
+        (home / ".bili-ai").mkdir()
+        (home / ".bili-ai/credentials.json").touch()
+        client = WhaleTextPublisher(home, home, "42")
+        for code, approved in ((-111, True), (-111, False), (-352, True), (0, True)):
+            with self.subTest(code=code, approved=approved):
+                def transport(*args, reverse, **kwargs):
+                    class Scope:
+                        async def __aenter__(self):
+                            return self
+
+                        async def __aexit__(self, *error):
+                            pass
+
+                        async def call(self, method, params):
+                            if approved:
+                                await reverse({"id": "authorize", "method": "publication/authorize",
+                                               "params": {"uid": "42"}})
+                            return {"status": "unknown", "platform": {"http": 200, "code": code}}
+
+                    return Scope()
+
+                with patch("fat_fish.external_platform.bili_dynamic_post.DshStdio", transport), patch(
+                    "fat_fish.external_platform.bili_dynamic_post.whale_tool_environment", return_value={},
+                ):
+                    if approved and code == -111:
+                        with self.assertRaises(DynamicCsrfRejected):
+                            await client.submit("fixture body", lambda _: None)
+                    else:
+                        self.assertIsNone(await client.submit("fixture body", lambda _: None))
 
 
 class ImagePublicationCommandTests(unittest.IsolatedAsyncioTestCase):
