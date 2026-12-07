@@ -28,7 +28,7 @@ def _key(*values):
     return sha256(json.dumps(values, ensure_ascii=False).encode()).hexdigest()
 
 
-def _recorded_platform(authorization_ref):
+def _recorded_platform(authorization_ref, *, private_only=False):
     try:
         reference = json.loads(authorization_ref)
         if not isinstance(reference, list) or len(reference) != 2:
@@ -39,6 +39,8 @@ def _recorded_platform(authorization_ref):
     if not isinstance(room, list) or len(room) != 6 or not all(isinstance(value, str) for value in room):
         return None
     platform, _, _, kind, _, _ = room
+    if private_only and kind != "private":
+        return None
     return platform if kind in {"private", "group"} and platform in {"qq", "lark", "bilibili"} else None
 
 
@@ -103,6 +105,7 @@ class Evidence:
     semantic_score: float | None = None
     synopsis: str | None = None
     recorded_platform: str | None = None
+    extraction_platform: str | None = None
 
 
 @dataclass(frozen=True)
@@ -750,15 +753,19 @@ class MemoryRuntime:
                         if (not value or len(value.encode()) > remaining or time.monotonic() >= deadline
                                 or any(word not in value.casefold() for word in keywords)):
                             continue
+                    direct = bool(row["direct"])
+                    extraction_platform = None
+                    if not direct and row["kind"] == "chat" and row["scope_kind"] == "private":
+                        extraction_platform = _recorded_platform(row["authorization_ref"], private_only=True)
                     evidence.append(Evidence(str(item["id"]), value, row["event"], row["kind"], row["occurred"],
-                                             bool(row["direct"]), scope, row["revision"],
+                                             direct, scope, row["revision"],
                                              self._speaker(row) if card is None else None, row["source_ref"],
                                              recipient, purpose if recipient else None,
                                              card["id"] if card else None, card["version"] if card else None,
                                              score if type(score) in (int, float) and math.isfinite(score) else None,
                                              semantic if finite else None,
                                              recorded_platform=_recorded_platform(row["authorization_ref"])
-                                             if row["direct"] else None))
+                                             if direct else None, extraction_platform=extraction_platform))
                     remaining -= len(value.encode())
                     if len(evidence) >= self.top_k:
                         break

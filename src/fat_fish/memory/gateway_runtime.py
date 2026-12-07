@@ -40,6 +40,13 @@ _MEMORY_ORIGIN_QUESTION = re.compile(
 )
 
 
+def _memory_search_source(item):
+    platform = _RECORDED_PLATFORMS.get(item.extraction_platform)
+    if platform:
+        return f"提炼记录平台：{platform}"
+    return f"记录平台：{_RECORDED_PLATFORMS.get(item.recorded_platform, '无法确认')}"
+
+
 def _asks_memory_origin(text):
     return bool(_MEMORY_ORIGIN_QUESTION.search(text)
                 and re.search(r"记忆|记得|记下|告诉|说过|以前|之前|刚才|上次", text))
@@ -567,7 +574,7 @@ class Mem0GatewayMemory:
                     raise PermissionError
                 event.set_extra("_ffa_memory_evidence", evidence)
                 return "\n".join(
-                    f"{item.memory_id} {item.text} · 记录平台：{_RECORDED_PLATFORMS.get(item.recorded_platform, '无法确认')}"
+                    f"{item.memory_id} {item.text} · {_memory_search_source(item)}"
                     + (f" [Card {item.card_id}]" if item.card_id else "") for item in evidence
                 ) or "没有找到相关记忆。"
             if action == "repair-card" and len(words) == 3:

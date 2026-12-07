@@ -209,7 +209,15 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
         with self.runtime._db(True) as db:
             db.execute("UPDATE publication SET direct=0 WHERE memory=?", (recorded.memory_id,))
         inferred, = await self.evidence("recorded message")
+        self.assertIsNone(recorded.extraction_platform)
         self.assertIsNone(inferred.recorded_platform)
+        self.assertEqual(inferred.extraction_platform, "bilibili")
+        self.runtime.authorize_source = lambda *_: True
+        group_source = key(key("qq", "fixture", "bot", "group", "peer", ""), "peer")
+        with self.runtime._db(True) as db:
+            db.execute("UPDATE job SET authorization_ref=? WHERE event=?", (group_source, "from-bili"))
+        group_inferred, = await self.evidence("recorded message")
+        self.assertIsNone(group_inferred.extraction_platform)
         await self.runtime.submit(SourceEvent("legacy", self.scope, "legacy message", "principal"))
         hits = await self.evidence("legacy message")
         self.assertIsNone(next(hit for hit in hits if hit.text == "legacy message").recorded_platform)

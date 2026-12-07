@@ -99,26 +99,29 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
         original_recall = self.bridge.runtime.recall
         legacy, = await original_recall(message.text, (scope,))
         bili = replace(legacy, memory_id="bili", recorded_platform="bilibili")
+        inferred = replace(legacy, memory_id="inferred", direct=False, extraction_platform="qq")
 
         async def recall(*args, **kwargs):
-            return [legacy, bili]
+            return [legacy, bili, inferred]
 
         self.bridge.runtime.recall = recall
         request = SimpleNamespace(system_prompt="")
         await self.bridge.augment(event, request)
         evidence = json.loads(request.system_prompt.splitlines()[-1])
-        self.assertEqual([row["记录平台"] for row in evidence], [None, "B 站"])
+        self.assertEqual([row["记录平台"] for row in evidence], [None, "B 站", None])
         self.assertIn("不能根据当前聊天平台", request.system_prompt)
         response = await self.bridge.command(event, message, event.get_extra("_ffa_platform_admission"),
                                              ["/memory", "search", "桂花茶"])
         self.assertIn("记录平台：B 站", response)
         self.assertIn("记录平台：无法确认", response)
+        self.assertIn("提炼记录平台：QQ", response)
         question = self.event("请分别说明这些记忆在哪个平台记录。")
         query = question.get_extra("_ffa_message_event")
         lookup = await self.bridge.source_lookup(question, query, question.get_extra("_ffa_platform_admission"),
                                                  lambda: True)
         self.assertIn("记录平台：无法确认", lookup)
         self.assertIn("记录平台：B 站", lookup)
+        self.assertNotIn("记录平台：QQ", lookup)
         unrelated = self.event("这段视频在哪个平台记录？")
         self.assertIsNone(await self.bridge.source_lookup(unrelated, unrelated.get_extra("_ffa_message_event"),
                                                         unrelated.get_extra("_ffa_platform_admission"), lambda: True))
