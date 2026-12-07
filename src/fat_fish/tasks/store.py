@@ -3,6 +3,7 @@
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 import json
+import re
 import sqlite3
 import time
 from uuid import uuid4
@@ -370,6 +371,18 @@ class TaskStore:
             if row["payload"] != body:
                 raise ValueError("Task dedupe key already identifies another payload")
             return row["id"]
+
+    def completed_exploration_videos(self, bot):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            rows = db.execute("""
+                SELECT json_extract(result, '$.source.native_id') FROM external_read_task
+                WHERE state='succeeded' AND json_extract(payload, '$.exploration.bot')=?
+                AND json_extract(result, '$.status')='complete'
+                AND json_extract(result, '$.authentication')='anonymous'
+                AND json_extract(result, '$.source.kind')='video'
+                ORDER BY created DESC LIMIT 128
+            """, (bot,))
+            return tuple(value for value, in rows if isinstance(value, str) and re.fullmatch(r"BV[0-9A-Za-z]{10}", value))
 
     def schedule_readiness(self):
         now = self.clock()

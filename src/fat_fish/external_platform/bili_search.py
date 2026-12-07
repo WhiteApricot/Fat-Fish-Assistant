@@ -8,6 +8,7 @@ import re
 import subprocess
 
 from fat_fish.integrations.bilibili_read import _finish_blocking_read, _run_read_process, whale_tool_environment
+from fat_fish.external_platform.tool_scratch import tool_scratch
 from fat_fish.memory.experience import contains_secret
 
 
@@ -41,6 +42,54 @@ def project_candidates(document, page):
                                          "duration": plain(row.get("duration"))})
     return {"status": "candidates" if candidates else "empty_page", "page": page,
             "items": list(candidates.values())[:8], "truncated": len(candidates) > 8}
+
+
+async def discover_videos(query, seen):
+    """Reuse BiliWhale feed with FFA Bot topics and completed public reading IDs only."""
+    query = public_query(query)
+
+    def discover():
+        cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
+        profile = Path(os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "")
+        account = os.getenv("FFA_BILI_BOT_UID", "")
+        if (cli.name != "bili.mjs" or not cli.is_absolute() or not cli.is_file()
+                or not (cli.parent / "commands" / "feed.mjs").is_file()
+                or not profile.is_absolute() or not (profile / ".bili-ai" / "credentials.json").is_file()
+                or not re.fullmatch(r"[1-9][0-9]{0,23}", account)):
+            return None
+        env = whale_tool_environment(profile)
+        risk = {}
+        try:
+            with (profile / "dsh" / "bili-whale.config.json").open("rb") as stream:
+                raw = stream.read(65_537)
+            if len(raw) > 65_536:
+                return None
+            config = json.loads(raw)
+            if not isinstance(config, dict) or not isinstance(config.get("risk", {}), dict):
+                return None
+            risk = config.get("risk", {})
+        except FileNotFoundError:
+            pass
+        with tool_scratch("ffa-bili-feed-") as scratch:
+            home = Path(scratch)
+            config = home / "feed.json"
+            config.write_text(json.dumps({"preferences": {"like": [query], "dislike": []}, "risk": risk},
+                                         ensure_ascii=False),
+                              encoding="utf-8")
+            (home / "whale-diary.md").write_text("\n".join(seen), encoding="utf-8")
+            env.update(HOME=str(home), USERPROFILE=str(home), DSH_HOME=str(home), BILI_WHALE_CONFIG=str(config))
+            bridge = Path(__file__).with_name("bili_feed.mjs")
+            result = _run_read_process(["node", str(bridge), str(cli.parent), str(profile), account, query],
+                                       cwd=home, env=env, timeout=20)
+        if result.returncode or not 0 < len(result.stdout) < 65_536:
+            return None
+        return project_candidates(json.loads(result.stdout), 1)
+
+    try:
+        result = await _finish_blocking_read(discover)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        result = None
+    return result or {"status": "unavailable", "reason": "BiliWhale 选题或 Bot 身份核验不可用"}
 
 
 async def search_videos(query, page=1):

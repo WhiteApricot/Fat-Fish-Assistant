@@ -6,6 +6,23 @@ from fat_fish.tasks.store import TaskStore
 
 
 class TaskStoreTests(unittest.TestCase):
+    def test_feed_excludes_only_the_current_bots_completed_public_video_reads(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = TaskStore(Path(folder) / "queue.db")
+            cases = (("42", "BV1234567890", "complete", "anonymous"),
+                     ("42", "BV0987654321", "partial", "anonymous"),
+                     ("43", "BV2222222222", "complete", "anonymous"),
+                     ("42", "BV3333333333", "complete", "verified_bot"))
+            for bot, native_id, status, authentication in cases:
+                store.submit("fixture", native_id, {"exploration": {"bot": bot}}, priority=3,
+                             expires=store.clock() + 60)
+                lease = store.claim(30)
+                self.assertTrue(store.finish(lease, state="succeeded", document={
+                    "source": {"kind": "video", "native_id": native_id},
+                    "status": status, "authentication": authentication,
+                }))
+            self.assertEqual(store.completed_exploration_videos("42"), ("BV1234567890",))
+
     def test_single_slot_and_token_fencing_after_expiry(self):
         with tempfile.TemporaryDirectory() as root:
             now = [10]
@@ -725,14 +742,14 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                                           '"authentication":"anonymous","text":"evidence"}')
         summary = AsyncMock(return_value={"status": "generated", "text": "fixture"})
         with tempfile.TemporaryDirectory() as root, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}), \
-                patch("fat_fish.tasks.owner_reads.search_videos", search), \
+                patch("fat_fish.tasks.owner_reads.discover_videos", search), \
                 patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", read):
             tasks = OwnerReadTasks(Path(root) / "queue.db", lambda: runtime, lambda: config,
                                    summarizer=SimpleNamespace(choose=choose, summarize=summary))
             ident = tasks.submit_exploration(event, "owner")
             self.assertTrue(await tasks.scheduler.executor.run_once())
             self.assertTrue(await tasks.scheduler.executor.run_once())
-            search.assert_awaited_once_with("公共主题")
+            search.assert_awaited_once_with("公共主题", ())
             self.assertEqual(choose.await_args.args[2], [candidate])
             read.assert_not_awaited()
             self.assertEqual(tasks.status(event, "owner", ident)["result"]["status"], "skipped")
@@ -1177,7 +1194,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(restarted.enqueue_due_exploration())
             restarted.configure_schedule(event, "owner", args)
             self.assertFalse(restarted.enqueue_due_exploration())
-            with patch("fat_fish.tasks.owner_reads.search_videos", AsyncMock()) as search:
+            with patch("fat_fish.tasks.owner_reads.discover_videos", AsyncMock()) as search:
                 self.assertTrue(await restarted.scheduler.executor.run_once())
                 search.assert_not_awaited()
             now[0] += 86400

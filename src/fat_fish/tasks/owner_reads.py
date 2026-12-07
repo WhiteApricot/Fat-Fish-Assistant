@@ -12,7 +12,7 @@ from fat_fish.core.identity import Role
 from fat_fish.external_platform.dsh_evidence import permits_summary_evidence
 from fat_fish.integrations import bilibili_read
 from fat_fish.external_platform.dsh_sessions import SessionScope
-from fat_fish.external_platform.bili_search import public_query, search_videos
+from fat_fish.external_platform.bili_search import discover_videos, public_query, search_videos
 from fat_fish.persona.chat_settings import ChatSettings, feature_enabled
 from fat_fish.tasks.executor import ReadExecutor, ReadSlice
 from fat_fish.tasks.reply_watch import enqueue_reply_watch, reply_watch_current
@@ -419,7 +419,8 @@ class OwnerReadTasks:
             if selection is None or all(row["url"] != selection for row in items):
                 return ReadSlice({"status": "skipped", "reason": "no_suitable_candidate"})
             return ReadSlice({"selection": selection}, resume_after=0)
-        result = await search_videos(plan["topic"])
+        seen = await asyncio.to_thread(self.store.completed_exploration_videos, plan["bot"])
+        result = await discover_videos(plan["topic"], seen)
         if not await authorize():
             raise PermissionError("Exploration grant changed")
         if not result.get("items"):
