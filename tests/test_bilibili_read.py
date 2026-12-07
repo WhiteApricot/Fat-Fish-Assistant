@@ -194,6 +194,40 @@ class BilibiliReadTests(unittest.TestCase):
         self.assertEqual(len(result["image_entries"]), 20)
         self.assertTrue(result["image_entries_truncated"])
 
+    def test_legacy_article_binds_page_identity_and_excludes_inert_content(self):
+        from fat_fish.integrations.bilibili_read import read_article
+
+        reference = resolve("https://www.bilibili.com/read/cv123")
+        body = ('<template><div id="read-article-holder">样板正文</div></template>'
+                '<link rel="next" href="?page=2">'
+                '<div id="read-article-holder"><h4>背景</h4>首段'
+                '<nav><div>导航</div><img src="nav.png"></nav>'
+                '<div>第二段</div><template><p>模板文字</p></template>'
+                '<p>第三段<strong>强调</strong></p></div>')
+        matching = ('<link rel="canonical" href="/read/cv123/">'
+                    '<meta property="og:url" content="https://www.bilibili.com/read/cv123?from=test">')
+        with patch("fat_fish.integrations.bilibili_read._public_html", return_value=(matching + body).encode()):
+            result = read_article(reference)
+        self.assertEqual(result["text"], "背景\n首段\n第二段\n第三段强调")
+        self.assertTrue(result["body_text_available"])
+        self.assertTrue(result["body_container_closed"])
+        self.assertTrue(result["pagination_hint"])
+        self.assertEqual(result["source_identity"], "matched_page_metadata")
+        self.assertEqual(result["images_seen"], 0)
+        self.assertEqual(result["status"], "partial")
+        for wrong_source in ("/read/cv321", "https://example.test/read/cv123", "/opus/123"):
+            with self.subTest(wrong_source=wrong_source):
+                extra = f'<link rel="canonical" href="{wrong_source}">'
+                self.assertEqual(article_evidence(matching + extra + body, reference)["status"], "unavailable")
+        self.assertEqual(article_evidence(body, reference)["source_identity"], "request_url_only")
+
+    def test_article_image_inventory_alone_does_not_supply_body_prose(self):
+        body = '<div id="read-article-holder"><img alt="一张图"></div>'
+        result = article_evidence(body)
+        self.assertFalse(result["body_text_available"])
+        self.assertIn("未读取图片内容", result["coverage"])
+        self.assertEqual(result["status"], "partial")
+
     def test_article_does_not_accept_multiple_body_containers(self):
         first = '<div id="read-article-holder">第一页</div>'
         second = '<div id="read-article-holder">另一个正文</div>'

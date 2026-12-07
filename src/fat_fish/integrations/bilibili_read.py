@@ -12,7 +12,7 @@ import subprocess
 import sys
 from urllib.error import HTTPError
 from xml.etree import ElementTree
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from fat_fish.external_platform.gateway import ReadCapability, ReadReference as Reference
@@ -67,34 +67,58 @@ class NoRedirect(HTTPRedirectHandler):
 
 class Article(HTMLParser):
     """Recognize the legacy article body without treating a page shell as evidence."""
+
+    BLOCKS = frozenset({"p", "br", "li", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6",
+                        "figcaption", "div", "section", "pre", "tr"})
+    INERT = frozenset({"script", "style", "template", "noscript", "nav", "button", "form", "svg"})
+
     def __init__(self):
         super().__init__()
         self.body = False
         self.divs = 0
         self.ignored = 0
+        self.ignored_tag = None
         self.closed = False
         self.fields = {}
+        self.page_sources = set()
+        self.pagination_hint = False
+        self.prose_seen = False
         self.blocks = []
         self.images = 0
         self.image_entries = []
         self.duplicate_body = False
 
     def handle_starttag(self, tag, attrs):
-        fields = dict(attrs)
-        if tag == "meta" and not self.body and not self.closed:
-            key = fields.get("property") or fields.get("name")
-            if key in {"og:title", "author", "article:published_time"} and fields.get("content"):
-                self.fields[key] = fields["content"][:400]
-        if self.closed:
-            self.duplicate_body |= tag == "div" and fields.get("id") == "read-article-holder"
+        if self.ignored:
+            self.ignored += tag == self.ignored_tag
             return
-        if tag == "div" and (self.body or fields.get("id") == "read-article-holder"):
+        if tag in self.INERT:
+            self.ignored_tag = tag
+            self.ignored = 1
+            return
+        fields = dict(attrs)
+        relation = set((fields.get("rel") or "").lower().split())
+        if tag in {"link", "a"} and relation & {"next", "prev"}:
+            self.pagination_hint = True
+        if not self.body and not self.closed:
+            if tag == "meta":
+                key = fields.get("property") or fields.get("name")
+                value = fields.get("content")
+                if key == "og:url" and value:
+                    self.page_sources.add(value)
+                elif key in {"og:title", "author", "article:published_time"} and value:
+                    self.fields.setdefault(key, value[:400])
+            elif tag == "link" and "canonical" in relation and fields.get("href"):
+                self.page_sources.add(fields["href"])
+        body_marker = tag == "div" and fields.get("id") == "read-article-holder"
+        self.duplicate_body |= body_marker and (self.body or self.closed)
+        if self.closed:
+            return
+        if tag == "div" and (self.body or body_marker):
             self.body = True
             self.divs += 1
         if self.body:
-            if tag in {"script", "style"}:
-                self.ignored += 1
-            elif tag == "img" and not self.ignored:
+            if tag == "img":
                 self.images += 1
                 if len(self.image_entries) < 20:
                     alt = " ".join((fields.get("alt") or "").split())[:200]
@@ -102,13 +126,18 @@ class Article(HTMLParser):
                     # Keep a placeholder in source order even when there is no alternative text.
                     label = f"图片 {self.images}" + (f" 替代文本：{alt}" if alt else " 未读取")
                     self.blocks.append(f"\n[{label}]\n")
-            elif tag in {"p", "br", "li", "blockquote", "h1", "h2", "h3", "figcaption"} and not self.ignored:
+            elif tag in self.BLOCKS:
                 self.blocks.append("\n")
 
     def handle_endtag(self, tag):
-        if self.body and tag in {"script", "style"} and self.ignored:
-            self.ignored -= 1
-        elif self.body and tag == "div" and not self.ignored:
+        if self.ignored:
+            self.ignored -= tag == self.ignored_tag
+            return
+        if not self.body:
+            return
+        if tag in self.BLOCKS:
+            self.blocks.append("\n")
+        if tag == "div":
             self.divs -= 1
             if not self.divs:
                 self.body = False
@@ -116,13 +145,22 @@ class Article(HTMLParser):
 
     def handle_data(self, data):
         if self.body and not self.ignored:
+            self.prose_seen |= bool(data.strip())
             self.blocks.append(data)
 
 
-def article_evidence(html):
+def article_evidence(html, reference=None):
     article = Article()
     article.feed(html)
     article.close()
+    if reference is not None:
+        for url in article.page_sources:
+            try:
+                source = resolve(urljoin(reference.url, url))
+            except ValueError:
+                source = None
+            if source != reference:
+                return {"status": "unavailable", "reason": "专栏页面声明的来源与请求链接不一致"}
     lines = [" ".join(line.split()) for line in "".join(article.blocks).splitlines()]
     body = "\n".join(filter(None, lines))
     if article.duplicate_body:
@@ -133,12 +171,16 @@ def article_evidence(html):
         "status": "partial",
         "metadata": article.fields,
         "text": body[:12000],
+        "body_text_available": article.prose_seen,
         "body_container_closed": article.closed,
+        "source_identity": "matched_page_metadata" if reference and article.page_sources else "request_url_only",
+        "pagination_hint": article.pagination_hint,
         "truncated": len(body) > 12000,
         "images_seen": article.images,
         "image_entries": article.image_entries,
         "image_entries_truncated": article.images > len(article.image_entries),
-        "coverage": "仅 HTML 正文提取，未验证原文完整性、分页或图片内容",
+        "coverage": ("仅 HTML 正文提取，未验证原文完整性、分页或图片内容" if article.prose_seen
+                     else "只取得图片位置和可能的替代文本，没有取得正文文字，未读取图片内容"),
     }
 
 
@@ -153,7 +195,7 @@ def read_article(reference):
     html = _public_html(reference)
     if len(html) > 1_500_000:
         return {"status": "unavailable", "reason": "专栏页面超过读取上限"}
-    return article_evidence(html.decode("utf-8", "replace"))
+    return article_evidence(html.decode("utf-8", "replace"), reference)
 
 
 class OpusState(HTMLParser):

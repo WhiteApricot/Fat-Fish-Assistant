@@ -108,6 +108,47 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(sqlite3.OperationalError, "storage I/O failed"):
                 await runtime.recommendable_cards(scope, ("topic",))
 
+    async def test_recommendation_ranking_skips_delivered_and_unknown_for_exact_recipient(self):
+        from fat_fish.tasks.store import TaskStore
+
+        cards = Scope("tenant", "bot", "public", "public-bot")
+        self.runtime.authorize_source = lambda ref, principal: ref == "verified" and principal == "public-bot"
+        self.runtime.top_k = 2
+        sources = [f"https://www.bilibili.com/opus/{value}" for value in ("101", "102", "103")]
+        topics = ("动画", "科普", "有效")
+        for url, summary in zip(sources, ("动画 科普 有效", "动画 科普", "动画 新鲜")):
+            event = SourceEvent(url, cards, summary, "public-bot", source_kind="content_read",
+                                role="confirmed", source_ref=url, delivery_ref=url,
+                                authorization_ref="verified", card=ContentCard("阅读材料", summary, url))
+            self.assertEqual(await self.runtime.submit(event), "accepted")
+        for _ in range(100):
+            if await self.runtime.recommendable_cards(cards, ("新鲜",)):
+                break
+            await asyncio.sleep(.025)
+        else:
+            self.fail("Public reading card was not committed")
+
+        first = await self.runtime.recommendable_cards(cards, topics)
+        self.assertEqual(tuple(item.source_ref for item in first), tuple(sources[:2]))
+        store = TaskStore(Path(self.temp.name) / "recommendations.sqlite")
+        token = store.claim_recommendation("first-recipient", sources[0])
+        store.settle_recommendation("first-recipient", sources[0], token, submitted=True)
+        unknown = store.claim_recommendation("first-recipient", sources[1])
+        excluded = store.recommendation_exclusions("first-recipient")
+        self.assertEqual(set(excluded), set(sources[:2]))
+        remaining = await self.runtime.recommendable_cards(cards, topics, excluded_targets=excluded)
+        self.assertEqual(tuple(item.source_ref for item in remaining), (sources[2],))
+        other = await self.runtime.recommendable_cards(
+            cards, topics, excluded_targets=store.recommendation_exclusions("other-recipient"),
+        )
+        self.assertEqual(tuple(item.source_ref for item in other), tuple(sources[:2]))
+
+        store.settle_recommendation("first-recipient", sources[1], unknown, submitted=False)
+        remaining = await self.runtime.recommendable_cards(
+            cards, topics, excluded_targets=store.recommendation_exclusions("first-recipient"),
+        )
+        self.assertEqual(tuple(item.source_ref for item in remaining), tuple(sources[1:]))
+
     async def evidence(self, text):
         for _ in range(100):
             rows = await self.runtime.recall("query", (self.scope,))

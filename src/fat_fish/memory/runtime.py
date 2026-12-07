@@ -817,7 +817,7 @@ class MemoryRuntime:
                     raise
                 time.sleep(delay)
 
-    async def recommendable_cards(self, scope, topics):
+    async def recommendable_cards(self, scope, topics, *, excluded_targets=()):
         """Rank existing public cards locally without exporting recommendation interests."""
         if not self.ready or not self.allow_cards or scope.kind != "public" or not topics:
             return ()
@@ -828,8 +828,9 @@ class MemoryRuntime:
                 FROM content_card c JOIN publication p USING(operation,scope)
                 JOIN job j USING(operation) JOIN policy s ON s.scope=c.scope
                 WHERE c.scope=? AND p.visible=1 AND s.enabled=1
+                  AND c.url NOT IN (SELECT value FROM json_each(?))
                 ORDER BY c.updated DESC LIMIT 100
-            """, (scope.namespace,))
+            """, (scope.namespace, json.dumps(excluded_targets)))
 
             ranked = []
             for row in rows:
@@ -839,10 +840,16 @@ class MemoryRuntime:
                                                                                        row["principal"]):
                     ranked.append((score, row))
             hits = []
-            for _, row in sorted(ranked, key=lambda x: -x[0])[:self.top_k]:
+            seen = set()
+            for _, row in sorted(ranked, key=lambda candidate: -candidate[0]):
+                if row["url"] in seen:
+                    continue
                 hit = self._public_card_evidence(scope, row)
                 if hit is not None:
                     hits.append(hit)
+                    seen.add(row["url"])
+                    if len(hits) >= self.top_k:
+                        break
             return tuple(hits)
 
         return await asyncio.to_thread(read)

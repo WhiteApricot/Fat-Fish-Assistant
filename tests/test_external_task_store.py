@@ -1315,7 +1315,9 @@ class ScheduledRecommendationTests(unittest.IsolatedAsyncioTestCase):
                 if case == "last_mile_revoked":
                     self.assertFalse(tasks.store.recommendation_day_reserved("principal", "2026-12-07"))
                     continue
-                bridge.recommend_read_experiences.assert_awaited_once_with("42", ("动画小剧场",))
+                bridge.recommend_read_experiences.assert_awaited_once_with(
+                    "42", ("动画小剧场",), excluded_targets=(),
+                )
                 token = runtime.send.await_args.args[3].split(":")[-1]
                 offer = tasks.store.share_offer(token, "principal")
                 self.assertEqual(offer["target"] if offer else None, None if case == "unknown" else target)

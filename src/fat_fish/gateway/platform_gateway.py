@@ -84,6 +84,7 @@ class PlatformGateway:
         self.registry = ProviderRegistry(self.path.with_name("ffa-communication.json"))
         self._stopping = False
         self._native_pipelines = set()
+        self._discovery_replies = {}
         self._onebot_inbox = OneBotInbox(self.path.parent)
         self._onebot_pending = set()
         self._onebot_recovery = None
@@ -323,6 +324,60 @@ class PlatformGateway:
                               owner=owner, authorize=authorized, memory=self.memory_bridge, draft=draft,
                               publication=lambda: self._bili_text_publication(ledger, for_send=True))
 
+    @staticmethod
+    def _format_bili_discovery(snapshot):
+        from fat_fish.external_platform.bili_search import format_search_result, format_video_candidates
+
+        result = snapshot["result"]
+        if not result:
+            return f"候选查询状态：{snapshot['state']}。"
+        if result.get("status") == "related":
+            return format_video_candidates(result["items"], "B 站相关视频候选\n来源：" + result["anchor"])
+        if result.get("creator"):
+            from fat_fish.external_platform.bili_creator_activity import format_creator_activity
+
+            return format_creator_activity(result)
+        return format_search_result(result) or result.get("reason") or "B 站候选查询暂不可用。"
+
+    def _notify_bili_discovery(self, tasks, runtime, message, principal, task_id):
+        tasks.scheduler.notify()
+        if task_id in self._discovery_replies:
+            return True
+        if len(self._discovery_replies) >= 16:
+            return False
+        worker = asyncio.create_task(self._deliver_bili_discovery(tasks, runtime, message, principal, task_id))
+        self._discovery_replies[task_id] = worker
+        worker.add_done_callback(lambda _: self._discovery_replies.pop(task_id, None))
+        return True
+
+    async def _deliver_bili_discovery(self, tasks, runtime, message, principal, task_id):
+        from fat_fish.communication.model import Outgoing
+
+        target = message.conversation
+        account = tasks._platform_account()
+
+        def allowed():
+            if self._stopping or account != tasks._platform_account() or not tasks.authorized(message, principal):
+                return False
+            slot = runtime.connections.get(target.provider)
+            recalled = getattr(slot.provider, "is_recalled", None) if slot else None
+            return slot is not None and (recalled is None or not recalled(message))
+
+        try:
+            async with asyncio.timeout(1800):
+                while await asyncio.to_thread(allowed):
+                    await asyncio.sleep(1)
+                    status = await asyncio.to_thread(tasks.status, message, principal, task_id)
+                    if not status or status["state"] in {"cancelled", "expired"}:
+                        return
+                    if status["state"] in {"succeeded", "failed"}:
+                        text = self._format_bili_discovery(status)
+                        await runtime.send(message.sender, target, Outgoing("【系统】" + text),
+                                           "bili-discovery:" + task_id, recheck=allowed)
+                        return
+        except (LookupError, OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            logger.info("FFA Bilibili discovery result delivery unconfirmed (%s)", type(exc).__name__)
+
     async def _bili_command(self, runtime, message, admission, words, event):
         from fat_fish.external_platform.interaction_settings import InteractionSettings
         from fat_fish.external_platform.policy import Admission as ExternalAdmission
@@ -334,10 +389,13 @@ class PlatformGateway:
             return await self._bili_share(runtime, message, admission, None, "bilibili_dm", reconcile=True)
         if len(args) == 2 and args[0] == "share":
             return await self._bili_share(runtime, message, admission, None, args[1])
+        if len(args) >= 3 and args[:2] == ("share", "reconcile"):
+            if len(args) not in {3, 4} or args[-1] not in {"bilibili_dm", "bilibili_mention"}:
+                return "使用 /bili share reconcile bilibili_dm 或 /bili share reconcile bilibili_mention。"
+            token = args[2] if len(args) == 4 else None
+            return await self._bili_share(runtime, message, admission, token, args[-1], reconcile=True)
         if len(args) == 3 and args[0] == "share":
             return await self._bili_share(runtime, message, admission, args[1], args[2])
-        if len(args) == 4 and args[:2] == ("share", "reconcile") and args[3] == "bilibili_dm":
-            return await self._bili_share(runtime, message, admission, args[2], args[3], reconcile=True)
         if args[:1] == ("bind",):
             return await self._bili_bind(runtime, message, admission, args[1:])
         if args == ("recommend",):
@@ -471,22 +529,20 @@ class PlatformGateway:
         if len(args) >= 2 and args[0] == "search":
             tasks = self._start_external_reads()
             try:
-                await asyncio.to_thread(tasks.submit_search, message, admission.principal_id, " ".join(args[1:]))
+                task = await asyncio.to_thread(tasks.submit_search, message, admission.principal_id, " ".join(args[1:]))
             except ValueError:
                 return "请提供不含链接或敏感内容的公开搜索关键词。"
-            tasks.scheduler.notify()
-            return "B 站搜索已入队。发送 /bili results 查看候选。"
+            auto = self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task)
+            return "B 站搜索已入队，完成后会在这里回复。" if auto else "B 站搜索已入队。可用 /bili results 查看。"
         if args in {("results",), ("results", "next"), ("results", "cancel")}:
-            from fat_fish.external_platform.bili_search import format_search_result, format_video_candidates
-
             tasks = self._start_external_reads()
             if args[-1] == "next":
                 try:
-                    await asyncio.to_thread(tasks.submit_next_search, message, admission.principal_id)
+                    task = await asyncio.to_thread(tasks.submit_next_search, message, admission.principal_id)
                 except ValueError:
                     return "没有可继续的搜索页。可先用 /bili results 查看最近一次搜索。"
-                tasks.scheduler.notify()
-                return "下一页已入队。发送 /bili results 查看候选。"
+                auto = self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task)
+                return "下一页已入队，完成后会在这里回复。" if auto else "下一页已入队。可用 /bili results 查看。"
             cancelling = args[-1] == "cancel"
             snapshot = await asyncio.to_thread(tasks.latest_discovery, message, admission.principal_id,
                                                require_web=not cancelling)
@@ -495,16 +551,7 @@ class PlatformGateway:
             if cancelling:
                 accepted = await asyncio.to_thread(tasks.cancel, message, admission.principal_id, snapshot["id"])
                 return "已接受取消最近的候选查询。" if accepted else "最近的候选查询已结束。"
-            result = snapshot["result"]
-            if result:
-                if result.get("status") == "related":
-                    return format_video_candidates(result["items"], "B 站相关视频候选\n来源：" + result["anchor"])
-                if result.get("creator"):
-                    from fat_fish.external_platform.bili_creator_activity import format_creator_activity
-
-                    return format_creator_activity(result)
-                return format_search_result(result) or result.get("reason") or "B 站候选查询暂不可用。"
-            return f"候选查询状态：{snapshot['state']}。"
+            return self._format_bili_discovery(snapshot)
         if len(args) == 2 and args[0] == "favorite-status":
             tasks = self._start_external_reads()
             try:
@@ -528,19 +575,19 @@ class PlatformGateway:
         if len(args) == 2 and args[0] == "related":
             tasks = self._start_external_reads()
             try:
-                await asyncio.to_thread(tasks.submit_related_videos, message, admission.principal_id, args[1])
+                task = await asyncio.to_thread(tasks.submit_related_videos, message, admission.principal_id, args[1])
             except ValueError:
                 return "请提供明确的 B 站 BV 视频链接。"
-            tasks.scheduler.notify()
-            return "相关视频查询已入队。发送 /bili results 查看。"
+            auto = self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task)
+            return "相关视频查询已入队，完成后会在这里回复。" if auto else "相关视频查询已入队。可用 /bili results 查看。"
         if len(args) == 2 and args[0] == "creator":
             tasks = self._start_external_reads()
             try:
-                await asyncio.to_thread(tasks.submit_creator_activity, message, admission.principal_id, args[1])
+                task = await asyncio.to_thread(tasks.submit_creator_activity, message, admission.principal_id, args[1])
             except ValueError:
                 return "请提供 B 站视频、动态、创作者主页链接，或当前私聊已核验的读取任务。"
-            tasks.scheduler.notify()
-            return "创作者公开活动读取已入队。发送 /bili results 查看。"
+            auto = self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task)
+            return "创作者公开活动读取已入队，完成后会在这里回复。" if auto else "创作者公开活动读取已入队。可用 /bili results 查看。"
         if args[:1] == ("vision",):
             if len(args) != 3 or args[2] != "allow-upload" or message.media:
                 return "用法：/bili vision <已读视频任务 ID> allow-upload。该命令允许将公开视频的四张抽样图片发送给配置的视觉模型。"
@@ -715,9 +762,10 @@ class PlatformGateway:
             return "当前没有可用的推送回执。"
         store = await asyncio.to_thread(TaskStore, path)
         if token is None:
-            token = await asyncio.to_thread(store.latest_share_token, principal, pending_dm=reconcile)
+            token = await asyncio.to_thread(store.latest_share_token, principal,
+                                            pending_channel=channel.value if reconcile else None)
             if token is None:
-                return ("当前身份没有仍可核验的 B 站私信分享。" if reconcile
+                return ("当前身份在该渠道没有仍可核验的 B 站分享。" if reconcile
                         else "没有发给当前身份的有效推送回执。")
         offer = await asyncio.to_thread(store.share_offer, token, principal)
         if offer is None:
@@ -801,11 +849,11 @@ class PlatformGateway:
             from fat_fish.external_platform.interaction_settings import InteractionSettings
             from fat_fish.integrations.bilibili_read import read_target
 
-            if os.getenv("FFA_BILI_ENABLE_COMMENT_PUBLICATION") != "1":
+            if not reconcile and os.getenv("FFA_BILI_ENABLE_COMMENT_PUBLICATION") != "1":
                 return "此实例尚未启用公开评论。"
             policy = InteractionSettings(self.path.with_name("ffa-external-policy.db"))
-            interaction = await asyncio.to_thread(policy.apply, actor)
-            if not interaction.enabled:
+            interaction = None if reconcile else await asyncio.to_thread(policy.apply, actor)
+            if interaction is not None and not interaction.enabled:
                 return "主人的自主互动总开关目前关闭。"
             account = await asyncio.to_thread(self._share_bili_account, runtime, principal, bot)
             if account is None or account.subject == bot:
@@ -816,11 +864,19 @@ class PlatformGateway:
 
             def can_mention():
                 current = self._share_bili_account(runtime, principal, bot)
-                return (authorize() and current == account and policy.apply(actor) == interaction
-                        and os.getenv("FFA_BILI_ENABLE_COMMENT_PUBLICATION") == "1")
+                return (authorize() and current == account
+                        and (reconcile or (policy.apply(actor) == interaction
+                                           and os.getenv("FFA_BILI_ENABLE_COMMENT_PUBLICATION") == "1")))
 
             try:
                 publisher = WhaleCommentPublisher(cli.parent, os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "", bot)
+                if reconcile:
+                    result = await dispatcher.reconcile_bilibili_mention(
+                        token, principal, account.subject, authorize=can_mention, publisher=publisher)
+                    return {"submitted": "公开 @ 分享已独立回读核验。",
+                            "unknown": "公开 @ 分享仍待对账，未重新发送。",
+                            "already_chosen": "当前回执没有该接收者的待核验公开 @ 分享。"}.get(
+                                result, "当前回执没有可核验的公开 @ 分享。")
                 name = await publisher.mention_name(account.subject)
                 detail = json.loads(await read_target(ref.url))
                 metadata = detail.get("metadata") or {}
@@ -838,6 +894,8 @@ class PlatformGateway:
                 return "近 24 小时的公开分享额度已用完。"
             except PermissionError:
                 return "公开分享授权已变化，未提交。"
+            if result == "unknown":
+                return "公开 @ 分享待对账。可用 /bili share reconcile bilibili_mention 只读核验。"
         return {
             "submitted": "已通过所选渠道投递给当前推送接收者。",
             "not_submitted": "所选渠道在提交前拒绝了本次投递。",
@@ -2529,6 +2587,11 @@ class PlatformGateway:
 
     async def stop_configured(self):
         self._stopping = True
+        notifications = tuple(self._discovery_replies.values())
+        for pending in notifications:
+            pending.cancel()
+        if notifications:
+            await asyncio.gather(*notifications, return_exceptions=True)
         if self._external_dm is not None:
             await self._external_dm.close()
         if self._external_reads is not None:

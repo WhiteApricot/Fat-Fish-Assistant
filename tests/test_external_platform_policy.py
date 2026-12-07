@@ -706,7 +706,7 @@ class RecommendationCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(send.await_args.args[0], qq_event)
             self.assertIn(target, send.await_args.args[2])
             self.assertNotIn("私人兴趣", send.await_args.args[2])
-            recommendation.assert_awaited_with("42", ("私人兴趣",))
+            recommendation.assert_awaited_with("42", ("私人兴趣",), excluded_targets=(target,))
 
 
 class ShareCommandTests(unittest.IsolatedAsyncioTestCase):

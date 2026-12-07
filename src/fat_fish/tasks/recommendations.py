@@ -11,10 +11,13 @@ from fat_fish.tasks.executor import ReadSlice
 
 
 async def deliver_recommendation(store, memory, recipient, bot, topics, authorize, deliver, *, day=None):
-    candidates = await memory.recommend_read_experiences(bot, topics)
     runtime = memory.runtime
     if runtime is None:
         return "empty"
+    if not await asyncio.to_thread(authorize):
+        raise PermissionError("Recommendation grant changed")
+    excluded = await asyncio.to_thread(store.recommendation_exclusions, recipient)
+    candidates = await memory.recommend_read_experiences(bot, topics, excluded_targets=excluded)
     for target, title, evidence in candidates:
         if not await asyncio.to_thread(authorize):
             raise PermissionError("Recommendation grant changed")

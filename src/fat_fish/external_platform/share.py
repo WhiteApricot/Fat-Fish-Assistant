@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import asdict
 import hashlib
 import json
+import math
 
 from fat_fish.communication.model import Capability, ChatKind, NotSubmitted, Outgoing
 from fat_fish.external_platform.bili_comment_post import CommentIntent
@@ -134,9 +135,14 @@ class ShareDispatch:
         permitted = await asyncio.to_thread(authorize)
         resolve_share(actor=actor, recipient=principal, channel=channel,
                       destination=Destination(principal, channel, peer, permitted, permitted, permitted))
-        version = {"account": publisher.account, "peer": peer, **asdict(intent)}
-        digest = hashlib.sha256(json.dumps(version, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-        if not await asyncio.to_thread(self.store.claim_share, token, principal, channel.value, peer, digest=digest):
+        offer = await asyncio.to_thread(self.store.share_offer, token, principal)
+        if offer is None or offer["target"] != intent.target:
+            raise PermissionError("Mention target is not the recipient's offered link")
+        version = json.dumps({"account": publisher.account, "peer": peer, **asdict(intent)},
+                             sort_keys=True, ensure_ascii=False)
+        digest = hashlib.sha256(version.encode()).hexdigest()
+        if not await asyncio.to_thread(self.store.claim_share, token, principal, channel.value, peer,
+                                       digest=digest, mention_intent=version):
             return await asyncio.to_thread(self.store.share_state, token, channel.value, peer) or "already_chosen"
         submitted_at = None
 
@@ -158,13 +164,40 @@ class ShareDispatch:
         if submitted_at is None or not CommentIntent._id(ident):
             return "unknown"
 
-        await asyncio.to_thread(self.store.finish_share, token, channel.value, peer, "unknown", receipt=ident)
+        if not await asyncio.to_thread(self.store.finish_share, token, channel.value, peer, "unknown",
+                                       receipt=ident, receipt_time=submitted_at):
+            return "unknown"
+        return await self.reconcile_bilibili_mention(token, principal, peer, authorize=authorize,
+                                                     publisher=publisher)
+
+    async def reconcile_bilibili_mention(self, token, principal, peer, *, authorize, publisher):
+        channel = Channel.BILIBILI_MENTION.value
+        if not await asyncio.to_thread(authorize):
+            return "unknown"
+        offer = await asyncio.to_thread(self.store.share_offer, token, principal)
+        if offer is None:
+            return "already_chosen"
+        receipt = await asyncio.to_thread(self.store.share_mention_receipt, token, principal, peer)
+        if receipt is None:
+            return await asyncio.to_thread(self.store.share_state, token, channel, peer) or "already_chosen"
+        ident, submitted_at, digest, version = receipt
+        if (not CommentIntent._id(ident) or type(submitted_at) not in {float, int}
+                or not math.isfinite(submitted_at) or not 0 < submitted_at <= self.store.clock()
+                or not isinstance(version, str) or hashlib.sha256(version.encode()).hexdigest() != digest):
+            return "unknown"
         try:
-            row = await publisher.read_public(intent, ident) if await asyncio.to_thread(authorize) else None
-        except (OSError, ValueError):
+            approved = json.loads(version)
+            if (not isinstance(approved, dict) or approved.pop("account", None) != publisher.account
+                    or approved.pop("peer", None) != peer):
+                return "unknown"
+            intent = CommentIntent(**approved)
+            if intent.target != offer["target"] or not await asyncio.to_thread(authorize):
+                return "unknown"
+            row = await publisher.read_public(intent, ident)
+        except (OSError, ValueError, TypeError):
             return "unknown"
         if (comment_matches(row, intent, ident, publisher.account, submitted_at, self.store.clock())
                 and row.get("mentions") == [peer] and await asyncio.to_thread(authorize)):
-            if await asyncio.to_thread(self.store.finish_share, token, channel.value, peer, "submitted", receipt=ident):
-                return "submitted"
+            await asyncio.to_thread(self.store.finish_share, token, channel, peer, "submitted", receipt=ident)
+            return await asyncio.to_thread(self.store.share_state, token, channel, peer) or "unknown"
         return "unknown"

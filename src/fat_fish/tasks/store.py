@@ -119,6 +119,8 @@ class TaskStore:
                 db.execute("ALTER TABLE external_share_operation ADD COLUMN digest TEXT")
             if "receipt_time" not in columns:
                 db.execute("ALTER TABLE external_share_operation ADD COLUMN receipt_time INTEGER")
+            if "mention_intent" not in columns:
+                db.execute("ALTER TABLE external_share_operation ADD COLUMN mention_intent TEXT")
 
 
     def erase_recommendations(self, recipient):
@@ -147,6 +149,14 @@ class TaskStore:
                 INSERT INTO external_recommendation_plan VALUES (?, 1, ?)
                 ON CONFLICT(recipient) DO UPDATE SET revision=revision+1, config=excluded.config
             """, (recipient, value))
+
+    def recommendation_exclusions(self, recipient):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            rows = db.execute("""
+                SELECT target FROM external_recommendation
+                WHERE recipient=? AND state IN ('submitted', 'unknown')
+            """, (recipient,))
+            return tuple(target for (target,) in rows)
 
     def recommendation_day_reserved(self, recipient, day):
         with closing(sqlite3.connect(self.path, timeout=5)) as db:
@@ -194,16 +204,20 @@ class TaskStore:
                     db.execute("DELETE FROM external_recommendation_day WHERE recipient=? AND token=?",
                                (recipient, token))
 
-    def latest_share_token(self, recipient, *, pending_dm=False):
+    def latest_share_token(self, recipient, *, pending_dm=False, pending_channel=None):
+        if pending_dm:
+            pending_channel = "bilibili_dm"
+        if pending_channel not in {None, "bilibili_dm", "bilibili_mention"}:
+            raise ValueError("Unsupported share reconciliation channel")
         with closing(sqlite3.connect(self.path, timeout=5)) as db:
             row = db.execute("""
                 SELECT offer.token FROM external_share_offer AS offer
                 JOIN external_recommendation AS rec USING(token,recipient)
                 LEFT JOIN external_share_operation AS operation ON operation.token=offer.token
                 WHERE offer.recipient=? AND rec.state='submitted' AND offer.expires>?
-                  AND (?=0 OR (operation.channel='bilibili_dm' AND operation.state='unknown'))
+                  AND (? IS NULL OR (operation.channel=? AND operation.state='unknown'))
                 ORDER BY offer.expires DESC, offer.rowid DESC LIMIT 1
-            """, (recipient, self.clock(), pending_dm)).fetchone()
+            """, (recipient, self.clock(), pending_channel, pending_channel)).fetchone()
         return row[0] if row else None
 
     def share_offer(self, token, recipient):
@@ -217,7 +231,7 @@ class TaskStore:
             return None
         return {"target": row[0], "evidence": json.loads(row[1]), "expires": row[2]}
 
-    def claim_share(self, token, recipient, channel, address, *, digest=None):
+    def claim_share(self, token, recipient, channel, address, *, digest=None, mention_intent=None):
         with self.transaction() as db:
             if not db.execute("""
                 SELECT 1 FROM external_share_offer AS offer JOIN external_recommendation AS rec USING(token,recipient)
@@ -232,9 +246,9 @@ class TaskStore:
             """, (channel, self.clock() - 86400)).fetchone()[0] >= 3:
                 raise ShareQuotaExceeded("Public share quota exhausted")
             db.execute("""
-                INSERT INTO external_share_operation (token, channel, address, state, created, digest)
-                VALUES (?, ?, ?, 'unknown', ?, ?)
-            """, (token, channel, address, self.clock(), digest))
+                INSERT INTO external_share_operation (token, channel, address, state, created, digest, mention_intent)
+                VALUES (?, ?, ?, 'unknown', ?, ?, ?)
+            """, (token, channel, address, self.clock(), digest, mention_intent))
             return True
 
     def share_state(self, token, channel, address):
@@ -251,6 +265,19 @@ class TaskStore:
                 WHERE token=? AND channel=? AND address=? AND state='unknown'
                   AND receipt IS NOT NULL AND receipt_time IS NOT NULL
             """, (token, channel, address)).fetchone()
+
+    def share_mention_receipt(self, token, recipient, peer):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            return db.execute("""
+                SELECT op.receipt, op.receipt_time, op.digest, op.mention_intent
+                FROM external_share_operation AS op
+                JOIN external_share_offer AS offer USING(token)
+                JOIN external_recommendation AS rec USING(token,recipient)
+                WHERE op.token=? AND offer.recipient=? AND offer.expires>? AND rec.state='submitted'
+                  AND op.channel='bilibili_mention' AND op.address=? AND op.state='unknown'
+                  AND op.receipt IS NOT NULL AND op.receipt_time IS NOT NULL
+                  AND op.digest IS NOT NULL AND op.mention_intent IS NOT NULL
+            """, (token, recipient, self.clock(), peer)).fetchone()
 
     def finish_share(self, token, channel, address, state, *, receipt=None, receipt_time=None):
         if state not in {"unknown", "submitted", "not_submitted"}:
