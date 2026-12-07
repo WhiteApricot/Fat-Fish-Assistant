@@ -204,7 +204,7 @@ class BilibiliReadTests(unittest.TestCase):
 
 
     def test_opus_public_page_accepts_only_identified_complete_plain_text(self):
-        from fat_fish.integrations.bilibili_read import public_opus_evidence
+        from fat_fish.integrations.bilibili_read import _public_opus_detail, public_opus_evidence
 
         ref = resolve("https://www.bilibili.com/opus/1234")
         paragraph = {"para_type": 1, "text": {"nodes": [
@@ -228,8 +228,19 @@ class BilibiliReadTests(unittest.TestCase):
         state["isPreview"] = True
         self.assertIsNone(public_opus_evidence(ref, html()))
         state["isPreview"] = False
-        paragraph["pic"] = {"pictures": [{}]}
+        url = "https://www.bilibili.com/opus/1235"
+        rich = {"type": "RICH_TEXT_NODE_TYPE_WEB", "orig_text": url, "jump_url": url, "text": "网页链接", "pics": []}
+        paragraph["text"]["nodes"].append({"type": "TEXT_NODE_TYPE_RICH", "rich": rich, "word": None})
         self.assertIsNone(public_opus_evidence(ref, html()))
+        projected = _public_opus_detail(ref, html(), receipt_links=True)
+        self.assertEqual(projected["readback_source"], "public_page_canonical_links")
+        self.assertEqual(projected["data"]["item"]["modules"]["module_dynamic"]["desc"]["text"], "公开正文" + url)
+        for wrong in ("https://www.bilibili.com/opus/1236", "https://example.org/opus/1235"):
+            rich["jump_url"] = wrong
+            self.assertIsNone(_public_opus_detail(ref, html(), receipt_links=True))
+        rich["jump_url"] = url
+        paragraph["pic"] = {"pictures": [{}]}
+        self.assertIsNone(_public_opus_detail(ref, html(), receipt_links=True))
 
     def test_dynamic_source_requires_matching_id_and_preserves_limits(self):
         reference = resolve("https://t.bilibili.com/1234")

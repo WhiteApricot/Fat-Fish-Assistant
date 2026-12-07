@@ -30,15 +30,17 @@ class DailySummariesTests(unittest.IsolatedAsyncioTestCase):
         self.received = []
         self.url = "https://www.bilibili.com/opus/101"
         self.card = Evidence("memory", "公开素材", "reading", "content_read", self.now - 3600, True,
-                             "bot-scope", 1, source_ref=self.url, card_id="card", card_version=1)
+                             "bot-scope", 1, source_ref=self.url, card_id="card", card_version=1,
+                             synopsis="介绍如何观察夜空中的星群。")
         self.memory = SimpleNamespace(daily_bot_readings=AsyncMock(return_value=(self.card,)),
                                       daily_readings_active=lambda bot, rows: self.active)
         self.post = AsyncMock(side_effect=self.send)
         self.receipt = AsyncMock(side_effect=self.read_back)
         self.service = TextPublication(self.ledger, self.post, self.receipt, "42")
+        self.draft = AsyncMock(return_value="读到区分星群的那段，我想到有时慢一点反而会看见更多。")
         self.worker = DailySummaries(self.store, self.ledger, bot=lambda: self.current_bot, owner=lambda: "owner",
                                      authorize=lambda *_: self.account_allowed, memory=self.memory,
-                                     publication=lambda: self.service)
+                                     publication=lambda: self.service, draft=self.draft)
         self.executor = ReadExecutor(self.store, self.worker.run)
 
     def grant(self, scopes=("summary",), quota=1):
@@ -71,7 +73,9 @@ class DailySummariesTests(unittest.IsolatedAsyncioTestCase):
         self.post.assert_awaited_once()
         self.receipt.assert_awaited_once_with("1001")
         self.assertIn(self.url, self.received[0][0])
-        self.assertIn("2026-01-02", self.received[0][0])
+        self.draft.assert_awaited_once_with(self.config, "summary",
+                                           ({"标题": self.card.text, "概括": self.card.synopsis, "材料": "公开正文"},))
+        self.assertEqual(self.received[0][0], self.draft.return_value + "\n\n" + self.url)
         self.assertEqual(self.ledger.unresolved_daily("owner", "42"), None)
 
     async def test_empty_or_revoked_evidence_does_not_publish(self):
@@ -85,6 +89,17 @@ class DailySummariesTests(unittest.IsolatedAsyncioTestCase):
         self.active = False
         self.assertTrue(await self.executor.run_once())
         self.post.assert_not_awaited()
+
+    async def test_missing_reflection_or_unapproved_link_does_not_publish(self):
+        self.grant()
+        self.draft.return_value = None
+        self.worker.enqueue()
+        self.assertTrue(await self.executor.run_once())
+        self.now += 120
+        self.draft.return_value = "感想 https://example.org"
+        self.assertTrue(await self.executor.run_once())
+        self.post.assert_not_awaited()
+        self.assertIsNone(self.ledger.unresolved_daily("owner", "42"))
 
     async def test_midway_revocation_prevents_network_submit(self):
         async def stopped(_, check):
@@ -135,6 +150,38 @@ class DailySummariesTests(unittest.IsolatedAsyncioTestCase):
         self.post.assert_awaited_once()
         self.assertEqual(self.receipt.await_count, 4)
         self.assertIsNone(self.ledger.reserve_daily_recheck(pending["id"]))
+
+    async def test_owner_can_reconcile_daily_after_policy_revoked_without_operation_id(self):
+        from unittest.mock import patch
+        from fat_fish.communication.model import ChatKind
+        from fat_fish.gateway.platform_gateway import PlatformGateway, Role
+
+        self.ledger = PublicationStore(self.path / "ffa-external-operations.db", clock=lambda: self.now)
+        self.worker.ledger = self.service.ledger = self.ledger
+        self.receipt.side_effect = None
+        self.receipt.return_value = {}
+        self.grant()
+        self.worker.enqueue()
+        self.assertTrue(await self.executor.run_once())
+        pending = self.ledger.unresolved_daily("owner", "42")
+        self.ledger.configure_daily("owner", authorize_owner=lambda: True)
+        command = AsyncMock(return_value="核验")
+        gateway = SimpleNamespace(path=self.path / "settings.json", _bili_publication_command=command)
+        admission = SimpleNamespace(principal_id="owner", role=Role.OWNER)
+        runtime = SimpleNamespace(authorize=lambda message: admission)
+        msg = SimpleNamespace(conversation=SimpleNamespace(kind=ChatKind.PRIVATE))
+        words = ("/bili", "policy", "reconcile")
+        event = object()
+        with patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}):
+            self.assertEqual(await PlatformGateway._bili_command(gateway, runtime, msg, admission, words, event),
+                             "核验")
+            command.assert_awaited_once_with(
+                runtime, msg, admission, ("reconcile", pending["id"], str(pending["version"]), pending["digest"]), event)
+            runtime.authorize = lambda message: SimpleNamespace(principal_id="another", role=Role.OWNER)
+            response = await PlatformGateway._bili_command(gateway, runtime, msg, admission, words, event)
+            self.assertIn("只有主人", response)
+            self.assertEqual(command.await_count, 1)
+        self.post.assert_awaited_once()
 
     async def test_rebound_bot_does_not_inherit_daily_authority(self):
         self.grant()

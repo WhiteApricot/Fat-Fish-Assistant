@@ -186,7 +186,22 @@ _OPUS_TEXT_MODULES = {"MODULE_TYPE_AUTHOR": "module_author", "MODULE_TYPE_CONTEN
                       "MODULE_TYPE_STAT": "module_stat"}
 
 
-def _public_opus_detail(reference, html):
+def _opus_receipt_link(node):
+    rich = node.get("rich")
+    if (node.get("type") != "TEXT_NODE_TYPE_RICH" or not isinstance(rich, dict)
+            or rich.get("type") != "RICH_TEXT_NODE_TYPE_WEB"
+            or any(value is not None for key, value in node.items() if key not in {"type", "rich"})
+            or any(rich.get(key) is not None for key in ("goods", "video", "emoji"))
+            or rich.get("pics") not in (None, [])):
+        return None
+    original = rich.get("orig_text")
+    if not isinstance(original, str) or rich.get("jump_url") != original:
+        return None
+    target = resolve(original)
+    return original if target and target.url == original else None
+
+
+def _public_opus_detail(reference, html, *, receipt_links=False):
     """Admit only complete word-only Opus documents with independent page identity."""
     page = OpusState()
     page.feed(html)
@@ -219,6 +234,7 @@ def _public_opus_detail(reference, html):
             or not 1 <= len(paragraphs) <= 40):
         return None
     lines = []
+    linked = False
     for paragraph in paragraphs:
         if (not isinstance(paragraph, dict) or type(paragraph.get("para_type")) is not int
                 or paragraph["para_type"] != 1 or any(value is not None for key, value in paragraph.items()
@@ -230,6 +246,10 @@ def _public_opus_detail(reference, html):
             return None
         words = []
         for node in nodes:
+            if receipt_links and isinstance(node, dict) and (link := _opus_receipt_link(node)):
+                words.append(link)
+                linked = True
+                continue
             if (not isinstance(node, dict) or node.get("type") != "TEXT_NODE_TYPE_WORD"
                     or any(value is not None for key, value in node.items() if key not in {"type", "word"})):
                 return None
@@ -244,7 +264,8 @@ def _public_opus_detail(reference, html):
         return None
     projected = {"id_str": reference.native_id, "type": "DYNAMIC_TYPE_WORD", "basic": detail.get("basic"),
                  "modules": {"module_author": author, "module_dynamic": {"desc": {"text": content}}}}
-    return {"code": 0, "data": {"item": projected}, "readback_source": "public_page_plain_text"}
+    source = "public_page_canonical_links" if linked else "public_page_plain_text"
+    return {"code": 0, "data": {"item": projected}, "readback_source": source}
 
 
 def _opus_evidence(reference, detail):
@@ -259,11 +280,11 @@ def public_opus_evidence(reference, html):
     return _opus_evidence(reference, _public_opus_detail(reference, html))
 
 
-def read_public_opus_detail(reference):
+def read_public_opus_detail(reference, receipt_links=False):
     html = _public_html(reference)
     if len(html) > 1_500_000:
         return None
-    return _public_opus_detail(reference, html.decode("utf-8", "strict"))
+    return _public_opus_detail(reference, html.decode("utf-8", "strict"), receipt_links=receipt_links)
 
 
 def read_public_opus(reference):

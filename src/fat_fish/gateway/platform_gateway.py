@@ -308,8 +308,16 @@ class PlatformGateway:
             return (not self._stopping and tasks.authorized(tasks._source_message(seed), principal, require_web=False)
                     and os.getenv("FFA_BILI_ENABLE_TEXT_PUBLICATION") == "1")
 
+        async def draft(schedule, scope, readings):
+            from fat_fish.gateway.publication_request import generate_daily_reflection
+
+            seed = {"room": schedule["room"], "sender": schedule["sender"], "message": "daily-summary"}
+            room = tasks._source_message(seed).conversation
+            origin = f"{room.provider.instance}:FriendMessage:{room.thread}"
+            return await generate_daily_reflection(self.context, origin, scope, readings)
+
         return DailySummaries(tasks.store, ledger, bot=lambda: os.getenv("FFA_BILI_BOT_UID"),
-                              owner=owner, authorize=authorized, memory=self.memory_bridge,
+                              owner=owner, authorize=authorized, memory=self.memory_bridge, draft=draft,
                               publication=lambda: self._bili_text_publication(ledger, for_send=True))
 
     async def _bili_command(self, runtime, message, admission, words, event):
@@ -387,6 +395,22 @@ class PlatformGateway:
             return await self._bili_publication_command(runtime, message, admission, args[1:], event)
         if args[:1] == ("revise",):
             return await self._bili_dynamic_revision_command(runtime, message, admission, args[1:], event)
+        if args == ("policy", "reconcile"):
+            from fat_fish.external_platform.publication import PublicationStore
+
+            current = runtime.authorize(message)
+            principal = admission.principal_id
+            if current is None or current.role != Role.OWNER or current.principal_id != principal:
+                return "只有主人可以核验自主日总结。"
+            bot = os.getenv("FFA_BILI_BOT_UID")
+            ledger = await asyncio.to_thread(PublicationStore, self.path.with_name("ffa-external-operations.db"))
+            pending = await asyncio.to_thread(ledger.unresolved_daily, principal, bot) if bot else None
+            if not pending:
+                return "当前 Bot 没有待核验的自主日总结。"
+            if not pending["receipt"]:
+                return "这条日总结缺少平台回执，继续保留待对账。"
+            return await self._bili_publication_command(
+                runtime, message, admission, ("reconcile", pending["id"], str(pending["version"]), pending["digest"]), event)
         if args[:1] == ("policy",):
             result = await asyncio.to_thread(self._bili_daily_policy, runtime, message, admission.principal_id, args[1:])
             if args[1:2] == ("on",) and getattr(self, "context", None) is not None:
@@ -1656,16 +1680,15 @@ class PlatformGateway:
         elif args:
             return usage
         state = ledger.daily_policy(principal)
+        bot = os.getenv("FFA_BILI_BOT_UID")
+        pending = ledger.unresolved_daily(principal, bot) if bot else None
+        waiting = " 有待对账记录，可用 /bili policy reconcile 只读核验。" if pending else ""
         if state is None or not state["enabled"]:
-            return "B 站自主日总结授权：关闭或已过期。"
+            return "B 站自主日总结授权：关闭或已过期。" + waiting
         expires = datetime.fromtimestamp(state["expires"], timezone.utc).isoformat()
         scopes = "、".join(state["scopes"])
         schedule = state["schedule"]
         window = f"时段 {schedule['starts']}–{schedule['stops'] or '24:00'}。" if schedule else "尚未绑定可运行的账号时段。"
-        bot = os.getenv("FFA_BILI_BOT_UID")
-        pending = ledger.unresolved_daily(principal, bot) if bot else None
-        waiting = (f" 待对账操作 {pending['id']}。使用 /bili publish reconcile "
-                   f"{pending['id']} {pending['version']} {pending['digest']}。" if pending else "")
         return (f"B 站自主日总结授权：已配置（修订 {state['revision']}），范围 {scopes}，"
                 f"时区 {state['timezone']}，到期 {expires}，每日额度 {state['quota']}。{window}{waiting}")
 

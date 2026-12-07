@@ -36,7 +36,7 @@
 | 兴趣和推荐 | `/bili interest mine` 管理自己的推荐兴趣，`/bili interest bot` 管理 FFA 探索兴趣。`/bili recommend` 在当前私聊返回一项已读内容。在本人 QQ 或飞书私聊可用 `/bili recommend on <IANA 时区> <开始 HH:MM> <结束 HH:MM> <带时区到期时间>` 开启主动推荐，最长 31 天，每天及滚动 24 小时最多一条。用 `/bili recommend status` 查询，`/bili recommend off` 停用。获准用户还需主人授予推荐能力。 |
 | 接收者分享 | 已送达的推荐回执附分享编号。当前接收者可在已认证私聊使用 `/bili share <推送编号> <qq\|lark\|bilibili_dm\|bilibili_mention>`。选择的渠道须有唯一、已绑定且获准的会话或账号。公开 @ 受主人的互动总闸控制。B 站私信结果待对账时，可在原推送有效期内使用 <code>/bili share reconcile &lt;推送编号&gt; bilibili_dm</code> 只读核验。 |
 | 探索 | 配置隔离 DSH 后使用 `/bili explore`，也可提供一个已授权探索的公开视频或动态链接。 `/bili schedule on <IANA 时区> <开始 HH:MM> <结束 HH:MM> <带时区的到期时间>` 设置日内窗口，`/bili schedule off` 关闭。 |
-| 自主日总结 | `/bili policy` 查看策略，`/bili policy off` 撤销。`/bili policy on <IANA 时区> <有时区的到期时间> <范围> [每日额度] [开始HH:MM 结束HH:MM]` 配置；范围为 summary、highlight 或 both。默认每日一篇，默认时段为授权时区 21:00 至当天结束。 |
+| 自主日总结 | `/bili policy` 查看策略，`/bili policy reconcile` 只读核验待对账的自主日总结，`/bili policy off` 撤销。`/bili policy on <IANA 时区> <有时区的到期时间> <范围> [每日额度] [开始HH:MM 结束HH:MM]` 配置；范围为 summary、highlight 或 both。默认每日一篇，默认时段为授权时区 21:00 至当天结束。日总结会选一条当日公开阅读谈感想并附来源。缺少可用阅读概括时跳过。 |
 | 纯文本或单图动态 | 主人可直接请 FFA 起草日常动态，也可要求依据指定 B 站内容写感想。已有正文可用 `/bili publish draft <正文>`，同条私聊可附一张图。草稿正文统一以纯文本展示，支持普通换行和编号。完整预览送达后，在原私聊 90 秒内发送 `/confirm` 发布，或 `/cancel` 取消。要修订可说「把这条动态改得更简短」，收到新版后再确认。结果未知时用 `/bili publish reconcile` 进行本次运行的最近提交对账。 |
 | 编辑或删除已发布动态 | 主人在认证私聊使用 `/bili revise edit <动态链接> <新正文>` 或 `/bili revise delete <动态链接>`。此次变更单独预览，在送达后 90 秒内用 `/confirm` 执行，或 `/cancel` 取消。单图编辑保留原图。 |
 | B 站公开视频音频转写 | 主人可使用 `/bili transcribe <已读短单分P视频任务ID> allow-upload`，同意将匿名可播放视频的开头最多 12 秒发送给已配置的 DeepSeek ASR。结果标为带明确覆盖范围的部分证据。 |

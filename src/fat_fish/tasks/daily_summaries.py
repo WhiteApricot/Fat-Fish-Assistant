@@ -1,18 +1,20 @@
 """Plan and dispatch authorized summaries from the Bot's completed public readings."""
 
 import asyncio
+import re
 from datetime import datetime, time, timedelta
 from hashlib import sha256
 from zoneinfo import ZoneInfo
 
 from fat_fish.communication.model import key
+from fat_fish.external_platform.bili_plain_text import bili_plain_text
 from fat_fish.integrations.bilibili_read import resolve
 from fat_fish.memory.experience import sensitive_information
 from fat_fish.tasks.executor import ReadSlice
 
 
 class DailySummaries:
-    def __init__(self, tasks, ledger, *, bot, owner, authorize, memory, publication):
+    def __init__(self, tasks, ledger, *, bot, owner, authorize, memory, publication, draft):
         self.tasks = tasks
         self.ledger = ledger
         self.bot = bot
@@ -20,6 +22,7 @@ class DailySummaries:
         self.authorize = authorize
         self.memory = memory
         self.publication = publication
+        self.draft = draft
 
     @staticmethod
     def _window(policy, now):
@@ -108,18 +111,27 @@ class DailySummaries:
         sources = {}
         for entry in cards:
             ref = resolve(entry.source_ref or "")
-            title = " ".join(entry.text.split())
-            if (ref and ref.url == entry.source_ref and ref.url not in used and title
-                    and not sensitive_information(title) and "@" not in title and "://" not in title):
-                sources.setdefault(ref.url, (title[:100], entry))
+            title = " ".join(entry.text.split())[:100]
+            synopsis = " ".join((entry.synopsis or "").split())[:180]
+            if (ref and ref.url == entry.source_ref and ref.url not in used and title and synopsis
+                    and not sensitive_information(title + "\n" + synopsis) and "@" not in title + synopsis
+                    and "://" not in title + synopsis):
+                material = "公开视频字幕" if ref.kind == "video" else "公开正文"
+                sources.setdefault(ref.url, ({"标题": title, "概括": synopsis, "材料": material}, entry))
         if not sources:
             return ReadSlice({"status": "waiting", "reason": "no_completed_public_evidence"}, resume_after=120)
         modes = policy["scopes"]
         scope = "summary" if "summary" in modes and ("highlight" not in modes or len(sources) > 1) else "highlight"
         selected = list(sources)[:3 if scope == "summary" else 1]
         proof = tuple(sources[url][1] for url in selected)
-        headline = f"今日公开阅读记录（{day.isoformat()}）" if scope == "summary" else "今日阅读选记"
-        body = "\n".join([headline, *(f"《{sources[url][0]}》\n{url}" for url in selected)])
+        if not await asyncio.to_thread(allowed):
+            return ReadSlice({"status": "skipped", "reason": "authorization_changed"})
+        draft = await self.draft(policy["schedule"], scope, tuple(sources[url][0] for url in selected))
+        prose = bili_plain_text(draft) if isinstance(draft, str) else ""
+        if (not prose or sensitive_information(prose) or re.search(r"@|＠|://|www\.|^\s*/", prose, re.I | re.M)
+                or len(prose.encode()) > 900):
+            return ReadSlice({"status": "waiting", "reason": "public_reflection_unavailable"}, resume_after=120)
+        body = prose + "\n\n" + "\n".join(selected)
         payload = {"account": bot, "body": body, "audience": "public", "media": [], "daily_sources": selected}
         operation = prefix + str(len(attempts) + 1)
 

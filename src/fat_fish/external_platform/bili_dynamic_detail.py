@@ -72,7 +72,7 @@ class WhalePublicDynamicReader:
                 return detail
         elif metadata.get("type") != "DYNAMIC_TYPE_WORD" or major is not None:
             return detail
-        candidate = await _finish_blocking_read(read_public_opus_detail, reference)
+        candidate = await _finish_blocking_read(read_public_opus_detail, reference, True)
         if candidate is None:
             return detail
         page = dynamic_evidence(reference, candidate)
