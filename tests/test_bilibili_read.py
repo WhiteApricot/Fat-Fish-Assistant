@@ -427,6 +427,30 @@ class BilibiliChatRoutingTests(unittest.IsolatedAsyncioTestCase):
         ])
         self.assertNotIn("text", result)
 
+    async def test_chat_read_gateway_keeps_account_access_separate_from_public_links(self):
+        from unittest.mock import AsyncMock
+        from fat_fish.external_platform.gateway import ReadCapability, ReadRequest
+        from fat_fish.integrations import web_search
+
+        url = "https://www.bilibili.com/video/BV1xx411c7mD"
+        authorize = AsyncMock(return_value=True)
+        provider = AsyncMock(return_value='{"status":"partial"}')
+        with patch.object(web_search.bilibili_read, "read_target", provider):
+            public = web_search._platform_read_gateway(authorize)
+            owner = web_search._platform_read_gateway(authorize, account_reads=True)
+            self.assertEqual(public.route(url).capability, ReadCapability.PUBLIC)
+            self.assertEqual(owner.route(url).capability, ReadCapability.ACCOUNT)
+            with self.assertRaises(LookupError):
+                await public.read(ReadRequest("bilibili", "public", url, ReadCapability.ACCOUNT))
+            provider.assert_not_awaited()
+            await public.read(ReadRequest("bilibili", "public", url))
+            provider.assert_awaited_once_with(url, public_only=True)
+            provider.reset_mock()
+            authorize.side_effect = [True, False]
+            with self.assertRaises(PermissionError):
+                await owner.read(ReadRequest("bilibili", "owner", url, ReadCapability.ACCOUNT))
+            provider.assert_awaited_once_with(url)
+
     async def test_platform_read_works_without_a_generic_web_key(self):
         await self.check_dynamic_route(revoke=False, web_key="")
 
@@ -479,7 +503,7 @@ class BilibiliChatRoutingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNotNone(tool)
                 await web_search.read_requested_page(event, request, tool)
 
-        read.assert_awaited_once_with(resolve(url), include_comments=False, owner_dynamic=False, public_only=False)
+        read.assert_awaited_once_with(resolve(url), include_comments=False, owner_dynamic=False, public_only=True)
         generic_web.assert_not_called()
         if revoke:
             self.assertNotIn("body_available", request.system_prompt)

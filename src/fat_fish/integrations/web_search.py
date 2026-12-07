@@ -4,11 +4,14 @@ import json
 import logging
 import re
 import time
+from functools import partial
 from ipaddress import ip_address
 from types import SimpleNamespace
 from urllib.parse import parse_qsl, urlsplit
 
-from fat_fish.external_platform.gateway import ReadGateway, ReadRequest
+from fat_fish.communication.model import ChatKind
+from fat_fish.core.identity import Role
+from fat_fish.external_platform.gateway import ReadCapability, ReadGateway, ReadRequest
 from fat_fish.integrations import bilibili_read
 from fat_fish.integrations.deepseek_chatbot import DeepSeekChatBot, DeepSeekError, application_key
 from fat_fish.memory.experience import contains_secret
@@ -86,9 +89,15 @@ def forget_web_history(conversation):
             _history.pop(scope, None)
 
 
-def _platform_read_gateway(authorize):
+def _platform_read_gateway(authorize, *, account_reads=False):
     gateway = ReadGateway(authorize)
-    gateway.register("bilibili", bilibili_read, capabilities=bilibili_read.READ_CAPABILITIES)
+    if account_reads:
+        gateway.register("bilibili", bilibili_read, capabilities=bilibili_read.READ_CAPABILITIES)
+    else:
+        public = SimpleNamespace(claims=bilibili_read.claims, resolve=bilibili_read.resolve,
+                                 read_capability=lambda _: ReadCapability.PUBLIC,
+                                 read_target=partial(bilibili_read.read_target, public_only=True))
+        gateway.register("bilibili", public)
     return gateway
 
 
@@ -105,6 +114,8 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
         return
     source = event.get_extra("_ffa_message_event")
     current_text = source.text if source else event.message_str
+    account_reads = (source is not None and getattr(source.conversation, "kind", None) is ChatKind.PRIVATE
+                     and getattr(admitted, "role", None) is Role.OWNER)
     if (event.get_extra("_ffa_search_blocked") or event.get_extra("_ffa_material")
             or "[FFA_FILE_MATERIAL]" in event.message_str or contains_secret(event.message_str)):
         return
@@ -187,7 +198,7 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
             async def authorize(read_request):
                 return read_request == platform_request and allowed()
 
-            gateway = _platform_read_gateway(authorize)
+            gateway = _platform_read_gateway(authorize, account_reads=account_reads)
             try:
                 routes = [route for url in targets if (route := gateway.route(url)) is not None]
             except ValueError:
