@@ -14,7 +14,7 @@
 
 ## 数据与状态
 
-- `ProviderId` 由平台与实例组成，`Account.storage_key` 再加原生账号 ID。IdentityDirectory 持久化账号、已核验绑定、Principal、全局角色和群授权。QQ 与飞书可绑定同一 Principal。
+- `ProviderId` 由平台与实例组成，`Account.storage_key` 再加原生账号 ID。IdentityDirectory 持久化账号、已核验绑定、Principal、全局角色和群授权。QQ、飞书和 B 站可通过同一邀请与验证流程绑定到同一 Principal。仅支持定向轮询的适配器在发放邀请码前指定目标账号，并从验证所在的私聊回送结果。
 - `Conversation.storage_key` 由平台、Provider 实例、Bot、会话类型、会话 ID 和线程组成。消息事件 ID 以完整会话键和原生消息 ID 哈希得到。消息去重、群权限、群人格、撤回和投递目标以会话为边界。
 - FFA 私聊长期记忆跟随 Principal。群记忆跟随完整会话键。AstrBot 的原生会话历史仍按平台会话保存。授权、用途和来源决定记忆能否进入当前请求。
 - 基础人格记录位于 AstrBot 的数据库，受管初始化将 `Persona_Master.md` 写入 `feiyu-v1`。FFA 的 ChatSettings 单独保存会话设置和偏好。个人偏好跨已绑定账号，群偏好作用于当前群。

@@ -54,7 +54,10 @@ class BiliIdentityBindingTests(unittest.IsolatedAsyncioTestCase):
             identities = runtime.identities
             qq = ProviderId("qq", "fixture")
             address = ProviderId("bilibili", "fixture")
-            runtime.register(ControlledProvider(qq))
+            source = ControlledProvider(qq)
+            source.verification_capabilities = ("account",)
+            source.verify_account = AsyncMock(side_effect=lambda event: event.sender)
+            runtime.register(source)
             runtime.register(BiliInboxProvider(address, "123"))
             await runtime.enable(qq)
             await runtime.enable(address)
@@ -67,12 +70,27 @@ class BiliIdentityBindingTests(unittest.IsolatedAsyncioTestCase):
             access = BiliAccessStore(root / "policy.db", "123")
             proofs = AsyncMock(return_value=())
             ordinary = AsyncMock()
+            receipt = AsyncMock(return_value=True)
             enabled = True
             service = BiliDmService(instance="fixture", access=access, inbox=inbox, fetch_page=AsyncMock(),
                                     authorize_scope=AsyncMock(return_value=True), handle=ordinary,
-                                    binding_reader=proofs, binding_enabled=lambda: enabled)
+                                    binding_reader=proofs, binding_receipt=receipt,
+                                    binding_enabled=lambda: enabled)
             gateway._external_dm = service
-            result = await gateway._bili_command(runtime, message, admission, ("/bili", "bind", "456"), object())
+            runtime.identity_binding_routes[address.platform] = service
+
+            class CommandEvent:
+                def stop_event(self):
+                    pass
+
+                plain_result = staticmethod(str)
+                send = AsyncMock()
+
+            from dataclasses import replace
+            event = CommandEvent()
+            command = replace(message, text="/invite bilibili 456")
+            self.assertTrue(await gateway._identity_command(runtime, command, event))
+            result = event.send.await_args.args[0]
             token = re.search(r"/link ([A-Za-z0-9_-]{43})", result)[1]
             self.assertTrue(contains_secret(result))
             target = Account(address, "456")
@@ -104,6 +122,11 @@ class BiliIdentityBindingTests(unittest.IsolatedAsyncioTestCase):
             await service.poll_once(runtime)
             self.assertEqual(proofs.await_count, 3)
             proofs.assert_awaited_with(bot="123", peer="456")
+            receipt.assert_awaited_once()
+            account, body, allowed = receipt.await_args.args
+            self.assertEqual((account, body), (target, "【系统】账号验证已完成。"))
+            self.assertEqual(runtime.seen.delivery("identity-binding-receipt", digest), "completed")
+            self.assertTrue(await allowed())
             ordinary.assert_not_awaited()
             service.fetch_page.assert_not_awaited()
             self.assertIsNone(inbox.cursor("fixture", "123", "456"))
@@ -114,6 +137,20 @@ class BiliIdentityBindingTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(identities.scoped_invitation_peers(service.binding_context))
             access.change("458", "grant-read", authorize_owner=lambda: True)
             self.assertIn("已有身份或业务授权", await gateway._bili_bind(runtime, message, admission, ("458",)))
+            enabled = False
+            self.assertFalse(await allowed())
+
+            enabled = True
+            legacy = await gateway._bili_bind(runtime, message, admission, ("459",))
+            second_token = re.search(r"/link ([A-Za-z0-9_-]{43})", legacy)[1]
+            second_digest = hashlib.sha256(second_token.encode()).hexdigest()
+            proofs.return_value = ({"digest": second_digest, "ts": int(identities.clock())},)
+            receipt.return_value = False
+            await service.poll_once(runtime)
+            await service.poll_once(runtime)
+            self.assertEqual(identities.principal_id(Account(address, "459")), identities.principal_id(owner))
+            self.assertEqual(runtime.seen.delivery("identity-binding-receipt", second_digest), "unknown")
+            self.assertEqual(receipt.await_count, 2)
 
 
 class BiliPollerTests(unittest.IsolatedAsyncioTestCase):

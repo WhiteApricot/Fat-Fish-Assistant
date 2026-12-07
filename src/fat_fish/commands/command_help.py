@@ -101,7 +101,8 @@ def platform_help(private, admission, args, *, reminders, registry, global_featu
         menus.update({
             "new": (("", "开启新私聊对话"),),
             "personal": (("", "查看当前回复长度"), ("[简短|标准|详细]", "调整私聊回复长度")),
-            "invite": (("", "生成五分钟内有效的跨平台邀请码"),),
+            "invite": (("", "生成五分钟内有效的跨平台邀请码"),
+                       ("bilibili <B站UID> [status|cancel]", "发起、查询或取消指定 B 站账号的验证")),
             "link": (("[邀请码]", "关联发起邀请的同一用户身份"),),
             "unlink": (("[平台] [实例] [账号]", "申请解除指定绑定，随后使用 /confirm"),),
             "owner": (("", "发起主人验证"), ("[验证令牌]", "提交本次验证获得的令牌")),

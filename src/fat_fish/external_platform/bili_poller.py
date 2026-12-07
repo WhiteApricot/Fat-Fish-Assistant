@@ -75,7 +75,7 @@ class BiliDmService:
     """Poll explicitly granted conversations through the ordinary inbound runtime."""
 
     def __init__(self, *, instance, access, inbox, fetch_page, authorize_scope, handle, interval=30,
-                 binding_reader=None, binding_enabled=lambda: True):
+                 binding_reader=None, binding_receipt=None, binding_enabled=lambda: True):
         if not 5 <= interval <= 300:
             raise ValueError("Invalid Bilibili DM poll interval")
         self.instance = instance
@@ -85,11 +85,14 @@ class BiliDmService:
         self.authorize_scope = authorize_scope
         self.handle = handle
         self.binding_reader = binding_reader
+        self.binding_receipt = binding_receipt
         self.binding_enabled = binding_enabled
         self.interval = interval
         self._runner = None
 
     def start(self, runtime):
+        if self.binding_reader is not None:
+            runtime.identity_binding_routes[self.binding_provider.platform] = self
         if self._runner is None or self._runner.done():
             self._runner = asyncio.create_task(self._run(runtime))
 
@@ -128,14 +131,25 @@ class BiliDmService:
             await self.poll_bindings(runtime)
 
     @property
+    def binding_provider(self):
+        return ProviderId("bilibili", self.instance)
+
+    @property
+    def binding_bot(self):
+        return self.access.bot
+
+    @property
     def binding_context(self):
         return key("bilibili-private-binding", self.instance, self.access.bot)
+
+    def valid_binding_target(self, peer):
+        return bool(re.fullmatch(r"[1-9][0-9]{0,23}", peer)) and peer != self.access.bot
 
     def binding_allowed(self, peer):
         return not self.access.has_explicit_permissions(peer)
 
     async def poll_bindings(self, runtime):
-        address = ProviderId("bilibili", self.instance)
+        address = self.binding_provider
         slot = runtime.connections.get(address)
         bot = self.access.bot
         if not self.binding_enabled() or slot is None or not slot.enabled or slot.provider.bot != bot:
@@ -152,11 +166,10 @@ class BiliDmService:
                 target = Account(address, peer)
                 for proof in proofs:
                     try:
-                        await asyncio.to_thread(runtime.identities.confirm_scoped_invitation,
-                                                target, proof["digest"], context, proof["ts"],
-                                                authorize=lambda: self.binding_enabled() and slot.enabled
-                                                and slot.provider.bot == bot
-                                                and self.binding_allowed(peer))
+                        await runtime.confirm_identity_proof(
+                            target, bot, context, proof["digest"], proof["ts"],
+                            available=lambda: self.binding_enabled() and self.binding_allowed(peer),
+                            receipt=self.binding_receipt)
                     except (PermissionError, ValueError):
                         continue
                     break

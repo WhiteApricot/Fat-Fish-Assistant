@@ -12,12 +12,14 @@ from fat_fish.communication.model import (
     NotSubmitted, Outgoing, ProviderId, identifier,
 )
 from fat_fish.communication.reply_outbox import ReplyOutbox
+from fat_fish.core.identity import Role
 from fat_fish.gateway.dedup import SeenMessages
 from fat_fish.gateway.claim_checkpoint import ClaimLedgerBusy
 from fat_fish.permissions.service import PermissionService
 
 
 logger = logging.getLogger(__name__)
+IDENTITY_VERIFIED = "账号验证已完成。"
 
 
 class CommunicationProvider(Protocol):
@@ -54,6 +56,7 @@ class CommunicationRuntime:
         self._replies_recovered = False
         self._active_native_replies = set()
         self.connections = {}
+        self.identity_binding_routes = {}
         self.on_delivery = on_delivery
         self.on_retraction = on_retraction
         self._inflight = set()
@@ -266,6 +269,65 @@ class CommunicationRuntime:
                     or event.sender != account or target.peer != account.subject):
                 return None
             return await submit()
+
+    def scoped_identity_invitation(self, event, admission, target, context, available, eligible, action):
+        """Manage an exact-account challenge for a transport that polls specific peers."""
+        current = self.authorize(event)
+        if (event.conversation.kind is not ChatKind.PRIVATE or event.media or event.reply_to
+                or current is None or current.principal_id != admission.principal_id
+                or current.role < Role.MEMBER or target.provider.platform == event.sender.provider.platform
+                or not available()):
+            raise PermissionError("Binding account or route is no longer admitted")
+        actor = event.sender
+        if action == "cancel":
+            return ("已取消此账号的待验证绑定。"
+                    if self.identities.cancel_scoped_invitation(actor, target, context)
+                    else "当前没有这项待验证绑定。"), None
+        previous = self.identities.principal_id(target)
+        if previous == current.principal_id:
+            return "该账号已验证并关联到当前身份。", None
+        if action == "status":
+            return "该账号尚未关联到当前身份。", None
+        if previous is not None or not eligible():
+            return "该账号已有身份或业务授权，请先在原渠道解除关联或请主人撤权。", None
+        return None, self.identities.invite(actor, actor, target, context=context)
+
+    async def confirm_identity_proof(self, account, bot, context, digest, occurred, *, available, receipt=None):
+        """Consume a verified private-transport proof and acknowledge only its source."""
+        slot = self.connections.get(account.provider)
+        if slot is None:
+            raise PermissionError("Identity transport unavailable")
+
+        def online():
+            return slot.enabled and slot.provider.bot == bot and available()
+
+        async with slot.lock:
+            principal = await asyncio.to_thread(
+                self.identities.confirm_scoped_invitation, account, digest, context, occurred, authorize=online)
+            if receipt is None:
+                return
+
+            def current():
+                return online() and self.identities.principal_id(account) == principal
+
+            async def allowed():
+                return await asyncio.to_thread(current)
+
+            scope = "identity-binding-receipt"
+            if not await self._ledger_retry(self._claim_slots, self.seen.begin_delivery, scope, digest):
+                return
+            state = "unknown"
+            try:
+                if await allowed():
+                    state = "completed" if await receipt(account, "【系统】" + IDENTITY_VERIFIED, allowed) else "unknown"
+                else:
+                    state = "terminal"
+            except NotSubmitted:
+                state = "terminal"
+            except (OSError, ValueError):
+                logger.info("Private identity receipt unavailable")
+            finally:
+                await self._ledger_retry(self._settlement_slots, self.seen.finish_delivery, scope, digest, state)
 
     async def recover_replies(self):
         async with self._reply_recovery_lock:
