@@ -259,12 +259,14 @@ class PlatformGateway:
             interaction_settings = InteractionSettings(self.path.with_name("ffa-external-policy.db"))
             comments = AutonomousComments(operations, interaction_settings)
             likes = AutonomousLikes(operations, interaction_settings)
+            manager = getattr(getattr(self, "context", None), "provider_manager", None)
             self._external_reads = OwnerReadTasks(self.path.with_name("ffa-external-reads.db"),
                                                   self.communication, self.chat_settings.read,
                                                   summarizer=summarizer,
                                                   memory_handoff=self.memory_bridge.exploration_completed,
                                                   maintenance=publication_experiences, autonomous_comments=comments,
-                                                  autonomous_likes=likes)
+                                                  autonomous_likes=likes,
+                                                  vision_provider=getattr(manager, "get_provider_by_id", None))
             self._external_reads.daily_summary = self._daily_summaries(self._external_reads)
         self._external_reads.scheduler.start()
         return self._external_reads
@@ -422,6 +424,16 @@ class PlatformGateway:
                 return "请提供当前私聊已核验创作者的视频或动态任务 ID。"
             tasks.scheduler.notify()
             return f"创作者公开活动读取已入队：{task}。使用 /bili status {task} 查看。"
+        if args[:1] == ("vision",):
+            if len(args) != 3 or args[2] != "allow-upload" or message.media:
+                return "用法：/bili vision <已读视频任务 ID> allow-upload。该命令允许将公开视频的四张抽样图片发送给配置的视觉模型。"
+            tasks = self._start_external_reads()
+            try:
+                task = await asyncio.to_thread(tasks.submit_video_vision, message, admission.principal_id, args[1])
+            except ValueError:
+                return "需要启用外部视觉分析、隔离媒体工具并提供已核验的短单分 P 视频任务 ID。"
+            tasks.scheduler.notify()
+            return f"公开画面分析已入队：{task}。使用 /bili status {task} 查看。"
         if args[:1] == ("transcribe",):
             if len(args) != 3 or args[2] != "allow-upload" or message.media:
                 return "用法：/bili transcribe <已读视频任务 ID> allow-upload。该命令允许将公开视频开头最多 12 秒语音发送给 DeepSeek ASR。"
@@ -488,7 +500,7 @@ class PlatformGateway:
             return f"任务状态：{status['state']}。\n{data[:1600]}{suffix}"
 
         if args not in {(), ("interact",), ("interact", "on"), ("interact", "off")}:
-            return "用法：/bili interact [on|off]、/bili read <链接>、/bili search <公开关键词>、/bili comments <视频任务 ID> <页码> [hot|time]、/bili thread <样本任务 ID> <根评论 ID> <页码>、/bili subtitles <视频任务 ID> <分 P> <语言>、/bili creator <任务 ID>、/bili <reply-candidates|reply-auto> <任务 ID>、/bili reply-watch、/bili favorite-status <视频任务 ID>、/bili <frames|media> <视频任务 ID>、/bili transcribe <视频任务 ID> allow-upload、/bili status <任务 ID>、/bili cancel <任务 ID>、/bili feedback <B 站链接> <评价>、/bili policy"
+            return "用法：/bili interact [on|off]、/bili read <链接>、/bili search <公开关键词>、/bili comments <视频任务 ID> <页码> [hot|time]、/bili thread <样本任务 ID> <根评论 ID> <页码>、/bili subtitles <视频任务 ID> <分 P> <语言>、/bili creator <任务 ID>、/bili <reply-candidates|reply-auto> <任务 ID>、/bili reply-watch、/bili favorite-status <视频任务 ID>、/bili <frames|media> <视频任务 ID>、/bili <transcribe|vision> <视频任务 ID> allow-upload、/bili status <任务 ID>、/bili cancel <任务 ID>、/bili feedback <B 站链接> <评价>、/bili policy"
         enabled = args[-1] == "on" if len(args) == 2 else None
 
         def apply():

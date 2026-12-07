@@ -1,4 +1,4 @@
-// Acquire only an anonymously playable, bounded progressive video for audio extraction.
+// Acquire only an anonymously playable, bounded progressive video for bounded media extraction.
 import { createWriteStream } from 'node:fs'
 import path from 'node:path'
 import { Readable } from 'node:stream'

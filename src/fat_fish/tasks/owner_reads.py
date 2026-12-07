@@ -21,10 +21,11 @@ from fat_fish.tasks.store import TaskStore
 
 class OwnerReadTasks:
     def __init__(self, path, runtime, settings, *, summarizer=None, memory_handoff=None, maintenance=None,
-                 autonomous_comments=None, autonomous_likes=None):
+                 autonomous_comments=None, autonomous_likes=None, vision_provider=None):
         self.store = TaskStore(path)
         self.runtime = runtime
         self.settings = settings
+        self.vision_provider = vision_provider
         self.summarizer = summarizer
         self.memory_handoff = memory_handoff
         self.daily_summary = None
@@ -204,6 +205,15 @@ class OwnerReadTasks:
             raise ValueError("External speech transcription disabled")
         target, audio = self._verified_media_part(message, principal, parent)
         return self._enqueue(message, principal, target, audio_transcription=audio)
+
+    def submit_video_vision(self, message, principal, parent):
+        from fat_fish.external_platform.bili_video_vision import vision_config
+
+        config = vision_config()
+        if not config or not callable(self.vision_provider):
+            raise ValueError("External vision is not configured")
+        target, part = self._verified_media_part(message, principal, parent)
+        return self._enqueue(message, principal, target, vision_analysis={**part, "config": config})
 
     def submit_exploration(self, message, principal, target=None):
         if not self.authorized(message, principal):
@@ -569,13 +579,24 @@ class OwnerReadTasks:
         elif audio := seed.get("audio_transcription"):
             from fat_fish.external_platform.bili_audio_transcription import transcribe_public_video
 
-            def authorize_audio():
+            def authorize_upload():
                 return read_granted() and self.store.authorizes_effect(lease)
 
             result = await transcribe_public_video(
                 seed["target"], **audio, workspace=self.store.path.parent.resolve() / "ffa-public-audio",
-                authorize=authorize_audio,
-                claim=lambda: authorize_audio() and self.store.claim_audio_dispatch(lease),
+                authorize=authorize_upload,
+                claim=lambda: authorize_upload() and self.store.claim_media_dispatch(lease, "audio_transcription"),
+            )
+        elif vision := seed.get("vision_analysis"):
+            from fat_fish.external_platform.bili_video_vision import analyze_public_video
+
+            def authorize_vision():
+                return read_granted() and self.store.authorizes_effect(lease)
+
+            result = await analyze_public_video(
+                seed["target"], **vision, workspace=self.store.path.parent.resolve() / "ffa-public-vision",
+                lookup=self.vision_provider, authorize=authorize_vision,
+                claim=lambda: authorize_vision() and self.store.claim_media_dispatch(lease, "vision_analysis"),
             )
         elif frames := seed.get("frames"):
             from fat_fish.external_platform.bili_media import read_video_frames
@@ -589,7 +610,7 @@ class OwnerReadTasks:
             raise PermissionError("Owner external read grant changed")
         if (self.summarizer is not None and not any(key in seed for key in (
                 "comments", "thread", "subtitles", "search", "frames", "creator", "reply_candidates",
-                "favorite_state", "audio_transcription"))
+                "favorite_state", "audio_transcription", "vision_analysis"))
                 and result.get("status") in {"partial", "complete"}
                 and result.get("authentication") != "verified_bot"):
             return ReadSlice({"summary_evidence": result}, resume_after=0)

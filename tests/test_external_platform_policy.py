@@ -407,7 +407,7 @@ class FavoriteCommandTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(mock.await_args.args[2], dynamic)
 
 
-class BiliTranscriptionCommandTests(unittest.IsolatedAsyncioTestCase):
+class BiliExternalMediaCommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_explicit_upload_consent_is_required_for_owner_queue(self):
         from types import SimpleNamespace
         from unittest.mock import Mock
@@ -415,22 +415,23 @@ class BiliTranscriptionCommandTests(unittest.IsolatedAsyncioTestCase):
         from fat_fish.core.identity import Role as CoreRole
         from fat_fish.gateway.platform_gateway import PlatformGateway
 
-        gateway = object.__new__(PlatformGateway)
-        submit = Mock(return_value="fixture-task")
-        gateway._start_external_reads = lambda: SimpleNamespace(
-            submit_audio_transcription=submit, scheduler=SimpleNamespace(notify=Mock()),
-        )
-        runtime = SimpleNamespace()
-        message = SimpleNamespace(media=(), conversation=SimpleNamespace(kind=ChatKind.PRIVATE))
-        owner = SimpleNamespace(role=CoreRole.OWNER, principal_id="owner")
-        self.assertIn("allow-upload", await gateway._bili_command(
-            runtime, message, owner, "/bili transcribe fixture".split(), object(),
-        ))
-        submit.assert_not_called()
-        self.assertIn("fixture-task", await gateway._bili_command(
-            runtime, message, owner, "/bili transcribe fixture allow-upload".split(), object(),
-        ))
-        submit.assert_called_once_with(message, "owner", "fixture")
+        for command, method in (("transcribe", "submit_audio_transcription"), ("vision", "submit_video_vision")):
+            gateway = object.__new__(PlatformGateway)
+            submit = Mock(return_value="fixture-task")
+            gateway._start_external_reads = lambda: SimpleNamespace(
+                **{method: submit}, scheduler=SimpleNamespace(notify=Mock()),
+            )
+            runtime = SimpleNamespace()
+            message = SimpleNamespace(media=(), conversation=SimpleNamespace(kind=ChatKind.PRIVATE))
+            owner = SimpleNamespace(role=CoreRole.OWNER, principal_id="owner")
+            self.assertIn("allow-upload", await gateway._bili_command(
+                runtime, message, owner, f"/bili {command} fixture".split(), object(),
+            ))
+            submit.assert_not_called()
+            self.assertIn("fixture-task", await gateway._bili_command(
+                runtime, message, owner, f"/bili {command} fixture allow-upload".split(), object(),
+            ))
+            submit.assert_called_once_with(message, "owner", "fixture")
 
 
 class BiliAccessTests(unittest.IsolatedAsyncioTestCase):

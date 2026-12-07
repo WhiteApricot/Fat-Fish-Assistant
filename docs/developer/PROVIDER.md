@@ -45,6 +45,8 @@ Linux 上启用媒体工具后，主人在原私聊可用 /bili frames <视频�
 
 Linux 需要 systemd 工具子组，以及通过校验的 FFA_BILI_MEDIA_LAUNCHER 和 FFA_BILI_MEDIA_FFMPEG 绝对路径，分别提供同名 _SHA256 变量。受管实例的 bin/ffmpeg 可用于后者。启动器示例 examples/config/ffa-bili-ffmpeg-bwrap.sh 必须具有执行权限，它在无网络命名空间中只接触实例临时媒体工作区及 FFmpeg 依赖，工具无法访问 Bot 凭据。媒体切片不进入普通聊天或内容卡提交路径。配置 `FFA_BILI_ENABLE_EXTERNAL_ASR=1` 和专用 `FFA_BILI_ASR_KEY` 后，主人可通过 `/bili transcribe <已读短单分P视频任务 ID> allow-upload` 明确同意一次 DeepSeek ASR 传输。实际匿名可播放才下载，使用固定签名和流控，沙箱只提取开头最多 12 秒单声道 WAV。权限在采样前、上传前和回执返回时复核。发送领占跨重启去重，遇到限流和不确定回执不自动重复提交。语音文本仍是部分且未经复核的证据，音频文件和字节不进入任务结果、DSH 或内容卡。
 
+外部视觉分析默认关闭。设置 `FFA_BILI_ENABLE_EXTERNAL_VISION=1`、`FFA_BILI_VISION_PROVIDER_ID` 和 `FFA_BILI_VISION_API_BASE`，选择 AstrBot 中支持图像的 OpenAI 兼容供应商，其 HTTPS 基地址须与配置完全匹配（忽略末尾斜线）。主人使用 `/bili vision <已读短单分P视频任务 ID> allow-upload` 对四张公开画面的一次传输授权。只发送四张宽 320 像素、每张不超过 128 KiB 的 JPEG 和采样点。工具拒绝需登录或只有试看权限的视频。上传使用隔离 HTTP 连接、禁止重定向和自动重试。没有图像结果时显示不可用，无文本回退。抽帧请求点和模型观察保留在主人私聊任务结果中，图片和分析结果均不进入 DSH、常规聊天上下文或内容卡。
+
 主人私聊开启联网后可用 /bili read <链接> 提交持久只读任务，/bili status <ID> 查询同一会话结果。读取前后复核主人身份、会话联网许可和提交时的 Bot 账号，并随 FFA 关闭排空当前切片。换绑后旧账号的任务及其结果不可复用。旧日总结和自主探索可用既有账号字段恢复，升级前缺少账号记录的人工读取需重新提交。DSH 会话命名同时包含平台和 Bot 绑定。
 
 主人可以在原私聊使用 /bili cancel <ID>。运行中的取消先持久化为 cancelling，执行器检测后取消切片并等待处理器清理，再丢弃结果并释放执行槽。进程崩溃后的回收仍需确认原执行已停止。关闭联网后依然可以取消已有任务。

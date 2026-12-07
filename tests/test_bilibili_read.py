@@ -548,3 +548,76 @@ class ReadProcessTests(unittest.TestCase):
         niceness, core = map(int, result.stdout.split())
         self.assertGreaterEqual(niceness, 10)
         self.assertEqual(core, 0)
+
+
+
+class BiliVisionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_four_frames_only_and_no_submission_after_revocation(self):
+        from contextlib import asynccontextmanager
+        import json
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, Mock
+        from fat_fish.external_platform.bili_video_vision import analyze_public_video
+
+        prefix = "fat_fish.external_platform.bili_video_vision"
+        config = {"provider": "configured", "base": "https://vision.example/v1"}
+        times = [0.5, 1.5, 2.5, 3.5]
+        messages = []
+
+        @asynccontextmanager
+        async def transport(**options):
+            self.assertEqual(options, {"trust_env": False, "follow_redirects": False, "timeout": 10})
+            yield "transport"
+
+        async def create(**request):
+            self.assertEqual(request["model"], "vision")
+            self.assertNotIn("tools", request)
+            messages.append(request["messages"])
+            observations = [{"frame": i, "text": "sample"} for i in range(1, 5)]
+            return SimpleNamespace(choices=[SimpleNamespace(
+                finish_reason="stop", message=SimpleNamespace(content=json.dumps({"observations": observations})),
+            )])
+
+        selected = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        client = SimpleNamespace(base_url=config["base"] + "/", with_options=Mock(return_value=selected))
+        provider = SimpleNamespace(provider_config={"type": "openai_chat_completion"}, client=client,
+                                   get_model=lambda: "vision")
+        lookup = AsyncMock(return_value=provider)
+        claim = Mock(return_value=True)
+        permission = Mock(return_value=True)
+        arguments = dict(cid="42", duration=4, config=config, lookup=lookup, workspace=Path("unused"),
+                         authorize=permission, claim=claim)
+        url = "https://www.bilibili.com/video/BV1FAke00000"
+        with patch(prefix + ".vision_config", return_value=config), patch(
+            prefix + "._capture_frames", return_value=(times, [b"fake-jpeg"] * 4),
+        ) as capture, patch.dict(sys.modules, {"httpx": SimpleNamespace(AsyncClient=transport)}):
+            result = await analyze_public_video(url, **arguments)
+            self.assertEqual(result["status"], "partial")
+            self.assertEqual([item["requested_seconds"] for item in result["vision"]["observations"]], times)
+            self.assertNotIn("data:image", str(result))
+            client.with_options.assert_called_once_with(base_url=config["base"], http_client="transport", max_retries=0, timeout=10)
+            self.assertEqual([node["type"] for node in messages[0][0]["content"]],
+                             ["text", "image_url", "image_url", "image_url", "image_url"])
+            permission.side_effect = [True, False]
+            with self.assertRaises(PermissionError):
+                await analyze_public_video(url, **arguments)
+            client.base_url = "https://redirect.example/v1"
+            permission.side_effect = None
+            self.assertEqual((await analyze_public_video(url, **arguments))["status"], "unavailable")
+            self.assertEqual(capture.call_count, 2)
+        claim.assert_called_once()
+        self.assertEqual(len(messages), 1)
+
+    def test_rejects_unidentified_frames_and_unsafe_base_addresses(self):
+        from fat_fish.external_platform.bili_video_vision import _observations, vision_config
+
+        with self.assertRaises(ValueError):
+            _observations('{"observations":[{"frame":1,"text":"duplicate"},{"frame":1,"text":"duplicate"},'
+                          '{"frame":3,"text":"sample"},{"frame":4,"text":"sample"}]}', [1, 2, 3, 4])
+        with patch("fat_fish.external_platform.bili_video_vision.media_tools_configured", return_value=True):
+            for base in ("http://example.com", "https://user@example.com", "https://example.com?token=abc"):
+                with patch.dict(os.environ, {"FFA_BILI_ENABLE_EXTERNAL_VISION": "1",
+                                             "FFA_BILI_VISION_PROVIDER_ID": "fixture",
+                                             "FFA_BILI_VISION_API_BASE": base}):
+                    self.assertIsNone(vision_config())
