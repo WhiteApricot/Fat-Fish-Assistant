@@ -258,6 +258,17 @@ class TaskStore:
             """, (uuid4().hex, namespace, payload["message"], json.dumps(payload, allow_nan=False), now, now, expires))
             return True
 
+    def start_reply_watch_poll(self, lease, bot, revision):
+        now = self.clock()
+        with self.transaction() as db:
+            return db.execute("""
+                UPDATE external_reply_watch SET last_poll=?
+                WHERE bot=? AND revision=? AND config IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM external_read_task WHERE id=? AND token=? AND state='leased'
+                      AND lease_until>? AND expires>?
+                )
+            """, (now, bot, revision, lease.task_id, lease.token, now, now)).rowcount == 1
+
     def remember_watch_candidate(self, lease, bot, target, native_id):
         now = self.clock()
         with self.transaction() as db:

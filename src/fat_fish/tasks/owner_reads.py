@@ -345,6 +345,12 @@ class OwnerReadTasks:
             if not proposal or not await may_reply():
                 return ReadSlice({"status": "skipped"})
             return ReadSlice({"proof": checkpoint["proof"], "proposal": proposal}, resume_after=0)
+        if watch is not None and not await asyncio.to_thread(
+            self.store.start_reply_watch_poll, lease, watch["bot"], watch["revision"],
+        ):
+            return ReadSlice({"status": "revoked"})
+        if not await may_reply():
+            return ReadSlice({"status": "revoked"})
         observed = await read_reply_candidates(seed["target"], **coords, include_proof=True)
         if not await may_reply():
             return ReadSlice({"status": "revoked"})

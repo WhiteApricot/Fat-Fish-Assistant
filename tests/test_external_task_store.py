@@ -786,11 +786,14 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
 
             read = AsyncMock(side_effect=[sample(20), sample(100)])
             with patch("fat_fish.external_platform.bili_reply_candidates.read_reply_candidates", read):
+                now[0] = 300
                 self.assertTrue(await restarted.scheduler.executor.run_once())
                 self.assertEqual(read.await_args.args[0], "https://www.bilibili.com/opus/1234")
                 suggest.assert_not_awaited()
                 self.assertFalse(enqueue_reply_watch(restarted))
                 now[0] = 961
+                self.assertFalse(enqueue_reply_watch(restarted))
+                now[0] = 1200
                 self.assertTrue(enqueue_reply_watch(restarted))
                 self.assertTrue(await restarted.scheduler.executor.run_once())
                 self.assertEqual(read.await_args.args[0], "https://www.bilibili.com/opus/1235")
