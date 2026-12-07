@@ -498,9 +498,12 @@ def project_danmaku(payload, cid, duration=None):
         if len(items) < limit:
             items.append({"time_seconds": timestamp,
                           "text": _SENSITIVE_URL.sub("[已隐藏授权链接]", row.text)[:200]})
+    timestamps = [item["time_seconds"] for item in items]
     return {"status": "sampled" if items else ("unavailable" if rows else "empty_snapshot"),
-            "scope": "first_part", "received": len(rows), "invalid": invalid, "items": items,
-            "truncated": len(rows) - invalid > len(items)}
+            "scope": "first_part", "cid": cid, "received": len(rows), "invalid": invalid, "items": items,
+            "truncated": len(rows) - invalid > len(items),
+            "observed_sample": {"start_seconds": min(timestamps, default=None),
+                                "end_seconds": max(timestamps, default=None), "count": len(timestamps)}}
 
 
 def project_subtitle_track(raw, language):
@@ -508,8 +511,8 @@ def project_subtitle_track(raw, language):
     if not isinstance(raw, dict) or not isinstance(raw.get("body"), list) or not raw["body"]:
         return None
     cues = []
+    intervals = []
     prior = -1
-    end = 0
     text_budget = 12000
     for row in raw["body"]:
         if not isinstance(row, dict):
@@ -518,15 +521,24 @@ def project_subtitle_track(raw, language):
         if (type(start) not in {int, float} or type(stop) not in {int, float}
                 or not 0 <= start <= stop <= 1_000_000 or start < prior or not isinstance(text, str)):
             return None
-        prior, end = start, max(end, stop)
+        prior = start
         text = _SENSITIVE_URL.sub("[已隐藏授权链接]", text)
-        if text_budget >= len(text) and len(cues) < 400:
-            cues.append({"start_seconds": start, "end_seconds": stop, "text": text})
-            text_budget -= len(text)
-        else:
+        if text_budget < len(text) or len(cues) >= 400:
             text_budget = -1
-    return {"language": language, "total_lines": len(raw["body"]), "sample": cues,
-            "coverage_start_seconds": raw["body"][0]["from"], "coverage_end_seconds": end,
+            continue
+        cues.append({"start_seconds": start, "end_seconds": stop, "text": text})
+        text_budget -= len(text)
+        if stop > start and text.strip():
+            if intervals and start <= intervals[-1][1]:
+                intervals[-1][1] = max(intervals[-1][1], stop)
+            else:
+                intervals.append([start, stop])
+    return {"language": language, "total_lines": len(raw["body"]), "sample_lines": len(cues), "sample": cues,
+            "coverage_start_seconds": intervals[0][0] if intervals else None,
+            "coverage_end_seconds": intervals[-1][1] if intervals else None,
+            "coverage_intervals_seconds": intervals,
+            "covered_seconds": round(sum(stop - start for start, stop in intervals), 6),
+            "gap_count": max(0, len(intervals) - 1),
             "truncated": len(cues) < len(raw["body"])}
 
 
@@ -747,12 +759,18 @@ def read_whale(reference, cli, include_comments=False):
         if precise:
             evidence["subtitles"] = precise
             evidence["coverage"] = (
-                "首分 P 的字幕覆盖。字幕间隙保留；未验证其他分 P、评论或画面。"
+                "只统计首分 P 返回的字幕片段，时间段之间可能没有字幕。未验证其他分 P、评论或画面。"
+                if precise["coverage_intervals_seconds"] else
+                "首分 P 暂无可报告的字幕时段。未验证其他分 P、评论或画面。"
             )
     parts = evidence["metadata"].get("parts")
     evidence["danmaku"] = project_danmaku(document.get("danmaku"), evidence["metadata"]["first_cid"],
                                           parts[0]["duration_seconds"] if parts else None)
-    evidence["coverage"] += " 弹幕仅代表首分 P 当前响应的有界样本。"
+    evidence["coverage"] += {
+        "sampled": " 弹幕时间窗仅表示首分 P 返回样本的最早与最晚时间，不代表连续覆盖。",
+        "empty_snapshot": " 本次首分 P 弹幕快照为空。",
+        "over_budget": " 首分 P 弹幕快照超过读取预算。",
+    }.get(evidence["danmaku"]["status"], " 首分 P 弹幕样本不可用。")
     aid = evidence.get("metadata", {}).get("aid")
     if aid and include_comments:
         try:
@@ -960,7 +978,8 @@ def project_public_video_reading(reference, metadata, payload):
             return {"subtitle_read": "incomplete"}
         end = max(end, cue["end_seconds"])
     text = "\n".join(cue["text"].strip() for cue in cues)
-    if (track["truncated"] or track["coverage_start_seconds"] > 3 or end < duration - 3
+    start = track["coverage_start_seconds"]
+    if (track["truncated"] or start is None or start > 3 or end < duration - 3
             or not text.strip() or len(text.encode()) > 4200 or len(cues) > 80
             or "[已隐藏授权链接]" in text or sensitive_information(text)
             or any(not cue["text"].strip() or cue["end_seconds"] <= cue["start_seconds"] for cue in cues)):

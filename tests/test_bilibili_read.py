@@ -399,6 +399,18 @@ class BilibiliReadTests(unittest.TestCase):
 
 
 
+    def test_danmaku_window_only_covers_returned_items_for_the_bound_part(self):
+        from fat_fish.integrations.bilibili_read import project_danmaku
+
+        body = "".join(f'<d p="{second},1">弹幕</d>' for second in [20, *range(49, 0, -1), 90])
+        result = project_danmaku({"cid": "51", "xml": f"<i>{body}</i>"}, "51", 100)
+        self.assertEqual(result["cid"], "51")
+        self.assertEqual(result["received"], 51)
+        self.assertTrue(result["truncated"])
+        self.assertEqual(result["observed_sample"], {"start_seconds": 1, "end_seconds": 49, "count": 50})
+        empty = project_danmaku({"cid": "51", "xml": "<i/>"}, "51", 100)
+        self.assertEqual(empty["observed_sample"], {"start_seconds": None, "end_seconds": None, "count": 0})
+
     def test_native_bilibili_search_is_explicit_and_candidate_links_remain_complete(self):
         from fat_fish.external_platform.bili_search import format_search_result, natural_search_query
 
@@ -708,6 +720,30 @@ class SubtitleTrackTests(unittest.TestCase):
         self.assertEqual(result["coverage_end_seconds"], 15.08)
         self.assertEqual(result["sample"][1]["end_seconds"], 15.08)
         self.assertFalse(result["truncated"])
+
+    def test_coverage_unions_overlap_and_excludes_unsent_or_empty_cues(self):
+        from fat_fish.integrations.bilibili_read import project_subtitle_track
+
+        body = [{"from": 0, "to": 2, "content": "第一段"},
+                {"from": 1, "to": 4, "content": "重叠"},
+                {"from": 4, "to": 5, "content": "相邻"},
+                {"from": 6, "to": 8, "content": " "},
+                {"from": 8, "to": 8, "content": "零长度"},
+                {"from": 12, "to": 14, "content": "第二段"},
+                {"from": 100, "to": 120, "content": "长正文" * 5000}]
+        result = project_subtitle_track({"body": body}, "ai-zh")
+        self.assertEqual(result["coverage_intervals_seconds"], [[0, 5], [12, 14]])
+        self.assertEqual(result["coverage_start_seconds"], 0)
+        self.assertEqual(result["coverage_end_seconds"], 14)
+        self.assertEqual(result["covered_seconds"], 7)
+        self.assertEqual(result["gap_count"], 1)
+        self.assertEqual(result["sample_lines"], 6)
+        self.assertEqual(result["total_lines"], 7)
+        self.assertTrue(result["truncated"])
+        empty = project_subtitle_track({"body": body[-1:]}, "ai-zh")
+        self.assertEqual(empty["coverage_intervals_seconds"], [])
+        self.assertIsNone(empty["coverage_end_seconds"])
+        self.assertEqual(empty["covered_seconds"], 0)
 
     def test_rejects_invalid_raw_cues(self):
         from fat_fish.integrations.bilibili_read import project_subtitle_track
