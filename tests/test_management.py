@@ -63,7 +63,8 @@ class ManagementTest(unittest.TestCase):
         c.atomic(self.instance / 'instance.json', {'release': str(release)})
         for name in ('private/ffa-lark-latency', 'private/latency-traces.jsonl',
                      'latency-client.jsonl', 'diagnostics/latency_probe/probe.py',
-                     'diagnostics/keep.txt'):
+                     'private/ffa-dsh-abc/work/temporary', 'private/ffa-public-audio/tmp',
+                     'private/ffa-public-vision/tmp', 'diagnostics/keep.txt'):
             path = self.instance / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('fixture', encoding='utf-8')
@@ -73,6 +74,72 @@ class ManagementTest(unittest.TestCase):
         manifest = json.loads((snapshot / 'manifest.json').read_text())
         self.assertEqual({item['path'] for item in manifest['files']},
                          {'private/onebot-token.txt', 'data/cmd_config.json', 'diagnostics/keep.txt'})
+
+    def test_restore_reopens_read_tasks_but_disarms_old_external_authority(self):
+        from fat_fish.core.identity import IdentityDirectory
+        from fat_fish.external_platform.bili_access import BiliAccessStore
+        from fat_fish.external_platform.interaction_settings import InteractionSettings
+        from fat_fish.external_platform.policy import Admission
+        from fat_fish.external_platform.publication import PublicationStore
+        from fat_fish.tasks.store import TaskStore
+        from fat_fish_management.instance import backup, restore
+
+        release = self.root / "release"
+        (release / "plugins").mkdir(parents=True)
+        c.atomic(release / "release.json", {"vendor": []})
+        c.atomic(release / "payload-manifest.json", [])
+        c.atomic(self.instance / "instance.json", {"schema": 1, "release": str(release)})
+        private = self.instance / "private"
+        c.atomic(private / "instance-identity.json", {"schema": 2, "mode": "verified"})
+        IdentityDirectory(private / "ffa-mem0-identities.sqlite3").owner_account()
+
+        owner = Admission(authenticated=True, owner=True)
+        policy = InteractionSettings(private / "ffa-external-policy.db")
+        self.assertTrue(policy.apply(owner, True).enabled)
+        access = BiliAccessStore(policy.path, "42")
+        access.change("99", "grant-dm", authorize_owner=lambda: True)
+        ledger = PublicationStore(private / "ffa-external-operations.db")
+        queue = TaskStore(private / "ffa-external-reads.db")
+        now = time.time()
+        self.assertIsNotNone(ledger.configure_daily("owner", authorize_owner=lambda: True, scopes=("summary",),
+                                                   timezone="UTC", expires=now+3600))
+        content = {"body": "fixture", "audience": "public", "media": []}
+
+        def approve(operation):
+            version, digest = ledger.save("owner", operation, content, previous_version=0)
+            args = ("owner", operation, version, digest)
+            self.assertTrue(ledger.previewed(*args, artifact=("text", "d"*64)))
+            self.assertTrue(ledger.approve(*args, operation, expires=now+240))
+            return args
+
+        approval = approve("past-approval")
+        pending = approve("sent-pending")
+        self.assertIsNotNone(ledger.claim(*pending, authorize=lambda: True))
+        self.assertTrue(ledger.remember_submission(*pending, native_id="321", account="42", submitted_at=now))
+        read = queue.submit("room", "read", {"target": "fixture"}, priority=2, expires=now+600)
+        audio = queue.submit("room", "audio", {"audio_transcription": {}}, priority=2, expires=now+600)
+
+        snapshot, target = self.root / "snapshot", self.root / "restored"
+        ffmpeg = self.root / "ffmpeg-executable"
+        ffmpeg.write_bytes(b"test fixture")
+        with patch.dict(sys.modules, {"imageio_ffmpeg": SimpleNamespace(get_ffmpeg_exe=lambda: str(ffmpeg))}):
+            backup(self.instance, snapshot)
+            restore(snapshot, target, release)
+        restored = target / "private"
+        recovered = PublicationStore(restored / ledger.path.name)
+        self.assertIsNone(recovered.claim(*approval, authorize=lambda: True))
+        self.assertTrue(recovered.previewed(*approval, artifact=("text", "e"*64)))
+        self.assertFalse(recovered.daily_policy("owner")["enabled"])
+        self.assertEqual(recovered.pending_submission(*pending)[1], "321")
+        copied = InteractionSettings(restored / policy.path.name)
+        self.assertFalse(copied.apply(owner).enabled)
+        restored_access = BiliAccessStore(copied.path, "42")
+        self.assertFalse(restored_access.resolve("99", authenticated=True, reachable=True)["may_reply"])
+        copied_queue = TaskStore(restored / queue.path.name)
+        self.assertEqual(copied_queue.status("room", read)["state"], "queued")
+        self.assertEqual(copied_queue.status("room", audio)["state"], "cancelled")
+        self.assertEqual(ledger.operation_state(*approval), "approved")
+        self.assertTrue(policy.apply(owner).enabled)
 
     def test_health_before_install_is_diagnostic(self):
         result = self.dispatch('health')

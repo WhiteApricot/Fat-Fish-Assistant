@@ -19,6 +19,7 @@ import sys
 import zipfile
 from pathlib import Path
 from fat_fish_management.lifecycle_lock import exclusive
+from fat_fish_management.external_restore import external_scratch, suspend_external_authority
 from fat_fish_management.dependencies import link_or_copy
 
 SCHEMA = 1
@@ -165,6 +166,7 @@ def _backup_locked(instance, destination):
         origin=instance/base
         for path in ([origin] if origin.is_file() else origin.rglob('*')):
             rel=path.relative_to(instance)
+            if external_scratch(rel.as_posix()):continue
             if path.is_symlink() or path.is_junction():raise ValueError('Linked data requires an explicit migration adapter')
             if not path.is_file():continue
             parts=tuple(part.casefold() for part in rel.parts)
@@ -234,6 +236,7 @@ def restore(snapshot,destination,release,installation_root=None,*,erasure_ledger
     protect_boundary(stage)
     shutil.copytree(release/'plugins',stage/'data/plugins')
     for row in manifest['files']:
+        if external_scratch(row['path']):continue
         target=stage/row['path'];target.parent.mkdir(parents=True,exist_ok=True)
         shutil.copy2(snapshot/'payload'/row['path'],target)
         if target.suffix.lower() in {'.db','.sqlite','.sqlite3'}:
@@ -252,6 +255,7 @@ def restore(snapshot,destination,release,installation_root=None,*,erasure_ledger
         from fat_fish_management.migration import relocate_configuration
         relocate_configuration(stage,destination,installation_root,manifest.get('relocation',{}))
     from fat_fish_management.data_integrity import validate
+    suspend_external_authority(stage/'private')
     validate(stage,release)
     require_verified_instance(stage)
     verify_plugins(stage,release)
