@@ -21,6 +21,26 @@ class DshStdioTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(DshProtocolError):
                 await sdk.call("initialize")
 
+    async def test_initialize_uses_cold_allowance_only_once(self):
+        from unittest.mock import patch
+
+        observed = []
+        sdk = DshStdio(("fixture",), cwd=os.getcwd(), env={}, timeout=25, initialize_timeout=115)
+
+        async def exchange(method, params, *, notify):
+            sdk._request_id += 1
+            return method
+
+        async def wait(awaitable, timeout):
+            observed.append(timeout)
+            return await awaitable
+
+        with patch.object(sdk, "_exchange", exchange), patch("asyncio.wait_for", wait):
+            self.assertEqual(await sdk.call("initialize"), "initialize")
+            self.assertEqual(await sdk.call("session/prompt"), "session/prompt")
+            self.assertEqual(await sdk.call("initialize"), "initialize")
+        self.assertEqual(observed, [115, 25, 25])
+
     async def test_timeout_stops_the_process_before_reuse(self):
         with tempfile.TemporaryDirectory() as cwd:
             async with DshStdio((sys.executable, "-u", "-c", "import time; time.sleep(30)"),
@@ -101,6 +121,62 @@ class DshStdioTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(DshProtocolError):
                     await sdk.call("initialize")
 
+
+
+class DshWslLauncherTests(unittest.IsolatedAsyncioTestCase):
+    async def test_guest_starts_unprivileged_and_clears_scope_on_error(self):
+        import json
+        from pathlib import Path
+        from unittest.mock import patch
+        from fat_fish.external_platform.dsh_sessions import SessionScope
+        from fat_fish.external_platform.dsh_wsl import DshWslLauncher
+
+        steps = []
+
+        def control(distro, name):
+            self.assertEqual(distro, "Ubuntu")
+            steps.append(("stop", name))
+
+        def guarded(kind, address):
+            distro, name = json.loads(address)
+            self.assertEqual((kind, distro), ("wsl_dsh", "Ubuntu"))
+            steps.append(("guard", name))
+
+        class Transport:
+            def __init__(self, args, *, cwd, env, timeout, preamble, initialize_timeout, shutdown_timeout):
+                self.assertions = (args, env, preamble, timeout, initialize_timeout, shutdown_timeout)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                return None
+
+        with tempfile.TemporaryDirectory() as folder, patch("fat_fish.external_platform.dsh_wsl._wsl",
+            return_value=["wsl-fixture"]), patch("fat_fish.external_platform.dsh_wsl._control", side_effect=control), patch(
+                "fat_fish.external_platform.dsh_wsl.record_guard", side_effect=guarded,
+            ), patch("fat_fish.external_platform.dsh_wsl.DshStdio", Transport), patch.dict(
+                os.environ, {"FFA_BILI_COOKIE": "fixture-platform-secret"},
+            ):
+            launcher = DshWslLauncher("Ubuntu", "1000", "/opt/dsh/launcher", "a" * 64,
+                                      model_key="fixture-model-key", scratch_root=Path(folder), rpc_timeout=30)
+            with self.assertRaises(ValueError):
+                async with launcher.open(SessionScope("i", "p", "c", "t")):
+                    self.fail("DSH did not wait for readiness")
+            launcher._ready = True
+            with self.assertRaises(RuntimeError):
+                async with launcher.open(SessionScope("i", "p", "c", "t")) as (transport, guest_cwd):
+                    args, env, preamble, warm, cold, shutdown = transport.assertions
+                    self.assertEqual((warm, cold, shutdown), (30, 115, 8))
+                    self.assertIn("RuntimeMaxSec=153s", args)
+                    self.assertIn("--uid=1000", args)
+                    self.assertNotIn("fixture-model-key", args)
+                    self.assertNotIn("FFA_BILI_COOKIE", env)
+                    self.assertEqual(json.loads(preamble)["key"], "fixture-model-key")
+                    self.assertEqual(guest_cwd, "/run/" + steps[0][1] + "/work")
+                    raise RuntimeError("fixture failure")
+        self.assertEqual([slot for slot, _ in steps], ["guard", "stop"])
+        self.assertEqual(len({name for _, name in steps}), 1)
 
 
 class DshSessionTests(unittest.IsolatedAsyncioTestCase):

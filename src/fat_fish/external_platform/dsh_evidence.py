@@ -26,7 +26,7 @@ def permits_summary_evidence(document):
 
 class DshEvidenceSummarizer:
     def __init__(self, open_runtime, *, model, provider="deepseek-official", scoped_evidence=False, timeout=18,
-                 prepare_runtime=None):
+                 prepare_runtime=None, wsl_timing=None):
         # The trusted host supplies an async context manager yielding an OS-isolated
         # transport and cwd. No Agent or task payload can choose the launcher.
         self.open_runtime = open_runtime
@@ -35,6 +35,7 @@ class DshEvidenceSummarizer:
         self.scoped_evidence = scoped_evidence
         self.timeout = timeout
         self.prepare_runtime = prepare_runtime
+        self.wsl_timing = wsl_timing
 
     async def summarize(self, scope, document, authorize):
         if not permits_summary_evidence(document):
@@ -147,7 +148,11 @@ class DshEvidenceSummarizer:
                 sessions = DshReadSessions(transport, authorize=lambda _: authorize())
                 await sessions.initialize(cwd=str(cwd), model=self.model, provider=self.provider)
                 phase = "turn"
-                receipt = await sessions.turn(scope, prompt)
+                turn = sessions.turn(scope, prompt)
+                if self.wsl_timing is None:
+                    receipt = await turn
+                else:
+                    receipt = await asyncio.wait_for(turn, self.wsl_timing.warm)
                 if evidence is not None and not evidence.delivered:
                     raise DshProtocolError("DSH did not use the scoped evidence")
                 tool = (TOOL_NAME, evidence.payload.decode("utf-8")) if evidence is not None else None
@@ -157,7 +162,11 @@ class DshEvidenceSummarizer:
                 return text
 
         try:
-            text = await asyncio.wait_for(run(), self.timeout)
+            if self.wsl_timing is None:
+                text = await asyncio.wait_for(run(), self.timeout)
+            else:
+                # The WSL transport fences initialization and shutdown separately from the model turn.
+                text = await run()
         except PermissionError:
             raise
         except (OSError, DshProtocolError, DshRpcError, ValueError) as error:

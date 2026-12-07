@@ -102,6 +102,10 @@ def prior_stopped(prior, guards, current):
             from fat_fish.external_platform.windows_job import WindowsJob
 
             WindowsJob.clean_previous(address)
+        elif kind == "wsl_dsh" and current["platform"] == "windows":
+            from fat_fish.external_platform.dsh_wsl import stop_guest
+
+            stop_guest(address)
         elif kind == "linux_cgroup" and current["platform"] == "linux":
             from fat_fish.external_platform.linux_tool_group import LinuxToolGroup
 

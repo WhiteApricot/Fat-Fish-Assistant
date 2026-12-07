@@ -60,6 +60,41 @@ class TaskStoreTests(unittest.TestCase):
             self.assertTrue(store.finish(readiness, state="succeeded", document={}))
             self.assertEqual(store.claim(50, readiness_seconds=80).task_id, ordinary)
 
+    def test_windows_budget_is_reserved_only_for_dsh_work_and_keeps_single_slot(self):
+        from fat_fish.external_platform.dsh_wsl import DshWslTiming
+        from fat_fish.tasks.executor import ReadExecutor
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        with tempfile.TemporaryDirectory() as root:
+            store = TaskStore(Path(root) / "queue.db", clock=lambda: 10)
+            timing = DshWslTiming(115, 18)
+            runtime = ReadExecutor(store, None, timeout=45, readiness_timeout=timing.readiness,
+                                   wsl_timing=timing, needs_dsh=OwnerReadTasks._slice_uses_dsh)
+            store.schedule_readiness()
+            budget = timing.readiness + timing.cleanup_reserve
+            readiness = store.claim(50, readiness_seconds=budget)
+            self.assertEqual(readiness.deadline, 188)
+            self.assertTrue(store.finish(readiness, state="succeeded", document={}))
+            task = store.submit("owner", "read", {}, priority=1, expires=500)
+            ordinary = store.claim(50, select_lease_seconds=runtime._lease_seconds)
+            self.assertEqual(ordinary.deadline, 60)
+            checkpoint = {"summary_evidence": {"status": "complete"}}
+            self.assertTrue(store.finish(ordinary, state="queued", document=checkpoint))
+            slow = store.claim(50, select_lease_seconds=runtime._lease_seconds)
+            self.assertEqual(slow.task_id, task)
+            self.assertEqual(slow.deadline, 211)
+            self.assertIsNone(store.claim(50))
+            self.assertTrue(store.finish(slow, state="succeeded", document={}))
+            plan = {"exploration": {"revision": 1}}
+            self.assertEqual(runtime._lease_seconds(plan, {"engagement_evidence": {}}), 201)
+            self.assertEqual(runtime._lease_seconds(plan, {"engagement_evidence": {},
+                                                           "engagement_proposal": {"action": "comment"}}), 50)
+            self.assertEqual(runtime._lease_seconds({"reply_auto_revision": 1}, {"proof": {}}), 201)
+            self.assertEqual(runtime._lease_seconds({"reply_auto_revision": 1},
+                                                    {"proof": {}, "proposal": "reply"}), 50)
+            with self.assertRaises(ValueError):
+                store.claim(50, readiness_seconds=181)
+
     def test_priority_checkpoint_and_namespaced_cancel(self):
         with tempfile.TemporaryDirectory() as root:
             store = TaskStore(Path(root) / "queue.db", clock=lambda: 10)

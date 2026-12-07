@@ -74,12 +74,13 @@ class DshLauncher:
 
 
 def configured_dsh(*, scratch_root):
-    """Only audited Linux launchers are eligible for this configured entry point."""
-    if not sys.platform.startswith("linux"):
+    """Load an audited Linux launcher, optionally hosted by WSL on Windows."""
+    distro = os.getenv("FFA_DSH_WSL_DISTRO") if sys.platform == "win32" else None
+    if not sys.platform.startswith("linux") and not distro:
         return None
     launcher = os.getenv("FFA_DSH_READONLY_LAUNCHER")
     digest = os.getenv("FFA_DSH_READONLY_LAUNCHER_SHA256")
-    if not launcher and not digest:
+    if not launcher and not digest and not distro:
         return None
     if not launcher or not digest:
         raise ValueError("Incomplete DSH launcher configuration")
@@ -91,9 +92,22 @@ def configured_dsh(*, scratch_root):
     if not re.fullmatch(r"[0-9]{2}", budget) or not 18 <= int(budget) <= 40:
         raise ValueError("DSH slice budget must be between 18 and 40 seconds")
     timeout = int(budget)
-    runtime = DshLauncher(launcher, digest, model_key=key, scratch_root=scratch_root, rpc_timeout=timeout)
     scoped = os.getenv("FFA_DSH_SCOPED_EVIDENCE", "0")
     if scoped not in {"0", "1"}:
         raise ValueError("Invalid DSH scoped evidence setting")
+    wsl_timing = None
+    if distro:
+        from fat_fish.external_platform.dsh_wsl import DshWslLauncher
+
+        if scoped == "1":
+            raise ValueError("WSL DSH requires public prompt evidence")
+        cold = os.getenv("FFA_DSH_WSL_COLD_SECONDS", "115")
+        if not re.fullmatch(r"[0-9]{2,3}", cold):
+            raise ValueError("Invalid Windows DSH cold budget")
+        runtime = DshWslLauncher(distro, os.getenv("FFA_DSH_WSL_UID", ""), launcher, digest,
+                                 model_key=key, scratch_root=scratch_root, rpc_timeout=timeout, cold_timeout=int(cold))
+        wsl_timing = runtime.timing
+    else:
+        runtime = DshLauncher(launcher, digest, model_key=key, scratch_root=scratch_root, rpc_timeout=timeout)
     return DshEvidenceSummarizer(runtime.open, model=model, scoped_evidence=scoped == "1", timeout=timeout,
-                                 prepare_runtime=partial(runtime.prepare, model=model))
+                                 prepare_runtime=partial(runtime.prepare, model=model), wsl_timing=wsl_timing)

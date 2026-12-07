@@ -26,13 +26,19 @@ class ReadExecutor:
     """Handlers must wait for their I/O or subprocess tree to stop before returning."""
 
     def __init__(self, store: TaskStore, handler: Callable[[Lease], Awaitable[ReadSlice]],
-                 *, timeout: float = 20, prepare_runtime=None):
-        if not 0 < timeout < 300:
+                 *, timeout: float = 20, prepare_runtime=None, readiness_timeout=_READINESS_BUDGET,
+                 wsl_timing=None, needs_dsh=None):
+        if not 0 < timeout < 300 or not 0 < readiness_timeout < 180:
             raise ValueError("External read timeout must be bounded")
         self.store = store
         self.handler = handler
         self.timeout = timeout
         self.prepare_runtime = prepare_runtime if callable(prepare_runtime) else None
+        self.readiness_timeout = readiness_timeout
+        self.wsl_timing = wsl_timing
+        self.needs_dsh = needs_dsh
+        if wsl_timing is not None and not callable(needs_dsh):
+            raise ValueError("Windows DSH requires a trusted slice selector")
         self.worker = worker_identity()
 
     async def run_once(self) -> bool:
@@ -47,7 +53,10 @@ class ReadExecutor:
     async def _run_once(self):
         options = {"worker": self.worker}
         if self.prepare_runtime is not None:
-            options["readiness_seconds"] = _READINESS_BUDGET + 5
+            reserve = self.wsl_timing.cleanup_reserve if self.wsl_timing is not None else 5
+            options["readiness_seconds"] = self.readiness_timeout + reserve
+        if self.wsl_timing is not None:
+            options["select_lease_seconds"] = self._lease_seconds
         lease = await asyncio.to_thread(self.store.claim, self.timeout + 5, **options)
         if lease is None:
             if not await asyncio.to_thread(self._recover_expired):
@@ -55,7 +64,8 @@ class ReadExecutor:
             lease = await asyncio.to_thread(self.store.claim, self.timeout + 5, **options)
             if lease is None:
                 return False
-        budget = _READINESS_BUDGET if lease.runtime_readiness else self.timeout
+        budget = self.readiness_timeout if lease.runtime_readiness else self._slice_seconds(
+            lease.payload, lease.checkpoint)
         remaining = min(budget, lease.deadline - self.store.clock())
         try:
             if remaining <= 0:
@@ -80,6 +90,16 @@ class ReadExecutor:
         if not finished:
             await asyncio.to_thread(self.store.recover, lease)
         return True
+
+    def _slice_seconds(self, payload, checkpoint):
+        if self.wsl_timing is not None and self.needs_dsh(payload, checkpoint):
+            return self.wsl_timing.slice
+        return self.timeout
+
+    def _lease_seconds(self, payload, checkpoint):
+        if self.needs_dsh(payload, checkpoint):
+            return self.wsl_timing.slice + self.wsl_timing.cleanup_reserve
+        return self.timeout + 5
 
     def _recover_expired(self):
         if self.worker is None:

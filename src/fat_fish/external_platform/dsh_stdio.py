@@ -22,14 +22,21 @@ class DshRpcError(RuntimeError):
 
 
 class DshStdio:
-    def __init__(self, argv, *, cwd, env, timeout: float = 25, reverse=None):
+    def __init__(self, argv, *, cwd, env, timeout: float = 25, reverse=None, preamble=None,
+                 initialize_timeout=None, shutdown_timeout=None):
         if not argv or not 0 < timeout <= 300:
             raise ValueError("DSH executable and bounded timeout are required")
         self.argv = tuple(argv)
         self.cwd = cwd
         self.env = dict(env)
         self.timeout = timeout
+        for phase_timeout in (initialize_timeout, shutdown_timeout):
+            if phase_timeout is not None and not 0 < phase_timeout <= 300:
+                raise ValueError("DSH phase timeout must be bounded")
+        self._initialize_timeout = initialize_timeout
+        self._shutdown_timeout = shutdown_timeout
         self._reverse = reverse
+        self._preamble = preamble
         self._process = None
         self._lock = asyncio.Lock()
         self._request_id = 0
@@ -64,14 +71,17 @@ class DshStdio:
                         raise ProcessCleanupUnconfirmed("DSH launch cleanup could not be confirmed") from error
                     self._linux_group = None
                 raise
-            if os.name == "nt":
-                try:
+            try:
+                if os.name == "nt":
                     self._job = WindowsJob(self._process.pid)
                     self._process.stdin.write(b"R")
-                    await self._process.stdin.drain()
-                except (Exception, asyncio.CancelledError):
-                    await self._stop()
-                    raise
+                if self._preamble is not None:
+                    self._process.stdin.write(self._preamble)
+                    self._preamble = None
+                await self._process.stdin.drain()
+            except (Exception, asyncio.CancelledError):
+                await self._stop()
+                raise
         return self
 
     async def __aexit__(self, *_):
@@ -80,7 +90,10 @@ class DshStdio:
     async def call(self, method: str, params: dict | None = None, *, notify=None):
         async with self._lock:
             try:
-                return await asyncio.wait_for(self._exchange(method, params, notify=notify), self.timeout)
+                timeout = self.timeout
+                if method == "initialize" and self._request_id == 0 and self._initialize_timeout is not None:
+                    timeout = self._initialize_timeout
+                return await asyncio.wait_for(self._exchange(method, params, notify=notify), timeout)
             except DshRpcError:
                 raise
             except (Exception, asyncio.CancelledError):
@@ -137,8 +150,13 @@ class DshStdio:
         """Request SDK disposal and wait for exit, with forced cleanup as fallback."""
         async with self._lock:
             try:
-                await asyncio.wait_for(self._exchange("shutdown", None), self.timeout)
-                await asyncio.wait_for(self._drain_exit(), self.timeout)
+                if self._shutdown_timeout is None:
+                    await asyncio.wait_for(self._exchange("shutdown", None), self.timeout)
+                    await asyncio.wait_for(self._drain_exit(), self.timeout)
+                else:
+                    async with asyncio.timeout(self._shutdown_timeout):
+                        await self._exchange("shutdown", None)
+                        await self._drain_exit()
             finally:
                 await self._stop()
 

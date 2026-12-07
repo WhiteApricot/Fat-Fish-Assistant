@@ -454,8 +454,8 @@ class TaskStore:
                 WHERE namespace=? AND state IN ('queued', 'leased')
             """, (_READINESS_NAMESPACE,))
 
-    def claim(self, lease_seconds, *, worker=None, readiness_seconds=None):
-        if lease_seconds <= 0 or (readiness_seconds is not None and not 0 < readiness_seconds <= 85):
+    def claim(self, lease_seconds, *, worker=None, readiness_seconds=None, select_lease_seconds=None):
+        if lease_seconds <= 0 or (readiness_seconds is not None and not 0 < readiness_seconds <= 180):
             raise ValueError("Lease must have a bounded positive lifetime")
         now = self.clock()
         with self.transaction() as db:
@@ -475,14 +475,22 @@ class TaskStore:
                 return None
             token = uuid4().hex
             readiness = row["namespace"] == _READINESS_NAMESPACE
-            deadline = min(now + (readiness_seconds if readiness else lease_seconds), row["expires"])
+            payload = json.loads(row["payload"])
+            checkpoint = json.loads(row["checkpoint"]) if row["checkpoint"] else None
+            if readiness:
+                selected_seconds = readiness_seconds
+            elif select_lease_seconds is None:
+                selected_seconds = lease_seconds
+            else:
+                selected_seconds = select_lease_seconds(payload, checkpoint)
+                if not 0 < selected_seconds < 300:
+                    raise ValueError("Selected lease must have a bounded positive lifetime")
+            deadline = min(now + selected_seconds, row["expires"])
             db.execute("UPDATE external_read_task SET state='leased', token=?, lease_until=? WHERE id=?",
                        (token, deadline, row["id"]))
             if worker is not None:
                 db.execute("INSERT INTO external_lease_owner VALUES (?, ?)", (token, json.dumps(worker, allow_nan=False)))
-            return Lease(row["id"], token, json.loads(row["payload"]),
-                         json.loads(row["checkpoint"]) if row["checkpoint"] else None,
-                         deadline, runtime_readiness=readiness)
+            return Lease(row["id"], token, payload, checkpoint, deadline, runtime_readiness=readiness)
 
     def record_guard(self, lease, kind, address):
         with self.transaction() as db:

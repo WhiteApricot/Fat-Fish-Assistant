@@ -125,6 +125,8 @@ B 站普通私信只有在已核验对端和当前会话授权有效时才建立
 
 Linux 宿主可配置 FFA_DSH_READONLY_LAUNCHER 与 FFA_DSH_READONLY_LAUNCHER_SHA256，Core 每次校验启动器并传入实例私有目录内的一次性目录、只读配置和作用域 ID。示例会替换沙箱中的 /tmp，因此工作区的绑定源需位于该临时挂载之外。仅专用 FFA_DSH_MODEL_API_KEY 可进入子进程，平台凭据与宿主环境不继承。无网络探测可用 [dsh-readonly-bwrap.sh](../../examples/config/dsh-readonly-bwrap.sh)。Linux 模型验收可用 [dsh-deepseek-bwrap.py](../../examples/config/dsh-deepseek-bwrap.py)，将该文件可执行地安装在受管目录并用其 SHA256 配置启动器。安装固定 DSH 到 /opt/deepseek-harness，并使 /usr/bin/bwrap 可用。配置专用 FFA_DSH_MODEL_API_KEY 后，可信启动器在沙箱外持有真实密钥，沙箱通过私有 Unix Socket 访问 DeepSeek 官方 Anthropic 兼容接口。模型仅允许 DeepSeek Flash，工具仅允许当前 FFA 证据桥。每个进程最多四次模型请求，单次输入 128 KiB、响应 512 KiB。就绪握手没有模型访问。所有 DSH 调用默认关闭，生产实例先通过短程 SDK、模型与清场冒烟再启用。
 
+Windows 可以显式指定 FFA_DSH_WSL_DISTRO 和 FFA_DSH_WSL_UID（客体内的非 root UID），并将启动器路径和 SHA256 配置为已验收的 Ubuntu 客体版本。WSL 模式只接收已准入的公开提示证据。冷启动预算使用 FFA_DSH_WSL_COLD_SECONDS，默认 115 秒，可设为 90 至 115 秒。模型回合继续使用 FFA_DSH_SLICE_SECONDS 的 18 至 40 秒，协议退出限 8 秒，另为 Windows 进程、管道和客体单元清理预留 55 秒。就绪和实际使用 DSH 的切片沿用同一个持久重任务租约。普通聊天、普通平台读取及已审批操作保留各自路径和限时。每项任务使用独立客体单元并确认清场。冷启动握手只验证 SDK 协议、进程及租约，启用真实模型前还需完成模型与授权边界验收。
+
 探索只在 Provider 声明完整阅读时，将证据交给另一个持久切片复用 N01 Content Card 与关联记忆。卡片主体是从 Bot 命名空间及执行账号派生的独立 UUID，来源授权复验主人身份及当前 Bot。未自动授予任何聊天会话召回权。当前指定视频属于部分材料，不产生 Bot 经历卡。
 
 主人及具备推荐授权的获准用户可用 `/bili recommend` 从已读 Bot 内容卡获得一条推荐。匹配使用本地已启用的用户兴趣、卡片元数据及既有有效记忆索引，兴趣不发送给 B 站或模型。读完后生成的短摘要随推荐发出。视频只读取字幕时，显示摘要依据为公开字幕。旧卡缺少摘要时仍可推荐标题和链接。推荐默认按需。本人可在 QQ／飞书私聊用 `/bili recommend on <IANA 时区> <开始 HH:MM> <结束 HH:MM> <带时区到期时间>` 订阅原会话，最长 31 天。订阅独立于阅读计划和 B 站互动授权。队列按窗口检查当前账号和兴趣，计划撤销、授权消失、兴趣关闭或卡片失效将阻止发送。主动推荐每天和滚动 24 小时最多一条。跨 QQ／飞书及按需推荐共用 Principal 与规范链接去重。排序前排除已提交及待对账的同一收件人链接，以便继续选出其它匹配内容。结果未知时保留占位和额度，确认送达才创建原收件人的分享回执。关闭用 `/bili recommend off`。

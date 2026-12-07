@@ -37,10 +37,26 @@ class OwnerReadTasks:
         self.autonomous_likes = autonomous_likes
         self.autonomous_favorites = autonomous_favorites
         prepare_runtime = getattr(summarizer, "prepare_runtime", None)
+        wsl_timing = getattr(summarizer, "wsl_timing", None)
+        budgets = {}
+        if wsl_timing is not None:
+            budgets.update(readiness_timeout=wsl_timing.readiness, wsl_timing=wsl_timing,
+                           needs_dsh=self._slice_uses_dsh)
         self.scheduler = ReadScheduler(
-            ReadExecutor(self.store, self._slice, timeout=45, prepare_runtime=prepare_runtime),
+            ReadExecutor(self.store, self._slice, timeout=45, prepare_runtime=prepare_runtime, **budgets),
             enqueue_due=self.enqueue_due, maintenance=maintenance,
         )
+
+    @staticmethod
+    def _slice_uses_dsh(seed, checkpoint):
+        if not checkpoint:
+            return False
+        if "reply_auto_revision" in seed:
+            return "proof" in checkpoint and "proposal" not in checkpoint
+        if "exploration" in seed and "engagement_evidence" in checkpoint:
+            return not checkpoint.get("engagement_proposal")
+        return ("summary_evidence" in checkpoint or "suggest_comment" in checkpoint
+                or ("exploration" in seed and "candidates" in checkpoint))
 
     @property
     def exploration_configured(self):
