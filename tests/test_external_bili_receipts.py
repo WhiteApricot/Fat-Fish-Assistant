@@ -339,7 +339,8 @@ await fetch('https://api.bilibili.com/x/dynamic/feed/create/dyn', {method: 'POST
             }}}
             env = {"FFA_BILI_WHALE_CLI": str(cli), "FFA_BILI_WHALE_PROFILE_DIR": root, "FFA_BILI_BOT_UID": "42"}
             with patch.dict("os.environ", env), patch(
-                    "fat_fish.external_platform.bili_dynamic_detail.WhalePublicDynamicReader") as reader:
+                    "fat_fish.external_platform.bili_dynamic_detail.WhalePublicDynamicReader") as reader, patch(
+                    "fat_fish.integrations.bilibili_read.read_public_opus", return_value=None):
                 reader.return_value.read = AsyncMock(return_value=public)
                 authenticated = reader.return_value.read_authenticated = AsyncMock(return_value=verified)
                 public_result = json.loads(asyncio.run(read_target(target)))

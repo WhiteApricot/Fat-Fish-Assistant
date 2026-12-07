@@ -142,14 +142,120 @@ def article_evidence(html):
     }
 
 
-def read_article(reference):
+def _public_html(reference):
     _check_bili_cooldown()
     request = Request(reference.url, headers={"User-Agent": "Mozilla/5.0 FFA/1"})
     with build_opener(NoRedirect()).open(request, timeout=6) as response:
-        html = response.read(1_500_001)
+        return response.read(1_500_001)
+
+
+def read_article(reference):
+    html = _public_html(reference)
     if len(html) > 1_500_000:
         return {"status": "unavailable", "reason": "专栏页面超过读取上限"}
     return article_evidence(html.decode("utf-8", "replace"))
+
+
+class OpusState(HTMLParser):
+    """Read one explicit state assignment from an inline script without running it."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=False)
+        self.in_script = False
+        self.states = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "script" and "src" not in dict(attrs):
+            self.in_script = True
+
+    def handle_endtag(self, tag):
+        if tag == "script":
+            self.in_script = False
+
+    def handle_data(self, data):
+        if self.in_script and (match := re.match(r"\s*window\.__INITIAL_STATE__\s*=\s*", data)):
+            try:
+                state, end = json.JSONDecoder().raw_decode(data, match.end())
+            except (ValueError, RecursionError):
+                return
+            if data[end:].lstrip().startswith(";"):
+                self.states.append(state)
+
+
+_OPUS_TEXT_MODULES = {"MODULE_TYPE_AUTHOR": "module_author", "MODULE_TYPE_CONTENT": "module_content",
+                      "MODULE_TYPE_STAT": "module_stat"}
+
+
+def public_opus_evidence(reference, html):
+    """Admit only complete word-only Opus documents with independent page identity."""
+    page = OpusState()
+    page.feed(html)
+    page.close()
+    if len(page.states) != 1 or not isinstance(state := page.states[0], dict):
+        return None
+    detail = state.get("detail")
+    fallback = state.get("fallback")
+    if (state.get("id") != reference.native_id or state.get("isPreview") is not False
+            or not isinstance(fallback, dict) or fallback.get("id") != ""
+            or not isinstance(detail, dict) or set(detail) != {"id_str", "type", "basic", "modules"}
+            or detail.get("id_str") != reference.native_id
+            or type(detail.get("type")) is not int or detail["type"] != 0):
+        return None
+    rows = detail.get("modules")
+    if not isinstance(rows, list) or len(rows) != len(_OPUS_TEXT_MODULES):
+        return None
+    modules = {}
+    for row in rows:
+        kind = row.get("module_type") if isinstance(row, dict) else None
+        if (not isinstance(kind, str) or kind not in _OPUS_TEXT_MODULES or kind in modules
+                or any(value is not None for key, value in row.items()
+                       if key not in ("module_type", _OPUS_TEXT_MODULES[kind]))):
+            return None
+        modules[kind] = row.get(_OPUS_TEXT_MODULES[kind])
+    author, body = modules["MODULE_TYPE_AUTHOR"], modules["MODULE_TYPE_CONTENT"]
+    paragraphs = body.get("paragraphs") if isinstance(body, dict) and set(body) == {"paragraphs"} else None
+    if (not isinstance(author, dict) or not _public_creator(author.get("mid"))["author_id"]
+            or not dynamic_timestamp(author.get("pub_ts")) or not isinstance(paragraphs, list)
+            or not 1 <= len(paragraphs) <= 40):
+        return None
+    lines = []
+    for paragraph in paragraphs:
+        if (not isinstance(paragraph, dict) or type(paragraph.get("para_type")) is not int
+                or paragraph["para_type"] != 1 or any(value is not None for key, value in paragraph.items()
+                    if key not in {"para_type", "align", "format", "text"})):
+            return None
+        block = paragraph.get("text")
+        nodes = block.get("nodes") if isinstance(block, dict) and set(block) == {"nodes"} else None
+        if not isinstance(nodes, list) or not 1 <= len(nodes) <= 100:
+            return None
+        words = []
+        for node in nodes:
+            if (not isinstance(node, dict) or node.get("type") != "TEXT_NODE_TYPE_WORD"
+                    or any(value is not None for key, value in node.items() if key not in {"type", "word"})):
+                return None
+            word = node.get("word")
+            text = word.get("words") if isinstance(word, dict) else None
+            if not isinstance(text, str):
+                return None
+            words.append(text)
+        lines.append("".join(words))
+    content = "\n".join(lines)
+    if not content.strip() or len(content.encode()) > 8_000:
+        return None
+    projected = {"id_str": reference.native_id, "type": "DYNAMIC_TYPE_WORD", "basic": detail.get("basic"),
+                 "modules": {"module_author": author, "module_dynamic": {"desc": {"text": content}}}}
+    result = dynamic_evidence(reference, {"code": 0, "data": {"item": projected}})
+    if result["status"] != "complete":
+        return None
+    return {**result, "body_field": "public_page_plain_text",
+            "coverage": "公开页面的完整纯文字正文。互动区未纳入阅读。"}
+
+
+def read_public_opus(reference):
+    html = _public_html(reference)
+    if len(html) > 1_500_000:
+        return None
+    return public_opus_evidence(reference, html.decode("utf-8", "strict"))
 
 
 def dynamic_evidence(reference, response):
@@ -872,6 +978,11 @@ async def read(reference, *, include_comments=False, owner_dynamic=False, public
                 detail = await reader.read(reference.native_id)
                 result = dynamic_evidence(reference, detail)
                 public_comment_target = result.get("metadata", {}).get("comment_target")
+                if result["status"] == "partial" and not result["body_available"]:
+                    try:
+                        result = await _finish_blocking_read(read_public_opus, reference) or result
+                    except (OSError, ValueError, subprocess.TimeoutExpired):
+                        pass
                 account, profile = os.getenv("FFA_BILI_BOT_UID"), os.getenv("FFA_BILI_WHALE_PROFILE_DIR")
                 if owner_dynamic and account and profile and result["status"] == "partial" and not result["body_available"]:
                     try:

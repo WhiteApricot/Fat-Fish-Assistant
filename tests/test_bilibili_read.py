@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import unittest
@@ -201,6 +202,34 @@ class BilibiliReadTests(unittest.TestCase):
         self.assertEqual(incomplete["status"], "partial")
         self.assertFalse(incomplete["body_container_closed"])
 
+
+    def test_opus_public_page_accepts_only_identified_complete_plain_text(self):
+        from fat_fish.integrations.bilibili_read import public_opus_evidence
+
+        ref = resolve("https://www.bilibili.com/opus/1234")
+        paragraph = {"para_type": 1, "text": {"nodes": [
+            {"type": "TEXT_NODE_TYPE_WORD", "word": {"words": "公开正文"}},
+        ]}}
+        state = {"id": "1234", "isPreview": False, "fallback": {"id": ""},
+                 "detail": {"id_str": "1234", "type": 0, "basic": {}, "modules": [
+                     {"module_type": "MODULE_TYPE_AUTHOR", "module_author": {"mid": "42", "pub_ts": "1700000010"}},
+                     {"module_type": "MODULE_TYPE_CONTENT", "module_content": {"paragraphs": [paragraph]}},
+                     {"module_type": "MODULE_TYPE_STAT", "module_stat": {}},
+                 ]}}
+
+        def html():
+            return "<script>window.__INITIAL_STATE__ = " + json.dumps(state, ensure_ascii=False) + ";</script>"
+
+        result = public_opus_evidence(ref, html())
+        self.assertEqual((result["status"], result["text"], result["authentication"]),
+                         ("complete", "公开正文", "anonymous"))
+        self.assertIsNone(public_opus_evidence(ref, html() + html()))
+        self.assertIsNone(public_opus_evidence(resolve("https://www.bilibili.com/opus/1235"), html()))
+        state["isPreview"] = True
+        self.assertIsNone(public_opus_evidence(ref, html()))
+        state["isPreview"] = False
+        paragraph["pic"] = {"pictures": [{}]}
+        self.assertIsNone(public_opus_evidence(ref, html()))
 
     def test_dynamic_source_requires_matching_id_and_preserves_limits(self):
         reference = resolve("https://t.bilibili.com/1234")
