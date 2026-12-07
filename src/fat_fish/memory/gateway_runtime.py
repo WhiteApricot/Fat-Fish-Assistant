@@ -209,7 +209,9 @@ class Mem0GatewayMemory:
         if not isinstance(label, str) or len(label.encode()) > 400 or sensitive_information(label):
             label = "B 站公开内容"
         if reference.kind == "video":
-            summary = f"FFA 自主阅读了《{label}》首分 P 的公开字幕，未核验画面、音频或互动区。来源：{reference.url}"
+            count = len(result.get("subtitle_parts") or ())
+            scope_note = f"全部 {count} 个分 P" if count > 1 else "首分 P"
+            summary = f"FFA 自主阅读了《{label}》{scope_note}的公开字幕，未核验画面、音频或互动区。来源：{reference.url}"
         else:
             summary = f"FFA 完成自主阅读《{label}》。来源：{reference.url}"
         receipt = hashlib.sha256(key("bot-exploration", task, reference.url).encode()).hexdigest()

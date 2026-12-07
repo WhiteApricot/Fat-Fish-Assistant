@@ -789,6 +789,30 @@ def project_public_video_reading(reference, metadata, payload):
             "coverage": "完成首分 P 公开字幕阅读。未核验画面、音频、评论或弹幕。"}
 
 
+def read_public_video_part(reference, part):
+    cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
+    if (not reference.native_id.startswith("BV") or not cli.is_absolute() or cli.name != "bili.mjs"
+            or not cli.is_file() or not re.fullmatch(r"[1-9][0-9]{0,23}", part["cid"])
+            or not 0 < part["duration_seconds"] <= 300):
+        return {"subtitle_read": "source_unverified"}
+    bridge = Path(__file__).parent.parent / "external_platform" / "bili_public_video_subtitles.mjs"
+    try:
+        with tool_scratch("ffa-bili-public-subtitles-") as scratch:
+            result = _run_read_process(["node", str(bridge), str(cli.parent), reference.native_id, part["cid"]],
+                                       cwd=scratch, env=whale_public_tool_environment(scratch))
+        if result.returncode or not 0 < len(result.stdout) <= 150_000:
+            return {"subtitle_read": "unavailable"}
+        return project_public_video_reading(reference, {"parts": [part]}, json.loads(result.stdout))
+    except BiliTrafficPaused:
+        return {"subtitle_read": "cooldown"}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {"subtitle_read": "unavailable"}
+
+
+async def read_public_video_subtitle_part(reference, part):
+    return await _finish_blocking_read(read_public_video_part, reference, part)
+
+
 def read_public_video(reference, read_subtitles=False):
     cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
     if not reference.native_id.startswith("BV") or not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
@@ -815,22 +839,18 @@ def read_public_video(reference, read_subtitles=False):
                 "coverage": "仅核实公开视频元数据和简介，未读取字幕、视频画面、音频或互动区。"}
     if not read_subtitles:
         return evidence
-    if part_count != 1 or not 0 < metadata["duration_seconds"] <= 300:
+    parts = metadata["parts"]
+    total = sum(part["duration_seconds"] for part in parts)
+    if (not 1 <= part_count <= 4 or not 0 < total <= 900
+            or any(not 0 < part["duration_seconds"] <= 300 for part in parts)):
         return {**evidence, "subtitle_read": "over_budget"}
-    part, = metadata["parts"]
-    if part["duration_seconds"] != metadata["duration_seconds"]:
+    if (len({part["cid"] for part in parts}) != part_count
+            or (part_count == 1 and total != metadata["duration_seconds"])):
         return {**evidence, "subtitle_read": "source_unverified"}
-    bridge = bridge.with_name("bili_public_video_subtitles.mjs")
-    try:
-        with tool_scratch("ffa-bili-public-subtitles-") as scratch:
-            result = _run_read_process(["node", str(bridge), str(cli.parent), reference.native_id, part["cid"]],
-                                       cwd=scratch, env=whale_public_tool_environment(scratch))
-        if result.returncode or not 0 < len(result.stdout) <= 150_000:
-            return {**evidence, "subtitle_read": "unavailable"}
-        projected = project_public_video_reading(reference, metadata, json.loads(result.stdout))
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return {**evidence, "subtitle_read": "unavailable"}
-    result = {**evidence, **projected}
+    if part_count > 1:
+        return {**evidence, "description": evidence["description"][:400], "subtitle_read": "sequential"}
+    part, = metadata["parts"]
+    result = {**evidence, **read_public_video_part(reference, part)}
     if result["status"] == "complete":
         result["description"] = result["description"][:400]
         document = {**result, "source": asdict(reference), "origin": "bot_exploration"}

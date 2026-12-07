@@ -115,6 +115,15 @@ class BilibiliReadTests(unittest.TestCase):
                 self.assertEqual(invoke.call_args.args[0][-3:], [str(root), reference.native_id, "99"])
                 self.assertEqual(invoke.call_args.kwargs["env"]["HOME"], str(anonymous))
                 invoke.side_effect = None
+                video["part_count"] = 2
+                video["pages"].append({"page": 2, "cid": 100, "duration": 20, "part": "第二分 P"})
+                result.stdout = json.dumps({"code": 0, "data": video})
+                invoke.reset_mock()
+                multipart = read_public_video(reference, read_subtitles=True)
+                self.assertEqual(multipart["status"], "partial")
+                self.assertEqual(multipart["subtitle_read"], "sequential")
+                self.assertEqual([part["cid"] for part in multipart["metadata"]["parts"]], ["99", "100"])
+                invoke.assert_called_once()
                 video["bvid"] = "BV1FAke00000"
                 result.stdout = json.dumps({"code": 0, "data": video})
                 self.assertEqual(read_public_video(reference)["status"], "unavailable")

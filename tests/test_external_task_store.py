@@ -791,6 +791,69 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("experience", tasks.status(event, "owner", partial)["result"])
             memory.assert_awaited_once()
 
+    async def test_multipart_public_subtitles_resume_and_require_verified_parts_before_memory(self):
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
+        from fat_fish.core.identity import Role
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        address = ProviderId("qq", "fixture")
+        room = Conversation(address, "bot", ChatKind.PRIVATE, "owner", "default")
+        event = MessageEvent(room, Account(address, "owner"), "multi-part", 0, "")
+        owner = SimpleNamespace(role=Role.OWNER, principal_id="owner")
+        runtime = SimpleNamespace(authorize=lambda _: owner)
+        config = {"global_features": {"webresearch": True}, "external_interests": {
+            "bot": {"42": {"enabled": True, "revision": 1, "topics": {"Public": {}}}},
+        }}
+        url = "https://www.bilibili.com/video/BV1xx411c7mD"
+        parts = [{"number": index, "cid": str(20 + index), "duration_seconds": 16} for index in (1, 2)]
+        metadata = {"aid": "15", "part_count": 2, "duration_seconds": 32, "parts": parts}
+        base = {"status": "partial", "authentication": "anonymous", "metadata": metadata,
+                "source": {"kind": "video", "url": url, "native_id": "BV1xx411c7mD"}}
+        first = {"subtitle_read": "complete", "text": "first subtitle",
+                 "subtitles": {"language": "zh-CN", "coverage_start_seconds": 0, "coverage_end_seconds": 15}}
+        second = {**first, "text": "second subtitle"}
+
+        for case in ("all", "missing", "stale", "cooldown"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as root, patch.dict(
+                    "os.environ", {"FFA_BILI_BOT_UID": "42"}):
+                path = Path(root) / "tasks.db"
+                current = {**base, "metadata": {**metadata, "aid": "99"}} if case == "stale" else base
+                read = AsyncMock(side_effect=[json.dumps({**base, "subtitle_read": "sequential"}), json.dumps(current)])
+                track = AsyncMock(side_effect=[first, {"subtitle_read": "unavailable"} if case == "missing"
+                                             else {"subtitle_read": "cooldown"} if case == "cooldown" else second])
+                model = SimpleNamespace(choose=AsyncMock(), summarize=AsyncMock(return_value={"status": "generated"}))
+                memory = AsyncMock(return_value="accepted")
+                with patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", read), patch(
+                        "fat_fish.tasks.owner_reads.bilibili_read.read_public_video_subtitle_part", track):
+                    tasks = OwnerReadTasks(path, lambda: runtime, lambda: config, summarizer=model, memory_handoff=memory)
+                    task = tasks.submit_exploration(event, "owner", url)
+                    for _ in range(2):
+                        self.assertTrue(await tasks.scheduler.executor.run_once())
+                    self.assertEqual(track.await_count, 1)
+                    restarted = OwnerReadTasks(path, lambda: runtime, lambda: config, summarizer=model,
+                                               memory_handoff=memory)
+                    for _ in range({"all": 4, "missing": 3, "stale": 2, "cooldown": 2}[case]):
+                        self.assertTrue(await restarted.scheduler.executor.run_once())
+                    result = restarted.status(event, "owner", task)["result"]
+                self.assertEqual([call.args[1]["cid"] for call in track.await_args_list], ["21", "22"])
+                if case == "all":
+                    memory.assert_awaited_once()
+                    self.assertEqual(result["experience"], "accepted")
+                    self.assertIn("P2：\nsecond subtitle", result["text"])
+                else:
+                    memory.assert_not_awaited()
+                    if case == "stale":
+                        model.summarize.assert_not_awaited()
+                        self.assertEqual(result["subtitle_read"], "source_unverified")
+                    else:
+                        self.assertEqual(result["status"], "partial")
+                        self.assertIn("P1：\nfirst subtitle", result["text"])
+                        self.assertNotIn("second subtitle", result["text"])
+                self.assertEqual(read.await_count, 1 if case == "cooldown" else 2)
+
     async def test_autonomous_comment_separates_proposal_from_write_and_rechecks_policy(self):
         from dataclasses import replace
         import json

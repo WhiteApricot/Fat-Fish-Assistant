@@ -323,11 +323,68 @@ class OwnerReadTasks:
         return (plan["bot"] == os.getenv("FFA_BILI_BOT_UID") and revision == plan["revision"]
                 and plan["topic"] in topics)
 
+    async def _explore_subtitle_parts(self, progress, authorize):
+        base = progress["base"]
+        collected = progress["collected"]
+        reference = bilibili_read.resolve(base["source"]["url"])
+        if reference is None or reference.kind != "video":
+            raise ValueError("Invalid subtitle source")
+        parts = base["metadata"]["parts"]
+        cooldown = False
+        if len(collected) < len(parts):
+            part = parts[len(collected)]
+            result = await bilibili_read.read_public_video_subtitle_part(reference, part)
+            if not await authorize():
+                raise PermissionError("Exploration grant changed")
+            evidence = {"number": part["number"], "cid": part["cid"],
+                        "state": result["subtitle_read"]}
+            if result["subtitle_read"] == "complete":
+                track = result["subtitles"]
+                evidence.update(language=track["language"], start_seconds=track["coverage_start_seconds"],
+                                end_seconds=track["coverage_end_seconds"], text=result["text"])
+            collected = [*collected, evidence]
+            cooldown = result["subtitle_read"] == "cooldown"
+            if not cooldown:
+                return ReadSlice({"subtitle_parts_pending": {"base": base, "collected": collected}}, resume_after=0)
+        else:
+            current = json.loads(await bilibili_read.read_target(reference.url, public_only=True))
+            if not await authorize():
+                raise PermissionError("Exploration grant changed")
+            fields = ("aid", "parts", "part_count", "duration_seconds")
+            if (current.get("source") != base["source"] or current.get("authentication") != "anonymous"
+                    or any(current.get("metadata", {}).get(field) != base["metadata"][field] for field in fields)):
+                return ReadSlice({"source": base["source"], "status": "unavailable",
+                                  "subtitle_read": "source_unverified"}, failed=True)
+
+        read_parts = [{name: value for name, value in part.items() if name != "text"} for part in collected]
+        if cooldown:
+            read_parts.extend({"number": part["number"], "cid": part["cid"], "state": "not_attempted"}
+                              for part in parts[len(collected):])
+        document = {**base, "origin": "bot_exploration", "subtitle_parts": read_parts, "text": "",
+                    "subtitle_read": "incomplete",
+                    "coverage": "仅依据下列分 P 的已取得公开字幕。未核验画面、音频、评论或弹幕。"}
+        included = 0
+        for part, projected in zip(collected, read_parts):
+            if part["state"] != "complete":
+                continue
+            text = f'{document["text"]}\nP{part["number"]}：\n{part["text"]}'.lstrip()
+            if len(json.dumps({**document, "text": text}, ensure_ascii=False, allow_nan=False)) > 11_800:
+                projected["state"] = "over_summary_budget"
+                continue
+            document["text"] = text
+            included += 1
+        if included == len(parts):
+            document.update(status="complete", subtitle_read="complete", reading_mode="public_subtitles",
+                            coverage=f"完成全部 {included} 个分 P 的公开字幕阅读。未核验画面、音频、评论或弹幕。")
+        return ReadSlice({"summary_evidence": document}, resume_after=0)
+
     async def _explore_slice(self, lease, scope, authorize):
         plan = lease.payload["exploration"]
         checkpoint = lease.checkpoint or {}
         if not await authorize():
             raise PermissionError("Exploration grant changed")
+        if "subtitle_parts_pending" in checkpoint:
+            return await self._explore_subtitle_parts(checkpoint["subtitle_parts_pending"], authorize)
         selection = checkpoint.get("selection") or plan.get("seed")
         if selection:
             reference = bilibili_read.resolve(selection)
@@ -339,6 +396,8 @@ class OwnerReadTasks:
             if not await authorize():
                 raise PermissionError("Exploration grant changed")
             if evidence.get("status") in {"partial", "complete"} and permits_summary_evidence(evidence):
+                if reference.kind == "video" and evidence.get("subtitle_read") == "sequential":
+                    return ReadSlice({"subtitle_parts_pending": {"base": evidence, "collected": []}}, resume_after=0)
                 return ReadSlice({"summary_evidence": {**evidence, "origin": "bot_exploration"}}, resume_after=0)
             return ReadSlice(evidence, failed=True)
         if "candidates" in checkpoint:
