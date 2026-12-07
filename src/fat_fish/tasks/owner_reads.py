@@ -12,7 +12,7 @@ from fat_fish.core.identity import Role
 from fat_fish.external_platform.dsh_evidence import permits_summary_evidence
 from fat_fish.integrations import bilibili_read
 from fat_fish.external_platform.dsh_sessions import SessionScope
-from fat_fish.external_platform.bili_search import discover_videos, public_query, search_videos
+from fat_fish.external_platform.bili_search import MAX_SEARCH_PAGE, discover_videos, public_query, search_videos
 from fat_fish.persona.chat_settings import ChatSettings, feature_enabled
 from fat_fish.tasks.executor import ReadExecutor, ReadSlice
 from fat_fish.tasks.reply_watch import enqueue_reply_watch, reply_watch_current
@@ -79,6 +79,23 @@ class OwnerReadTasks:
         if not self.authorized(message, principal):
             raise PermissionError("Owner external search is disabled")
         return self._enqueue(message, principal, None, search=public_query(query))
+
+    def latest_search(self, message, principal, *, require_web=True):
+        if not self.authorized(message, principal, require_web=require_web):
+            raise PermissionError("Owner external search is disabled")
+        snapshot = self.store.latest_search(self.namespace(message, principal))
+        return snapshot if snapshot and self._account_current(snapshot["seed"]) else None
+
+    def submit_next_search(self, message, principal):
+        previous = self.latest_search(message, principal)
+        if (not previous or previous["state"] != "succeeded" or not previous["result"]
+                or previous["result"].get("status") != "candidates"):
+            raise ValueError("No completed candidate page")
+        seed = previous["seed"]
+        page = seed.get("search_page", 1)
+        if type(page) is not int or not 1 <= page < MAX_SEARCH_PAGE:
+            raise ValueError("No further search pages")
+        return self._enqueue(message, principal, None, search=public_query(seed["search"]), search_page=page + 1)
 
     def submit_comments(self, message, principal, parent, *, page, sort):
         if type(page) is not int or not 1 <= page <= 3 or sort not in {"hot", "time"}:
@@ -648,7 +665,7 @@ class OwnerReadTasks:
         if plan:
             return await self._explore_slice(lease, session_scope, can_read)
         if search := seed.get("search"):
-            result = await search_videos(search)
+            result = await search_videos(search, page=seed.get("search_page", 1))
         elif subtitles := seed.get("subtitles"):
             result = await bilibili_read.read_target_subtitles(seed["target"], **subtitles)
         elif thread := seed.get("thread"):

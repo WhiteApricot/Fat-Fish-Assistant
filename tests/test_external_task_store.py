@@ -707,9 +707,20 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             search = AsyncMock(return_value={"status": "candidates", "items": [{"title": "候选"}]})
             with patch("fat_fish.tasks.owner_reads.search_videos", search):
                 self.assertTrue(await restarted.scheduler.executor.run_once())
-            search.assert_awaited_once_with("公开关键词")
+            search.assert_awaited_once_with("公开关键词", page=1)
             summary.assert_awaited_once()
             self.assertEqual(restarted.status(message, "owner-id", search_task)["result"]["status"], "candidates")
+            self.assertIsNone(restarted.latest_search(replace(message, conversation=replace(room, thread="other")), "owner-id"))
+            next_event = replace(message, message_id="next")
+            next_task = restarted.submit_next_search(next_event, "owner-id")
+            self.assertEqual(restarted.latest_search(message, "owner-id")["state"], "queued")
+            second_page = AsyncMock(return_value={"status": "candidates", "page": 2, "items": []})
+            with patch("fat_fish.tasks.owner_reads.search_videos", second_page):
+                self.assertTrue(await restarted.scheduler.executor.run_once())
+            second_page.assert_awaited_once_with("公开关键词", page=2)
+            self.assertEqual(restarted.status(message, "owner-id", next_task)["result"]["page"], 2)
+            with patch.dict("os.environ", {"FFA_BILI_BOT_UID": "43"}):
+                self.assertIsNone(restarted.latest_search(message, "owner-id"))
             status = restarted.status(message, "owner-id", task)
             self.assertEqual(status["state"], "succeeded")
             self.assertEqual(status["result"]["text"], "verified input")

@@ -468,11 +468,34 @@ class PlatformGateway:
         if len(args) >= 2 and args[0] == "search":
             tasks = self._start_external_reads()
             try:
-                task = await asyncio.to_thread(tasks.submit_search, message, admission.principal_id, " ".join(args[1:]))
+                await asyncio.to_thread(tasks.submit_search, message, admission.principal_id, " ".join(args[1:]))
             except ValueError:
                 return "请提供不含链接或敏感内容的公开搜索关键词。"
             tasks.scheduler.notify()
-            return f"搜索已入队：{task}。使用 /bili status {task} 查看候选。"
+            return "B 站搜索已入队。发送 /bili results 查看候选。"
+        if args in {("results",), ("results", "next"), ("results", "cancel")}:
+            from fat_fish.external_platform.bili_search import format_search_result
+
+            tasks = self._start_external_reads()
+            if args[-1] == "next":
+                try:
+                    await asyncio.to_thread(tasks.submit_next_search, message, admission.principal_id)
+                except ValueError:
+                    return "没有可继续的搜索页。可先用 /bili results 查看最近一次搜索。"
+                tasks.scheduler.notify()
+                return "下一页已入队。发送 /bili results 查看候选。"
+            cancelling = args[-1] == "cancel"
+            snapshot = await asyncio.to_thread(tasks.latest_search, message, admission.principal_id,
+                                               require_web=not cancelling)
+            if snapshot is None:
+                return "当前私聊没有有效的 B 站搜索。"
+            if cancelling:
+                accepted = await asyncio.to_thread(tasks.cancel, message, admission.principal_id, snapshot["id"])
+                return "已接受取消最近的 B 站搜索。" if accepted else "最近的 B 站搜索已结束。"
+            if snapshot["result"]:
+                return (format_search_result(snapshot["result"])
+                        or "B 站搜索暂不可用。")
+            return f"搜索任务状态：{snapshot['state']}。"
         if len(args) == 2 and args[0] == "favorite-status":
             tasks = self._start_external_reads()
             try:
@@ -3265,6 +3288,12 @@ class PlatformGateway:
                     return False
                 return (runtime.identities.resolve_principal(account)[1] != Role.BLOCKED
                         and not runtime.identities.is_room_blocked(message.conversation, account))
+
+            if private and not message.media and admission.role == Role.OWNER:
+                from fat_fish.external_platform.bili_search import natural_search_query
+
+                if query := natural_search_query(message.text):
+                    words = ["/bili", "search", query]
 
             request = publication_request(message.text)
             if request is not None and private:

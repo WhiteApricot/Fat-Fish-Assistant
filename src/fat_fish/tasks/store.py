@@ -566,6 +566,17 @@ class TaskStore:
                 (lease.task_id, lease.token),
             ).fetchone() is not None
 
+    def latest_search(self, namespace):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            row = db.execute("""
+                SELECT id,payload,state,result FROM external_read_task
+                WHERE namespace=? AND expires>? AND json_type(payload,'$.search')='text'
+                ORDER BY created DESC,rowid DESC LIMIT 1
+            """, (namespace, self.clock())).fetchone()
+        if row is None:
+            return None
+        return {"id": row[0], "seed": json.loads(row[1]), "state": row[2], "result": json.loads(row[3]) if row[3] else None}
+
     def status(self, namespace, task_id, *, account_current=None):
         now = self.clock()
         with closing(sqlite3.connect(self.path, timeout=5)) as db:

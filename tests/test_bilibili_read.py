@@ -365,6 +365,23 @@ class BilibiliReadTests(unittest.TestCase):
 
 
 
+    def test_native_bilibili_search_is_explicit_and_candidate_links_remain_complete(self):
+        from fat_fish.external_platform.bili_search import format_search_result, natural_search_query
+
+        self.assertEqual(natural_search_query("帮我在 B 站搜一下 DeepSeek Harness"), "DeepSeek Harness")
+        self.assertIsNone(natural_search_query("你觉得 B 站搜索好不好用？"))
+        self.assertIsNone(natural_search_query("帮我读这个 B 站视频"))
+        target = "https://www.bilibili.com/video/BV1i24P6rEmt"
+        report = format_search_result({"status": "candidates", "page": 2, "items": [
+            {"title": "第一条\n说明 https://untrusted.example/test", "url": target + "/", "duration": "2:10"},
+            {"title": "被忽略", "url": "https://other.example/video/BV1i24P6rEmt"},
+        ]})
+        self.assertIn(target, report)
+        self.assertIn("发送它的链接并说明要阅读", report)
+        self.assertIn("/bili results next", report)
+        self.assertNotIn("untrusted.example", report)
+        self.assertNotIn("other.example", report)
+
     def test_bilibili_search_projects_only_public_candidate_metadata(self):
         from fat_fish.external_platform.bili_search import project_candidates, public_query
 

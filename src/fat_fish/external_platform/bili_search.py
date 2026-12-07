@@ -6,10 +6,54 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import unicodedata
 
-from fat_fish.integrations.bilibili_read import _finish_blocking_read, _run_read_process, whale_tool_environment
+from fat_fish.integrations.bilibili_read import _finish_blocking_read, _run_read_process, resolve, whale_tool_environment
 from fat_fish.external_platform.tool_scratch import tool_scratch
 from fat_fish.memory.experience import contains_secret
+
+
+MAX_SEARCH_PAGE = 3
+_SEARCH_REQUEST = re.compile(
+    r"^(?:请|麻烦)?\s*(?:帮我|替我|给我)?\s*(?:在|去)?\s*(?:B\s*站|哔哩哔哩)"
+    r"\s*(?:搜索|搜一搜|搜一下|搜)\s*[:：]?\s*(.+)$", re.I)
+
+
+def natural_search_query(text):
+    match = _SEARCH_REQUEST.fullmatch(text.strip())
+    return match[1].strip() if match else None
+
+
+def format_search_result(result):
+    if result.get("status") == "empty_page":
+        return "这一页没有可展示的 B 站视频。"
+    if result.get("status") != "candidates":
+        return None
+    page = result.get("page", 1)
+    lines = [f"B 站搜索第 {page} 页，以下是候选。"]
+
+    def field(value, limit):
+        if not isinstance(value, str) or contains_secret(value):
+            return ""
+        value = "".join(char for char in value if unicodedata.category(char) != "Cf")
+        value = re.sub(r"https?://\S+", "[链接]", " ".join(value.split()), flags=re.I)
+        return value[:limit]
+
+    for item in result.get("items", ())[:8]:
+        if not isinstance(item, dict) or not isinstance(item.get("url"), str):
+            continue
+        reference = resolve(item["url"])
+        title = field(item.get("title"), 95)
+        if not title or not reference or reference.kind != "video" or not reference.native_id.startswith("BV"):
+            continue
+        detail = " · ".join(filter(None, (field(item.get("author"), 32), field(item.get("duration"), 12))))
+        lines.append(f"{len(lines)}. {title}" + (f" · {detail}" if detail else "") + "\n" + reference.url)
+    if len(lines) == 1:
+        return "这一页没有可展示的 B 站视频。"
+    lines.append("想读其中一条，请发送它的链接并说明要阅读。")
+    if type(page) is int and 1 <= page < MAX_SEARCH_PAGE:
+        lines.append("查下一页可用 /bili results next。")
+    return "\n\n".join(lines)
 
 
 def public_query(value):
@@ -94,7 +138,7 @@ async def discover_videos(query, seen):
 
 async def search_videos(query, page=1):
     query = public_query(query)
-    if type(page) is not int or not 1 <= page <= 3:
+    if type(page) is not int or not 1 <= page <= MAX_SEARCH_PAGE:
         raise ValueError("Unsupported search page")
 
     def search():
