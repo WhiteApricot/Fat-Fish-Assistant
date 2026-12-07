@@ -61,6 +61,72 @@ class BiliWhaleReceiptTests(unittest.TestCase):
                                  {"status": "not_submitted", "reason": "profile_of_tool"})
                 self.assertFalse(marker.exists())
 
+    def test_dynamic_submission_accepts_exact_native_id_and_rejects_conflicting_alias(self):
+        import json
+        import os
+        from pathlib import Path
+        import shutil
+        import subprocess
+        import tempfile
+
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("Node is unavailable")
+        bridge = Path(__file__).resolve().parents[1] / "src/fat_fish/external_platform/bili_dynamic_post.mjs"
+        request = {"jsonrpc": "2.0", "id": 1, "method": "publication/submit", "params": {"body": "fixture"}}
+        approval = {"jsonrpc": "2.0", "id": "authorize", "result": True}
+        command = """
+const csrf = '1234567890abcdef1234567890abcdef'
+const headers = {cookie: 'bili_jct=' + csrf}
+await fetch('https://api.bilibili.com/x/web-interface/nav', {headers})
+await fetch('https://api.bilibili.com/x/dynamic/feed/create/dyn', {method: 'POST', headers,
+  body: JSON.stringify({csrf, dyn_req: {scene: 1, meta: {}, content: {contents: [
+    {type: 1, raw_text: 'fixture', biz_id: ''},
+  ]}}})})
+"""
+        for conflict in (False, True):
+            with self.subTest(conflict=conflict), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                (root / "lib").mkdir()
+                (root / "commands").mkdir()
+                (root / "commands/dynamic.mjs").write_text(command, encoding="utf-8")
+                (root / "lib/bili-api.mjs").write_text(
+                    "export const signWbi = ({csrf}) => 'csrf=' + csrf + '&wts=10&w_rid=' + 'a'.repeat(32)",
+                    encoding="utf-8",
+                )
+                (root / "lib/json-exact.mjs").write_text(
+                    "export async function exactJson(response) { return JSON.parse("
+                    "(await response.text()).replace('1234567890123456789', '\"1234567890123456789\"')) }",
+                    encoding="utf-8",
+                )
+                preflight = root / "preflight.mjs"
+                fields = '"dyn_id":1234567890123456789' + (',"dyn_id_str":"1234567890123456788"' if conflict else "")
+                preflight.write_text(
+                    "globalThis.fetch = async (url, options) => { const endpoint = new URL(url); "
+                    "if (endpoint.pathname.endsWith('/nav')) "
+                    "return Response.json({code:0,data:{isLogin:true,mid:42}}); "
+                    "if (endpoint.searchParams.get('csrf') !== '1234567890abcdef1234567890abcdef' "
+                    "|| endpoint.searchParams.get('wts') !== '10' || JSON.parse(options.body).csrf !== undefined "
+                    "|| JSON.parse(options.body).dyn_req.content.contents[0].raw_text !== 'fixture') "
+                    "throw new Error('CSRF request contract mismatch'); "
+                    "return new Response(" + json.dumps('{"code":0,"data":{' + fields + "}}") + ") }",
+                    encoding="utf-8",
+                )
+                process = subprocess.run([node, "--import", preflight.as_uri(), str(bridge), str(root), "42"],
+                    input=json.dumps(request) + "\n" + json.dumps(approval) + "\n",
+                    text=True, capture_output=True, timeout=12,
+                    env={name: value for name, value in os.environ.items()
+                         if name.upper() in {"PATH", "SYSTEMROOT", "WINDIR"}})
+                frames = [json.loads(line) for line in process.stdout.splitlines()]
+                self.assertEqual(frames[0]["method"], "publication/authorize")
+                if conflict:
+                    self.assertEqual(process.returncode, 0, process.stderr)
+                    self.assertEqual(frames[1]["result"],
+                                     {"status": "unknown", "platform": {"http": 200, "code": 0}})
+                else:
+                    self.assertEqual(process.returncode, 0, process.stderr)
+                    self.assertEqual(frames[1]["result"], {"id": "1234567890123456789"})
+
     def test_code_zero_without_read_back_remains_unconfirmed(self):
         with self.assertRaises(ValueError):
             comment_result({"code": 0, "data": {"rpid_str": "1002"}}, go=True, exit_code=0,

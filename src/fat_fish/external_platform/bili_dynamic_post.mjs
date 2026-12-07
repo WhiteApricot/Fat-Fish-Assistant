@@ -23,11 +23,13 @@ if (image && (!imagePath || !/^[a-f0-9]{64}$/.test(call.params.sha256) ||
     !Number.isSafeInteger(call.params.width) || !Number.isSafeInteger(call.params.height))) process.exit(2)
 const fetch = globalThis.fetch
 let loginCookie
+let wbiImages
 let upload
 let attemptedUpload = false
 let attemptedPublish = false
 let submitted = false
 let resultId
+let platformReceipt
 
 async function authorize(stage) {
   const id = image ? 'authorize-' + stage : 'authorize'
@@ -56,6 +58,7 @@ globalThis.fetch = async (address, options = {}) => {
         (loginCookie && loginCookie !== cookie))
       throw new Error('Publication account mismatch')
     loginCookie = cookie
+    wbiImages = nav.data.wbi_img
     return response
   }
   if (method !== 'POST' || !loginCookie || loginCookie !== cookie)
@@ -84,7 +87,11 @@ globalThis.fetch = async (address, options = {}) => {
 
   if (url.pathname !== '/x/dynamic/feed/create/dyn' || attemptedPublish || (image && !upload))
     throw new Error('Unexpected dynamic creation request')
-  const request = JSON.parse(options.body).dyn_req
+  const body = JSON.parse(options.body)
+  const csrf = /(?:^|;\s*)bili_jct=([a-fA-F0-9]{32})(?:;|$)/.exec(loginCookie)?.[1]
+  if (!csrf || body?.csrf !== csrf || Object.keys(body).sort().join(',') !== 'csrf,dyn_req')
+    throw new Error('Publication CSRF scope mismatch')
+  const request = body.dyn_req
   const contents = request?.content?.contents
   if (request?.scene !== (image ? 2 : 1) || !Array.isArray(contents) || contents.length !== 1 ||
       contents[0].type !== 1 || contents[0].raw_text !== text || contents[0].biz_id !== '' ||
@@ -93,12 +100,19 @@ globalThis.fetch = async (address, options = {}) => {
     throw new Error('Publication payload mismatch')
   if (image && (!/^\d+$/.test(url.searchParams.get('wts') ?? '') || !/^[a-f0-9]{32}$/.test(url.searchParams.get('w_rid') ?? '')))
     throw new Error('Missing signed dynamic request')
+  const { signWbi } = await import(pathToFileURL(path.join(tools, 'lib', 'bili-api.mjs')).href)
+  url.search = signWbi({ csrf }, wbiImages)
   attemptedPublish = true
   await authorize('create')
-  const response = await fetch(address, { ...options, redirect: 'error' })
-  const result = await response.clone().json()
-  const id = result.data?.dyn_id_str
-  if (response.ok && result.code === 0 && typeof id === 'string' && /^[1-9][0-9]{0,23}$/.test(id)) resultId = id
+  const response = await fetch(url.href, { ...options, body: JSON.stringify({ dyn_req: request }), redirect: 'error' })
+  const { exactJson } = await import(pathToFileURL(path.join(tools, 'lib', 'json-exact.mjs')).href)
+  const result = await exactJson(response.clone())
+  if (Number.isSafeInteger(result?.code)) platformReceipt = { http: response.status, code: result.code }
+  const ids = [result.data?.dyn_id_str, result.data?.dyn_id]
+    .filter(value => value !== undefined && value !== null)
+    .map(value => typeof value === 'string' || Number.isSafeInteger(value) ? String(value) : '')
+  if (response.ok && result.code === 0 && ids.length && /^[1-9][0-9]{0,23}$/.test(ids[0]) &&
+      ids.every(id => id === ids[0])) resultId = ids[0]
   return response
 }
 process.argv = image ? [process.execPath, script, '--image', imagePath, '--text', text, '--go']
@@ -111,6 +125,7 @@ const finish = result => {
 const finishTool = code => {
   if (code === 0 && resultId) return finish(image ? { id: resultId, image: upload.img_src } : { id: resultId })
   if (!submitted) return finish({ status: 'not_submitted', reason: code === 3 ? 'profile_of_tool' : 'preflight' })
+  if (platformReceipt) return finish({ status: 'unknown', platform: platformReceipt })
   exit(code === 0 ? 3 : code)
 }
 class ToolExit extends Error {

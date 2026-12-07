@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import logging
 from pathlib import Path
 import re
 
@@ -9,6 +10,9 @@ from fat_fish.communication.model import NotSubmitted
 from fat_fish.external_platform.dsh_stdio import DshProtocolError, DshStdio
 from fat_fish.external_platform.tool_scratch import tool_scratch
 from fat_fish.integrations.bilibili_read import whale_tool_environment
+
+
+logger = logging.getLogger(__name__)
 
 
 class WhaleTextPublisher:
@@ -97,4 +101,13 @@ class WhaleTextPublisher:
         if isinstance(result, dict) and result.get("status") == "not_submitted" and not checked:
             reason = result.get("reason")
             raise NotSubmitted(reason if reason in ("profile_of_tool", "preflight") else "preflight")
-        return result if checked == len(stages) and isinstance(result, dict) else None
+        if checked == len(stages) and isinstance(result, dict):
+            if result.get("status") == "unknown":
+                receipt = result.get("platform")
+                if (isinstance(receipt, dict) and type(receipt.get("http")) is int
+                        and type(receipt.get("code")) is int):
+                    logger.info("Bilibili publication needs reconciliation (HTTP %d, platform code %d)",
+                                receipt["http"], receipt["code"])
+                return None
+            return result
+        return None
