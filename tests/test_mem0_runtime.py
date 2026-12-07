@@ -197,6 +197,19 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(explicit_link_read("Search for pages related to " + url))
         self.assertFalse(explicit_link_read("Search for more and read " + url))
 
+    async def test_recall_uses_persisted_platform_and_leaves_legacy_origin_unknown(self):
+        from fat_fish.communication.model import key
+
+        source = key(key("bilibili", "fixture", "bot", "private", "peer", "dm"), "peer")
+        self.runtime.authorize_source = lambda ref, principal: ref == source and principal == "principal"
+        await self.runtime.submit(SourceEvent("from-bili", self.scope, "recorded message", "principal",
+                                              authorization_ref=source))
+        recorded, = await self.evidence("recorded message")
+        self.assertEqual(recorded.recorded_platform, "bilibili")
+        await self.runtime.submit(SourceEvent("legacy", self.scope, "legacy message", "principal"))
+        hits = await self.evidence("legacy message")
+        self.assertIsNone(next(hit for hit in hits if hit.text == "legacy message").recorded_platform)
+
     async def test_automatic_recall_rejects_low_and_missing_cosine(self):
         await self.runtime.submit(SourceEvent("one", self.scope, "unrelated", "principal"))
         await self.runtime.submit(SourceEvent("two", self.scope, "related", "principal"))

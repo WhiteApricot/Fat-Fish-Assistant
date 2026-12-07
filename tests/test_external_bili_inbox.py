@@ -447,7 +447,7 @@ class BiliDeliveryTests(unittest.IsolatedAsyncioTestCase):
 export const looksLikeJct = () => true''',
                 "tools/lib/msgfeed.mjs": "export const makeHeaders = () => ({})",
                 "tools/lib/json-exact.mjs": "export const exactJson = response => response.json()",
-                "tools/lib/traffic.mjs": '''import { appendFileSync } from 'node:fs'
+                "tools/lib/traffic.mjs": '''import { appendFileSync, existsSync } from 'node:fs'
 import path from 'node:path'
 export async function guardedFetch(url, options) {
   if (url === 'https://api.bilibili.com/x/web-interface/nav' && options.redirect === 'error')
@@ -460,6 +460,8 @@ export async function guardedFetch(url, options) {
   if (msg.get('msg[sender_uid]') !== '123' || msg.get('msg[receiver_id]') !== '456' ||
       JSON.parse(msg.get('msg[content]')).content !== 'fixture') throw Error('Unexpected payload')
   appendFileSync(path.join(process.env.USERPROFILE,'submissions.txt'), 'one\\n')
+  if (existsSync(path.join(process.env.USERPROFILE,'fixture-reject')))
+    return new Response(JSON.stringify({code:-412,message:'fixture response hidden'}), {status:429})
   return new Response(JSON.stringify({code:0,data:{msg_key_str:'98765432109876543'}}))
 }''',
                 "profile/.bili-ai/credentials.json": "{}",
@@ -479,6 +481,13 @@ export async function guardedFetch(url, options) {
             self.assertGreater(stamp, 0)
             self.assertEqual(submissions.read_text().splitlines(), ["one"])
             allowed.assert_awaited_once()
+            (profile / "fixture-reject").touch()
+            with self.assertLogs("fat_fish.external_platform.bili_dm_reply", level="WARNING") as logs:
+                with self.assertRaises(OSError):
+                    await publisher.reply("456", "fixture", allowed)
+            self.assertIn("http=429, code=-412", logs.output[0])
+            self.assertNotIn("fixture response hidden", logs.output[0])
+            self.assertEqual(submissions.read_text().splitlines(), ["one", "one"])
 
     async def test_service_regrant_rebaselines_and_drops_old_staged_text(self):
         from unittest.mock import AsyncMock

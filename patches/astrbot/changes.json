@@ -149,7 +149,7 @@
   {
     "path": "astrbot/core/pipeline/respond/stage.py",
     "before": "b005932bfed844a001bc42627088df7fb498fba470e0f2ea7c0e1215f180f592",
-    "after": "f161fbe01bd4d635419b871cb050605bee948b0f3d7f3cc08e32a0ea22f893bc",
+    "after": "31795736c54941a9e45840a0a72e017ed0208f0f33bc6ef5586575c7e7e77c10",
     "edits": [
       {
         "start": 0,
@@ -157,6 +157,15 @@
         "old": [],
         "new": [
           "# Modified for Fat-Fish-Assistant integration on 2026-10-29; see vendor-lock changes.json and THIRD_PARTY_NOTICES.md.\n"
+        ]
+      },
+      {
+        "start": 156,
+        "end": 156,
+        "old": [],
+        "new": [
+          "        if event.get_extra(\"_ffa_single_native_reply\"):\n",
+          "            return False\n"
         ]
       },
       {

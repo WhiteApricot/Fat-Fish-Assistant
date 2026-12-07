@@ -1,5 +1,6 @@
 """Contract tests for the AstrBot boundary; runtime/model integration is tested separately."""
 import asyncio
+import json
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -88,6 +89,30 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("保留人格", request.system_prompt)
         self.assertNotIn("memorize_long_term_memory", request.system_prompt)
         self.assertIn("自动筛选合格事实", request.system_prompt)
+
+    async def test_memory_attribution_is_independent_of_the_current_chat(self):
+        from dataclasses import replace
+
+        event = self.event("我在哪个平台说的？", platform="qq")
+        message = event.get_extra("_ffa_message_event")
+        scope = self.bridge.scope(message.conversation, "principal")
+        original_recall = self.bridge.runtime.recall
+        legacy, = await original_recall(message.text, (scope,))
+        bili = replace(legacy, memory_id="bili", recorded_platform="bilibili")
+
+        async def recall(*args, **kwargs):
+            return [legacy, bili]
+
+        self.bridge.runtime.recall = recall
+        request = SimpleNamespace(system_prompt="")
+        await self.bridge.augment(event, request)
+        evidence = json.loads(request.system_prompt.splitlines()[-1])
+        self.assertEqual([row["记录平台"] for row in evidence], [None, "B 站"])
+        self.assertIn("不能根据当前聊天平台", request.system_prompt)
+        response = await self.bridge.command(event, message, event.get_extra("_ffa_platform_admission"),
+                                             ["/memory", "search", "桂花茶"])
+        self.assertIn("记录平台：B 站", response)
+        self.assertIn("记录平台：无法确认", response)
 
     async def test_revoked_evidence_blocks_later_send(self):
         event = self.event("我喜欢什么")

@@ -3062,13 +3062,21 @@ class PlatformGateway:
                     if event.get_extra("_ffa_original_input") is None:
                         self._record_group_reply(message, admission, event,
                                                  result.get_plain_text() if hasattr(result, "get_plain_text") else "")
-            return await runtime.reply(message, admission, sequence, send,
-                                       ready=ready_for_reply,
-                                       commit=turn.commit if turn else None,
-                                       after_submit=after_submit, check_on_submit=fenced_send is not None,
-                                       verify_receipt=verify_fenced if fenced_send is not None else None,
-                                       persistent=fenced_send is not None or
-                                       getattr(slot.provider, "native_platform", None) == "aiocqhttp")
+            try:
+                return await runtime.reply(message, admission, sequence, send,
+                                           ready=ready_for_reply,
+                                           commit=turn.commit if turn else None,
+                                           after_submit=after_submit, check_on_submit=fenced_send is not None,
+                                           verify_receipt=verify_fenced if fenced_send is not None else None,
+                                           persistent=fenced_send is not None or
+                                           getattr(slot.provider, "native_platform", None) == "aiocqhttp")
+            except OSError:
+                if fenced_send is None:
+                    raise
+                # The transport ledger already records the failure. Keep private text
+                # out of the upstream response stage's error log.
+                event.set_extra("_ffa_unverified_native_reply", True)
+                return False
 
         async def checked_stream(generator, *args, **kwargs):
             nonlocal sequence

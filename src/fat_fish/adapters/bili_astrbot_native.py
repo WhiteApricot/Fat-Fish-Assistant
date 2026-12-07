@@ -51,5 +51,6 @@ def create_chat_event(message, publisher, reader, completion):
 
     event = BiliChatEvent(message.text, payload, meta, payload.session_id)
     event.set_extra("_ffa_bili_native_completion", completion)
+    event.set_extra("_ffa_single_native_reply", True)
     return event
 

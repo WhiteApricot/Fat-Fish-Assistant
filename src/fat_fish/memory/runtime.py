@@ -28,6 +28,20 @@ def _key(*values):
     return sha256(json.dumps(values, ensure_ascii=False).encode()).hexdigest()
 
 
+def _recorded_platform(authorization_ref):
+    try:
+        reference = json.loads(authorization_ref)
+        if not isinstance(reference, list) or len(reference) != 2:
+            return None
+        room = json.loads(reference[0])
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(room, list) or len(room) != 6 or not all(isinstance(value, str) for value in room):
+        return None
+    platform, _, _, kind, _, _ = room
+    return platform if kind in {"private", "group"} and platform in {"qq", "lark", "bilibili"} else None
+
+
 @dataclass(frozen=True)
 class Scope:
     tenant: str
@@ -88,6 +102,7 @@ class Evidence:
     score: float | None = None
     semantic_score: float | None = None
     synopsis: str | None = None
+    recorded_platform: str | None = None
 
 
 @dataclass(frozen=True)
@@ -741,7 +756,8 @@ class MemoryRuntime:
                                              recipient, purpose if recipient else None,
                                              card["id"] if card else None, card["version"] if card else None,
                                              score if type(score) in (int, float) and math.isfinite(score) else None,
-                                             semantic if finite else None))
+                                             semantic if finite else None,
+                                             recorded_platform=_recorded_platform(row["authorization_ref"])))
                     remaining -= len(value.encode())
                     if len(evidence) >= self.top_k:
                         break

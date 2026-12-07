@@ -31,6 +31,8 @@ async function device() {
 }
 
 let submitted = false
+let httpStatus = null
+let remoteCode = null
 try {
   const { credentials, headers, guardedFetch, exactJson } = await boundAccount(tools, bot)
   const relation = await guardedFetch('https://api.bilibili.com/x/relation?fid=' + peer, { headers, redirect: 'error' })
@@ -53,12 +55,15 @@ try {
     method: 'POST', headers: { ...headers, 'content-type': 'application/x-www-form-urlencoded' },
     body: body.toString(), redirect: 'error',
   })
+  httpStatus = response.status
   const result = await exactJson(response)
+  remoteCode = Number.isSafeInteger(result.code) ? result.code : null
   const id = String(result.data?.msg_key_str ?? result.data?.msg_key ?? '')
   if (!response.ok || result.code !== 0 || !uid.test(id)) throw new Error('DM receipt unavailable')
   send({ id: call.id, result: { id, timestamp } })
 } catch {
-  send({ id: call.id, result: { status: submitted ? 'unknown' : 'not_submitted' } })
+  send({ id: call.id, result: { status: submitted ? 'unknown' : 'not_submitted',
+    http_status: httpStatus, remote_code: remoteCode } })
 } finally {
   input.close()
 }
