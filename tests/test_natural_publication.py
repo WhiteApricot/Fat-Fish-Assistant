@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 from fat_fish.communication.model import Account, ChatKind, Conversation, ProviderId
 from fat_fish.core.identity import Role
+from fat_fish.external_platform.bili_plain_text import bili_plain_text
 from fat_fish.gateway.platform_gateway import PlatformGateway
 from fat_fish.gateway.publication_request import publication_request
 
@@ -94,7 +95,10 @@ class NaturalPublicationTests(unittest.IsolatedAsyncioTestCase):
             {"role": "user", "content": "手机号：这个字段不允许引用"},
             {"role": "tool", "content": "tool secret should never be copied"},
         ]))
-        model = AsyncMock(return_value=SimpleNamespace(completion_text="每天记得喝水，也别熬夜。"))
+        model = AsyncMock(return_value=SimpleNamespace(completion_text=(
+            "# 提醒清单\n\n| 事项 | 方式 |\n| --- | --- |\n"
+            "| **喝水** | 随时提醒 |\n| 按时睡觉 | 别熬夜 |\n\n每天记得喝水，也别熬夜。"
+        )))
         gateway.context = SimpleNamespace(
             get_using_provider_async=AsyncMock(return_value=SimpleNamespace(text_chat=model)),
             conversation_manager=SimpleNamespace(get_curr_conversation_id=AsyncMock(return_value="conversation"),
@@ -117,4 +121,11 @@ class NaturalPublicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private.png", material)
         preview = gateway._send_command_receipt.await_args.args[2]
         self.assertIn("每天记得喝水，也别熬夜", preview)
+        self.assertIn("喝水 · 随时提醒", preview)
+        self.assertNotIn("|", preview)
+        self.assertNotIn("**", preview)
         self.assertIn("/confirm", preview)
+
+    def test_plain_text_keeps_topics_and_links_without_markdown_formatting(self):
+        body = "# 标题\n---\n1. **喝水**\n- 睡觉\n[示例](https://www.bilibili.com)\n#日常#"
+        self.assertEqual(bili_plain_text(body), "标题\n1、喝水\n· 睡觉\n示例（https://www.bilibili.com）\n#日常#")
