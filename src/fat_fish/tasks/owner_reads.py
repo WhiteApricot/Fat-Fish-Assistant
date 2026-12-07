@@ -126,6 +126,15 @@ class OwnerReadTasks:
                                  reply_auto_revision=revision, priority=3)
         return self._enqueue(message, principal, intent.target, reply_candidates=options)
 
+    def submit_favorite_state(self, message, principal, parent):
+        from fat_fish.external_platform.bili_comment_post import CommentIntent
+
+        intent = self.verified_reply_target(message, principal, parent)
+        folder = os.getenv("FFA_BILI_FAVORITE_FOLDER_ID")
+        if intent.comment_type != 1 or not CommentIntent._id(folder):
+            raise ValueError("Favorite state requires an admitted private folder and video")
+        return self._enqueue(message, principal, intent.target, favorite_state={"aid": intent.oid, "folder": folder})
+
     def submit_subtitles(self, message, principal, parent, *, part, language):
         if type(part) is not int or not 1 <= part <= 100 or not re.fullmatch(r"[A-Za-z0-9-]{1,24}", language):
             raise ValueError("Unsupported subtitle track")
@@ -450,6 +459,10 @@ class OwnerReadTasks:
             result = await bilibili_read.read_target_thread(seed["target"], **thread)
         elif comments := seed.get("comments"):
             result = await bilibili_read.read_target_comments(seed["target"], **comments)
+        elif favorite := seed.get("favorite_state"):
+            from fat_fish.external_platform.bili_favorite_state import read_favorite_state
+
+            result = await read_favorite_state(seed["target"], **favorite)
         elif candidates := seed.get("reply_candidates"):
             from fat_fish.external_platform.bili_reply_candidates import read_reply_candidates
 
@@ -468,7 +481,8 @@ class OwnerReadTasks:
             result = json.loads(await bilibili_read.read_target(seed["target"], include_comments=True, **options))
         if not await can_read():
             raise PermissionError("Owner external read grant changed")
-        if (self.summarizer is not None and not any(key in seed for key in ("comments", "thread", "subtitles", "search", "frames", "creator", "reply_candidates"))
+        if (self.summarizer is not None and not any(key in seed for key in (
+                "comments", "thread", "subtitles", "search", "frames", "creator", "reply_candidates", "favorite_state"))
                 and result.get("status") in {"partial", "complete"}
                 and result.get("authentication") != "verified_bot"):
             return ReadSlice({"summary_evidence": result}, resume_after=0)
@@ -477,7 +491,12 @@ class OwnerReadTasks:
     def status(self, message, principal, task_id):
         if not self.authorized(message, principal):
             raise PermissionError("Owner external reading is disabled")
-        return self.store.status(self.namespace(message, principal), task_id, account_current=self._account_current)
+        def scope_current(seed):
+            favorite = seed.get("favorite_state")
+            return (self._account_current(seed) and
+                    (favorite is None or favorite["folder"] == os.getenv("FFA_BILI_FAVORITE_FOLDER_ID")))
+
+        return self.store.status(self.namespace(message, principal), task_id, account_current=scope_current)
 
 
     def cancel(self, message, principal, task_id):

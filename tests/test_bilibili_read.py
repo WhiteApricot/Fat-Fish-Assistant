@@ -277,6 +277,40 @@ class BilibiliReadTests(unittest.TestCase):
         self.assertEqual(result["status"], "partial")
 
 
+class BilibiliFavoriteReceiptTests(unittest.IsolatedAsyncioTestCase):
+    async def test_requires_scoped_boolean_receipt_and_discards_a_changed_folder(self):
+        import json
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+        from fat_fish.external_platform.bili_favorite_state import read_favorite_state
+
+        url = "https://www.bilibili.com/video/BV1FAke00000"
+        with TemporaryDirectory() as directory:
+            cli = Path(directory) / "bili.mjs"
+            cli.touch()
+            env = {"FFA_BILI_WHALE_CLI": str(cli), "FFA_BILI_WHALE_PROFILE_DIR": directory,
+                   "FFA_BILI_BOT_UID": "42", "FFA_BILI_FAVORITE_FOLDER_ID": "74"}
+            receipt = {"bot": "42", "folder": "74", "bvid": "BV1FAke00000", "aid": "80", "present": False}
+            with patch.dict(os.environ, env), patch(
+                "fat_fish.external_platform.bili_favorite_state._run_read_process"
+            ) as run:
+                run.return_value = SimpleNamespace(returncode=0, stdout=json.dumps(receipt))
+                self.assertEqual((await read_favorite_state(url, aid="80", folder="74"))["status"], "absent")
+                self.assertEqual(run.call_args.args[0][-4:], ["42", "74", "BV1FAke00000", "80"])
+                for changed in ({"bot": "43"}, {"folder": "99"}, {"aid": "81"}, {"present": 0}):
+                    run.return_value.stdout = json.dumps({**receipt, **changed})
+                    response = await read_favorite_state(url, aid="80", folder="74")
+                    self.assertEqual(response["status"], "unavailable")
+
+                def rebound(*_, **__):
+                    os.environ["FFA_BILI_FAVORITE_FOLDER_ID"] = "75"
+                    return SimpleNamespace(returncode=0, stdout=json.dumps(receipt))
+
+                run.side_effect = rebound
+                with self.assertRaises(PermissionError):
+                    await read_favorite_state(url, aid="80", folder="74")
+
+
 class BilibiliChatRoutingTests(unittest.IsolatedAsyncioTestCase):
     async def test_explicit_dynamic_read_routes_before_model_without_card_capture(self):
         await self.check_dynamic_route(revoke=False)

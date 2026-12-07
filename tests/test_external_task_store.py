@@ -478,6 +478,17 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             candidate_read.assert_awaited_once_with(url, oid="42", comment_type=1)
             self.assertEqual(tasks.status(message, "owner-id", candidates)["result"], candidate_read.return_value)
 
+            favorite_read = AsyncMock(return_value={"status": "present"})
+            with patch.dict("os.environ", {"FFA_BILI_FAVORITE_FOLDER_ID": "91"}), patch(
+                "fat_fish.external_platform.bili_favorite_state.read_favorite_state", favorite_read,
+            ):
+                favorite = tasks.submit_favorite_state(replace(message, message_id="favorite"), "owner-id", parent)
+                self.assertTrue(await tasks.scheduler.executor.run_once())
+                favorite_read.assert_awaited_once_with(url, aid="42", folder="91")
+                self.assertEqual(tasks.status(message, "owner-id", favorite)["result"], {"status": "present"})
+                with patch.dict("os.environ", {"FFA_BILI_FAVORITE_FOLDER_ID": "92"}):
+                    self.assertEqual(tasks.status(message, "owner-id", favorite)["state"], "expired")
+
 
     async def test_bot_authenticated_dynamic_stays_out_of_dsh(self):
         from types import SimpleNamespace
