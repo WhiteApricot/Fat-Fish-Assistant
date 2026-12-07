@@ -32,7 +32,9 @@ from fat_fish.commands.registry import ROUTES, Command, CommandRegistry, is_look
 from fat_fish.reminders.dispatch import ReminderAccess
 from fat_fish.memory.gateway_runtime import IDENTITY_DATABASE, Mem0GatewayMemory
 from fat_fish.gateway.media_ingress import UnsupportedMedia, prepare_media
-from fat_fish.gateway.publication_request import generate_publication, needs_previous_source, publication_request
+from fat_fish.gateway.publication_request import (
+    generate_publication, needs_previous_source, publication_history, publication_request,
+)
 from fat_fish.integrations.text_files import release_attachments, upload_attachments
 from fat_fish.integrations.voice_input import VOICE_UNAVAILABLE
 from fat_fish.gateway.chat_turn import ChatTurns, Superseded
@@ -1109,7 +1111,8 @@ class PlatformGateway:
 
     async def _natural_bili_publication(self, runtime, message, admission, event, request, allowed):
         from fat_fish.external_platform.publication import PublicationStore
-        from fat_fish.integrations.bilibili_read import read_target, resolve
+        from fat_fish.integrations.bilibili_read import claims, read_target, resolve
+        from fat_fish.integrations.web_search import URL
 
         action, instruction = request
         principal = admission.principal_id
@@ -1139,11 +1142,15 @@ class PlatformGateway:
         def current():
             return allowed() and self.pending.peek(actor, room) == preparing
 
-        links = re.findall(r"https?://[^\s，。！？、]+", instruction)
+        chat, recent_history_source = await publication_history(self.context, event.unified_msg_origin)
+        if not await asyncio.to_thread(current):
+            return "本次发布要求已变化或过期。"
+        links = [url for url in URL.findall(instruction) if claims(url)]
         if links or (previous is None and needs_previous_source(instruction)):
             recent = self._recent_bili_sources.get((*actor, room))
+            recent_url = recent[1] if recent and time.monotonic() - recent[0] < 600 else recent_history_source
             source = (resolve(links[0]) if len(links) == 1 else
-                      resolve(recent[1]) if not links and recent and time.monotonic() - recent[0] < 600 else None)
+                      resolve(recent_url) if not links and recent_url else None)
             if source is None:
                 self.pending.consume_latest(actor, room)
                 return "请提供一个明确的 B 站链接，我需要公开来源才能起草。"
@@ -1162,7 +1169,7 @@ class PlatformGateway:
         if not await asyncio.to_thread(current):
             return "本次发布要求已变化或过期。"
         body = await generate_publication(self.context, event.unified_msg_origin, instruction, evidence=evidence,
-                                          previous=previous["payload"]["body"] if previous else None)
+                                          previous=previous["payload"]["body"] if previous else None, chat=chat)
         if not await asyncio.to_thread(current):
             return "本次发布要求已变化或过期。"
         if body is None:

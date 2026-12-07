@@ -76,3 +76,45 @@ class NaturalPublicationTests(unittest.IsolatedAsyncioTestCase):
         gateway._remember_bili_quote(verified, message, owner)
         other = Conversation(provider, "bot", ChatKind.PRIVATE, "other-room", "other-peer")
         self.assertNotIn((owner.principal_id, sender.storage_key, other.storage_key), gateway._recent_bili_sources)
+
+    async def test_text_only_post_uses_recent_conversation_and_does_not_read_bilibili(self):
+        gateway = PlatformGateway(private=Path(self.enterContext(tempfile.TemporaryDirectory())))
+        gateway._send_command_receipt = AsyncMock(return_value="submitted")
+        provider = ProviderId("qq", "instance")
+        sender = Account(provider, "owner")
+        room = Conversation(provider, "bot", ChatKind.PRIVATE, "owner", "owner")
+        owner = SimpleNamespace(role=Role.OWNER, principal_id="principal")
+        runtime = SimpleNamespace(authorize=lambda _: owner)
+        event = SimpleNamespace(unified_msg_origin="current-private-scope", get_extra=lambda *args: None)
+        conversation = SimpleNamespace(user_id=event.unified_msg_origin, history=json.dumps([
+            {"role": "system", "content": "system prompt should never be copied"},
+            {"role": "user", "content": "每天记得提醒我喝水"},
+            {"role": "assistant", "content": [{"type": "text", "text": "也要提醒你按时睡觉"},
+                                               {"type": "image_url", "image_url": {"url": "file://private.png"}}]},
+            {"role": "user", "content": "手机号：这个字段不允许引用"},
+            {"role": "tool", "content": "tool secret should never be copied"},
+        ]))
+        model = AsyncMock(return_value=SimpleNamespace(completion_text="每天记得喝水，也别熬夜。"))
+        gateway.context = SimpleNamespace(
+            get_using_provider_async=AsyncMock(return_value=SimpleNamespace(text_chat=model)),
+            conversation_manager=SimpleNamespace(get_curr_conversation_id=AsyncMock(return_value="conversation"),
+                                                  get_conversation=AsyncMock(return_value=conversation)),
+        )
+        text = "你去发个B站动态，宣誓自己每天都要提醒主人做该做的事"
+        message = SimpleNamespace(text=text, event_id="plain-post", sender=sender, conversation=room, media=())
+        with patch("fat_fish.integrations.bilibili_read.read_target", new_callable=AsyncMock) as reader:
+            result = await gateway._natural_bili_publication(runtime, message, owner, event,
+                                                            publication_request(text), lambda: True)
+            self.assertIsNone(result)
+            reader.assert_not_awaited()
+        payload = json.loads(model.await_args.kwargs["prompt"])
+        self.assertIsNone(payload["公开来源证据"])
+        material = json.dumps(payload["同一私聊近期背景"], ensure_ascii=False)
+        self.assertIn("喝水", material)
+        self.assertIn("按时睡觉", material)
+        self.assertNotIn("手机号", material)
+        self.assertNotIn("should never be copied", material)
+        self.assertNotIn("private.png", material)
+        preview = gateway._send_command_receipt.await_args.args[2]
+        self.assertIn("每天记得喝水，也别熬夜", preview)
+        self.assertIn("/confirm", preview)
