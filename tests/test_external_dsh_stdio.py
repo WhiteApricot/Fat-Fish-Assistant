@@ -254,6 +254,28 @@ class DshEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, {"status": "generated", "text": "摘要"})
 
 
+    async def test_engagement_rejects_unavailable_action_and_model_supplied_target(self):
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.external_platform.dsh_evidence import DshEvidenceSummarizer
+
+        runner = DshEvidenceSummarizer(None, model="fixture")
+        evidence = {"source": {"url": "https://www.bilibili.com/opus/1234"}, "text": "公开阅读材料"}
+        decisions = [
+            '{"action":"comment","text":"这里不许可评论"}',
+            '{"action":"like","text":"正文与内容相关","target":"另一个目标"}',
+            '{"action":"like","text":"正文与内容相关"}',
+        ]
+        complete = AsyncMock(side_effect=decisions)
+        with patch.object(runner, "_complete", complete):
+            async def choose():
+                return await runner.suggest_engagement(None, evidence, "Bot 的探索主题", ("like",), AsyncMock())
+
+            self.assertIsNone(await choose())
+            self.assertIsNone(await choose())
+            self.assertEqual(await choose(), {"action": "like", "text": "正文与内容相关"})
+        self.assertIn('"choices": ["like"]', complete.await_args.args[1])
+
+
 class PublicationTransportTests(unittest.IsolatedAsyncioTestCase):
     async def test_trusted_reverse_callback_blocks_publish_before_result(self):
         import os

@@ -20,7 +20,8 @@ from fat_fish.tasks.store import TaskStore
 
 
 class OwnerReadTasks:
-    def __init__(self, path, runtime, settings, *, summarizer=None, memory_handoff=None, maintenance=None, autonomous_comments=None):
+    def __init__(self, path, runtime, settings, *, summarizer=None, memory_handoff=None, maintenance=None,
+                 autonomous_comments=None, autonomous_likes=None):
         self.store = TaskStore(path)
         self.runtime = runtime
         self.settings = settings
@@ -28,6 +29,7 @@ class OwnerReadTasks:
         self.memory_handoff = memory_handoff
         self.daily_summary = None
         self.autonomous_comments = autonomous_comments
+        self.autonomous_likes = autonomous_likes
         self.scheduler = ReadScheduler(ReadExecutor(self.store, self._slice, timeout=45),
                                        enqueue_due=self.enqueue_due, maintenance=maintenance)
 
@@ -386,6 +388,64 @@ class OwnerReadTasks:
         status = "skipped" if observed["status"] == "sampled" else observed["status"]
         return ReadSlice({"status": status}, failed=status == "unavailable")
 
+    def _engagement_revisions(self, owner, evidence):
+        options = {}
+        if self.autonomous_likes is not None:
+            revision = self.autonomous_likes.revision(owner, evidence)
+            if revision is not None:
+                options["like"] = revision
+        coords = evidence.get("metadata", {}).get("comment_target") or {}
+        if self.autonomous_comments is not None and coords.get("oid") and coords.get("type") in {11, 17}:
+            revision = self.autonomous_comments.revision()
+            if revision is not None:
+                options["comment"] = revision
+        return options
+
+    async def _engagement_slice(self, lease, message, scope, authorize):
+        seed = lease.payload
+        checkpoint = lease.checkpoint
+        evidence = checkpoint["engagement_evidence"]
+        allowed = checkpoint["engagement_revisions"]
+        owner = seed["principal"]
+
+        def live():
+            return authorize() and self.store.authorizes_effect(lease)
+
+        async def current_actions():
+            if not await asyncio.to_thread(live):
+                return {}
+            current = await asyncio.to_thread(self._engagement_revisions, owner, evidence)
+            return {name: revision for name, revision in allowed.items() if current.get(name) == revision}
+
+        if not (permitted := await current_actions()):
+            return ReadSlice({**evidence, "interaction": {"state": "revoked"}})
+        if proposal := checkpoint.get("engagement_proposal"):
+            action = proposal["action"]
+            if action not in permitted:
+                return ReadSlice({**evidence, "interaction": {"state": "revoked"}})
+            revision = permitted[action]
+            if action == "like":
+                outcome = await self.autonomous_likes.submit(owner, lease.task_id, evidence, proposal["text"], revision, live)
+                result = {**outcome, "state": outcome["status"]}
+                result.pop("status")
+            else:
+                result = await self.autonomous_comments.submit(message, owner, lease.task_id, evidence, proposal["text"],
+                                                               revision, live)
+            return ReadSlice({**evidence, "interaction": {"action": action, **result}})
+        run = getattr(self.summarizer, "suggest_engagement", None)
+        if not callable(run):
+            return ReadSlice({**evidence, "interaction": {"state": "skipped"}})
+
+        async def may_propose():
+            return bool(await current_actions())
+
+        proposal = await run(scope, evidence, seed["exploration"]["topic"], tuple(permitted), may_propose)
+        if (not isinstance(proposal, dict) or set(proposal) != {"action", "text"}
+                or not isinstance(proposal["action"], str) or proposal["action"] not in permitted
+                or not isinstance(proposal["text"], str) or proposal["action"] not in await current_actions()):
+            return ReadSlice({**evidence, "interaction": {"state": "skipped"}})
+        return ReadSlice({**checkpoint, "engagement_proposal": proposal}, resume_after=0)
+
     async def _slice(self, lease):
         seed = lease.payload
         if "daily_summary" in seed:
@@ -410,6 +470,10 @@ class OwnerReadTasks:
                                      room.storage_key, lease.task_id)
         if "reply_auto_revision" in seed:
             return await self._autonomous_reply_slice(lease, message, session_scope, read_granted)
+        if plan and lease.checkpoint and "engagement_evidence" in lease.checkpoint:
+            engagement_scope = SessionScope(session_scope.instance, session_scope.principal,
+                                            session_scope.conversation, lease.task_id + ":engagement")
+            return await self._engagement_slice(lease, message, engagement_scope, read_granted)
         if lease.checkpoint and "comment_proposal" in lease.checkpoint:
             checkpoint = lease.checkpoint
             interaction = (await self.autonomous_comments.submit(
@@ -442,10 +506,16 @@ class OwnerReadTasks:
             if not await can_read():
                 raise PermissionError("Exploration memory grant changed")
             evidence = {**evidence, "experience": outcome}
-            if self.autonomous_comments is not None and evidence.get("authentication") == "anonymous":
-                revision = await asyncio.to_thread(self.autonomous_comments.revision)
-                if revision is not None:
-                    return ReadSlice({"suggest_comment": evidence, "revision": revision}, resume_after=0)
+            if evidence.get("authentication") == "anonymous":
+                if callable(getattr(self.summarizer, "suggest_engagement", None)):
+                    actions = await asyncio.to_thread(self._engagement_revisions, seed["principal"], evidence)
+                    if actions:
+                        return ReadSlice({"engagement_evidence": evidence, "engagement_revisions": actions},
+                                         resume_after=0)
+                elif self.autonomous_comments is not None:
+                    revision = await asyncio.to_thread(self.autonomous_comments.revision)
+                    if revision is not None:
+                        return ReadSlice({"suggest_comment": evidence, "revision": revision}, resume_after=0)
             return ReadSlice(evidence)
         if lease.checkpoint and "summary_evidence" in lease.checkpoint:
             result = lease.checkpoint["summary_evidence"]
@@ -457,7 +527,8 @@ class OwnerReadTasks:
                 raise PermissionError("Owner external read grant changed")
             evidence = {**result, "summary": summary}
             if (plan and evidence.get("status") == "complete"
-                    and (self.memory_handoff is not None or self.autonomous_comments is not None)):
+                    and any(service is not None for service in
+                            (self.memory_handoff, self.autonomous_comments, self.autonomous_likes))):
                 return ReadSlice({"experience_evidence": evidence}, resume_after=0)
             return ReadSlice(evidence)
         if plan:

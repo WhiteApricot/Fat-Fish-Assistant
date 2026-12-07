@@ -285,6 +285,44 @@ class DynamicLikePublicationTests(unittest.IsolatedAsyncioTestCase):
             publisher.add.assert_awaited_once()
 
 
+class AutonomousLikePolicyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rejects_partial_private_or_unbound_evidence_and_binds_public_fingerprint(self):
+        from os import environ
+        from fat_fish.external_platform.autonomous_likes import AutonomousLikes
+        from fat_fish.external_platform.video_interaction_publication import (
+            WhaleDynamicLikePublisher, public_dynamic_fingerprint,
+        )
+
+        url = "https://www.bilibili.com/opus/5656"
+        raw = {"status": "complete", "authentication": "anonymous", "origin": "bot_exploration",
+               "source": {"url": url, "native_id": "5656"}, "text": "本周开放铁路便民服务",
+               "metadata": {"author_id": "84", "type": "DYNAMIC_TYPE_WORD"}}
+        with TemporaryDirectory() as root:
+            cli = Path(root) / "bili.mjs"
+            cli.touch()
+            service = AutonomousLikes(Path(root) / "actions.db",
+                                      SimpleNamespace(apply=lambda _: SimpleNamespace(enabled=True, revision=7)))
+            env = {"FFA_BILI_BOT_UID": "42", "FFA_BILI_ENABLE_LIKE_PUBLICATION": "1",
+                   "FFA_BILI_WHALE_CLI": str(cli), "FFA_BILI_WHALE_PROFILE_DIR": root}
+            with patch.dict(environ, env):
+                for data in ({**raw, "status": "partial"}, {**raw, "authentication": "verified_bot"},
+                             {**raw, "origin": "request"}, {**raw, "source": {"url": url, "native_id": "60"}}):
+                    self.assertIsNone(service.revision("owner", data))
+                self.assertEqual(service.revision("owner", raw), 7)
+                publisher = WhaleDynamicLikePublisher(cli, root, "42")
+                changed = {"code": 0, "data": {"item": {"id_str": "5656", "type": "DYNAMIC_TYPE_WORD",
+                            "modules": {"module_author": {"mid": 84}, "module_dynamic": {"desc": {"text": "正文已修改"}}}}}}
+                inspect = AsyncMock(return_value=changed)
+                send = AsyncMock()
+                with patch("fat_fish.external_platform.video_interaction_publication.WhalePublicDynamicReader",
+                           return_value=SimpleNamespace(read=inspect)), patch.object(publisher, "_add_like", send):
+                    intent = service.intent(raw)
+                    self.assertEqual(intent.evidence_digest, public_dynamic_fingerprint(raw))
+                    with self.assertRaisesRegex(NotSubmitted, "preflight"):
+                        await publisher.add(intent, lambda: True)
+                    send.assert_not_awaited()
+
+
 class CommentPublicationTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         folder = TemporaryDirectory()

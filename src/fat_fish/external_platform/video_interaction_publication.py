@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import asdict, dataclass
+from hashlib import sha256
 import json
 from pathlib import Path
 import re
@@ -34,15 +35,28 @@ class VideoLikeIntent:
         return self.aid
 
 
+def public_dynamic_fingerprint(evidence):
+    metadata = evidence.get("metadata", {})
+    text = evidence.get("text")
+    author = metadata.get("author_id")
+    if (evidence.get("status") != "complete" or evidence.get("authentication") != "anonymous"
+            or not isinstance(text, str) or not text.strip() or not CommentIntent._id(author)):
+        return None
+    canonical = json.dumps([author, text], ensure_ascii=False, separators=(",", ":"))
+    return sha256(canonical.encode()).hexdigest()
+
+
 @dataclass(frozen=True)
 class DynamicLikeIntent:
     target: str
     dynamic_id: str
+    evidence_digest: str | None = None
 
     def __post_init__(self):
         reference = resolve(self.target) if isinstance(self.target, str) else None
         if (reference is None or reference.kind != "dynamic" or reference.url != self.target
-                or reference.native_id != self.dynamic_id or not CommentIntent._id(self.dynamic_id)):
+                or reference.native_id != self.dynamic_id or not CommentIntent._id(self.dynamic_id)
+                or (self.evidence_digest is not None and not re.fullmatch(r"[0-9a-f]{64}", self.evidence_digest))):
             raise ValueError("Unverified dynamic target")
 
     @property
@@ -162,7 +176,8 @@ class WhaleDynamicLikePublisher(WhaleLikePublisher):
             raise NotSubmitted("preflight") from None
         metadata = public.get("metadata", {})
         if (public.get("status") not in {"partial", "complete"} or public.get("authentication") != "anonymous"
-                or not metadata.get("type") or not CommentIntent._id(metadata.get("author_id"))):
+                or not metadata.get("type") or not CommentIntent._id(metadata.get("author_id"))
+                or (intent.evidence_digest is not None and public_dynamic_fingerprint(public) != intent.evidence_digest)):
             raise NotSubmitted("preflight")
         return await self._add_like(intent, check)
 

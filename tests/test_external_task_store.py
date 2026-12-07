@@ -814,6 +814,61 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                 send.assert_not_awaited()
                 self.assertFalse(enqueue_reply_watch(restarted))
 
+    async def test_exploration_proposes_one_current_action_and_cannot_dispatch_after_revocation(self):
+        import json
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
+        from fat_fish.core.identity import Role
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        address = ProviderId("qq", "fixture")
+        room = Conversation(address, "bot", ChatKind.PRIVATE, "owner", "default")
+        event = MessageEvent(room, Account(address, "owner"), "action-0", 0, "")
+        runtime = SimpleNamespace(authorize=lambda _: SimpleNamespace(role=Role.OWNER, principal_id="owner"))
+        settings = {"global_features": {"webresearch": True},
+                    "external_interests": {"bot": {"42": {"enabled": True, "revision": 1, "topics": {"铁路": {}}}}}}
+        url = "https://www.bilibili.com/opus/5656"
+        evidence = {"status": "complete", "authentication": "anonymous", "text": "铁路公益服务补充了出行信息",
+                    "source": {"kind": "dynamic", "native_id": "5656", "url": url},
+                    "metadata": {"author_id": "99", "comment_target": {"oid": "84", "type": 11}}}
+        proposal = AsyncMock(return_value={"action": "like", "text": "内容清楚说明铁路服务"})
+        summarizer = SimpleNamespace(choose=AsyncMock(), summarize=AsyncMock(return_value={"status": "generated"}),
+                                     suggest_engagement=proposal)
+        revision = [7]
+        like = AsyncMock(return_value={"status": "succeeded"})
+        comment = AsyncMock()
+        likes = SimpleNamespace(revision=lambda *_: revision[0], submit=like)
+        comments = SimpleNamespace(revision=lambda: 7, submit=comment)
+        with tempfile.TemporaryDirectory() as root, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}), patch(
+            "fat_fish.tasks.owner_reads.bilibili_read.read_target", AsyncMock(return_value=json.dumps(evidence)),
+        ):
+            tasks = OwnerReadTasks(Path(root) / "queue.db", lambda: runtime, lambda: settings,
+                                   summarizer=summarizer, autonomous_comments=comments, autonomous_likes=likes)
+            first = tasks.submit_exploration(event, "owner", url)
+            for _ in range(4):
+                self.assertTrue(await tasks.scheduler.executor.run_once())
+            proposal.assert_awaited_once()
+            self.assertEqual(proposal.await_args.args[2:4], ("铁路", ("like", "comment")))
+            self.assertTrue(proposal.await_args.args[0].task.endswith(":engagement"))
+            like.assert_not_awaited()
+            comment.assert_not_awaited()
+            revision[0] = None
+            self.assertTrue(await tasks.scheduler.executor.run_once())
+            self.assertEqual(tasks.status(event, "owner", first)["result"]["interaction"], {"state": "revoked"})
+            like.assert_not_awaited()
+            comment.assert_not_awaited()
+
+            revision[0] = 9
+            second = tasks.submit_exploration(replace(event, message_id="action-1"), "owner", url)
+            for _ in range(5):
+                self.assertTrue(await tasks.scheduler.executor.run_once())
+            self.assertEqual(tasks.status(event, "owner", second)["result"]["interaction"],
+                             {"action": "like", "state": "succeeded"})
+            like.assert_awaited_once()
+            comment.assert_not_awaited()
+
     async def test_dynamic_like_target_requires_anonymous_dynamic_detail(self):
         from unittest.mock import patch
         from fat_fish.tasks.owner_reads import OwnerReadTasks
