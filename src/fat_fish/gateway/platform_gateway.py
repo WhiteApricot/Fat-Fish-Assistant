@@ -339,6 +339,24 @@ class PlatformGateway:
             if args[1:2] == ("on",) and getattr(self, "context", None) is not None:
                 self._start_external_reads().scheduler.notify()
             return result
+        if args[:1] == ("reply-watch",):
+            from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+            from fat_fish.tasks.reply_watch import configure_reply_watch
+
+            tasks = self._start_external_reads()
+            try:
+                watch = await asyncio.to_thread(configure_reply_watch, tasks, message, admission.principal_id, args[1:])
+            except (ValueError, ZoneInfoNotFoundError, OverflowError):
+                return "用法：/bili reply-watch [off|on <IANA时区> <开始HH:MM> <结束HH:MM> <带时区到期时间> <1至4个已读任务ID>]。启用需互动总闸和 DSH，最长31天。"
+            if args[1:2] == ("on",):
+                tasks.scheduler.notify()
+            config = watch["config"] if watch else None
+            if config is None:
+                return "B 站自主回复监听已关闭。"
+            from datetime import datetime
+            expires = datetime.fromtimestamp(config["expires"], ZoneInfo(config["timezone"])).isoformat()
+            targets = "\n".join(item["target"] for item in config["targets"])
+            return f"监听配置（修订 {watch['revision']}）：{config['timezone']} {config['starts']}–{config['stops']}，到期 {expires}。\n{targets}"
         if args[:1] == ("schedule",):
             from zoneinfo import ZoneInfoNotFoundError
 
@@ -446,7 +464,7 @@ class PlatformGateway:
             return f"任务状态：{status['state']}。\n{data[:1600]}{suffix}"
 
         if args not in {(), ("interact",), ("interact", "on"), ("interact", "off")}:
-            return "用法：/bili interact [on|off]、/bili read <链接>、/bili search <公开关键词>、/bili comments <视频任务 ID> <页码> [hot|time]、/bili thread <样本任务 ID> <根评论 ID> <页码>、/bili subtitles <视频任务 ID> <分 P> <语言>、/bili creator <任务 ID>、/bili <reply-candidates|reply-auto> <任务 ID>、/bili <frames|media> <视频任务 ID>、/bili status <任务 ID>、/bili cancel <任务 ID>、/bili feedback <B 站链接> <评价>、/bili policy"
+            return "用法：/bili interact [on|off]、/bili read <链接>、/bili search <公开关键词>、/bili comments <视频任务 ID> <页码> [hot|time]、/bili thread <样本任务 ID> <根评论 ID> <页码>、/bili subtitles <视频任务 ID> <分 P> <语言>、/bili creator <任务 ID>、/bili <reply-candidates|reply-auto> <任务 ID>、/bili reply-watch、/bili <frames|media> <视频任务 ID>、/bili status <任务 ID>、/bili cancel <任务 ID>、/bili feedback <B 站链接> <评价>、/bili policy"
         enabled = args[-1] == "on" if len(args) == 2 else None
 
         def apply():

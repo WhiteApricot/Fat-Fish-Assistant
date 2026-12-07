@@ -63,7 +63,7 @@ class ReplyCandidateEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.publisher.read_public.side_effect = [self.public, self.parent]
         row = await _verified_candidate(self.publisher, self.intent, self.notice, 100)
         self.assertEqual(row, {"comment_id": "29", "thread_root": "28", "trigger": "direct_reply",
-                               "text": "verified body", "truncated": False})
+                               "published_at": 98, "text": "verified body", "truncated": False})
         self.assertEqual(self.publisher.read_public.await_args.args, (self.intent, "28"))
         self.publisher.read_public.side_effect = [self.public, {**self.parent, "author": "43"}]
         self.assertIsNone(await _verified_candidate(self.publisher, self.intent, self.notice, 100))

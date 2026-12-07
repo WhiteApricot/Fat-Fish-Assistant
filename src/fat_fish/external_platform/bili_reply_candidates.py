@@ -60,7 +60,7 @@ async def _verified_candidate(publisher, intent, coordinates, now):
     else:
         return None
     return {"comment_id": reply, "thread_root": reply if root == "0" else root, "trigger": trigger,
-            "text": text.strip()[:300], "truncated": len(text.strip()) > 300}
+            "published_at": incoming["created"], "text": text.strip()[:300], "truncated": len(text.strip()) > 300}
 
 
 async def revalidate_reply_candidate(publisher, intent, proof):

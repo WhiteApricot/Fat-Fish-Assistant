@@ -14,6 +14,7 @@ from fat_fish.external_platform.dsh_sessions import SessionScope
 from fat_fish.external_platform.bili_search import public_query, search_videos
 from fat_fish.persona.chat_settings import ChatSettings, feature_enabled
 from fat_fish.tasks.executor import ReadExecutor, ReadSlice
+from fat_fish.tasks.reply_watch import enqueue_reply_watch, reply_watch_current
 from fat_fish.tasks.scheduler import ReadScheduler
 from fat_fish.tasks.store import TaskStore
 
@@ -102,7 +103,7 @@ class OwnerReadTasks:
         return self._enqueue(message, principal, result["source"]["url"],
                              thread={"aid": aid, "root": root, "page": page, **options})
 
-    def submit_reply_candidates(self, message, principal, parent, *, autonomous=False):
+    def verified_reply_target(self, message, principal, parent):
         from fat_fish.external_platform.bili_comment_post import CommentIntent
 
         status = self.status(message, principal, parent)
@@ -111,7 +112,10 @@ class OwnerReadTasks:
         metadata = result.get("metadata", {}) if result else {}
         coords = ({"oid": metadata.get("aid"), "type": 1} if source.get("kind") == "video"
                   else metadata.get("comment_target") or {})
-        intent = CommentIntent(source.get("url"), coords.get("oid"), coords.get("type"), "read-only")
+        return CommentIntent(source.get("url"), coords.get("oid"), coords.get("type"), "read-only")
+
+    def submit_reply_candidates(self, message, principal, parent, *, autonomous=False):
+        intent = self.verified_reply_target(message, principal, parent)
         options = {"oid": intent.oid, "comment_type": intent.comment_type}
         if autonomous:
             service = self.autonomous_comments
@@ -219,6 +223,7 @@ class OwnerReadTasks:
 
     def enqueue_due(self):
         self.enqueue_due_exploration()
+        enqueue_reply_watch(self)
         if self.daily_summary is not None:
             self.daily_summary.enqueue()
 
@@ -315,11 +320,13 @@ class OwnerReadTasks:
 
         seed = lease.payload
         revision = seed["reply_auto_revision"]
+        watch = seed.get("reply_watch")
         service = self.autonomous_comments
         run = getattr(self.summarizer, "suggest_reply", None)
 
         def allowed():
-            return authorize() and self.store.authorizes_effect(lease)
+            return (authorize() and self.store.authorizes_effect(lease)
+                    and (watch is None or reply_watch_current(self, watch)))
 
         async def may_reply():
             return (service is not None and await asyncio.to_thread(allowed) and
@@ -341,10 +348,17 @@ class OwnerReadTasks:
         observed = await read_reply_candidates(seed["target"], **coords, include_proof=True)
         if not await may_reply():
             return ReadSlice({"status": "revoked"})
-        proof = next((entry for entry in observed.get("proofs", ()) if not entry["candidate"]["truncated"]), None)
-        if proof is None:
-            return ReadSlice({"status": observed["status"]}, failed=observed["status"] == "unavailable")
-        return ReadSlice({"proof": proof}, resume_after=0)
+        for proof in observed.get("proofs", ()):
+            candidate = proof["candidate"]
+            if candidate["truncated"]:
+                continue
+            if watch is not None and (candidate["published_at"] <= watch["since"] or
+                    not await asyncio.to_thread(self.store.remember_watch_candidate, lease, watch["bot"],
+                                                seed["target"], candidate["comment_id"])):
+                continue
+            return ReadSlice({"proof": proof}, resume_after=0)
+        status = "skipped" if observed["status"] == "sampled" else observed["status"]
+        return ReadSlice({"status": status}, failed=status == "unavailable")
 
     async def _slice(self, lease):
         seed = lease.payload

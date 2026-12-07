@@ -67,6 +67,24 @@ class TaskStoreTests(unittest.TestCase):
                     saved, = db.execute("SELECT checkpoint FROM external_read_task WHERE id=?", (ident,)).fetchone()
                 self.assertIsNone(saved)
 
+    def test_watch_candidate_reservation_survives_restart_and_is_bound_to_lease(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "watch.db"
+            store = TaskStore(path, clock=lambda: 10)
+            store.submit("owner", "first", {}, priority=3, expires=100)
+            first = store.claim(5)
+            self.assertTrue(store.remember_watch_candidate(first, "42", "target", "notify"))
+            self.assertTrue(store.finish(first, state="queued", document={"phase": 2}))
+            restarted = TaskStore(path, clock=lambda: 10)
+            next_slice = restarted.claim(5)
+            self.assertFalse(restarted.remember_watch_candidate(first, "42", "target", "notify"))
+            self.assertTrue(restarted.remember_watch_candidate(next_slice, "42", "target", "notify"))
+            self.assertTrue(restarted.finish(next_slice, state="succeeded", document={}))
+            restarted.submit("owner", "another-task", {}, priority=3, expires=100)
+            another = restarted.claim(5)
+            self.assertFalse(restarted.remember_watch_candidate(another, "42", "target", "notify"))
+            self.assertTrue(restarted.remember_watch_candidate(another, "42", "another_target", "notify"))
+
     def test_in_flight_cancel_holds_slot_and_discards_late_artifact(self):
         with tempfile.TemporaryDirectory() as root:
             store = TaskStore(Path(root) / "queue.db", clock=lambda: 10)
@@ -716,6 +734,71 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                 publish.assert_awaited_once()
                 self.assertEqual(tasks.status(first, "owner", job)["result"], {"state": "succeeded"})
                 self.assertEqual(publish.await_args.args[4:7], (proof, text, 8))
+
+    async def test_reply_watch_rotates_after_restart_and_off_fences_queued_proposals(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
+        from fat_fish.core.identity import Role
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+        from fat_fish.tasks.reply_watch import configure_reply_watch, enqueue_reply_watch
+
+        address = ProviderId("qq", "fixture")
+        room = Conversation(address, "bot", ChatKind.PRIVATE, "owner", "default")
+        event = MessageEvent(room, Account(address, "owner"), "1", 0, "")
+        runtime = SimpleNamespace(authorize=lambda _: SimpleNamespace(role=Role.OWNER, principal_id="owner"))
+        settings = lambda: {"global_features": {"webresearch": True}}
+        suggest = AsyncMock(return_value="谢谢你的细节补充")
+        send = AsyncMock(return_value={"state": "succeeded"})
+        revision = [4]
+        operator = SimpleNamespace(revision=lambda: revision[0], submit_reply=send)
+        now = [30]
+        with tempfile.TemporaryDirectory() as root, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}):
+            def setup():
+                tasks = OwnerReadTasks(Path(root) / "tasks.db", lambda: runtime, settings,
+                                       summarizer=SimpleNamespace(suggest_reply=suggest), autonomous_comments=operator)
+                tasks.store.clock = lambda: now[0]
+                return tasks
+
+            tasks = setup()
+            parents = []
+            for ident in ("1234", "1235"):
+                target = "https://www.bilibili.com/opus/" + ident
+                parent = tasks.submit(replace(event, message_id=ident), "owner", target)
+                lease = tasks.store.claim(10)
+                tasks.store.finish(lease, state="succeeded", document={
+                    "source": {"kind": "dynamic", "url": target},
+                    "metadata": {"comment_target": {"oid": ident, "type": 11}},
+                })
+                parents.append(parent)
+            args = ("on", "UTC", "00:01", "01:00", "1970-01-02T00:00:00+00:00", *parents)
+            configure_reply_watch(tasks, event, "owner", args)
+            self.assertFalse(enqueue_reply_watch(tasks))
+            now[0] = 60
+            self.assertTrue(enqueue_reply_watch(tasks))
+            restarted = setup()
+            self.assertFalse(enqueue_reply_watch(restarted))
+
+            def sample(stamp):
+                proof = {"candidate": {"comment_id": "701", "truncated": False, "published_at": stamp}}
+                return {"status": "sampled", "proofs": [proof]}
+
+            read = AsyncMock(side_effect=[sample(20), sample(100)])
+            with patch("fat_fish.external_platform.bili_reply_candidates.read_reply_candidates", read):
+                self.assertTrue(await restarted.scheduler.executor.run_once())
+                self.assertEqual(read.await_args.args[0], "https://www.bilibili.com/opus/1234")
+                suggest.assert_not_awaited()
+                self.assertFalse(enqueue_reply_watch(restarted))
+                now[0] = 961
+                self.assertTrue(enqueue_reply_watch(restarted))
+                self.assertTrue(await restarted.scheduler.executor.run_once())
+                self.assertEqual(read.await_args.args[0], "https://www.bilibili.com/opus/1235")
+                configure_reply_watch(restarted, event, "owner", ("off",))
+                self.assertTrue(await restarted.scheduler.executor.run_once())
+                suggest.assert_not_awaited()
+                send.assert_not_awaited()
+                self.assertFalse(enqueue_reply_watch(restarted))
 
     async def test_scheduled_exploration_is_once_per_day_and_revision_bound(self):
         from types import SimpleNamespace

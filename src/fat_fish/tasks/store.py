@@ -62,6 +62,19 @@ class TaskStore:
             """)
 
             db.execute("""
+                CREATE TABLE IF NOT EXISTS external_reply_watch (
+                    bot TEXT PRIMARY KEY, revision INTEGER NOT NULL, config TEXT,
+                    last_poll REAL, offset INTEGER NOT NULL
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS external_reply_watch_seen (
+                    bot TEXT NOT NULL, target TEXT NOT NULL, native_id TEXT NOT NULL,
+                    task TEXT NOT NULL, expires REAL NOT NULL,
+                    PRIMARY KEY(bot, target, native_id)
+                )
+            """)
+            db.execute("""
                 CREATE TABLE IF NOT EXISTS external_recommendation (
                     recipient TEXT NOT NULL, target TEXT NOT NULL, token TEXT NOT NULL,
                     state TEXT NOT NULL, PRIMARY KEY(recipient, target)
@@ -203,6 +216,63 @@ class TaskStore:
                     created, ready, expires, state) VALUES (?, ?, ?, ?, 3, ?, ?, ?, 'queued')
             """, (uuid4().hex, namespace, f"explore-day:{bot}:{local_day}", body, now, now, expires))
             return True
+
+    def reply_watch(self, bot):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            row = db.execute("SELECT revision,config,offset FROM external_reply_watch WHERE bot=?", (bot,)).fetchone()
+        if row is None:
+            return None
+        revision, config, offset = row
+        return {"revision": revision, "config": json.loads(config) if config else None, "offset": offset}
+
+    def save_reply_watch(self, bot, config, *, authorize):
+        body = json.dumps(config, allow_nan=False) if config is not None else None
+        with self.transaction() as db:
+            if not authorize():
+                raise PermissionError("Reply watch authorization changed")
+            db.execute("""
+                INSERT INTO external_reply_watch VALUES (?, 1, ?, NULL, 0)
+                ON CONFLICT(bot) DO UPDATE SET revision=revision+1,config=excluded.config,offset=0
+            """, (bot, body))
+
+    def admit_reply_watch(self, bot, revision, offset, namespace, payload, expires):
+        now = self.clock()
+        if now >= expires:
+            return False
+        with self.transaction() as db:
+            if db.execute("""
+                SELECT 1 FROM external_read_task
+                WHERE state IN ('queued','leased','cancelling') AND expires>?
+                  AND json_extract(payload, '$.reply_watch.bot')=? LIMIT 1
+            """, (now, bot)).fetchone():
+                return False
+            if not db.execute("""
+                UPDATE external_reply_watch SET last_poll=?,offset=offset+1
+                WHERE bot=? AND revision=? AND offset=? AND config IS NOT NULL
+                  AND (last_poll IS NULL OR last_poll<=?)
+            """, (now, bot, revision, offset, now - 900)).rowcount:
+                return False
+            db.execute("""
+                INSERT INTO external_read_task(id,namespace,dedupe,payload,priority,created,ready,expires,state)
+                VALUES (?, ?, ?, ?, 3, ?, ?, ?, 'queued')
+            """, (uuid4().hex, namespace, payload["message"], json.dumps(payload, allow_nan=False), now, now, expires))
+            return True
+
+    def remember_watch_candidate(self, lease, bot, target, native_id):
+        now = self.clock()
+        with self.transaction() as db:
+            if not db.execute("""
+                SELECT 1 FROM external_read_task WHERE id=? AND token=? AND state='leased'
+                AND lease_until>? AND expires>?
+            """, (lease.task_id, lease.token, now, now)).fetchone():
+                return False
+            db.execute("DELETE FROM external_reply_watch_seen WHERE expires<=?", (now,))
+            db.execute("INSERT OR IGNORE INTO external_reply_watch_seen VALUES (?, ?, ?, ?, ?)",
+                       (bot, target, native_id, lease.task_id, now + 86_400))
+            row = db.execute("""
+                SELECT task FROM external_reply_watch_seen WHERE bot=? AND target=? AND native_id=?
+            """, (bot, target, native_id)).fetchone()
+            return row["task"] == lease.task_id
 
     @contextmanager
     def transaction(self):
