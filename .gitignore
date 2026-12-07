@@ -77,3 +77,4 @@ models/
 !/tests/test_dynamic_revision.py
 !/tests/test_external_bili_inbox.py
 !/tests/test_linux_deployment.py
+!/tests/test_dsh_model_launcher.py
