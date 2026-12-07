@@ -329,7 +329,9 @@ class ImagePublicationCommandTests(unittest.IsolatedAsyncioTestCase):
         provider = ProviderId("qq", "fixture")
         room = Conversation(provider, "bot", ChatKind.PRIVATE, "actor", "actor")
         sender = Account(provider, "actor")
-        command = "用刚刚我们聊过的两张漫画发个 B 站动态"
+        command = "拿这两张图去发个B站动态 配个文说今天又学到新知识了 然后再说一句晚安"
+        self.assertEqual(publication_request("用刚刚我们聊过的两张漫画发个 B 站动态"),
+                         ("draft", "刚刚我们聊过的两张漫画"))
         message = SimpleNamespace(conversation=room, sender=sender, event_id="command", media=())
         owner = SimpleNamespace(role=Role.OWNER, principal_id="owner")
         event = SimpleNamespace(get_extra=lambda *_: None, unified_msg_origin="test")

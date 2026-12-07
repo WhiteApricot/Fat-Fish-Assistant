@@ -1574,7 +1574,7 @@ class PlatformGateway:
             if reference is None or reference.kind != "dynamic":
                 return "请输入 Bot 自己已发布的纯文本或单图动态链接与新正文。"
             operation = message.event_id
-            body = bili_plain_text(message.text.split(maxsplit=3)[-1])
+            body = bili_plain_text(message.text.split(maxsplit=4)[-1])
             try:
                 await service.prepare_edit(principal, operation, reference.native_id, body, authorize=authorized)
             except (OSError, ValueError):

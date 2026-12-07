@@ -25,7 +25,7 @@ _IMAGE_REFERENCE = re.compile(
     r"[^。！？\n]{0,18}?(?:(\d{1,2}|[一两二三四五六七八九十])\s*张\s*)?"
     r"(?:漫画|照片|图片|配图|图)")
 _IMAGE_NUMBER = dict(zip("一两二三四五六七八九十", (1, 2, 2, 3, 4, 5, 6, 7, 8, 9, 10)))
-_IMAGE_FIRST = re.compile(r"^(?:请|帮我)?\s*(?:用|配上|附上)(.+?)(?:发布|发|写)\s*(?:一?[条篇个])?\s*(?:B\s*站|哔哩哔哩)\s*动态(.*)$", re.I)
+_IMAGE_FIRST = re.compile(r"^(?:请|帮我)?\s*(?:用|拿|把|配上|附上)(.+?)\s*(?:去|来)?\s*(?:发布|发|写)\s*(?:一?[条篇个])?\s*(?:B\s*站|哔哩哔哩)\s*动态(.*)$", re.I)
 
 
 def publication_image_reference(instruction):

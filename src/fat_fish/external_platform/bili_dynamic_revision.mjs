@@ -79,7 +79,13 @@ function approvedOriginal(detail) {
   if (detail.code !== 0 || item?.id_str !== target || String(author?.mid) !== uid ||
       String(author?.pub_ts) !== String(published) || !dynamic || dynamic.additional != null || item.orig)
     return false
-  if (!image) return item.type === 'DYNAMIC_TYPE_WORD' && dynamic.desc?.text === previous && dynamic.major == null
+  if (!image) {
+    if (item.type === 'DYNAMIC_TYPE_WORD' && dynamic.major == null) return dynamic.desc?.text === previous
+    const opus = dynamic.major?.type === 'MAJOR_TYPE_OPUS' ? dynamic.major.opus : null
+    return item.type === 'DYNAMIC_TYPE_DRAW' && Boolean(opus) && !opus.title &&
+      Array.isArray(opus.pics) && opus.pics.length === 0 && opus.summary?.text === previous &&
+      (dynamic.desc == null || dynamic.desc.text === previous)
+  }
   if (item.type !== 'DYNAMIC_TYPE_DRAW') return false
   const major = dynamic.major
   const draw = major?.type === 'MAJOR_TYPE_DRAW' ? major.draw : null
