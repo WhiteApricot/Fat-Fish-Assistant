@@ -1013,6 +1013,54 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             like.assert_awaited_once()
             comment.assert_not_awaited()
 
+    async def test_autonomous_favorite_fences_full_evidence_folder_and_remote_receipt(self):
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.external_platform.autonomous_favorites import AutonomousFavorites
+        from fat_fish.external_platform.interaction_settings import InteractionSettings
+        from fat_fish.external_platform.policy import Admission
+
+        url = "https://www.bilibili.com/video/BV1FAke00000"
+        evidence = {"source": {"url": url, "kind": "video"}, "status": "complete", "authentication": "anonymous",
+                    "origin": "bot_exploration", "text": "专业列车设施演示", "metadata": {"aid": "80"}}
+        bot_owner = Admission(authenticated=True, owner=True)
+        settings = {"FFA_BILI_BOT_UID": "42", "FFA_BILI_FAVORITE_FOLDER_ID": "43",
+                    "FFA_BILI_ENABLE_FAVORITE_PUBLICATION": "1"}
+        submitted = []
+
+        async def platform_add(intent, check):
+            check()
+            submitted.append((intent.aid, intent.folder))
+            return "submitted"
+
+        publisher = SimpleNamespace(account="42", add=platform_add,
+            membership=AsyncMock(return_value={"status": "unavailable"}))
+        metadata = {**evidence, "status": "partial"}
+        read = AsyncMock(return_value=json.dumps(metadata))
+        with tempfile.TemporaryDirectory() as root, patch.dict("os.environ", settings), patch(
+            "fat_fish.external_platform.autonomous_favorites.read_target", read,
+        ), patch("fat_fish.external_platform.autonomous_favorites.WhaleFavoritePublisher", return_value=publisher):
+            policy = InteractionSettings(Path(root) / "policy.db")
+            favorites = AutonomousFavorites(Path(root) / "operations.db", policy)
+            self.assertIsNone(favorites.revision("owner", evidence))
+            policy.apply(bot_owner, True)
+            self.assertIsNone(favorites.revision("owner", metadata))
+            self.assertIsNone(favorites.revision("owner", {**evidence, "authentication": "verified_bot"}))
+            scope = favorites.revision("owner", evidence)
+            with patch.dict("os.environ", {"FFA_BILI_FAVORITE_FOLDER_ID": "44"}):
+                result = await favorites.submit("owner", "t", evidence, "后续可复习设施示例", scope, lambda: True)
+            self.assertEqual(result["status"], "revoked")
+            read.assert_not_awaited()
+            result = await favorites.submit("owner", "t", evidence, "后续可复习设施示例", scope, lambda: True)
+            self.assertEqual(result["status"], "unknown")
+            self.assertEqual(submitted, [("80", "43")])
+            read.assert_awaited_once_with(url, public_only=True)
+            self.assertIsNone(favorites.revision("owner", evidence))
+            repeated = await favorites.submit("owner", "t", evidence, "后续可复习设施示例", scope, lambda: True)
+            self.assertEqual(repeated["status"], "not_claimed")
+            self.assertEqual(submitted, [("80", "43")])
+
     async def test_dynamic_like_target_requires_anonymous_dynamic_detail(self):
         from unittest.mock import patch
         from fat_fish.tasks.owner_reads import OwnerReadTasks

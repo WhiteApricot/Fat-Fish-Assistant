@@ -22,7 +22,7 @@ from fat_fish.tasks.store import TaskStore
 
 class OwnerReadTasks:
     def __init__(self, path, runtime, settings, *, summarizer=None, memory_handoff=None, maintenance=None,
-                 autonomous_comments=None, autonomous_likes=None, vision_provider=None):
+                 autonomous_comments=None, autonomous_likes=None, autonomous_favorites=None, vision_provider=None):
         self.store = TaskStore(path)
         self.runtime = runtime
         self.settings = settings
@@ -32,6 +32,7 @@ class OwnerReadTasks:
         self.daily_summary = None
         self.autonomous_comments = autonomous_comments
         self.autonomous_likes = autonomous_likes
+        self.autonomous_favorites = autonomous_favorites
         prepare_runtime = getattr(summarizer, "prepare_runtime", None)
         self.scheduler = ReadScheduler(
             ReadExecutor(self.store, self._slice, timeout=45, prepare_runtime=prepare_runtime),
@@ -421,6 +422,10 @@ class OwnerReadTasks:
             revision = self.autonomous_likes.revision(owner, evidence)
             if revision is not None:
                 options["like"] = revision
+        if self.autonomous_favorites is not None:
+            revision = self.autonomous_favorites.revision(owner, evidence)
+            if revision is not None:
+                options["favorite"] = revision
         coords = evidence.get("metadata", {}).get("comment_target") or {}
         if self.autonomous_comments is not None and coords.get("oid") and coords.get("type") in {11, 17}:
             revision = self.autonomous_comments.revision()
@@ -451,8 +456,9 @@ class OwnerReadTasks:
             if action not in permitted:
                 return ReadSlice({**evidence, "interaction": {"state": "revoked"}})
             revision = permitted[action]
-            if action == "like":
-                outcome = await self.autonomous_likes.submit(owner, lease.task_id, evidence, proposal["text"], revision, live)
+            if action in {"like", "favorite"}:
+                service = self.autonomous_likes if action == "like" else self.autonomous_favorites
+                outcome = await service.submit(owner, lease.task_id, evidence, proposal["text"], revision, live)
                 result = {**outcome, "state": outcome["status"]}
                 result.pop("status")
             else:
@@ -557,7 +563,7 @@ class OwnerReadTasks:
             evidence = {**result, "summary": summary}
             if (plan and evidence.get("status") == "complete"
                     and any(service is not None for service in
-                            (self.memory_handoff, self.autonomous_comments, self.autonomous_likes))):
+                            (self.memory_handoff, self.autonomous_comments, self.autonomous_likes, self.autonomous_favorites))):
                 return ReadSlice({"experience_evidence": evidence}, resume_after=0)
             return ReadSlice(evidence)
         if plan:
