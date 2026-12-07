@@ -254,14 +254,18 @@ class ScheduledRecommendations:
             return ReadSlice({"status": "channel_unavailable"})
         try:
             if not topics or (not external and not await ready()):
-                return ReadSlice({"status": "waiting"}, resume_after=120)
+                reason = "当前没有已启用的推荐兴趣。" if not topics else "所选私聊当前不可达。"
+                return ReadSlice({"status": "waiting", "reason": reason}, resume_after=120)
         except (OSError, ValueError):
-            return ReadSlice({"status": "waiting"}, resume_after=120)
+            return ReadSlice({"status": "waiting", "reason": "暂无法核验所选渠道的可用性。"}, resume_after=120)
 
         def authorize():
             return current() and (external or route_current()) and snapshot() == (revision, topics)
 
+        delivery_reason = None
+
         async def deliver(receipt, token, allowed, evidence, memory):
+            nonlocal delivery_reason
             operation = "bili-recommendation:" + token
 
             def recheck():
@@ -287,6 +291,10 @@ class ScheduledRecommendations:
                     return "not_submitted"
                 except (LookupError, OSError, ValueError):
                     return "unknown"
+                if isinstance(status, tuple) and len(status) == 2:
+                    status, reason = status
+                    if isinstance(reason, str):
+                        delivery_reason = reason[:180]
                 return status if isinstance(status, str) and status in {
                     "submitted", "not_submitted", "unknown",
                 } else "unknown"
@@ -306,4 +314,11 @@ class ScheduledRecommendations:
                                                   day=day, target_allowed=_canonical_video if external else None)
         except PermissionError:
             return ReadSlice({"status": "revoked"})
-        return ReadSlice({"status": status}, resume_after=120 if status in {"empty", "not_submitted"} else None)
+        if delivery_reason is None:
+            delivery_reason = {"empty": "没有符合兴趣且尚未推荐的已读内容。",
+                               "not_submitted": "所选渠道在提交前不可用。",
+                               "unknown": "平台回执待核验。"}.get(status)
+        result = {"status": status}
+        if delivery_reason:
+            result["reason"] = delivery_reason
+        return ReadSlice(result, resume_after=120 if status in {"empty", "not_submitted"} else None)

@@ -19,6 +19,8 @@ _FIELDS = {
     "thread": re.compile(r"楼中楼|樓中樓|评[论論]的?回复|評論回覆|\b(?:comment threads?|replies)\b", re.I),
     "danmaku": re.compile(r"弹幕|彈幕|\bdanmaku\b", re.I),
     "cover": re.compile(r"封面|\b(?:cover|thumbnail)\b", re.I),
+    "frames": re.compile(r"视频画面|抽帧|画面内容|\b(?:video frames|visual scenes)\b", re.I),
+    "audio": re.compile(r"音轨|音频|原声|口播|配乐|视频声音|\b(?:audio|soundtrack)\b", re.I),
 }
 _ACTION = re.compile(
     r"请|只要|看|读|查|发|找|取|说说|说了|有什|了什|什么|啥|哪些|有哪些|有没有|总结|概括|讲|翻译|分析|怎么样|內容|内容|"
@@ -192,5 +194,20 @@ async def focused_video_read(target, fields, part_number, *, account_reads, allo
              "instruction": "只有本轮模型实际能读取所附图片才描述其画面，不能根据尺寸、标题或简介猜测封面。"}
             if cover else {"status": "unavailable"}
         )
+
+    if {"frames", "audio"} & fields:
+        from fat_fish.external_platform.bili_media import media_tools_configured
+
+        for field in {"frames", "audio"} & fields:
+            if part is None:
+                scoped = {"status": "part_unavailable"}
+            elif not account_reads or not media_tools_configured() or not 1 <= part["duration_seconds"] <= 90:
+                scoped = {"status": "unavailable", "reason": "当前会话、分 P 或受控媒体运行时不支持该采样。"}
+            else:
+                scoped = {
+                    "status": "requires_queued_analysis", "part": part_number,
+                    "reason": "音视频采样使用受控队列。画面理解或音频转写另需主人明确允许发送公开样本。",
+                }
+            document[field] = scoped
 
     return json.dumps(document, ensure_ascii=False)

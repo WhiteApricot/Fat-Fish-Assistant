@@ -616,7 +616,16 @@ class PlatformGateway:
             tasks.scheduler.notify()
             slot = (f"每日 {config['at']}，渠道 {config['channel']}" if config.get("at")
                     else f"{config['starts']}–{config['stops']}")
-            return f"主动推荐：{config['timezone']} {slot}，到期 {expires}，每天最多一条。"
+            status = f"主动推荐：{config['timezone']} {slot}，到期 {expires}，每天最多一条。"
+            if args[1:] == ("status",):
+                last = await asyncio.to_thread(tasks.store.latest_recommendation_outcome,
+                                               tasks.namespace(message, admission.principal_id), plan["revision"])
+                if last:
+                    result = last["result"]
+                    outcome = ("已送达。" if result.get("status") == "submitted" else result.get("reason"))
+                    if isinstance(outcome, str) and not contains_secret(outcome):
+                        status += "\n最近一次：" + outcome[:180]
+            return status
         if args[:2] == ("interest", "mine"):
             actor = await self._refresh_share_actor(runtime, message, admission.principal_id)
             if not actor.may_recommend:
@@ -986,7 +995,10 @@ class PlatformGateway:
             return "not_submitted"
         result = await self._bili_share(runtime, message, admission, token, channel,
                                         scheduled=True, extra_authorize=authorize)
-        return result if result in {"submitted", "unknown"} else "not_submitted"
+        if result in {"submitted", "unknown", "not_submitted"}:
+            return result
+        reason = result if isinstance(result, str) and not contains_secret(result) else "所选 B 站渠道不可用。"
+        return "not_submitted", reason
 
     async def _bili_share(self, runtime, message, admission, token, selected, *, reconcile=False,
                           scheduled=False, extra_authorize=None):

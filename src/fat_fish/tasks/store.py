@@ -146,6 +146,15 @@ class TaskStore:
                     """, (recipient,)))
             return {owner: {"revision": revision, "config": json.loads(body)} for owner, revision, body in rows}
 
+    def latest_recommendation_outcome(self, namespace, revision):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            row = db.execute("""
+                SELECT state,result FROM external_read_task WHERE namespace=?
+                  AND json_extract(payload,'$.recommendation.revision')=?
+                ORDER BY created DESC LIMIT 1
+            """, (namespace, revision)).fetchone()
+        return {"state": row[0], "result": json.loads(row[1]) if row[1] else {}} if row else None
+
     def set_recommendation_plan(self, recipient, config, *, authorize):
         with self.transaction() as db:
             if not authorize():

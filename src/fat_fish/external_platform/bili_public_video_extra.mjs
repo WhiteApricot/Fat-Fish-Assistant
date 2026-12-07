@@ -51,9 +51,11 @@ async function extra() {
     const metadata = await apiGet(api + '/x/web-interface/view?bvid=' + bvid, {}, { noCache: true })
     if (metadata?.code !== 0 || metadata.data?.bvid !== bvid || typeof metadata.data.pic !== 'string') return null
     const url = new URL(metadata.data.pic, 'https://www.bilibili.com')
-    if (url.protocol !== 'https:' || !/^i[012]\.hdslb\.com$/.test(url.hostname) ||
+    if (!['http:', 'https:'].includes(url.protocol) || !/^i[012]\.hdslb\.com$/.test(url.hostname) ||
         url.username || url.password || url.port || url.search || url.hash ||
         !/^\/bfs\/archive\/[A-Za-z0-9_-]+\.(?:jpg|jpeg|png|webp)$/i.test(url.pathname)) return null
+    // Older Bilibili metadata may publish an HTTP URL. Fetch only the same CDN origin over TLS.
+    url.protocol = 'https:'
     asset = url.href
   }
   const response = await guardedFetch(asset, { headers: {

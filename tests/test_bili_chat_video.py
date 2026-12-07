@@ -179,6 +179,8 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
         source = Path(__file__).resolve().parents[1] / "src/fat_fish/external_platform/bili_public_video_extra.mjs"
         env = {key: value for key, value in os.environ.items() if key.upper() in {"PATH", "WINDIR", "SYSTEMROOT"}}
         for value, kind, accepted in (("https://i0.hdslb.com/bfs/archive/example.jpg", "cover", True),
+                                      ("http://i0.hdslb.com/bfs/archive/example.jpg", "cover", True),
+                                      ("http://i0.hdslb.com:8080/bfs/archive/example.jpg", "cover", False),
                                       ("https://foreign.test/bfs/archive/example.jpg", "cover", False),
                                       ("https://i0.hdslb.com/bfs/archive/example.jpg?token=fixture", "cover", False),
                                       ("", "danmaku", True)):
