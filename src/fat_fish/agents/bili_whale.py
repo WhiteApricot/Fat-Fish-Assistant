@@ -113,9 +113,12 @@ def verified_text_dynamic(detail, *, dynamic_id, account, body, anonymous, submi
     published_at = dynamic_timestamp(author.get("pub_ts"))
     if (item.get("id_str") != dynamic_id or item.get("type") != "DYNAMIC_TYPE_WORD"
             or str(author.get("mid")) != account or dynamic.get("major") is not None
+            or dynamic.get("additional") is not None or item.get("orig") is not None
             or description.get("text") != body or published_at is None
             or not math.floor(submitted_at) <= published_at <= math.floor(checked_at)):
         raise ValueError("Dynamic outcome requires matching public read-back")
     evidence = {"dynamic": dynamic_id, "account": account, "checked_at": checked_at,
                 "published_at": published_at, "body_sha256": hashlib.sha256(body.encode()).hexdigest()}
+    if detail.get("readback_source") == "public_page_plain_text":
+        evidence["readback_source"] = "public_page_plain_text"
     return ToolResult(True, "已核验公开文本动态", "bili:" + encode(evidence))

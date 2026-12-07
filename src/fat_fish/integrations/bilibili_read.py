@@ -186,7 +186,7 @@ _OPUS_TEXT_MODULES = {"MODULE_TYPE_AUTHOR": "module_author", "MODULE_TYPE_CONTEN
                       "MODULE_TYPE_STAT": "module_stat"}
 
 
-def public_opus_evidence(reference, html):
+def _public_opus_detail(reference, html):
     """Admit only complete word-only Opus documents with independent page identity."""
     page = OpusState()
     page.feed(html)
@@ -244,18 +244,30 @@ def public_opus_evidence(reference, html):
         return None
     projected = {"id_str": reference.native_id, "type": "DYNAMIC_TYPE_WORD", "basic": detail.get("basic"),
                  "modules": {"module_author": author, "module_dynamic": {"desc": {"text": content}}}}
-    result = dynamic_evidence(reference, {"code": 0, "data": {"item": projected}})
-    if result["status"] != "complete":
+    return {"code": 0, "data": {"item": projected}, "readback_source": "public_page_plain_text"}
+
+
+def _opus_evidence(reference, detail):
+    result = dynamic_evidence(reference, detail) if detail is not None else None
+    if result is None or result["status"] != "complete":
         return None
     return {**result, "body_field": "public_page_plain_text",
             "coverage": "公开页面的完整纯文字正文。互动区未纳入阅读。"}
 
 
-def read_public_opus(reference):
+def public_opus_evidence(reference, html):
+    return _opus_evidence(reference, _public_opus_detail(reference, html))
+
+
+def read_public_opus_detail(reference):
     html = _public_html(reference)
     if len(html) > 1_500_000:
         return None
-    return public_opus_evidence(reference, html.decode("utf-8", "strict"))
+    return _public_opus_detail(reference, html.decode("utf-8", "strict"))
+
+
+def read_public_opus(reference):
+    return _opus_evidence(reference, read_public_opus_detail(reference))
 
 
 def dynamic_evidence(reference, response):

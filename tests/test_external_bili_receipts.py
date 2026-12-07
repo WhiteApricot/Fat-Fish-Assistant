@@ -293,6 +293,52 @@ await fetch('https://api.bilibili.com/x/dynamic/feed/create/dyn', {method: 'POST
                 with self.assertRaises(ValueError):
                     asyncio.run(reader.read("42&other=1"))
 
+    def test_text_receipt_falls_back_only_for_consistent_public_page(self):
+        import asyncio
+        from copy import deepcopy
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.agents.bili_whale import verified_text_dynamic
+        from fat_fish.external_platform.bili_dynamic_detail import WhalePublicDynamicReader
+
+        def payload(text, *, account=42, published=100):
+            return {"code": 0, "data": {"item": {"id_str": "111", "type": "DYNAMIC_TYPE_WORD",
+                    "modules": {"module_author": {"mid": account, "pub_ts": published},
+                                "module_dynamic": {"desc": {"text": text}}}}}}
+
+        api = payload(None)
+        page = {**payload("approved"), "readback_source": "public_page_plain_text"}
+        reader = object.__new__(WhalePublicDynamicReader)
+        reader.read = AsyncMock(return_value=api)
+        with patch("fat_fish.external_platform.bili_dynamic_detail.read_public_opus_detail", return_value=page) as fallback:
+            public = asyncio.run(reader.read_text_detail("111"))
+            proof = verified_text_dynamic(public, dynamic_id="111", account="42", body="approved",
+                                          anonymous=True, submitted_at=99, checked_at=101)
+            self.assertIn("public_page_plain_text", proof.evidence)
+            self.assertEqual(fallback.call_count, 1)
+            with self.assertRaises(ValueError):
+                verified_text_dynamic(public, dynamic_id="111", account="42", body="different",
+                                      anonymous=True, submitted_at=99, checked_at=101)
+            for inconsistent in (payload(None, account=43), payload(None, published=98)):
+                reader.read.return_value = inconsistent
+                self.assertEqual(asyncio.run(reader.read_text_detail("111")), inconsistent)
+            medium = deepcopy(api)
+            medium["data"]["item"]["modules"]["module_dynamic"]["major"] = {"type": "MAJOR_TYPE_DRAW"}
+            for terminal in (payload("different"), medium, {"http_status": 410, "dynamic_id": "111"}):
+                reader.read.return_value = terminal
+                self.assertEqual(asyncio.run(reader.read_text_detail("111")), terminal)
+            self.assertEqual(fallback.call_count, 3)
+            empty_draw = deepcopy(api)
+            item = empty_draw["data"]["item"]
+            item["type"] = "DYNAMIC_TYPE_DRAW"
+            item["modules"]["module_dynamic"]["major"] = {
+                "type": "MAJOR_TYPE_DRAW", "draw": {"id": 10, "items": []}, "archive": None,
+            }
+            reader.read.return_value = empty_draw
+            self.assertIs(asyncio.run(reader.read_text_detail("111")), page)
+            item["modules"]["module_dynamic"]["major"]["draw"]["items"].append({"src": "image"})
+            self.assertIs(asyncio.run(reader.read_text_detail("111")), empty_draw)
+            self.assertEqual(fallback.call_count, 4)
+
     def test_public_comment_reader_uses_fresh_tool_environment(self):
         import asyncio
         import tempfile

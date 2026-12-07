@@ -1564,7 +1564,7 @@ class PlatformGateway:
             publisher = WhaleTextPublisher(cli.parent, os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "", uid) if for_send else None
             if image:
                 return ImagePublication(ledger, publisher.submit_image if publisher else None, reader.read, uid)
-            return TextPublication(ledger, publisher.submit if publisher else None, reader.read, uid)
+            return TextPublication(ledger, publisher.submit if publisher else None, reader.read_text_detail, uid)
         except ValueError:
             return None
 
