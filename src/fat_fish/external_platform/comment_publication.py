@@ -40,12 +40,13 @@ class CommentPublication:
         except (TypeError, ValueError):
             return None
 
-    async def dispatch(self, owner, operation, version, digest, *, authorize):
+    async def dispatch(self, owner, operation, version, digest, *, authorize, receipt_scope=None):
         draft = await asyncio.to_thread(self.ledger.draft, owner, operation)
         if (draft is None or draft["version"] != version or draft["digest"] != digest
                 or self._intent(draft["payload"]) is None):
             return "not_claimed"
-        payload = await asyncio.to_thread(self.ledger.claim, owner, operation, version, digest, authorize=authorize)
+        payload = await asyncio.to_thread(self.ledger.claim, owner, operation, version, digest,
+                                          authorize=authorize, receipt_scope=receipt_scope)
         if payload is None or (intent := self._intent(payload)) is None:
             return "not_claimed"
         return await self._dispatch(owner, operation, version, digest, intent, authorize=authorize, manual=True)

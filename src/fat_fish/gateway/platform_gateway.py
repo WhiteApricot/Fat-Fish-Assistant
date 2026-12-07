@@ -975,31 +975,53 @@ class PlatformGateway:
         return (f"{label}结果待对账。使用 {cmd} reconcile {operation} "
                 f"{result['version']} {result['fingerprint']} 核验。")
 
-    async def _bili_comment_command(self, runtime, message, admission, args, event):
+    async def _bili_comment_command(self, runtime, message, admission, args, event, *, confirmed=False):
+        from hashlib import sha256
+
         from fat_fish.external_platform.bili_comment_post import CommentIntent, WhaleCommentPublisher
         from fat_fish.external_platform.comment_publication import CommentPublication, comment_document
         from fat_fish.external_platform.publication import PublicationStore
 
         usage = ("/bili comment draft <已读任务ID> <正文>、/bili comment reply <评论样本任务ID> <评论ID> <正文>、"
-                 "/bili comment edit <ID> <当前版本> <正文>、/bili comment preview <ID>、"
-                 "/bili comment <approve|send|reconcile> <ID> <版本> <指纹>")
+                 "/bili comment edit <新正文> 或 /bili comment reconcile。审阅预览后发送 /confirm 或 /cancel。")
         principal = admission.principal_id
         action = args[0] if args else ""
-        if len(args) < 2:
+        if action in {"approve", "send"} and not confirmed:
+            return "请审阅最新完整预览后直接发送 /confirm。"
+        actor = (principal, message.sender.storage_key)
+        room = message.conversation.storage_key
+        if message.media:
             return usage
-        operation = args[1]
+        from fat_fish.communication.model import key
+
+        receipt_scope = sha256(key("bili-comment", *actor, room).encode()).hexdigest()
+        uid = os.getenv("FFA_BILI_BOT_UID") or ""
+        preview_pending = None
 
         def authorized():
             current = runtime.authorize(message)
-            return current is not None and current.role == Role.OWNER and current.principal_id == principal
+            return (current is not None and current.role == Role.OWNER and current.principal_id == principal
+                    and (os.getenv("FFA_BILI_BOT_UID") or "") == uid
+                    and (action != "send" or os.getenv("FFA_BILI_ENABLE_COMMENT_PUBLICATION") == "1")
+                    and (preview_pending is None or self.pending.peek(actor, room) == preview_pending))
 
+        if action == "send" and os.getenv("FFA_BILI_ENABLE_COMMENT_PUBLICATION") != "1":
+            return "此实例尚未开启评论和回复的提交能力。"
         if not await asyncio.to_thread(authorized):
-            raise PermissionError("Owner admission changed")
+            raise PermissionError("Comment owner or Bot changed")
         ledger = await asyncio.to_thread(PublicationStore, self.path.with_name("ffa-external-operations.db"))
-        uid = os.getenv("FFA_BILI_BOT_UID") or ""
+        if action == "reconcile" and len(args) == 1:
+            recent = await asyncio.to_thread(ledger.scoped_submission, principal, receipt_scope, uid)
+            if recent is None:
+                return "当前私聊没有已提交的评论可供核验。"
+            args = ("reconcile", *recent)
+        if len(args) < 2:
+            return usage
+        operation = args[1]
         if action in {"send", "reconcile"} and len(args) == 4:
-            if action == "send" and os.getenv("FFA_BILI_ENABLE_COMMENT_PUBLICATION") != "1":
-                return "此实例尚未开启评论和回复的提交能力。"
+            if action == "reconcile" and not await asyncio.to_thread(
+                    ledger.submission_scope_matches, principal, operation, receipt_scope):
+                return "当前私聊没有这项可供核验的评论提交。"
             tools = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
             if not tools.is_absolute() or tools.name != "bili.mjs" or not tools.is_file():
                 return "尚未配置固定版 BiliWhale。"
@@ -1008,29 +1030,34 @@ class PlatformGateway:
             except ValueError:
                 return "尚未配置独立 Bot 工具环境。"
             service = CommentPublication(ledger, publisher)
-            method = service.dispatch if action == "send" else service.reconcile
-            result = await method(principal, operation, int(args[2]), args[3], authorize=authorized)
+            version, digest = int(args[2]), args[3]
+            if action == "send":
+                result = await service.dispatch(principal, operation, version, digest,
+                                                authorize=authorized, receipt_scope=receipt_scope)
+            else:
+                result = await service.reconcile(principal, operation, version, digest, authorize=authorized)
             if result == "succeeded" and await asyncio.to_thread(authorized):
-                verified = await asyncio.to_thread(ledger.verified_submission, principal, operation, int(args[2]), args[3])
+                verified = await asyncio.to_thread(ledger.verified_submission, principal, operation, version, digest)
                 if (verified and verified[0].get("kind") == "bilibili_comment"
                         and verified[2] == uid and CommentIntent._id(verified[1])):
                     return f"B 站评论已通过匿名公开回读独立核验（评论 ID {verified[1]}）。"
                 return "尚无与当前评论版本匹配的已核验回执。"
             return {
                 "not_submitted": "预检未提交。原操作不会重发。",
-                "unknown": "结果待对账。请使用相同版本参数执行 reconcile，保留此操作编号。",
+                "unknown": "评论结果待对账。可在此私聊发送 /bili comment reconcile 核验。",
             }.get(result, "当前没有可执行的有效确认。")
-        if action == "approve" and len(args) == 4:
-            def approve():
-                draft = ledger.draft(principal, operation)
-                return (authorized() and draft is not None and draft["payload"].get("kind") == "bilibili_comment"
-                        and ledger.approve(principal, operation, int(args[2]), args[3],
-                                           message.event_id, expires=ledger.clock() + 240))
 
-            if await asyncio.to_thread(approve):
-                return "已确认此评论版本。可使用相同参数的 send 命令派发。"
-            return "该版本没有完整预览、已经修改或已经确认。"
-        if (action == "draft" and len(args) >= 3) or (action == "reply" and len(args) >= 4):
+        latest = self.pending.peek(actor, room)
+        if action == "edit":
+            if latest is None or latest[1] != "bili-comment":
+                return "当前私聊没有待确认的评论或回复可修改。"
+            operation, previous_version, _, _ = latest[2]
+        elif not ((action == "draft" and len(args) >= 3)
+                  or (action == "reply" and len(args) >= 4) or (action == "preview" and len(args) == 2)):
+            return usage
+        self.pending.issue(actor, room, "bili-comment-preparing", (message.event_id,))
+        preview_pending = self.pending.peek(actor, room)
+        if action in {"draft", "reply"}:
             if not CommentIntent._id(uid) or message.media:
                 return "请配置唯一 Bot UID，并提交纯文本。"
             tasks = self._start_external_reads()
@@ -1068,7 +1095,7 @@ class PlatformGateway:
                 ledger.save(principal, operation, comment_document(intent, uid, experience_origin=origin), previous_version=0)
 
             await asyncio.to_thread(save)
-        elif action == "edit" and len(args) >= 4:
+        elif action == "edit":
             def edit():
                 if not authorized():
                     raise PermissionError("Owner admission changed")
@@ -1078,19 +1105,19 @@ class PlatformGateway:
                 values = draft["payload"]
                 if values["account"] != uid or message.media:
                     return False
-                body = bili_plain_text(message.text.split(maxsplit=5)[-1])
+                body = bili_plain_text(message.text.split(maxsplit=3)[-1])
+                if not body:
+                    return False
                 intent = CommentIntent(values["target"], values["oid"], values["comment_type"], body,
                                        values["root"], values["parent"])
                 origin = (self.memory_bridge.authorization_ref(message)
                           if self.memory_bridge.options().get("content_cards") is True else None)
                 ledger.save(principal, operation, comment_document(intent, uid, experience_origin=origin),
-                            previous_version=int(args[2]))
+                            previous_version=previous_version)
                 return True
 
-            if int(args[2]) < 1 or not await asyncio.to_thread(edit):
+            if not await asyncio.to_thread(edit):
                 return "没有可以编辑的同账号评论草稿。"
-        elif action != "preview" or len(args) != 2:
-            return usage
 
         draft = await asyncio.to_thread(ledger.draft, principal, operation)
         if not draft or draft["payload"].get("kind") != "bilibili_comment":
@@ -1099,12 +1126,16 @@ class PlatformGateway:
         version, digest = draft["version"], draft["digest"]
         parent = f"\n回复根评论 {values['root']} · 目标评论 {values['parent']}" if values["root"] else ""
         preview = (f"B 站公开评论预览 · Bot {values['account']}\n{values['target']}{parent}\n"
-                   f"{values['body']}\n\n确认：/bili comment approve {operation} {version} {digest}")
+                   f"{values['body']}\n\n请在 90 秒内发送 /confirm，或用 /cancel 取消。"
+                   "可用 /bili comment edit <新正文> 修改。")
         if await self._send_command_receipt(
                 event, None, preview, management=True, authorized=lambda: asyncio.to_thread(authorized)) != "submitted":
-            return f"预览送达未确认。可使用 /bili comment preview {operation} 查看。"
-        if await asyncio.to_thread(authorized):
-            await asyncio.to_thread(ledger.previewed, principal, operation, version, digest)
+            return "预览送达未确认。请重新提出评论或回复请求。"
+        artifact = ("text", sha256(preview.encode()).hexdigest())
+        if (await asyncio.to_thread(authorized)
+                and await asyncio.to_thread(ledger.previewed, principal, operation, version, digest, artifact=artifact)
+                and self.pending.peek(actor, room) == preview_pending):
+            self.pending.issue(actor, room, "bili-comment", (operation, version, digest, None))
         return None
 
     def _remember_bili_source(self, message, principal, url):
@@ -1945,13 +1976,14 @@ class PlatformGateway:
             if event.get_extra("_ffa_confirmation_at_arrival") != latest:
                 return "待确认操作已变化或过期，请重新核对。"
         if (command == "/confirm" and not args and latest
-                and latest[1] in {"bili-dynamic", "bili-dynamic-revision", "bili-dynamic-preparing"}):
+                and latest[1] in {"bili-dynamic", "bili-dynamic-revision", "bili-dynamic-preparing",
+                                  "bili-comment", "bili-comment-preparing"}):
             if isinstance(event, _ManagementEvent):
-                return "请在原会话直接发送 /confirm 审批动态。"
-            if latest[1] == "bili-dynamic-preparing":
-                return "动态预览尚未完成，请看完预览再发送 /confirm。"
+                return "请在原会话直接发送 /confirm 确认 B 站操作。"
+            if latest[1].endswith("-preparing"):
+                return "预览尚未完成，请看完预览再发送 /confirm。"
             if admission.role != Role.OWNER or room.kind is not ChatKind.PRIVATE:
-                return "请由主人在原私聊确认动态。"
+                return "请由主人在原私聊确认 B 站操作。"
             from fat_fish.external_platform.publication import PublicationStore
 
             operation, version, digest, _ = latest[2]
@@ -1971,16 +2003,20 @@ class PlatformGateway:
                                       expires=ledger.clock() + remaining)
 
             if not await asyncio.to_thread(approve):
-                return "预览已变化或过期，未发送动态。"
-            handler = (self._bili_dynamic_revision_command if latest[1] == "bili-dynamic-revision"
-                       else self._bili_publication_command)
+                return "预览已变化或过期，未提交 B 站操作。"
+            handler = {
+                "bili-comment": self._bili_comment_command,
+                "bili-dynamic-revision": self._bili_dynamic_revision_command,
+                "bili-dynamic": self._bili_publication_command,
+            }[latest[1]]
             receipt = await handler(
                 runtime, message, admission, ("send", operation, str(version), digest), event, confirmed=True)
-            key = (*actor, scope, latest[1])
-            self._recent_bili_publications[key] = (operation, str(version), digest)
-            self._recent_bili_publications.move_to_end(key)
-            if len(self._recent_bili_publications) > 128:
-                self._recent_bili_publications.popitem(last=False)
+            if latest[1] != "bili-comment":
+                key = (*actor, scope, latest[1])
+                self._recent_bili_publications[key] = (operation, str(version), digest)
+                self._recent_bili_publications.move_to_end(key)
+                if len(self._recent_bili_publications) > 128:
+                    self._recent_bili_publications.popitem(last=False)
             return receipt
         if command in {"/confirm", "/cancel"} and isinstance(event, _ManagementEvent):
             expected = event.get_extra("_ffa_expected_pending")

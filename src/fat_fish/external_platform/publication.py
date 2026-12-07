@@ -51,6 +51,11 @@ class PublicationStore:
                     id TEXT PRIMARY KEY, version INTEGER NOT NULL, dynamic_id TEXT NOT NULL,
                     account TEXT NOT NULL, submitted_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS publication_submission_scope (
+                    id TEXT PRIMARY KEY, scope TEXT NOT NULL, claimed REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS publication_submission_scope_latest
+                    ON publication_submission_scope(scope, claimed DESC);
                 CREATE TABLE IF NOT EXISTS publication_image_submission (
                     id TEXT PRIMARY KEY, version INTEGER NOT NULL, remote_image TEXT NOT NULL
                 );
@@ -199,7 +204,7 @@ class PublicationStore:
             db.execute("INSERT INTO publication_approval_event VALUES (?)", (event,))
             return True
 
-    def claim(self, owner, operation, version, digest, *, authorize):
+    def claim(self, owner, operation, version, digest, *, authorize, receipt_scope=None):
         """Reserve one dispatch. An interrupted dispatch remains reconcilable."""
         with self._transaction() as db:
             if not authorize():
@@ -220,10 +225,41 @@ class PublicationStore:
                       AND json_extract(pending.body, '$.account')=json_extract(publication.body, '$.account')
                       AND json_extract(pending.body, '$.target')=json_extract(publication.body, '$.target')
                 )
+                AND NOT EXISTS (
+                    SELECT 1 FROM publication AS pending
+                    WHERE pending.state='unknown' AND pending.id!=publication.id
+                      AND json_extract(publication.body, '$.kind')='bilibili_comment'
+                      AND json_extract(pending.body, '$.kind')='bilibili_comment'
+                      AND json_extract(publication.body, '$.account')=json_extract(pending.body, '$.account')
+                      AND json_extract(pending.body, '$.target')=json_extract(publication.body, '$.target')
+                      AND json_extract(publication.body, '$.parent') IS json_extract(pending.body, '$.parent')
+                      AND json_extract(publication.body, '$.body')=json_extract(pending.body, '$.body')
+                )
                 RETURNING body
             """, (operation, owner, version, digest, now, now)).fetchone()
-            return json.loads(row["body"]) if row else None
+            if row is None:
+                return None
+            if receipt_scope is not None:
+                db.execute("INSERT INTO publication_submission_scope VALUES (?,?,?)",
+                           (operation, receipt_scope, now))
+            return json.loads(row["body"])
 
+    def scoped_submission(self, owner, scope, account):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            return db.execute("""
+                SELECT p.id, p.version, p.digest
+                FROM publication_submission_scope s JOIN publication p USING(id)
+                WHERE s.scope=? AND p.owner=? AND json_extract(p.body, '$.account')=?
+                  AND p.state IN ('unknown','succeeded','failed','not_submitted')
+                ORDER BY (p.state='unknown') DESC, s.claimed DESC, s.rowid DESC LIMIT 1
+            """, (scope, owner, account)).fetchone()
+
+    def submission_scope_matches(self, owner, operation, scope):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            return db.execute("""
+                SELECT 1 FROM publication p LEFT JOIN publication_submission_scope s USING(id)
+                WHERE p.id=? AND p.owner=? AND (s.id IS NULL OR s.scope=?)
+            """, (operation, owner, scope)).fetchone() is not None
 
     def claim_video_interaction(self, owner, operation, payload, *, authorize):
         kind = payload.get("kind")

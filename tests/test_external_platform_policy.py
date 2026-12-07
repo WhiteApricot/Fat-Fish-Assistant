@@ -300,49 +300,67 @@ class DailyPolicyCommandTests(unittest.IsolatedAsyncioTestCase):
         import tempfile
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch
-        from fat_fish.communication.model import ChatKind
+        from fat_fish.communication.model import Account, ChatKind, Conversation, ProviderId
         from fat_fish.core.identity import Role as CoreRole
         from fat_fish.gateway.platform_gateway import PlatformGateway
 
         with tempfile.TemporaryDirectory() as root, patch.dict(environ, {"FFA_BILI_BOT_UID": "42"}):
-            gateway = object.__new__(PlatformGateway)
-            gateway.path = Path(root) / "ffa.db"
+            gateway = PlatformGateway(private=Path(root))
+            now = [0]
+            gateway.pending.clock = lambda: now[0]
             gateway.memory_bridge = SimpleNamespace(options=lambda: {"content_cards": False})
             gateway._send_command_receipt = AsyncMock(return_value="unknown")
             owner = SimpleNamespace(role=CoreRole.OWNER, principal_id="owner")
             other = SimpleNamespace(role=None, principal_id="other")
             runtime = SimpleNamespace(authorize=lambda _: owner)
-            room = SimpleNamespace(kind=ChatKind.PRIVATE)
+            address = ProviderId("qq", "fixture")
+            sender = Account(address, "owner")
+            room = Conversation(address, "bot", ChatKind.PRIVATE, "owner", "owner")
             sample = {"state": "succeeded", "result": {
                 "source": {"kind": "dynamic", "url": "https://www.bilibili.com/opus/1234"},
                 "comments": {"status": "sampled", "comment_target": {"oid": "88", "type": 11}, "items": [{"id": "77"}]},
             }}
             gateway._start_external_reads = lambda: SimpleNamespace(status=lambda *_: sample)
 
-            async def command(text, event_id, admission=owner):
-                msg = SimpleNamespace(text=text, event_id=event_id, media=(), conversation=room)
-                return await gateway._bili_command(runtime, msg, admission, text.split(), object())
+            async def command(text, event_id, admission=owner, *, source=sender, captured=None):
+                msg = SimpleNamespace(text=text, event_id=event_id, media=(), conversation=room, sender=source)
+                event = SimpleNamespace(get_extra=lambda name: {
+                    "_ffa_confirmation_captured": captured is not None,
+                    "_ffa_confirmation_at_arrival": captured,
+                }.get(name))
+                handler = gateway._role_command if text in {"/confirm", "/cancel"} else gateway._bili_command
+                return await handler(runtime, msg, admission, text.split(), event)
 
             text = "/bili comment reply sample 77 原文\n第二行"
             self.assertIn("主人", await command(text, "denied", admission=other))
             self.assertIn("必须来自", await command(text.replace("77", "76"), "unverified"))
             self.assertIn("预览送达未确认", await command(text, "draft"))
             preview = gateway._send_command_receipt.await_args.args[2]
-            confirmation = preview.splitlines()[-1].removeprefix("确认：")
             self.assertIn("目标评论 77", preview)
             self.assertIn("原文\n第二行", preview)
-            self.assertIn("没有完整预览", await command(confirmation, "unpreviewed"))
+            self.assertIn("90 秒内发送 /confirm", preview)
+            self.assertNotIn("comment approve", preview)
+            self.assertIn("尚未完成", await command("/confirm", "unpreviewed"))
+            self.assertIn("直接发送 /confirm", await command("/bili comment send draft 1 invalid", "direct"))
             gateway._send_command_receipt.return_value = "submitted"
             self.assertIsNone(await command("/bili comment preview draft", "preview"))
-            self.assertIn("已确认", await command(confirmation, "approval"))
-            self.assertIsNone(await command("/bili comment edit draft 1 更新正文", "edit"))
-            self.assertIn("已经修改", await command(confirmation, "stale"))
+            captured = gateway.pending.peek(("owner", sender.storage_key), room.storage_key)
+            self.assertIsNone(await command("/bili comment edit 更新正文", "edit"))
+            self.assertIn("已变化", await command("/confirm", "stale", captured=captured))
             revised = gateway._send_command_receipt.await_args.args[2]
             self.assertIn("更新正文", revised)
-            self.assertIn("draft 2", revised)
-            with patch.dict(environ, {"FFA_BILI_ENABLE_COMMENT_PUBLICATION": "0"}):
-                self.assertIn("尚未开启", await command(confirmation.replace(" approve ", " send "), "send"))
+            self.assertNotIn("draft 2", revised)
+            other_account = Account(address, "other")
+            self.assertIn("没有待确认", await command("/confirm", "other-account", source=other_account))
+            now[0] = 90
+            self.assertIn("已过期", await command("/confirm", "late"))
+            self.assertIsNone(await command(text, "cancel-draft"))
+            self.assertIn("已取消", await command("/cancel", "cancel"))
+            self.assertIn("已过期", await command("/confirm", "cancelled"))
 
+            self.assertIsNone(await command(text, "final-draft"))
+            with patch.dict(environ, {"FFA_BILI_ENABLE_COMMENT_PUBLICATION": "0"}):
+                self.assertIn("尚未开启", await command("/confirm", "disabled"))
             sample["result"] = {
                 "purpose": "reply_candidates", "status": "sampled",
                 "source": {"kind": "dynamic", "url": "https://www.bilibili.com/opus/1234"},
@@ -353,6 +371,41 @@ class DailyPolicyCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await command(text, "candidate-draft"))
             preview = gateway._send_command_receipt.await_args.args[2]
             self.assertIn("回复根评论 72 · 目标评论 77", preview)
+            tool = Path(root) / "bili.mjs"
+            tool.touch()
+            async def claim(owner_id, operation, version, digest, *, authorize, receipt_scope):
+                from fat_fish.external_platform.publication import PublicationStore
+
+                store = PublicationStore(gateway.path.with_name("ffa-external-operations.db"))
+                payload = store.claim(owner_id, operation, version, digest, authorize=authorize,
+                                      receipt_scope=receipt_scope)
+                return "unknown" if payload is not None else "not_claimed"
+
+            dispatch = AsyncMock(side_effect=claim)
+            reconcile = AsyncMock(return_value="unknown")
+            with patch.dict(environ, {"FFA_BILI_ENABLE_COMMENT_PUBLICATION": "1", "FFA_BILI_WHALE_CLI": str(tool)}), patch(
+                "fat_fish.external_platform.bili_comment_post.WhaleCommentPublisher"
+            ), patch(
+                "fat_fish.external_platform.comment_publication.CommentPublication.dispatch", dispatch
+            ), patch(
+                "fat_fish.external_platform.comment_publication.CommentPublication.reconcile", reconcile
+            ):
+                self.assertIn("待对账", await command("/confirm", "confirmed"))
+                self.assertIn("已过期", await command("/confirm", "replay"))
+                dispatch.assert_awaited_once()
+                first = dispatch.await_args.args
+                self.assertEqual(first[:3], ("owner", "candidate-draft", 1))
+                self.assertIsNone(await command(text, "new-same-content"))
+                self.assertIn("当前没有可执行", await command("/confirm", "duplicate-content"))
+                gateway = PlatformGateway(private=Path(root))
+                self.assertIn("没有已提交", await command("/bili comment reconcile", "check-other",
+                                                             source=other_account))
+                legacy_reconcile = "/bili comment reconcile " + " ".join(map(str, first[1:]))
+                self.assertIn("没有这项", await command(legacy_reconcile, "check-other-explicit",
+                                                       source=other_account))
+                self.assertIn("待对账", await command("/bili comment reconcile", "check"))
+                reconcile.assert_awaited_once()
+                self.assertEqual(reconcile.await_args.args, first)
 
 
 class FavoriteCommandTests(unittest.IsolatedAsyncioTestCase):
