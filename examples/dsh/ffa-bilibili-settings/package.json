@@ -1,0 +1,21 @@
+{
+  "name": "ffa-bilibili-settings",
+  "version": "0.1.0",
+  "description": "FFA Bilibili settings for DeepSeek Harness desktop",
+  "type": "module",
+  "main": "./server.mjs",
+  "exports": {
+    ".": "./server.mjs",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [],
+      "platform": "web"
+    }
+  }
+}

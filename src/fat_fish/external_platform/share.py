@@ -17,7 +17,7 @@ class ShareDispatch:
         self.runtime = runtime
         self.store = store
 
-    async def messaging_route(self, principal, channel, source):
+    def observed_messaging_route(self, principal, channel, source):
         if channel not in {Channel.QQ, Channel.LARK}:
             raise ValueError("Messaging conversation required")
         matches = []
@@ -26,7 +26,7 @@ class ShareDispatch:
             if (address.platform != channel.value or not slot.enabled or not callable(rooms)
                     or not {Capability.PUSH, Capability.TEXT} <= slot.provider.capabilities):
                 continue
-            for account in await asyncio.to_thread(self.runtime.identities.accounts_for, principal, address):
+            for account in self.runtime.identities.accounts_for(principal, address):
                 for room in rooms(account):
                     if (room.provider == address and room.bot == slot.provider.bot and room.kind is ChatKind.PRIVATE
                             and room.peer == account.subject):
@@ -35,7 +35,10 @@ class ShareDispatch:
         candidates = here or matches
         if len(candidates) != 1:
             raise PermissionError("No unique observed recipient conversation in the selected channel")
-        account, room = candidates[0]
+        return candidates[0]
+
+    async def messaging_route(self, principal, channel, source):
+        account, room = await asyncio.to_thread(self.observed_messaging_route, principal, channel, source)
         if not await self.runtime.ready_for_push(room):
             raise NotSubmitted("Selected recipient conversation is offline")
         slot = self.runtime.connections[room.provider]
@@ -80,12 +83,13 @@ class ShareDispatch:
         await asyncio.to_thread(self.store.finish_share, token, channel.value, address, result)
         return result
 
-    async def bilibili_dm(self, token, principal, actor, offer, peer, *, authorize, publisher, reader):
+    async def bilibili_dm(self, token, principal, actor, offer, peer, *, authorize, publisher, reader, scheduled=False):
         channel = Channel.BILIBILI_DM
         permitted = await asyncio.to_thread(authorize)
         resolve_share(actor=actor, recipient=principal, channel=channel,
                       destination=Destination(principal, channel, peer, permitted, permitted, permitted))
-        if not await asyncio.to_thread(self.store.claim_share, token, principal, channel.value, peer):
+        if not await asyncio.to_thread(self.store.claim_share, token, principal, channel.value, peer,
+                                       scheduled=scheduled):
             return await asyncio.to_thread(self.store.share_state, token, channel.value, peer) or "already_chosen"
 
         submission_authorized = False
@@ -98,7 +102,8 @@ class ShareDispatch:
             return True
 
         try:
-            ident, stamp = await publisher.reply(peer, offer["target"], allow_submission)
+            text = offer["delivery_text"] if scheduled else offer["target"]
+            ident, stamp = await publisher.reply(peer, text, allow_submission)
         except NotSubmitted:
             if submission_authorized:
                 return "unknown"
@@ -111,9 +116,10 @@ class ShareDispatch:
             return "unknown"
         await asyncio.to_thread(self.store.finish_share, token, channel.value, peer, "unknown",
                                 receipt=ident, receipt_time=stamp)
-        return await self.reconcile_bilibili_dm(token, offer, peer, authorize=authorize, reader=reader)
+        return await self.reconcile_bilibili_dm(token, offer, peer, authorize=authorize, reader=reader,
+                                                  scheduled=scheduled)
 
-    async def reconcile_bilibili_dm(self, token, offer, peer, *, authorize, reader):
+    async def reconcile_bilibili_dm(self, token, offer, peer, *, authorize, reader, scheduled=False):
         channel = Channel.BILIBILI_DM.value
         if not await asyncio.to_thread(authorize):
             return "unknown"
@@ -122,7 +128,8 @@ class ShareDispatch:
             return await asyncio.to_thread(self.store.share_state, token, channel, peer) or "already_chosen"
         ident, stamp = receipt
         try:
-            checked = await reader.verify_reply(peer, ident, offer["target"], stamp)
+            text = offer["delivery_text"] if scheduled else offer["target"]
+            checked = await reader.verify_reply(peer, ident, text, stamp)
         except (OSError, ValueError):
             return "unknown"
         if checked and await asyncio.to_thread(authorize):
@@ -130,19 +137,20 @@ class ShareDispatch:
             return await asyncio.to_thread(self.store.share_state, token, channel, peer) or "unknown"
         return "unknown"
 
-    async def bilibili_mention(self, token, principal, actor, intent, peer, *, authorize, publisher):
+    async def bilibili_mention(self, token, principal, actor, intent, peer, *, authorize, publisher, scheduled=False):
         channel = Channel.BILIBILI_MENTION
         permitted = await asyncio.to_thread(authorize)
         resolve_share(actor=actor, recipient=principal, channel=channel,
                       destination=Destination(principal, channel, peer, permitted, permitted, permitted))
-        offer = await asyncio.to_thread(self.store.share_offer, token, principal)
+        offer = await asyncio.to_thread(self.store.share_offer, token, principal,
+                                       scheduled_channel=channel.value if scheduled else None)
         if offer is None or offer["target"] != intent.target:
             raise PermissionError("Mention target is not the recipient's offered link")
         version = json.dumps({"account": publisher.account, "peer": peer, **asdict(intent)},
                              sort_keys=True, ensure_ascii=False)
         digest = hashlib.sha256(version.encode()).hexdigest()
         if not await asyncio.to_thread(self.store.claim_share, token, principal, channel.value, peer,
-                                       digest=digest, mention_intent=version):
+                                       digest=digest, mention_intent=version, scheduled=scheduled):
             return await asyncio.to_thread(self.store.share_state, token, channel.value, peer) or "already_chosen"
         submitted_at = None
 
@@ -168,16 +176,18 @@ class ShareDispatch:
                                        receipt=ident, receipt_time=submitted_at):
             return "unknown"
         return await self.reconcile_bilibili_mention(token, principal, peer, authorize=authorize,
-                                                     publisher=publisher)
+                                                     publisher=publisher, scheduled=scheduled)
 
-    async def reconcile_bilibili_mention(self, token, principal, peer, *, authorize, publisher):
+    async def reconcile_bilibili_mention(self, token, principal, peer, *, authorize, publisher, scheduled=False):
         channel = Channel.BILIBILI_MENTION.value
         if not await asyncio.to_thread(authorize):
             return "unknown"
-        offer = await asyncio.to_thread(self.store.share_offer, token, principal)
+        offer = await asyncio.to_thread(self.store.share_offer, token, principal,
+                                       scheduled_channel=channel if scheduled else None)
         if offer is None:
             return "already_chosen"
-        receipt = await asyncio.to_thread(self.store.share_mention_receipt, token, principal, peer)
+        receipt = await asyncio.to_thread(self.store.share_mention_receipt, token, principal, peer,
+                                         scheduled=scheduled)
         if receipt is None:
             return await asyncio.to_thread(self.store.share_state, token, channel, peer) or "already_chosen"
         ident, submitted_at, digest, version = receipt

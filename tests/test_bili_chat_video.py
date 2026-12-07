@@ -1,0 +1,194 @@
+"""Offline scoped chat evidence tests against the shared tool."""
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+from types import ModuleType, SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+from fat_fish.communication.model import ChatKind
+from fat_fish.core.identity import Role
+from fat_fish.integrations import bili_chat_video, bilibili_read, web_search
+
+
+TARGET = "https://www.bilibili.com/video/BV1FAke00000"
+PUBLIC_META = {"source": {"url": TARGET}, "status": "partial",
+    "metadata": {"aid": "9", "parts": [
+        {"number": 1, "cid": "16", "duration_seconds": 20},
+        {"number": 2, "cid": "17", "duration_seconds": 30},
+    ]},
+}
+
+
+class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
+    def test_requested_fields_and_negations_control_sampling(self):
+        self.assertEqual(bili_chat_video.video_focus("不要弹幕，只看字幕"), (frozenset({"subtitles"}), 1))
+        self.assertEqual(bili_chat_video.video_focus("P2 的弹幕和楼中楼说了什么？"),
+                         (frozenset({"danmaku", "thread"}), 2))
+        self.assertEqual(bili_chat_video.video_focus("这条评论不错"), (frozenset(), 1))
+
+    async def test_ordinary_platform_guard_uses_exact_user_intent_without_granting_cards(self):
+        class FunctionTool:
+            def __init__(self, name, **options):
+                self.name = name
+
+        module = ModuleType("astrbot.core.agent.tool")
+        module.FunctionTool = FunctionTool
+        module.ToolSet = list
+        for platform, role, permit_account in (("qq", Role.OWNER, True), ("lark", Role.MEMBER, False),
+                                                ("bilibili", Role.MEMBER, False)):
+            text = f"看看第2P的字幕和封面 {TARGET}"
+            source = SimpleNamespace(text=text, conversation=SimpleNamespace(
+                storage_key=platform, kind=ChatKind.PRIVATE, provider=SimpleNamespace(platform=platform),
+            ))
+            state = {"_ffa_message_event": source,
+                     "_ffa_platform_admission": SimpleNamespace(principal_id="subject", role=role)}
+            event = SimpleNamespace(message_str=text, get_extra=state.get, set_extra=state.__setitem__)
+            request = SimpleNamespace(func_tool=None, system_prompt="", image_urls=[])
+            card = AsyncMock()
+            focused = AsyncMock(return_value=json.dumps(PUBLIC_META))
+            with patch.dict(sys.modules, {module.__name__: module}), patch.object(
+                web_search, "bind_native_tool"
+            ), patch.object(bili_chat_video, "focused_video_read", focused), patch.object(
+                web_search, "DeepSeekChatBot"
+            ) as generic:
+                tool = web_search.offer_search(event, request, {}, may_search=lambda: True, resolved_key="", on_read=card)
+                self.assertIsNotNone(tool)
+                await web_search.read_requested_page(event, request, tool)
+                generic.assert_not_called()
+            self.assertEqual(focused.await_args.args, (TARGET, frozenset({"subtitles", "cover"}), 2))
+            self.assertEqual(focused.await_args.kwargs["account_reads"], permit_account)
+            card.assert_not_awaited()
+
+    async def test_evidence_uses_verified_part_and_single_comment_root_then_rechecks_grant(self):
+        allowed = [True]
+        reads = AsyncMock(return_value=json.dumps(PUBLIC_META))
+        subtitle = AsyncMock(return_value={"subtitle_read": "incomplete",
+                                           "subtitles": {"sample_lines": 1, "language": "zh-CN"}})
+        comments = AsyncMock(return_value={"status": "sampled", "items": [
+            {"id": "20", "reply_count": 0}, {"id": "21", "reply_count": 2}, {"id": "22", "reply_count": 5},
+        ]})
+        thread = AsyncMock(return_value={"status": "sampled", "root": "21", "items": []})
+        with patch.object(bilibili_read, "read_target", reads), patch.object(
+            bilibili_read, "read_public_video_subtitle_part", subtitle,
+        ), patch.object(bili_chat_video, "_tool", return_value=Path("bili.mjs")), patch.object(
+            bilibili_read, "read_public_comments", comments,
+        ), patch.object(bilibili_read, "read_target_thread", thread):
+            evidence = json.loads(await bili_chat_video.focused_video_read(
+                TARGET, {"subtitles", "thread"}, 2, account_reads=False, allowed=lambda: allowed[0],
+                cover_attachment=Mock(),
+            ))
+            self.assertEqual(evidence["status"], "partial")
+            self.assertNotIn("comments", evidence)
+            self.assertEqual(evidence["subtitles"]["track_coverage"], "incomplete")
+            self.assertEqual(evidence["thread"]["root"], "21")
+            reads.assert_awaited_once_with(TARGET, public_only=True)
+            self.assertEqual(subtitle.await_args.args[1]["cid"], "17")
+            thread.assert_awaited_once_with(TARGET, "9", "21", page=1)
+
+            def revoke(*args):
+                allowed[0] = False
+                return {"status": "sampled", "items": [{"id": "21", "reply_count": 2}]}
+
+            comments.side_effect = revoke
+            thread.reset_mock()
+            with self.assertRaises(PermissionError):
+                await bili_chat_video.focused_video_read(
+                    TARGET, {"thread"}, 1, account_reads=False, allowed=lambda: allowed[0],
+                    cover_attachment=Mock(),
+                )
+            thread.assert_not_awaited()
+
+    async def test_owner_subtitle_fallback_reads_only_selected_part_without_other_video_material(self):
+        read_meta = AsyncMock(return_value=json.dumps(PUBLIC_META))
+        read_public = AsyncMock(return_value={"subtitle_read": "unavailable"})
+        read_exact = AsyncMock(return_value={"source": {"url": TARGET}, "status": "partial", "part": 2, "cid": "17",
+                                             "subtitles": {"sample_lines": 1, "language": "ai-zh"}})
+        with patch.object(bilibili_read, "read_target", read_meta), patch.object(
+            bilibili_read, "read_public_video_subtitle_part", read_public,
+        ), patch.object(bilibili_read, "read_target_subtitles", read_exact):
+            args = dict(allowed=lambda: True, cover_attachment=Mock())
+            public = json.loads(await bili_chat_video.focused_video_read(
+                TARGET, {"subtitles"}, 2, account_reads=False, **args,
+            ))
+            self.assertEqual(public["subtitles"]["status"], "unavailable")
+            read_exact.assert_not_awaited()
+            owner = json.loads(await bili_chat_video.focused_video_read(
+                TARGET, {"subtitles"}, 2, account_reads=True, **args,
+            ))
+            self.assertEqual(owner["subtitles"]["authentication"], "verified_bot")
+            read_exact.assert_awaited_once_with(TARGET, part=2, cid="17", language="auto")
+            self.assertEqual(read_meta.await_count, 2)
+            self.assertTrue(all(call.kwargs == {"public_only": True} for call in read_meta.await_args_list))
+
+    async def test_cover_attachment_lifecycle_never_exposes_a_remote_url(self):
+        from PIL import Image
+
+        stream = BytesIO()
+        Image.new("RGB", (2, 3)).save(stream, format="PNG")
+        tracked = []
+        event = SimpleNamespace(track_temporary_local_file=tracked.append)
+        request = SimpleNamespace(image_urls=[])
+        with patch.object(bilibili_read, "read_target", AsyncMock(return_value=json.dumps(PUBLIC_META))), patch.object(
+            bilibili_read, "_finish_blocking_read", AsyncMock(return_value=stream.getvalue()),
+        ):
+            reply = await bili_chat_video.focused_video_read(
+                TARGET, {"cover"}, 1, account_reads=False, allowed=lambda: True,
+                cover_attachment=lambda image, check: bili_chat_video._attach_cover(event, request, image, check),
+            )
+        self.assertEqual(json.loads(reply)["cover"]["status"], "prepared_image_evidence")
+        self.assertEqual(request.image_urls, tracked)
+        self.assertEqual(len(tracked), 1)
+        try:
+            self.assertTrue(Path(tracked[0]).is_absolute())
+            self.assertEqual(Path(tracked[0]).read_bytes(), stream.getvalue())
+            self.assertNotIn(tracked[0], reply)
+        finally:
+            Path(tracked[0]).unlink(missing_ok=True)
+
+    @unittest.skipUnless(shutil.which("node"), "Requires BiliWhale Node runtime")
+    def test_fixed_cover_and_danmaku_transport_use_verified_public_routes_only(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        lib = root / "lib"
+        lib.mkdir()
+        (lib / "bili-api.mjs").write_text(
+            "export async function apiGet() { "
+            "return {code:0,data:{bvid:'BV1FAke00000',pic:process.env.TEST_COVER_URL}} }", encoding="utf-8",
+        )
+        (lib / "traffic.mjs").write_text("export const guardedFetch = (...args) => fetch(...args)", encoding="utf-8")
+        hook = root / "hook.mjs"
+        hook.write_text(
+            """globalThis.fetch = (input, options) => {
+  const url = String(input)
+  const headers = new Headers(options.headers)
+  if (options.redirect !== 'error' || options.credentials !== 'omit' || headers.has('cookie')) throw Error('scope')
+  if (url === 'https://i0.hdslb.com/bfs/archive/example.jpg') {
+    return new Response('synthetic jpg bytes', {headers:{'content-type':'image/jpeg'}})
+  }
+  if (url === 'https://comment.bilibili.com/17.xml') return new Response('<i></i>')
+  throw Error('unexpected media destination')
+}
+""",
+            encoding="utf-8",
+        )
+        source = Path(__file__).resolve().parents[1] / "src/fat_fish/external_platform/bili_public_video_extra.mjs"
+        env = {key: value for key, value in os.environ.items() if key.upper() in {"PATH", "WINDIR", "SYSTEMROOT"}}
+        for value, kind, accepted in (("https://i0.hdslb.com/bfs/archive/example.jpg", "cover", True),
+                                      ("https://foreign.test/bfs/archive/example.jpg", "cover", False),
+                                      ("https://i0.hdslb.com/bfs/archive/example.jpg?token=fixture", "cover", False),
+                                      ("", "danmaku", True)):
+            with self.subTest(kind=kind, accepted=accepted):
+                extra = ["17"] if kind == "danmaku" else []
+                result = subprocess.run(["node", "--import", hook.as_uri(), str(source), str(root),
+                                         "BV1FAke00000", kind, *extra], cwd=root, capture_output=True, text=True,
+                                        timeout=8, env={**env, "TEST_COVER_URL": value})
+                self.assertEqual(result.returncode == 0, accepted)
+                if accepted:
+                    self.assertEqual(json.loads(result.stdout)["bvid"], "BV1FAke00000")
+                if value:
+                    self.assertNotIn(value, result.stdout)

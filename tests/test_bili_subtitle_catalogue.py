@@ -72,7 +72,7 @@ export async function guardedFetch(url, options) {
         for language, window, expected in (
             ("list", {}, "tracks_listed"),
             ("ja-JP", {}, "track_unavailable"),
-            ("ai-zh", {"start_seconds": 490, "end_seconds": 730}, "partial"),
+            ("auto", {"start_seconds": 490, "end_seconds": 730}, "partial"),
             ("ai-zh", {"start_seconds": 600, "end_seconds": 620}, "empty_window"),
         ):
             with self.subTest(language=language, window=window), patch.dict("os.environ", env):
@@ -85,6 +85,7 @@ export async function guardedFetch(url, options) {
                 self.assertEqual(result.get("requested_window"), window or None)
                 self.assertEqual(calls.read_text().split(), ["nav", "player"] + (["track"] if window else []))
                 if expected == "partial":
+                    self.assertEqual(result["selected_language"], "ai-zh")
                     sample = result["subtitles"]
                     self.assertEqual([cue["text"] for cue in sample["sample"]], ["late start", "late end"])
                     self.assertEqual(sample["coverage_intervals_seconds"], [[500, 501], [720, 724]])

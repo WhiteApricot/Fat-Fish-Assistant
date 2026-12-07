@@ -189,6 +189,22 @@ class TaskStore:
                            (recipient, day, token, self.clock()))
             return token
 
+    def stage_scheduled_share(self, recipient, target, token, channel, evidence, *, delivery_text):
+        if channel not in {"bilibili_dm", "bilibili_mention"}:
+            raise ValueError("Invalid scheduled sharing channel")
+        if (not isinstance(delivery_text, str) or not 0 < len(delivery_text.encode()) <= 1200
+                or len(delivery_text.encode("utf-16-le")) > 600):
+            raise ValueError("Invalid scheduled recommendation text")
+        body = json.dumps({**evidence, "scheduled_channel": channel, "delivery_text": delivery_text},
+                          allow_nan=False)
+        with self.transaction() as db:
+            return db.execute("""
+                INSERT INTO external_share_offer(token, recipient, evidence, expires)
+                SELECT token, recipient, ?, ? FROM external_recommendation
+                WHERE recipient=? AND target=? AND token=? AND state='unknown'
+                ON CONFLICT(token) DO NOTHING
+            """, (body, self.clock() + 1800, recipient, target, token)).rowcount == 1
+
     def settle_recommendation(self, recipient, target, token, *, submitted, share_evidence=None):
         with self.transaction() as db:
             if submitted:
@@ -198,9 +214,10 @@ class TaskStore:
                 """, (recipient, target, token)).rowcount == 1
                 if settled and share_evidence is not None:
                     db.execute("DELETE FROM external_share_offer WHERE expires<=?", (self.clock(),))
-                    db.execute("INSERT INTO external_share_offer VALUES (?, ?, ?, ?)", (
-                        token, recipient, json.dumps(share_evidence, allow_nan=False), self.clock() + 1800,
-                    ))
+                    db.execute("""
+                        INSERT INTO external_share_offer VALUES (?, ?, ?, ?)
+                        ON CONFLICT(token) DO UPDATE SET evidence=excluded.evidence,expires=excluded.expires
+                    """, (token, recipient, json.dumps(share_evidence, allow_nan=False), self.clock() + 1800))
             else:
                 released = db.execute("""
                     DELETE FROM external_recommendation
@@ -209,6 +226,7 @@ class TaskStore:
                 if released:
                     db.execute("DELETE FROM external_recommendation_day WHERE recipient=? AND token=?",
                                (recipient, token))
+                    db.execute("DELETE FROM external_share_offer WHERE recipient=? AND token=?", (recipient, token))
 
     def latest_share_token(self, recipient, *, pending_dm=False, pending_channel=None):
         if pending_dm:
@@ -220,29 +238,47 @@ class TaskStore:
                 SELECT offer.token FROM external_share_offer AS offer
                 JOIN external_recommendation AS rec USING(token,recipient)
                 LEFT JOIN external_share_operation AS operation ON operation.token=offer.token
-                WHERE offer.recipient=? AND rec.state='submitted' AND offer.expires>?
-                  AND (? IS NULL OR (operation.channel=? AND operation.state='unknown'))
+                WHERE offer.recipient=? AND offer.expires>? AND (
+                  rec.state='submitted' OR (
+                    rec.state='unknown' AND json_extract(offer.evidence,'$.scheduled_channel')=?
+                  )
+                ) AND (? IS NULL OR (operation.channel=? AND operation.state='unknown'))
                 ORDER BY offer.expires DESC, offer.rowid DESC LIMIT 1
-            """, (recipient, self.clock(), pending_channel, pending_channel)).fetchone()
+            """, (recipient, self.clock(), pending_channel, pending_channel, pending_channel)).fetchone()
         return row[0] if row else None
 
-    def share_offer(self, token, recipient):
+    def share_offer(self, token, recipient, *, scheduled_channel=None):
+        if scheduled_channel not in {None, "bilibili_dm", "bilibili_mention"}:
+            raise ValueError("Invalid scheduled sharing channel")
         with closing(sqlite3.connect(self.path, timeout=5)) as db:
             row = db.execute("""
                 SELECT target,evidence,expires FROM external_share_offer AS offer
                 JOIN external_recommendation AS rec USING(token,recipient)
-                WHERE offer.token=? AND offer.recipient=? AND rec.state='submitted' AND expires>?
-            """, (token, recipient, self.clock())).fetchone()
+                WHERE offer.token=? AND offer.recipient=? AND expires>? AND (
+                  (rec.state='submitted' AND ? IS NULL) OR (
+                    rec.state='unknown' AND json_extract(offer.evidence,'$.scheduled_channel')=?
+                  )
+                )
+            """, (token, recipient, self.clock(), scheduled_channel, scheduled_channel)).fetchone()
         if row is None:
             return None
-        return {"target": row[0], "evidence": json.loads(row[1]), "expires": row[2]}
+        evidence = json.loads(row[1])
+        result = {"target": row[0], "evidence": evidence, "expires": row[2]}
+        if scheduled_channel is not None:
+            result["delivery_text"] = evidence.pop("delivery_text")
+            evidence.pop("scheduled_channel")
+        return result
 
-    def claim_share(self, token, recipient, channel, address, *, digest=None, mention_intent=None):
+    def claim_share(self, token, recipient, channel, address, *, digest=None, mention_intent=None, scheduled=False):
         with self.transaction() as db:
             if not db.execute("""
                 SELECT 1 FROM external_share_offer AS offer JOIN external_recommendation AS rec USING(token,recipient)
-                WHERE offer.token=? AND offer.recipient=? AND rec.state='submitted' AND expires>?
-            """, (token, recipient, self.clock())).fetchone():
+                WHERE offer.token=? AND offer.recipient=? AND expires>? AND (
+                  (rec.state='submitted' AND ?=0) OR (
+                    rec.state='unknown' AND ?=1 AND json_extract(offer.evidence,'$.scheduled_channel')=?
+                  )
+                )
+            """, (token, recipient, self.clock(), scheduled, scheduled, channel)).fetchone():
                 return False
             if db.execute("SELECT 1 FROM external_share_operation WHERE token=?", (token,)).fetchone():
                 return False
@@ -272,18 +308,22 @@ class TaskStore:
                   AND receipt IS NOT NULL AND receipt_time IS NOT NULL
             """, (token, channel, address)).fetchone()
 
-    def share_mention_receipt(self, token, recipient, peer):
+    def share_mention_receipt(self, token, recipient, peer, *, scheduled=False):
         with closing(sqlite3.connect(self.path, timeout=5)) as db:
             return db.execute("""
                 SELECT op.receipt, op.receipt_time, op.digest, op.mention_intent
                 FROM external_share_operation AS op
                 JOIN external_share_offer AS offer USING(token)
                 JOIN external_recommendation AS rec USING(token,recipient)
-                WHERE op.token=? AND offer.recipient=? AND offer.expires>? AND rec.state='submitted'
-                  AND op.channel='bilibili_mention' AND op.address=? AND op.state='unknown'
+                WHERE op.token=? AND offer.recipient=? AND offer.expires>? AND (
+                  (rec.state='submitted' AND ?=0) OR (
+                    rec.state='unknown' AND ?=1 AND
+                    json_extract(offer.evidence,'$.scheduled_channel')='bilibili_mention'
+                  )
+                ) AND op.channel='bilibili_mention' AND op.address=? AND op.state='unknown'
                   AND op.receipt IS NOT NULL AND op.receipt_time IS NOT NULL
                   AND op.digest IS NOT NULL AND op.mention_intent IS NOT NULL
-            """, (token, recipient, self.clock(), peer)).fetchone()
+            """, (token, recipient, self.clock(), scheduled, scheduled, peer)).fetchone()
 
     def finish_share(self, token, channel, address, state, *, receipt=None, receipt_time=None):
         if state not in {"unknown", "submitted", "not_submitted"}:
@@ -495,7 +535,8 @@ class TaskStore:
                 WHERE namespace=? AND state IN ('queued', 'leased')
             """, (_READINESS_NAMESPACE,))
 
-    def claim(self, lease_seconds, *, worker=None, readiness_seconds=None, select_lease_seconds=None):
+    def claim(self, lease_seconds, *, worker=None, readiness_seconds=None, select_lease_seconds=None,
+              defer_background=False):
         if lease_seconds <= 0 or (readiness_seconds is not None and not 0 < readiness_seconds <= 180):
             raise ValueError("Lease must have a bounded positive lifetime")
         now = self.clock()
@@ -509,9 +550,11 @@ class TaskStore:
             row = db.execute("""
                 SELECT * FROM external_read_task WHERE state='queued' AND ready<=?
                   AND (? OR namespace!=?)
+                  AND (NOT ? OR priority<3)
                 ORDER BY (namespace=?) DESC, max(1, priority - cast((? - created) / 300 AS INTEGER)), created, id
                 LIMIT 1
-            """, (now, readiness_seconds is not None, _READINESS_NAMESPACE, _READINESS_NAMESPACE, now)).fetchone()
+            """, (now, readiness_seconds is not None, _READINESS_NAMESPACE, defer_background,
+                  _READINESS_NAMESPACE, now)).fetchone()
             if not row:
                 return None
             token = uuid4().hex

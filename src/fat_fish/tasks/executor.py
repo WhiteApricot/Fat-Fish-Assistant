@@ -41,17 +41,17 @@ class ReadExecutor:
             raise ValueError("Windows DSH requires a trusted slice selector")
         self.worker = worker_identity()
 
-    async def run_once(self) -> bool:
+    async def run_once(self, *, defer_background=False) -> bool:
         # The task owns its lease through settlement even if the caller shuts down.
-        attempt = asyncio.create_task(self._run_once())
+        attempt = asyncio.create_task(self._run_once(defer_background=defer_background))
         try:
             return await asyncio.shield(attempt)
         except asyncio.CancelledError:
             await attempt
             raise
 
-    async def _run_once(self):
-        options = {"worker": self.worker}
+    async def _run_once(self, *, defer_background=False):
+        options = {"worker": self.worker, "defer_background": defer_background}
         if self.prepare_runtime is not None:
             reserve = self.wsl_timing.cleanup_reserve if self.wsl_timing is not None else 5
             options["readiness_seconds"] = self.readiness_timeout + reserve

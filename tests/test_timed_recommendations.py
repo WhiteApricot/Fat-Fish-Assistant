@@ -1,0 +1,168 @@
+from datetime import datetime
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, patch
+from zoneinfo import ZoneInfo
+
+from fat_fish.communication.model import Account, Capability, ChatKind, Conversation, MessageEvent, ProviderId
+from fat_fish.external_platform.policy import Admission
+from fat_fish.external_platform.share import ShareDispatch
+from fat_fish.tasks.owner_reads import OwnerReadTasks
+from fat_fish.tasks.recommendations import ScheduledRecommendations
+from fat_fish.tasks.store import TaskStore
+
+
+class TimedRecommendationTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}))
+        self.now = datetime.fromisoformat("2026-12-08T09:29:45+08:00").timestamp()
+        qq = ProviderId("qq", "fixture-qq")
+        lark = ProviderId("lark", "fixture-lark")
+        self.qq_actor, self.lark_actor = Account(qq, "source"), Account(lark, "destination")
+        self.qq_room = Conversation(qq, "bot-qq", ChatKind.PRIVATE, "source", "source")
+        self.lark_room = Conversation(lark, "bot-lark", ChatKind.PRIVATE, "destination", "destination")
+        self.source = MessageEvent(self.qq_room, self.qq_actor, "config", 0, "")
+        self.recipient = "verified-recipient"
+        self.target = "https://www.bilibili.com/video/BV11TCgz8EFb"
+        self.proof = SimpleNamespace(memory_id="memo", event_id="evt", revision=1, card_id="card",
+                                     card_version=2, synopsis="公开字幕概括", source_ref=self.target)
+        qq_provider = SimpleNamespace(bot="bot-qq", capabilities={Capability.PUSH, Capability.TEXT},
+                                      observed_private_rooms=lambda actor: (self.qq_room,) if actor == self.qq_actor else ())
+        lark_provider = SimpleNamespace(bot="bot-lark", capabilities={Capability.PUSH, Capability.TEXT},
+                                       observed_private_rooms=lambda actor: (self.lark_room,) if actor == self.lark_actor else ())
+        self.runtime = SimpleNamespace(
+            connections={qq: SimpleNamespace(enabled=True, provider=qq_provider),
+                         lark: SimpleNamespace(enabled=True, provider=lark_provider)},
+            authorize=lambda message: SimpleNamespace(principal_id=self.recipient)
+            if (message.sender, message.conversation) in {
+                (self.qq_actor, self.qq_room), (self.lark_actor, self.lark_room),
+            } else None,
+            identities=SimpleNamespace(
+                principal_id=lambda actor: self.recipient if actor in {self.qq_actor, self.lark_actor} else None,
+                accounts_for=lambda principal, address: (self.lark_actor,)
+                if principal == self.recipient and address == lark else (),
+            ),
+            ready_for_push=AsyncMock(return_value=True), send=AsyncMock(return_value=True),
+            outbound_state=lambda *_: None,
+        )
+        settings = {"external_interests": {"user": {self.recipient: {
+            "enabled": True, "revision": 1, "topics": {"小剧场": {}},
+        }}}}
+        self.bridge = SimpleNamespace(
+            runtime=SimpleNamespace(evidence_active=AsyncMock(return_value=True), evidence_active_now=lambda _: True),
+            recommend_read_experiences=AsyncMock(return_value=[(self.target, "测试视频", self.proof)]),
+        )
+        self.tasks = OwnerReadTasks(self.root / "queue.sqlite3", lambda: self.runtime, lambda: settings)
+        self.tasks.store.clock = lambda: self.now
+        self.store = self.tasks.store
+
+    def configure(self, channel, *, dispatch=None):
+        service = ScheduledRecommendations(self.tasks, self.bridge, lambda *_: True, dispatch_external=dispatch)
+        self.tasks.recommendations = service
+        service.configure(self.source, self.recipient,
+                          ("at", "Asia/Taipei", "09:30", "2026-12-09T12:00:00+08:00", channel))
+        return service
+
+    async def test_timed_push_only_uses_immutable_selected_observed_lark_route(self):
+        service = self.configure("lark")
+        plan = service.configure(self.source, self.recipient, ("status",))
+        self.assertEqual((plan["config"]["at"], plan["config"]["delivery_room"]),
+                         ("09:30", self.lark_room.storage_key))
+        service.enqueue()
+        self.assertFalse(await self.tasks.scheduler.executor.run_once())
+        self.now += 15
+        self.runtime.ready_for_push.return_value = False
+        service.enqueue()
+        self.assertTrue(await self.tasks.scheduler.executor.run_once())
+        self.runtime.send.assert_not_awaited()
+        self.now += 121
+        self.runtime.ready_for_push.return_value = True
+        self.assertTrue(await self.tasks.scheduler.executor.run_once())
+        self.runtime.send.assert_awaited_once()
+        actor, room, body, _ = self.runtime.send.await_args.args
+        self.assertEqual((actor, room), (self.lark_actor, self.lark_room))
+        self.assertIn("公开字幕概括", body.text)
+        self.assertIn(self.target, body.text)
+
+    async def test_timed_recommendation_unknown_bili_route_never_falls_back_or_retries(self):
+        selected = []
+
+        async def dispatch(runtime, message, recipient, token, channel, *, authorize):
+            self.assertIs(runtime, self.runtime)
+            self.assertEqual((message.sender, message.conversation, recipient),
+                             (self.qq_actor, self.qq_room, self.recipient))
+            self.assertEqual(channel, "bilibili_mention")
+            self.assertTrue(authorize())
+            self.assertIsNone(self.store.share_offer(token, recipient))
+            self.assertIsNone(self.store.share_offer(token, "different-person", scheduled_channel=channel))
+            self.assertIsNone(self.store.share_offer(token, recipient, scheduled_channel="bilibili_dm"))
+            offer = self.store.share_offer(token, recipient, scheduled_channel=channel)
+            self.assertEqual(offer["target"], self.target)
+            self.assertNotIn("分享这条", offer["delivery_text"])
+            self.assertIn("内容概括（依据公开字幕）", offer["delivery_text"])
+            self.assertTrue(offer["delivery_text"].endswith(self.target))
+            self.assertLessEqual(len(offer["delivery_text"].encode("utf-16-le")), 600)
+            self.assertFalse(self.store.claim_share(token, recipient, channel, "receiver"))
+            self.assertTrue(self.store.claim_share(token, recipient, channel, "receiver", scheduled=True))
+            selected.append(token)
+            return "unknown"
+
+        service = self.configure("bilibili_mention", dispatch=dispatch)
+        dynamic = ("https://www.bilibili.com/opus/1278682442032480294", "动态跳过", SimpleNamespace())
+        self.proof.synopsis = "🧪真实摘要" * 120
+        self.bridge.recommend_read_experiences.return_value = [dynamic, (self.target, "🧪标题" * 120, self.proof)]
+        self.now += 15
+        service.enqueue()
+        self.assertTrue(await self.tasks.scheduler.executor.run_once())
+        service.enqueue()
+        self.assertFalse(await self.tasks.scheduler.executor.run_once())
+        self.runtime.send.assert_not_awaited()
+        self.assertEqual(len(selected), 1)
+        self.assertTrue(self.store.recommendation_day_reserved(self.recipient, "2026-12-08"))
+        self.assertIsNone(self.store.latest_share_token(self.recipient))
+        self.assertEqual(self.store.latest_share_token(self.recipient, pending_channel="bilibili_mention"), selected[0])
+
+    async def test_timed_configuration_has_no_late_backfill_and_handles_dst(self):
+        service = self.configure("here")
+        self.now += 315
+        service.enqueue()
+        self.assertFalse(await self.tasks.scheduler.executor.run_once())
+        zone = ZoneInfo("America/New_York")
+        self.now = datetime(2026, 3, 8, 3, 0, tzinfo=zone).timestamp()
+        self.assertFalse(service._window({"timezone": zone.key, "at": "02:30", "expires": self.now + 3600})[1])
+        first = datetime(2026, 11, 1, 1, 30, tzinfo=zone, fold=0)
+        repeated = {"timezone": zone.key, "at": "01:30", "expires": first.timestamp() + 7200}
+        self.now = first.timestamp()
+        self.assertTrue(service._window(repeated)[1])
+        self.now = first.replace(fold=1).timestamp()
+        self.assertFalse(service._window(repeated)[1])
+
+    async def test_scheduled_dm_verifies_exact_body_without_relaxing_manual_offer_gate(self):
+        store = TaskStore(self.root / "dm.sqlite3")
+        token = store.claim_recommendation(self.recipient, self.target, "2026-12-08")
+        proof = {"source": "approved"}
+        body = "已读内容推荐\n公开字幕概括\n" + self.target
+        self.assertTrue(store.stage_scheduled_share(
+            self.recipient, self.target, token, "bilibili_dm", proof, delivery_text=body))
+        self.assertIsNone(store.share_offer(token, self.recipient))
+        offer = store.share_offer(token, self.recipient, scheduled_channel="bilibili_dm")
+
+        async def reply(peer, content, authorize):
+            self.assertTrue(await authorize())
+            self.assertEqual((peer, content), ("actual-recipient", body))
+            return "123", store.clock()
+
+        dispatch = ShareDispatch(self.runtime, store)
+        publisher = SimpleNamespace(reply=AsyncMock(side_effect=reply))
+        reader = SimpleNamespace(verify_reply=AsyncMock(return_value=True))
+        result = await dispatch.bilibili_dm(
+            token, self.recipient, Admission(authenticated=True, owner=True), offer, "actual-recipient",
+            authorize=lambda: True, publisher=publisher, reader=reader, scheduled=True,
+        )
+        self.assertEqual(result, "submitted")
+        self.assertEqual(reader.verify_reply.await_args.args[:3], ("actual-recipient", "123", body))
+        store.settle_recommendation(self.recipient, self.target, token, submitted=True, share_evidence=proof)
+        self.assertEqual(store.share_offer(token, self.recipient)["target"], self.target)

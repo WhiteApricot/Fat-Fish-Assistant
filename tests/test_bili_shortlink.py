@@ -152,7 +152,8 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
 
         folder = self.enterContext(tempfile.TemporaryDirectory())
         gateway = PlatformGateway(private=Path(folder))
-        message = SimpleNamespace(conversation=SimpleNamespace(kind=ChatKind.PRIVATE))
+        message = SimpleNamespace(conversation=SimpleNamespace(kind=ChatKind.PRIVATE,
+                                                               provider=SimpleNamespace(platform="qq")))
         owner = SimpleNamespace(role=Role.OWNER, principal_id="principal")
         tasks = SimpleNamespace(authorized=Mock(return_value=True), submit=Mock(return_value="task"),
                                 scheduler=SimpleNamespace(notify=Mock()))

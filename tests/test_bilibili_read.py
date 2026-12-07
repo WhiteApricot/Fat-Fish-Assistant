@@ -610,25 +610,38 @@ class BilibiliChatRoutingTests(unittest.IsolatedAsyncioTestCase):
         authorize = AsyncMock(return_value=True)
         provider = AsyncMock(return_value='{"status":"partial"}')
         with patch.object(web_search.bilibili_read, "read_target", provider):
-            public = web_search._platform_read_gateway(authorize)
-            owner = web_search._platform_read_gateway(authorize, account_reads=True)
-            self.assertEqual(public.route(url).capability, ReadCapability.PUBLIC)
-            self.assertEqual(owner.route(url).capability, ReadCapability.ACCOUNT)
+            gateway = web_search.platform_read_gateway()
+            self.assertIs(web_search.platform_read_gateway(), gateway)
+            self.assertEqual(gateway.route(url, public_only=True).capability, ReadCapability.PUBLIC)
+            self.assertEqual(gateway.route(url).capability, ReadCapability.ACCOUNT)
+            with self.assertRaises(PermissionError):
+                await gateway.read(ReadRequest("bilibili", "public", url), public_only=True)
             with self.assertRaises(LookupError):
-                await public.read(ReadRequest("bilibili", "public", url, ReadCapability.ACCOUNT))
+                await gateway.read(ReadRequest("bilibili", "public", url, ReadCapability.ACCOUNT),
+                                   public_only=True, authorize=authorize)
             provider.assert_not_awaited()
-            await public.read(ReadRequest("bilibili", "public", url))
+            await gateway.read(ReadRequest("bilibili", "public", url), public_only=True, authorize=authorize)
             provider.assert_awaited_once_with(url, public_only=True)
             provider.reset_mock()
             authorize.side_effect = [True, False]
             with self.assertRaises(PermissionError):
-                await owner.read(ReadRequest("bilibili", "owner", url, ReadCapability.ACCOUNT))
+                await gateway.read(ReadRequest("bilibili", "owner", url, ReadCapability.ACCOUNT), authorize=authorize)
             provider.assert_awaited_once_with(url)
 
     async def test_platform_read_works_without_a_generic_web_key(self):
         await self.check_dynamic_route(revoke=False, web_key="")
 
-    async def check_dynamic_route(self, *, revoke, complete=False, search=False, web_key="fixture"):
+    async def test_shared_gateway_disable_stops_guard_read_without_generic_fallback(self):
+        from fat_fish.integrations.web_search import platform_read_gateway
+
+        gateway = platform_read_gateway()
+        gateway.set_enabled("bilibili", False)
+        try:
+            await self.check_dynamic_route(revoke=False, disabled=True)
+        finally:
+            gateway.set_enabled("bilibili", True)
+
+    async def check_dynamic_route(self, *, revoke, complete=False, search=False, web_key="fixture", disabled=False):
         import json
         import sys
         from types import ModuleType, SimpleNamespace
@@ -677,8 +690,13 @@ class BilibiliChatRoutingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNotNone(tool)
                 await web_search.read_requested_page(event, request, tool)
 
-        read.assert_awaited_once_with(resolve(url), include_comments=False, owner_dynamic=False, public_only=True)
         generic_web.assert_not_called()
+        if disabled:
+            read.assert_not_awaited()
+            capture.assert_not_awaited()
+            self.assertIn("专用读取能力不可用", request.system_prompt)
+            return
+        read.assert_awaited_once_with(resolve(url), include_comments=False, owner_dynamic=False, public_only=True)
         if revoke:
             self.assertNotIn("body_available", request.system_prompt)
             self.assertIn("权限已变化", request.system_prompt)

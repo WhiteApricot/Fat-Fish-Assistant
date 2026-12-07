@@ -5,12 +5,184 @@ from dataclasses import asdict, replace
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import time
 
+from fat_fish.communication.model import Account
+from fat_fish.core.identity import Role
+from fat_fish.external_platform.bili_access import BiliAccessStore
 from fat_fish.external_platform.bili_comment_post import CommentIntent, WhaleCommentPublisher, public_comment_point
-from fat_fish.integrations.bilibili_read import _finish_blocking_read, _run_read_process, resolve, whale_tool_environment
+from fat_fish.integrations.bili_chat_video import focused_video_read, video_focus
+from fat_fish.integrations.bilibili_read import (
+    _finish_blocking_read, _run_read_process, read_public_comments, read_target, read_target_thread,
+    resolve, whale_tool_environment,
+)
 from fat_fish.memory.experience import sensitive_information
+
+
+_QUESTION = re.compile(r"(?:讲|说)(?:的是|了|的)?(?:什么|啥)|主要是什么|有什么|有哪些|怎么样")
+_READ_VERB = re.compile(r"总结|概括|梳理|介绍|解释|读(?:一)?下|看(?:一)?下|查(?:一)?下")
+_READ_SUBJECT = re.compile(r"视频|动态|这一条|这条|这个|这篇|正文|原文|字幕|内容|评[论論]|弹幕|彈幕|楼中楼|樓中樓")
+_POLITE_REQUEST = re.compile(r"帮我|请|能不能|能否|可以")
+_LEADING_MENTION = re.compile(r"^[＠@][^\s，,：:]+[\s，,：:]+")
+_INTERACTION_REQUEST = re.compile(r"点赞|收藏|转发|私信|关注|举报|拉黑|删除|发布|改权限")
+_MAX_CONTEXT_BYTES = 4800
+
+
+def mention_actor_allowed(runtime, policy_db, bot, proof):
+    """Recheck that this exact verified public mention can open a read request."""
+    if not isinstance(proof, dict):
+        return False
+    candidate, notice = proof.get("candidate"), proof.get("notice")
+    if not isinstance(candidate, dict) or candidate.get("trigger") != "verified_mention" or not isinstance(notice, dict):
+        return False
+    actor = notice.get("author")
+    if not CommentIntent._id(bot) or not CommentIntent._id(actor) or actor == bot:
+        return False
+    owner = False
+    for address, slot in runtime.connections.copy().items():
+        if address.platform != "bilibili" or not slot.enabled or slot.provider.bot != bot:
+            continue
+        _, role = runtime.identities.resolve_principal(Account(address, actor))
+        if role == Role.BLOCKED:
+            return False
+        owner = owner or role == Role.OWNER
+    return BiliAccessStore(policy_db, bot).resolve(actor, authenticated=True, owner=owner)["may_read"]
+
+
+def mention_requests_context(candidate):
+    if not isinstance(candidate, dict) or candidate.get("trigger") != "verified_mention" or candidate.get("truncated"):
+        return False
+    text = candidate.get("text")
+    if (not isinstance(text, str) or _INTERACTION_REQUEST.search(text)
+            or sensitive_information(text) or "://" in text):
+        return False
+    command = _LEADING_MENTION.sub("", text.strip())
+    return bool(_QUESTION.search(command) or (
+        _READ_VERB.search(command) and (_READ_VERB.match(command) or _POLITE_REQUEST.search(command))
+        and (_READ_SUBJECT.search(command) or "一下" in command)))
+
+
+_COVERAGE = {
+    "thread": "public_thread_sample",
+    "comments": "public_comment_sample",
+    "danmaku": "public_danmaku_sample",
+    "subtitles": "public_subtitle_sample",
+}
+_SEPARATE_COMMENTS = re.compile(r"评论(?:和|及|、)楼中楼|楼中楼(?:和|及|、)评论")
+
+
+def _sample_text(scope, limit):
+    if not isinstance(scope, dict) or scope.get("status") != "sampled":
+        return None
+    rows = scope.get("items", scope.get("sample"))
+    if not isinstance(rows, list):
+        return None
+    texts = []
+    for row in rows:
+        text = row.get("text") if isinstance(row, dict) else None
+        if isinstance(text, str) and text.strip() and not sensitive_information(text) and "://" not in text:
+            texts.append(text.strip()[:200])
+        if len(texts) == limit:
+            break
+    return "\n".join(texts) or None
+
+
+async def _mention_samples(reference, fields, part, candidate, coords, allow_fetch):
+    if not callable(allow_fetch) or not allow_fetch():
+        return {}
+    oid, comment_type = coords.get("oid"), coords.get("comment_type")
+    target = {"oid": oid, "type": comment_type}
+    if (not CommentIntent._id(oid) or type(comment_type) is not int
+            or (reference.kind == "video" and comment_type != 1)
+            or (reference.kind == "dynamic" and comment_type not in {11, 17})):
+        return {}
+    samples = {}
+    shared_fields = fields & {"comments", "danmaku", "subtitles"}
+    if reference.kind == "video" and shared_fields and allow_fetch():
+        document = json.loads(await focused_video_read(
+            reference.url, shared_fields, part, account_reads=False, allowed=allow_fetch,
+            cover_attachment=lambda *_: False,
+        ))
+        if (isinstance(document, dict) and document.get("source") == asdict(reference)
+                and document.get("authentication") == "anonymous" and document.get("metadata", {}).get("aid") == oid):
+            for field in shared_fields:
+                sample = document.get(field, {})
+                if not isinstance(sample, dict):
+                    continue
+                if field == "comments":
+                    valid = sample.get("comment_target") == target and sample.get("authentication") == "anonymous"
+                else:
+                    valid = sample.get("part") == part and (
+                        field != "subtitles" or sample.get("authentication") == "anonymous")
+                if valid:
+                    samples[field] = sample
+    if reference.kind == "dynamic" and "comments" in fields and allow_fetch():
+        cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
+        if cli.is_absolute() and cli.name == "bili.mjs" and cli.is_file():
+            sample = await read_public_comments(reference, cli, target)
+            if sample.get("comment_target") == target and sample.get("authentication") == "anonymous":
+                samples["comments"] = sample
+    if "thread" in fields and allow_fetch():
+        root = candidate.get("thread_root")
+        if CommentIntent._id(root):
+            sample = await read_target_thread(reference.url, oid, root, page=1, comment_type=comment_type)
+            if (sample.get("source") == asdict(reference) and sample.get("root") == root
+                    and sample.get("comment_target") == target and sample.get("authentication") == "anonymous"):
+                samples["thread"] = sample
+    if not allow_fetch():
+        return {}
+    return {field: text for field, sample in sorted(samples.items()) if (text := _sample_text(sample, 6 // len(fields)))}
+
+
+async def read_mention_context(target, proof, authorize, *, coords=None, allow_fetch=None):
+    """Read only the explicit watch source, and only for a verified contextual question."""
+    candidate = proof.get("candidate") if isinstance(proof, dict) else None
+    reference = resolve(target) if isinstance(target, str) else None
+    if (not mention_requests_context(candidate) or reference is None or reference.url != target
+            or reference.kind not in {"dynamic", "video"} or not await authorize()):
+        return None
+    fields, part = video_focus(candidate["text"])
+    if fields:
+        if "thread" in fields and not _SEPARATE_COMMENTS.search(candidate["text"]):
+            fields -= {"comments"}
+        if len(fields) > 2:
+            return {"reason": "mention_evidence_budget", "unavailable": sorted(fields)}
+        if not isinstance(coords, dict):
+            return None
+        try:
+            async with asyncio.timeout(38):
+                evidence = await _mention_samples(reference, fields, part, candidate, coords, allow_fetch)
+        except TimeoutError:
+            return {"reason": "mention_evidence_timeout", "unavailable": sorted(fields)}
+        if not await authorize():
+            return None
+        if not evidence:
+            return {"reason": "mention_evidence_unavailable", "unavailable": sorted(fields)}
+        if len(fields) == 1:
+            field, = fields
+            return {"kind": reference.kind, "text": evidence[field], "coverage": _COVERAGE[field]}
+        return {"kind": reference.kind, "text": json.dumps(evidence, ensure_ascii=False), "coverage": "public_mixed_sample",
+                "observed": sorted(evidence), "unavailable": sorted(fields - evidence.keys())}
+    raw = await read_target(target, public_only=True, **({"read_subtitles": True} if reference.kind == "video" else {}))
+    if not await authorize():
+        return None
+    evidence = json.loads(raw)
+    if not isinstance(evidence, dict):
+        return None
+    source = evidence.get("source")
+    content = evidence.get("text")
+    if (source != asdict(reference) or evidence.get("authentication") != "anonymous"
+            or evidence.get("status") != "complete" or evidence.get("truncated") is True
+            or not isinstance(content, str) or not content.strip() or len(content.encode()) > _MAX_CONTEXT_BYTES
+            or sensitive_information(content)):
+        return None
+    if reference.kind == "dynamic" and evidence.get("body_available") is not True:
+        return None
+    if reference.kind == "video" and evidence.get("reading_mode") != "public_subtitles":
+        return None
+    return {"kind": reference.kind, "text": content}
 
 
 def _notification_coordinates(publisher, intent):

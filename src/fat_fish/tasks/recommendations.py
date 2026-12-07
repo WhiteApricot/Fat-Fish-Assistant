@@ -5,12 +5,43 @@ import os
 import re
 from zoneinfo import ZoneInfo
 
-from fat_fish.communication.model import Capability, NotSubmitted, Outgoing, key
+from fat_fish.communication.model import Capability, ChatKind, NotSubmitted, Outgoing, key
+from fat_fish.external_platform.policy import Channel
+from fat_fish.external_platform.share import ShareDispatch
 from fat_fish.integrations.bilibili_read import resolve
 from fat_fish.tasks.executor import ReadSlice
 
 
-async def deliver_recommendation(store, memory, recipient, bot, topics, authorize, deliver, *, day=None):
+_BILI_CHANNELS = {Channel.BILIBILI_DM.value, Channel.BILIBILI_MENTION.value}
+_CHANNELS = {"here", *(item.value for item in Channel)}
+_TIMED_GRACE_SECONDS = 300
+
+
+def recommendation_evidence(bot, evidence):
+    return {"bot": bot, "memory_id": evidence.memory_id, "event_id": evidence.event_id,
+            "revision": evidence.revision, "card_id": evidence.card_id, "card_version": evidence.card_version}
+
+
+def _bounded_dm_text(receipt, target, synopsis):
+    def clip(text, units):
+        encoded = " ".join(text.split()).encode("utf-16-le", errors="ignore")
+        if len(encoded) <= 2 * units:
+            return encoded.decode("utf-16-le")
+        return encoded[:2 * (units - 1)].decode("utf-16-le", errors="ignore").rstrip() + "…"
+
+    lines = [clip(receipt.partition("\n")[0], 95)]
+    if synopsis:
+        lines.append(clip("内容概括（依据公开字幕）：" + synopsis, 145))
+    return "\n".join((*lines, target))
+
+
+def _canonical_video(target):
+    reference = resolve(target)
+    return reference is not None and reference.kind == "video" and reference.url == target
+
+
+async def deliver_recommendation(store, memory, recipient, bot, topics, authorize, deliver, *, day=None,
+                                 target_allowed=None):
     runtime = memory.runtime
     if runtime is None:
         return "empty"
@@ -19,6 +50,8 @@ async def deliver_recommendation(store, memory, recipient, bot, topics, authoriz
     excluded = await asyncio.to_thread(store.recommendation_exclusions, recipient)
     candidates = await memory.recommend_read_experiences(bot, topics, excluded_targets=excluded)
     for target, title, evidence in candidates:
+        if target_allowed is not None and not target_allowed(target):
+            continue
         if not await asyncio.to_thread(authorize):
             raise PermissionError("Recommendation grant changed")
         if not await runtime.evidence_active((evidence,)):
@@ -44,25 +77,25 @@ async def deliver_recommendation(store, memory, recipient, bot, topics, authoriz
         receipt = "\n".join(lines)
         status = await deliver(receipt, token, allowed, evidence, runtime)
         if status in {"submitted", "not_submitted"}:
-            proof = {"bot": bot, "memory_id": evidence.memory_id, "event_id": evidence.event_id,
-                     "revision": evidence.revision, "card_id": evidence.card_id,
-                     "card_version": evidence.card_version}
             await asyncio.to_thread(store.settle_recommendation, recipient, target, token,
-                                    submitted=status == "submitted", share_evidence=proof)
+                                    submitted=status == "submitted", share_evidence=recommendation_evidence(bot, evidence))
         return status
     return "empty"
 
 
 class ScheduledRecommendations:
-    def __init__(self, tasks, memory, authorized):
+    def __init__(self, tasks, memory, authorized, *, dispatch_external=None):
         self.tasks = tasks
         self.store = tasks.store
         self.memory = memory
         self.authorized = authorized
+        self.dispatch_external = dispatch_external
 
     def configure(self, message, recipient, args):
-        if message.conversation.provider.platform not in {"qq", "lark"}:
-            raise ValueError("Scheduled recommendation needs a QQ or Lark conversation")
+        source = message.conversation
+        if (source.provider.platform not in {"qq", "lark"} or source.kind is not ChatKind.PRIVATE
+                or message.sender.subject != source.peer):
+            raise ValueError("Scheduled recommendation needs the recipient's own QQ or Lark private conversation")
         runtime = self.tasks.runtime()
 
         def current():
@@ -76,31 +109,63 @@ class ScheduledRecommendations:
         elif args == ("status",):
             return self.store.recommendation_plans(recipient).get(recipient)
         else:
-            if len(args) != 5 or args[0] != "on":
+            if len(args) == 5 and args[0] == "on":
+                _, timezone, starts, stops, expiration = args
+                if (not all(re.fullmatch(r"[0-9]{2}:[0-9]{2}", value) for value in (starts, stops))
+                        or time.fromisoformat(starts) >= time.fromisoformat(stops)):
+                    raise ValueError("Invalid recommendation window")
+                cadence = {"starts": starts, "stops": stops}
+                channel = "here"
+            elif len(args) in {4, 5} and args[0] == "at":
+                _, timezone, at, expiration, *channels = args
+                if not re.fullmatch(r"[0-9]{2}:[0-9]{2}", at):
+                    raise ValueError("Invalid recommendation time")
+                time.fromisoformat(at)
+                cadence = {"at": at}
+                channel = channels[0] if channels else "here"
+            else:
                 raise ValueError("Invalid recommendation schedule")
-            _, timezone, starts, stops, expiration = args
+            if channel not in _CHANNELS or (channel in _BILI_CHANNELS and self.dispatch_external is None):
+                raise ValueError("Selected recommendation channel is unavailable")
+            if not self.authorized(runtime, message, recipient):
+                raise PermissionError("Recommendation recipient lacks an active grant")
             zone = ZoneInfo(timezone)
-            if (not all(re.fullmatch(r"[0-9]{2}:[0-9]{2}", value) for value in (starts, stops))
-                    or time.fromisoformat(starts) >= time.fromisoformat(stops)):
-                raise ValueError("Invalid recommendation window")
             expires = datetime.fromisoformat(expiration)
             now = self.store.clock()
             bot = os.getenv("FFA_BILI_BOT_UID")
             if expires.tzinfo is None or not now < expires.timestamp() <= now + 31 * 86400 or not bot:
                 raise ValueError("Invalid recommendation lifetime or Bot")
-            config = {"room": message.conversation.storage_key, "sender": message.sender.subject,
-                      "timezone": zone.key, "starts": starts, "stops": stops,
+            config = {"room": source.storage_key, "sender": message.sender.subject,
+                      "timezone": zone.key, "channel": channel, **cadence,
                       "expires": expires.timestamp(), "bot": bot}
+            if channel in {"qq", "lark"} and channel != source.provider.platform:
+                account, destination = ShareDispatch(runtime, self.store).observed_messaging_route(
+                    recipient, Channel(channel), source)
+                config.update(delivery_room=destination.storage_key, delivery_sender=account.subject)
             self.store.set_recommendation_plan(recipient, config,
                                                authorize=lambda: current() and self.authorized(runtime, message, recipient))
         return self.store.recommendation_plans(recipient).get(recipient)
 
     def _window(self, config):
-        local = datetime.fromtimestamp(self.store.clock(), ZoneInfo(config["timezone"]))
-        start = datetime.combine(local.date(), time.fromisoformat(config["starts"]), local.tzinfo).timestamp()
-        end = datetime.combine(local.date(), time.fromisoformat(config["stops"]), local.tzinfo).timestamp()
+        now = self.store.clock()
+        local = datetime.fromtimestamp(now, ZoneInfo(config["timezone"]))
+        day = local.date().isoformat()
+        if at := config.get("at"):
+            wall = datetime.combine(local.date(), time.fromisoformat(at))
+            start = wall.replace(tzinfo=local.tzinfo, fold=0).timestamp()
+            if datetime.fromtimestamp(start, local.tzinfo).replace(tzinfo=None) != wall:
+                return day, False, now  # DST skipped this local minute.
+            end = start + _TIMED_GRACE_SECONDS
+        else:
+            start = datetime.combine(local.date(), time.fromisoformat(config["starts"]), local.tzinfo).timestamp()
+            end = datetime.combine(local.date(), time.fromisoformat(config["stops"]), local.tzinfo).timestamp()
         stop = min(end, config["expires"])
-        return local.date().isoformat(), start <= self.store.clock() < stop, stop
+        return day, start <= now < stop, stop
+
+    @staticmethod
+    def _delivery(config):
+        return (config.get("channel", "here"), config.get("delivery_room", config["room"]),
+                config.get("delivery_sender", config["sender"]))
 
     def enqueue(self):
         for recipient, plan in self.store.recommendation_plans().items():
@@ -108,9 +173,11 @@ class ScheduledRecommendations:
             day, active, stop = self._window(config)
             if not active or config["bot"] != os.getenv("FFA_BILI_BOT_UID"):
                 continue
+            channel, delivery_room, delivery_sender = self._delivery(config)
             seed = {"room": config["room"], "sender": config["sender"],
                     "message": key("recommendation", recipient, day, plan["revision"]), "principal": recipient,
-                    "recommendation": {"day": day, "revision": plan["revision"], "bot": config["bot"]}}
+                    "recommendation": {"day": day, "revision": plan["revision"], "bot": config["bot"],
+                                       "channel": channel, "room": delivery_room, "sender": delivery_sender}}
             message = self.tasks._source_message(seed)
             if self.authorized(self.tasks.runtime(), message, recipient) and stop > self.store.clock():
                 self.store.submit(self.tasks.namespace(message, recipient), seed["message"], seed,
@@ -121,8 +188,17 @@ class ScheduledRecommendations:
         message = self.tasks._source_message(seed)
         runtime = self.tasks.runtime()
         recipient, spec = seed["principal"], seed["recommendation"]
-        room = message.conversation
+        source = message.conversation
         bot, day = spec["bot"], spec["day"]
+        channel = spec.get("channel", "here")
+        delivery = self.tasks._source_message({
+            "room": spec.get("room", seed["room"]), "sender": spec.get("sender", seed["sender"]),
+            "message": seed["message"],
+        })
+        room = delivery.conversation
+        if (channel not in _CHANNELS or room.kind is not ChatKind.PRIVATE or room.peer != delivery.sender.subject
+                or (channel in {"qq", "lark"} and room.provider.platform != channel)):
+            return ReadSlice({"status": "revoked"})
 
         def current():
             plan = self.store.recommendation_plans(recipient).get(recipient)
@@ -130,8 +206,9 @@ class ScheduledRecommendations:
                 return False
             config = plan["config"]
             actual_day, active, _ = self._window(config)
-            return (active and day == actual_day and config["room"] == room.storage_key
+            return (active and day == actual_day and config["room"] == source.storage_key
                     and config["sender"] == message.sender.subject and config["bot"] == bot
+                    and self._delivery(config) == (channel, room.storage_key, delivery.sender.subject)
                     and self.store.authorizes_effect(lease) and self.authorized(runtime, message, recipient))
 
         def snapshot():
@@ -140,24 +217,49 @@ class ScheduledRecommendations:
             return ChatSettings.external_interest_snapshot(
                 self.tasks.settings(), "user", recipient, purpose="recommendation")
 
-        def route_current():
+        def route_current(*, require_observed=True):
             slot = runtime.connections.get(room.provider)
             observed = getattr(slot.provider, "observed_private_rooms", None) if slot else None
+            admission = runtime.authorize(delivery)
             return (slot is not None and slot.enabled and slot.provider.bot == room.bot
                     and Capability.PUSH in slot.provider.capabilities
-                    and runtime.identities.principal_id(message.sender) == recipient
-                    and callable(observed) and room in observed(message.sender))
+                    and runtime.identities.principal_id(delivery.sender) == recipient
+                    and admission is not None and admission.principal_id == recipient
+                    and (not require_observed or callable(observed) and room in observed(delivery.sender)))
+
+        async def ready():
+            if not await asyncio.to_thread(route_current, require_observed=False) or not await runtime.ready_for_push(room):
+                return False
+            if not await asyncio.to_thread(route_current):
+                # A directly authorized schedule retains the exact private route across a normal restart.
+                slot = runtime.connections[room.provider]
+                observe = getattr(slot.provider, "observe", None)
+                if observe is None:
+                    return False
+                refresh = getattr(slot.provider, "refresh_delivery_access", None)
+                if refresh is not None:
+                    await refresh(delivery.sender, room, runtime.identities)
+                if not await asyncio.to_thread(lambda: current() and route_current(require_observed=False)):
+                    return False
+                observe(room, f"{room.provider.instance}:FriendMessage:{room.thread}")
+            return await asyncio.to_thread(route_current)
 
         if not await asyncio.to_thread(current):
             return ReadSlice({"status": "revoked"})
         if await asyncio.to_thread(self.store.recommendation_day_reserved, recipient, day):
             return ReadSlice({"status": "quota_reserved"})
         revision, topics = await asyncio.to_thread(snapshot)
-        if not topics or not await asyncio.to_thread(route_current) or not await runtime.ready_for_push(room):
+        external = channel in _BILI_CHANNELS
+        if external and self.dispatch_external is None:
+            return ReadSlice({"status": "channel_unavailable"})
+        try:
+            if not topics or (not external and not await ready()):
+                return ReadSlice({"status": "waiting"}, resume_after=120)
+        except (OSError, ValueError):
             return ReadSlice({"status": "waiting"}, resume_after=120)
 
         def authorize():
-            return current() and route_current() and snapshot() == (revision, topics)
+            return current() and (external or route_current()) and snapshot() == (revision, topics)
 
         async def deliver(receipt, token, allowed, evidence, memory):
             operation = "bili-recommendation:" + token
@@ -165,8 +267,32 @@ class ScheduledRecommendations:
             def recheck():
                 return authorize() and memory.evidence_active_now((evidence,))
 
+            if external:
+                target = evidence.source_ref
+                if not target or not await allowed():
+                    return "not_submitted"
+                try:
+                    text = _bounded_dm_text(receipt, target, getattr(evidence, "synopsis", ""))
+                    staged = await asyncio.to_thread(
+                        self.store.stage_scheduled_share, recipient, target, token, channel,
+                        recommendation_evidence(bot, evidence), delivery_text=text,
+                    )
+                except ValueError:
+                    return "not_submitted"
+                if not staged:
+                    return "not_submitted"
+                try:
+                    status = await self.dispatch_external(runtime, message, recipient, token, channel, authorize=recheck)
+                except NotSubmitted:
+                    return "not_submitted"
+                except (LookupError, OSError, ValueError):
+                    return "unknown"
+                return status if isinstance(status, str) and status in {
+                    "submitted", "not_submitted", "unknown",
+                } else "unknown"
+
             try:
-                sent = await runtime.send(message.sender, room, Outgoing(receipt), operation,
+                sent = await runtime.send(delivery.sender, room, Outgoing(receipt), operation,
                                           proactive=True, recheck=recheck)
             except (LookupError, NotSubmitted, PermissionError, ValueError):
                 state = await asyncio.to_thread(runtime.outbound_state, room, operation)
@@ -177,7 +303,7 @@ class ScheduledRecommendations:
 
         try:
             status = await deliver_recommendation(self.store, self.memory, recipient, bot, topics, authorize, deliver,
-                                                  day=day)
+                                                  day=day, target_allowed=_canonical_video if external else None)
         except PermissionError:
             return ReadSlice({"status": "revoked"})
         return ReadSlice({"status": status}, resume_after=120 if status in {"empty", "not_submitted"} else None)

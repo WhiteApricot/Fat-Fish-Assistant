@@ -54,7 +54,10 @@ class OwnerReadTasks:
         if not checkpoint:
             return False
         if "reply_auto_revision" in seed:
-            return "proof" in checkpoint and "proposal" not in checkpoint
+            if "proof" not in checkpoint or "proposal" in checkpoint:
+                return False
+            candidate = checkpoint["proof"].get("candidate", {})
+            return candidate.get("trigger") != "verified_mention" or "mention_context" in checkpoint
         if "exploration" in seed and "engagement_evidence" in checkpoint:
             return not checkpoint.get("engagement_proposal")
         return ("summary_evidence" in checkpoint or "suggest_comment" in checkpoint
@@ -517,17 +520,29 @@ class OwnerReadTasks:
         )
 
     async def _autonomous_reply_slice(self, lease, message, scope, authorize):
-        from fat_fish.external_platform.bili_reply_candidates import read_reply_candidates
+        from fat_fish.external_platform.bili_reply_candidates import (
+            mention_actor_allowed, mention_requests_context, read_mention_context, read_reply_candidates,
+        )
 
         seed = lease.payload
         revision = seed["reply_auto_revision"]
         watch = seed.get("reply_watch")
         service = self.autonomous_comments
         run = getattr(self.summarizer, "suggest_reply", None)
+        checkpoint = lease.checkpoint or {}
+        active_proof = checkpoint.get("proof")
+        policy_db = self.store.path.with_name("ffa-external-policy.db")
+
+        def peer_may_read(proof):
+            candidate = proof.get("candidate", {})
+            return (candidate.get("trigger") != "verified_mention" or (
+                mention_requests_context(candidate)
+                and mention_actor_allowed(self.runtime(), policy_db, os.getenv("FFA_BILI_BOT_UID"), proof)))
 
         def allowed():
             return (authorize() and self.store.authorizes_effect(lease)
-                    and (watch is None or reply_watch_current(self, watch)))
+                    and (watch is None or reply_watch_current(self, watch))
+                    and (active_proof is None or peer_may_read(active_proof)))
 
         async def may_reply():
             return (service is not None and await asyncio.to_thread(allowed) and
@@ -536,16 +551,26 @@ class OwnerReadTasks:
         if not callable(run) or not await may_reply():
             return ReadSlice({"status": "revoked"})
         coords = seed["reply_candidates"]
-        checkpoint = lease.checkpoint or {}
         if "proposal" in checkpoint:
             result = await service.submit_reply(message, seed["principal"], seed["target"], coords,
                                                 checkpoint["proof"], checkpoint["proposal"], revision, allowed)
             return ReadSlice(result)
-        if "proof" in checkpoint:
-            proposal = await run(scope, checkpoint["proof"]["candidate"], may_reply)
+        if active_proof is not None:
+            candidate = active_proof["candidate"]
+            if candidate.get("trigger") == "verified_mention":
+                if "mention_context" not in checkpoint:
+                    context = await read_mention_context(seed["target"], active_proof, may_reply,
+                                                         coords=coords, allow_fetch=allowed)
+                    if context is None or not await may_reply():
+                        return ReadSlice({"status": "skipped", "reason": "mention_evidence_unavailable"})
+                    if not context.get("text"):
+                        return ReadSlice({"status": "skipped", **context})
+                    return ReadSlice({"proof": active_proof, "mention_context": context}, resume_after=0)
+                candidate = {**candidate, "context": checkpoint["mention_context"]}
+            proposal = await run(scope, candidate, may_reply)
             if not proposal or not await may_reply():
                 return ReadSlice({"status": "skipped"})
-            return ReadSlice({"proof": checkpoint["proof"], "proposal": proposal}, resume_after=0)
+            return ReadSlice({"proof": active_proof, "proposal": proposal}, resume_after=0)
         if watch is not None and not await asyncio.to_thread(
             self.store.start_reply_watch_poll, lease, watch["bot"], watch["revision"],
         ):
@@ -557,7 +582,7 @@ class OwnerReadTasks:
             return ReadSlice({"status": "revoked"})
         for proof in observed.get("proofs", ()):
             candidate = proof["candidate"]
-            if candidate["truncated"]:
+            if candidate["truncated"] or not await asyncio.to_thread(peer_may_read, proof):
                 continue
             if watch is not None and (candidate["published_at"] <= watch["since"] or
                     not await asyncio.to_thread(self.store.remember_watch_candidate, lease, watch["bot"],

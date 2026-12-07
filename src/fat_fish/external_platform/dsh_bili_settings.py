@@ -1,0 +1,113 @@
+"""Local DSH desktop settings transport. FFA remains the only policy writer."""
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import tempfile
+
+
+_MAX_BYTES = 8192
+_REQUEST = re.compile(r"[a-f0-9]{32}")
+_SECTIONS = {
+    "interaction": {"status": (0, 0), "on": (0, 0), "off": (0, 0)},
+    "mine": {"status": (0, 0), "on": (0, 0), "off": (0, 0), "add": (1, 1), "remove": (1, 1)},
+    "bot": {"status": (0, 0), "on": (0, 0), "off": (0, 0), "add": (1, 1), "remove": (1, 1)},
+    "schedule": {"status": (0, 0), "off": (0, 0), "on": (4, 4)},
+    "recommend": {"status": (0, 0), "off": (0, 0), "at": (4, 4)},
+    "policy": {"status": (0, 0), "off": (0, 0), "at": (5, 5)},
+    "reply-watch": {"status": (0, 0), "off": (0, 0), "on": (4, 8)},
+    "access": {"refresh": (1, 1), "grant-read": (1, 1), "grant-dm": (1, 1),
+               "grant-recommend": (1, 1), "revoke-dm": (1, 1), "revoke-recommend": (1, 1), "revoke": (1, 1)},
+}
+
+
+@dataclass(frozen=True)
+class SettingsRequest:
+    request_id: str
+    section: str
+    command: tuple[str, ...]
+
+    @classmethod
+    def parse(cls, body):
+        if type(body) is not dict or set(body) != {"id", "section", "action", "values"}:
+            raise ValueError("Invalid desktop settings request")
+        ident, section, action, values = (body[key] for key in ("id", "section", "action", "values"))
+        if not all(isinstance(item, str) for item in (ident, section, action)):
+            raise ValueError("Invalid desktop settings selectors")
+        allowed = _SECTIONS.get(section, {}).get(action)
+        if (not _REQUEST.fullmatch(ident) or allowed is None or type(values) is not list
+                or not allowed[0] <= len(values) <= allowed[1]
+                or any(not isinstance(value, str) or not 1 <= len(value) <= 150 or not value.strip()
+                       or any(ord(c) < 32 for c in value) for value in values)):
+            raise ValueError("Desktop settings change is outside the supported scope")
+        values = [value.strip() for value in values]
+        if section == "access":
+            if not re.fullmatch(r"[1-9][0-9]{0,23}", values[0]):
+                raise ValueError("Invalid Bilibili peer")
+            command = ("access", values[0], action)
+        else:
+            base = ("interest", section) if section in {"mine", "bot"} else (section,)
+            command = base if action == "status" and section != "recommend" else (*base, action, *values)
+        return cls(ident, section, command)
+
+
+class BiliSettingsMailbox:
+    def __init__(self, root):
+        self.root = Path(root)
+        self.request = self.root / "request.json"
+        self.processing = self.root / "processing.json"
+
+    def available(self):
+        if self.root.is_symlink() or getattr(self.root, "is_junction", lambda: False)() or not self.root.is_dir():
+            return False
+        info = self.root.stat()
+        return os.name == "nt" or (info.st_uid == os.getuid() and not info.st_mode & 0o077)
+
+    @staticmethod
+    def _read(path):
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_BYTES or info.st_nlink != 1:
+            raise ValueError("Invalid mailbox request file")
+        with path.open("rb") as infile:
+            raw = infile.read(_MAX_BYTES + 1)
+        if len(raw) > _MAX_BYTES:
+            raise ValueError("Oversize mailbox request")
+        return json.loads(raw)
+
+    def _publish(self, name, body):
+        handle = tempfile.NamedTemporaryFile(dir=self.root, prefix=".ffa-settings-", delete=False)
+        path = Path(handle.name)
+        try:
+            with handle:
+                handle.write(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode())
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(path, self.root / name)
+        finally:
+            path.unlink(missing_ok=True)
+
+    def claim(self):
+        if not self.available():
+            return None
+        if self.processing.exists():
+            self._publish("result.json", {"ok": False, "message": "上次设置结果未知，请读取当前设置后再决定。"})
+            self.processing.unlink()
+        try:
+            self.request.rename(self.processing)
+        except FileNotFoundError:
+            return None
+        try:
+            body = SettingsRequest.parse(self._read(self.processing))
+        except (OSError, ValueError):
+            self.finish(None, False, "设置请求无效。")
+            return None
+        return body
+
+    def finish(self, request, ok, message):
+        self._publish("result.json", {"id": request.request_id if request else None, "ok": ok, "message": message})
+        self.processing.unlink(missing_ok=True)
+
+    def state(self, status, features):
+        self._publish("state.json", {"status": status, "features": features})

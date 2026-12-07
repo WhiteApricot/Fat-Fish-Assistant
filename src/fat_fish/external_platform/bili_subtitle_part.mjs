@@ -45,12 +45,17 @@ function trackUrl(value) {
 const usable = tracks.slice(0, 128).filter(track => typeof track?.lan === 'string' && languageCode.test(track.lan))
   .map(track => ({ lan: track.lan, url: trackUrl(track.subtitle_url) })).filter(track => track.url)
 const languages = [...new Set(usable.map(track => track.lan))]
-const identity = { bvid, cid, language, window, available_languages: languages.slice(0, 24),
-  track_list_truncated: tracks.length > 128 || languages.length > 24 }
+const preferences = ['zh-CN', 'zh-Hans', 'zh', 'ai-zh', 'en', 'en-US', 'ai-en']
+const selected = language === 'auto'
+  ? preferences.map(code => usable.find(track => track.lan === code)).find(Boolean) ?? usable[0]
+  : usable.find(track => track.lan === language)
+const available = languages.slice(0, 24)
+if (selected && !available.includes(selected.lan)) available[23] = selected.lan
+const identity = { bvid, cid, language, window, available_languages: available,
+  selected_language: selected?.lan ?? null, track_list_truncated: tracks.length > 128 || languages.length > 24 }
 function send(result) {
   process.stdout.write(JSON.stringify({ ...identity, ...result }))
 }
-const selected = usable.find(track => track.lan === language)
 if (language === 'list' || !selected) {
   send({ status: language === 'list' ? 'tracks_listed' : 'track_unavailable' })
 } else {

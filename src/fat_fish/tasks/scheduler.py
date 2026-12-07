@@ -2,11 +2,40 @@
 
 import asyncio
 import logging
+from pathlib import Path
+from shutil import disk_usage
+import sys
 from time import monotonic
 
 from fat_fish.tasks.executor import ReadExecutor
 
 logger = logging.getLogger(__name__)
+
+_PRESSURE_SAMPLE_INTERVAL = 3
+_MEMORY_FLOOR_KIB = 384 * 1024
+_DISK_FLOOR_BYTES = 256 * 1024 * 1024
+
+
+def _linux_background_pressure(queue_volume):
+    if sys.platform != "linux":
+        return ()
+    reasons = []
+    try:
+        with Path("/proc/meminfo").open(encoding="ascii") as stats:
+            for line in stats:
+                if line.startswith("MemAvailable:"):
+                    _, available, unit = line.split()
+                    if unit == "kB" and int(available) < _MEMORY_FLOOR_KIB:
+                        reasons.append("memory")
+                    break
+    except (OSError, ValueError):
+        pass
+    try:
+        if disk_usage(queue_volume).free < _DISK_FLOOR_BYTES:
+            reasons.append("disk")
+    except OSError:
+        pass
+    return tuple(reasons)
 
 
 class ReadScheduler:
@@ -51,6 +80,8 @@ class ReadScheduler:
             except Exception as exc:
                 logger.warning("DSH readiness scheduling unavailable (%s)", type(exc).__name__)
         next_plan = 0.0
+        next_pressure_check = 0.0
+        pressure = ()
         while not self._stop.is_set():
             self._wake.clear()
             if monotonic() >= next_plan:
@@ -62,8 +93,17 @@ class ReadScheduler:
                         await asyncio.wait_for(self.maintenance(), timeout=3)
                 except Exception as exc:
                     logger.warning("External queue maintenance unavailable (%s)", type(exc).__name__)
+            if monotonic() >= next_pressure_check:
+                next_pressure_check = monotonic() + _PRESSURE_SAMPLE_INTERVAL
+                observed = await asyncio.to_thread(_linux_background_pressure, Path(self.executor.store.path).parent)
+                if observed != pressure:
+                    logger.info("External background leasing %s",
+                                "deferred (" + ", ".join(observed) + ")" if observed else "resumed")
+                pressure = observed
+            if self._stop.is_set():
+                break
             try:
-                claimed = await self.executor.run_once()
+                claimed = await self.executor.run_once(defer_background=bool(pressure))
             except Exception:
                 logger.exception("External read scheduler could not settle a queue attempt")
             else:

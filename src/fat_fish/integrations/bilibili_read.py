@@ -622,7 +622,7 @@ def verified_video_tool(reference, cli):
     return tool, home
 
 
-async def read_dynamic_comments(reference, tool, target):
+async def read_public_comments(reference, tool, target):
 
     def read_page():
         bridge = Path(__file__).parent.parent / "external_platform" / "bili_dynamic_comments.mjs"
@@ -638,8 +638,8 @@ async def read_dynamic_comments(reference, tool, target):
         evidence = await _finish_blocking_read(read_page)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         evidence = None
-    return ({**evidence, "comment_target": target} if evidence else
-            {"status": "unavailable", "reason": "无法核验动态的公开评论页"})
+    return ({**evidence, "comment_target": target, "authentication": "anonymous"} if evidence else
+            {"status": "unavailable", "reason": "无法核验当前内容的公开评论页"})
 
 
 async def read_target_comments(target, aid, *, page, sort):
@@ -872,14 +872,18 @@ async def read_target_subtitles(target, *, part, cid, language, start_seconds=No
             return {"status": status, **result}
         if status == "track_unavailable" and language != "list":
             return {"status": status, **result}
+        selected = data.get("selected_language")
+        if (not isinstance(selected, str) or selected not in languages or language == "list"
+                or (language != "auto" and selected != language)):
+            return None
         if status == "empty_window" and window is not None and data.get("body") == []:
-            return {"status": status, **result}
-        if status == "sampled" and language != "list" and (track := project_subtitle_track(data, language)):
+            return {"status": status, **result, "selected_language": selected}
+        if status == "sampled" and (track := project_subtitle_track(data, selected)):
             if window is not None and any(
                 row["from"] < start_seconds or row["to"] > end_seconds for row in data["body"]
             ):
                 return None
-            return {"status": "partial", **result, "subtitles": track}
+            return {"status": "partial", **result, "selected_language": selected, "subtitles": track}
         return None
 
     try:
@@ -1017,11 +1021,11 @@ def project_public_video_reading(reference, metadata, payload):
             "coverage": "完成首分 P 公开字幕阅读。未核验画面、音频、评论或弹幕。"}
 
 
-def read_public_video_part(reference, part):
+def read_public_video_part(reference, part, *, include_incomplete=False):
     cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
     if (not reference.native_id.startswith("BV") or not cli.is_absolute() or cli.name != "bili.mjs"
             or not cli.is_file() or not re.fullmatch(r"[1-9][0-9]{0,23}", part["cid"])
-            or not 0 < part["duration_seconds"] <= 300):
+            or not 0 < part["duration_seconds"] <= (1_000_000 if include_incomplete else 300)):
         return {"subtitle_read": "source_unverified"}
     bridge = Path(__file__).parent.parent / "external_platform" / "bili_public_video_subtitles.mjs"
     try:
@@ -1030,14 +1034,25 @@ def read_public_video_part(reference, part):
                                        cwd=scratch, env=whale_public_tool_environment(scratch))
         if result.returncode or not 0 < len(result.stdout) <= 150_000:
             return {"subtitle_read": "unavailable"}
-        return project_public_video_reading(reference, {"parts": [part]}, json.loads(result.stdout))
+        payload = json.loads(result.stdout)
+        projected = project_public_video_reading(reference, {"parts": [part]}, payload)
+        if include_incomplete and projected["subtitle_read"] == "incomplete":
+            sampled = project_subtitle_track(payload, payload["language"])
+            if (sampled and any(cue["text"].strip() for cue in sampled["sample"])
+                    and all(cue["end_seconds"] <= part["duration_seconds"] + .5 for cue in sampled["sample"])):
+                projected["subtitles"] = sampled
+        return projected
     except BiliTrafficPaused:
         return {"subtitle_read": "cooldown"}
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return {"subtitle_read": "unavailable"}
 
 
-async def read_public_video_subtitle_part(reference, part):
+async def read_public_video_subtitle_part(reference, part, *, include_incomplete=False):
+    if include_incomplete:
+        from functools import partial
+
+        return await _finish_blocking_read(partial(read_public_video_part, include_incomplete=True), reference, part)
     return await _finish_blocking_read(read_public_video_part, reference, part)
 
 
@@ -1121,7 +1136,7 @@ async def read(reference, *, include_comments=False, owner_dynamic=False, public
                             "body_missing" if authenticated["status"] == "partial" else "unavailable"
                         )
                 if include_comments and result["status"] in {"partial", "complete"}:
-                    result["comments"] = (await read_dynamic_comments(reference, cli, public_comment_target)
+                    result["comments"] = (await read_public_comments(reference, cli, public_comment_target)
                                           if public_comment_target else {"status": "target_unverified"})
         elif reference.kind == "video":
             if public_only:

@@ -1,0 +1,196 @@
+"""Focused, read-only video evidence for the existing chat Web-read tool."""
+import asyncio
+import base64
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+from fat_fish.external_platform.image_publication import image_description, normalize_image
+from fat_fish.external_platform.tool_scratch import tool_scratch
+from fat_fish.integrations import bilibili_read
+
+
+_FIELDS = {
+    "subtitles": re.compile(r"字幕|\b(?:subtitles?|captions?)\b", re.I),
+    "comments": re.compile(r"评[论論]|热评|熱評|\bcomments?\b", re.I),
+    "thread": re.compile(r"楼中楼|樓中樓|评[论論]的?回复|評論回覆|\b(?:comment threads?|replies)\b", re.I),
+    "danmaku": re.compile(r"弹幕|彈幕|\bdanmaku\b", re.I),
+    "cover": re.compile(r"封面|\b(?:cover|thumbnail)\b", re.I),
+}
+_ACTION = re.compile(
+    r"请|只要|看|读|查|发|找|取|说说|说了|有什|了什|什么|啥|哪些|有哪些|有没有|总结|概括|讲|翻译|分析|怎么样|內容|内容|"
+    r"\b(?:read|show|analyze|summari[sz]e|what|which|how)\b", re.I,
+)
+_NEGATED = re.compile(r"不要|不用|无需|不需要|不用看|别|別|不看|不读|跳过|略过|忽略|\b(?:without|ignore)\b", re.I)
+_PART = re.compile(r"(?:第\s*([1-9][0-9]?)\s*[pP]|(?<![a-zA-Z0-9])[pP]\s*([1-9][0-9]?)(?![0-9]))")
+
+
+def video_focus(question):
+    fields = set()
+    for clause in re.split(r"[，,。；;\n]|(?=但是|但|而是|只要|只看)", question):
+        for name, pattern in _FIELDS.items():
+            if (match := pattern.search(clause)) and not _NEGATED.search(clause[:match.start()]):
+                if _ACTION.search(clause) or "?" in clause or "？" in clause or pattern.fullmatch(clause.strip()):
+                    fields.add(name)
+    part = _PART.search(question)
+    return frozenset(fields), int(part[1] or part[2]) if part else 1
+
+
+def _tool():
+    cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
+    if cli.is_absolute() and cli.name == "bili.mjs" and cli.is_file():
+        return cli
+    return None
+
+
+def _public_media(reference, kind, part):
+    cli = _tool()
+    if cli is None:
+        return None
+    argv = ["node", str(Path(__file__).parents[1] / "external_platform" / "bili_public_video_extra.mjs"),
+            str(cli.parent), reference.native_id, kind]
+    if kind == "danmaku":
+        argv.append(part["cid"])
+    with tool_scratch("ffa-bili-chat-evidence-") as directory:
+        run = bilibili_read._run_read_process(argv, cwd=directory,
+                                              env=bilibili_read.whale_public_tool_environment(directory))
+    if run.returncode or not 0 < len(run.stdout) <= (3_200_000 if kind == "danmaku" else 360_000):
+        return None
+    document = json.loads(run.stdout)
+    if not isinstance(document, dict) or document.get("bvid") != reference.native_id or document.get("kind") != kind:
+        return None
+    if kind == "danmaku":
+        sample = bilibili_read.project_danmaku(document, part["cid"], part["duration_seconds"])
+        if sample.get("status") == "sampled":
+            sample["items"] = sample["items"][:15]
+            timestamps = [row["time_seconds"] for row in sample["items"]]
+            sample["observed_sample"] = {"start_seconds": min(timestamps), "end_seconds": max(timestamps),
+                                         "count": len(timestamps)}
+            sample["truncated"] = (sample["received"] - sample["invalid"]) > len(timestamps)
+        return {**sample, "scope": "requested_part", "part": part["number"]}
+    raw = base64.b64decode(document["base64_image"], validate=True)
+    if not 0 < len(raw) <= 256 * 1024:
+        return None
+    return normalize_image(raw)
+
+
+def _attach_cover(event, request, image, allowed):
+    if not allowed():
+        raise PermissionError("Video evidence authorization changed")
+    track = getattr(event, "track_temporary_local_file", None)
+    if not callable(track) or not isinstance(getattr(request, "image_urls", None), list) or request.image_urls:
+        return False
+    with tempfile.NamedTemporaryFile(prefix="ffa-bili-cover-", suffix=".png", delete=False) as file:
+        try:
+            file.write(image)
+        except BaseException:
+            file.close()
+            Path(file.name).unlink(missing_ok=True)
+            raise
+    try:
+        track(file.name)
+        request.image_urls.append(file.name)
+    except BaseException:
+        Path(file.name).unlink(missing_ok=True)
+        raise
+    return True
+
+
+async def focused_video_read(target, fields, part_number, *, account_reads, allowed, cover_attachment):
+    """Read only requested evidence categories for one canonical Bilibili video."""
+    def check():
+        if not allowed():
+            raise PermissionError("Video evidence authorization changed")
+
+    check()
+    reference = bilibili_read.resolve(target)
+    if reference is None or reference.kind != "video":
+        raise ValueError("Focused Bilibili evidence needs its canonical video")
+    document = json.loads(await bilibili_read.read_target(reference.url, public_only=True))
+    check()
+    if document.get("source", {}).get("url") != reference.url or document.get("status") != "partial":
+        return json.dumps(document, ensure_ascii=False)
+
+    metadata = document.get("metadata", {})
+    part = next((p for p in metadata.get("parts", ()) if p.get("number") == part_number), None)
+    document["requested_evidence"] = sorted(fields)
+    document["coverage"] = "只核验了元数据、简介和以下列出的请求范围。字幕、评论、弹幕或封面均不能代表完整视频画面。"
+
+    if "subtitles" in fields:
+        track = {"status": "part_unavailable"} if part is None else {"status": "unavailable", "part": part_number}
+        if part is not None:
+            check()
+            result = await bilibili_read.read_public_video_subtitle_part(reference, part, include_incomplete=True)
+            if isinstance(result.get("subtitles"), dict):
+                track = {"status": "sampled", "part": part_number, "authentication": "anonymous",
+                         "track_coverage": result.get("subtitle_read"), **result["subtitles"]}
+            elif account_reads:
+                check()
+                authenticated = await bilibili_read.read_target_subtitles(
+                    reference.url, part=part_number, cid=part["cid"], language="auto",
+                )
+                candidate = authenticated.get("subtitles")
+                if (authenticated.get("source", {}).get("url") == reference.url
+                        and authenticated.get("part") == part_number and authenticated.get("cid") == part["cid"]
+                        and authenticated.get("status") == "partial" and isinstance(candidate, dict)
+                        and candidate.get("sample_lines")):
+                    track = {"status": "sampled", "part": part_number,
+                             "authentication": "verified_bot", **candidate}
+            if track["status"] != "sampled":
+                track["public_evidence"] = result.get("subtitle_read") or "unavailable"
+        check()
+        document["subtitles"] = track
+
+    if {"comments", "thread"} & fields:
+        check()
+        cli = _tool()
+        aid = metadata.get("aid")
+        comment_target = {"oid": aid, "type": 1}
+        comments = (await bilibili_read.read_public_comments(reference, cli, comment_target)
+                    if cli is not None and aid else {"status": "unavailable"})
+        check()
+        if "comments" in fields:
+            document["comments"] = comments
+        if "thread" in fields:
+            root = next((item["id"] for item in comments.get("items", ()) if item["reply_count"] > 0), None)
+            document["thread"] = (await bilibili_read.read_target_thread(reference.url, aid, root, page=1)
+                                  if root else {"status": "no_verified_root"})
+            check()
+
+    if "danmaku" in fields:
+        check()
+        try:
+            danmaku = (await bilibili_read._finish_blocking_read(_public_media, reference, "danmaku", part)
+                       if part is not None else None)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            danmaku = None
+        check()
+        document["danmaku"] = danmaku or {"status": "part_unavailable" if part is None else "unavailable",
+                                          "part": part_number}
+
+    if "cover" in fields:
+        check()
+        try:
+            image = await bilibili_read._finish_blocking_read(_public_media, reference, "cover", None)
+        except (KeyError, TypeError, OSError, ValueError, subprocess.TimeoutExpired):
+            image = None
+        check()
+        cover = image_description(image) if image else None
+        try:
+            attached = bool(cover and cover_attachment(image, allowed))
+        except PermissionError:
+            raise
+        except OSError:
+            attached = False
+        check()
+        document["cover"] = (
+            {"status": "prepared_image_evidence" if attached else "verified_image_unavailable_to_model",
+             "width": cover["width"], "height": cover["height"],
+             "instruction": "只有本轮模型实际能读取所附图片才描述其画面，不能根据尺寸、标题或简介猜测封面。"}
+            if cover else {"status": "unavailable"}
+        )
+
+    return json.dumps(document, ensure_ascii=False)

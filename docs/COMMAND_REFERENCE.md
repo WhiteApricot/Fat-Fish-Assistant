@@ -32,7 +32,11 @@
 | 操作 | 用法 |
 | --- | --- |
 | 提交和查看 | 主人可说「帮我在 B 站搜一下 DeepSeek」或使用 `/bili search <公开关键词>`。`/bili results` 显示最近结果，`/bili results next` 继续下一页，`/bili results cancel` 取消当前搜索。阅读时另发链接并说明要读，或用 `/bili read <B 站链接>`。其他读取任务可用 `/bili status <任务 ID>` 和 `/bili cancel <任务 ID>`。用 `/bili related <B 站 BV 链接>` 查询平台返回的相关视频，再用 `/bili results` 查看。用 `/bili creator <B 站链接>` 查看视频或动态作者的主页与公开活动，也可直接提供创作者主页。 |
-| 视频证据 | `/bili comments <视频任务 ID> <页码> [hot或time]`、`/bili thread <评论样本任务 ID> <根评论 ID> <页码>`、`/bili subtitles <视频任务 ID> <分 P 编号> <语言>` |
+| 按需阅读 | 在允许联网的私聊中发 B 站视频链接，并说明希望读字幕、弹幕、评论、楼中楼或封面。回复会区分原文、样本和不可访问的材料。 |
+| 定点推荐 | `/bili recommend at <IANA 时区> <HH:MM> <带时区到期时间> [here或qq或lark或bilibili_dm或bilibili_mention]`。仅发送给该订阅的当前接收者，B 站渠道需要该接收者的绑定及相应授权。 |
+| 定点日总结 | `/bili policy at <IANA 时区> <HH:MM> <带时区到期时间> <summary或highlight或both> [额度]`。默认关闭，主人启用后默认每日最多一篇，策略允许的发布无需逐条确认。 |
+| Word 修改稿 | 暂存预览期间发 `/bili publish word`。在原私聊发回同名 Word，或发送改名文件并附 `/bili publish import`。编辑稿确认后重新预览，再用 `/confirm`。 |
+| 视频证据 | `/bili comments <视频任务 ID> <页码> [hot或time]`、`/bili thread <评论样本任务 ID> <根评论 ID> <页码>`、`/bili subtitles <视频任务 ID> <分 P 编号> <list或语言> [开始秒 结束秒]` |
 | 兴趣和推荐 | `/bili interest mine` 管理自己的推荐兴趣，`/bili interest bot` 管理 FFA 探索兴趣。`/bili recommend` 在当前私聊返回一项已读内容。在本人 QQ 或飞书私聊可用 `/bili recommend on <IANA 时区> <开始 HH:MM> <结束 HH:MM> <带时区到期时间>` 开启主动推荐，最长 31 天，每天及滚动 24 小时最多一条。用 `/bili recommend status` 查询，`/bili recommend off` 停用。获准用户还需主人授予推荐能力。 |
 | 接收者分享 | 当前接收者可在已认证私聊使用 `/bili share <qq\|lark\|bilibili_dm\|bilibili_mention>` 分享本人最新有效推荐。已有推送编号的旧命令仍可使用。选择的渠道须有唯一、已绑定且获准的会话或账号。公开 @ 受主人的互动总闸控制。B 站私信结果待对账时，可在原推送有效期内使用 `/bili share reconcile` 只读核验本人最近的待对账 B 站私信分享。 |
 | 探索 | 配置隔离 DSH 后使用 `/bili explore`，也可提供一个已授权探索的公开视频或动态链接。 `/bili schedule on <IANA 时区> <开始 HH:MM> <结束 HH:MM> <带时区的到期时间>` 设置日内窗口，`/bili schedule off` 关闭。 |
@@ -63,3 +67,5 @@
 | 提醒与回执 | `/remind help`、`/history`、`/undo` |
 
 联网搜索和链接阅读使用 DeepSeek ChatBot 原生工具，并优先复用当前会话的官方 DeepSeek 聊天凭据。联网与自然语言管理的开关独立设置。[DeepSeek Web Tools](https://api-docs.deepseek.com/guides/web_tools/)
+
+安装本机 DSH 设置插件后，可在「设置 → Bilibili」管理同一套策略。插件的部署方法见 [Bilibili 设置插件](../examples/dsh/ffa-bilibili-settings/README.md)。

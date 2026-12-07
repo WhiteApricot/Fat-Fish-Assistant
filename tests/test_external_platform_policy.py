@@ -253,7 +253,7 @@ class DailyPolicyCommandTests(unittest.IsolatedAsyncioTestCase):
             document = {}
             delivered = []
 
-            def render(directory, text, format):
+            def render(directory, text, format, *, editable=None):
                 document["text"] = text
                 path = Path(directory) / ("sample." + format)
                 path.write_bytes(text.encode("utf-8"))

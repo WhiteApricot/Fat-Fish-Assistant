@@ -4,12 +4,15 @@ import { pathToFileURL } from 'node:url'
 
 const [, , tools, dynamic, oid, type] = process.argv
 const id = /^[1-9][0-9]{0,23}$/
-if (!path.isAbsolute(tools) || !id.test(dynamic) || !id.test(oid) || !/^(11|17)$/.test(type)) process.exit(2)
+const video = type === '1' && /^BV[A-Za-z0-9]{10}$/.test(dynamic ?? '')
+const post = /^(11|17)$/.test(type ?? '') && id.test(dynamic ?? '')
+if (!path.isAbsolute(tools) || !id.test(oid ?? '') || !(video || post)) process.exit(2)
 const { guardedFetch } = await import(pathToFileURL(path.join(tools, 'lib', 'traffic.mjs')).href)
 const { exactJson } = await import(pathToFileURL(path.join(tools, 'lib', 'json-exact.mjs')).href)
 const query = new URLSearchParams({ type, oid, pn: '1', ps: '10', sort: '2' })
 const response = await guardedFetch('https://api.bilibili.com/x/v2/reply?' + query, {
-  headers: { referer: 'https://www.bilibili.com/opus/' + dynamic }, redirect: 'error',
+  headers: { referer: 'https://www.bilibili.com/' + (video ? 'video/' : 'opus/') + dynamic },
+  redirect: 'error', credentials: 'omit',
 })
 if (!response.ok) process.exit(3)
 const raw = await exactJson(response)
@@ -20,5 +23,5 @@ const items = rows.map(row => {
   if (String(row.oid) !== oid || String(row.type) !== type || typeof row.content?.message !== 'string') process.exit(4)
   return { rpid: String(row.rpid_str ?? row.rpid), text: row.content.message.slice(0, 240), replies: row.rcount }
 })
-process.stdout.write(JSON.stringify({ ok: true, aid: oid, dynamic_id: dynamic, page: 1,
+process.stdout.write(JSON.stringify({ ok: true, aid: oid, [video ? 'bvid' : 'dynamic_id']: dynamic, page: 1,
   sort: 'hot', total: raw.data.page.count, items }))

@@ -78,6 +78,38 @@ class DailySummariesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.received[0][0], self.draft.return_value + "\n\n" + self.url)
         self.assertEqual(self.ledger.unresolved_daily("owner", "42"), None)
 
+    async def test_owner_exact_schedule_uses_the_shared_ledger(self):
+        from unittest.mock import patch
+        from fat_fish.communication.model import Account, ChatKind, Conversation, ProviderId
+        from fat_fish.gateway.platform_gateway import PlatformGateway, Role
+
+        gateway = PlatformGateway(private=self.path)
+        owner = SimpleNamespace(principal_id="owner", role=Role.OWNER)
+        provider = ProviderId("qq", "fixture")
+        sender = Account(provider, "1001")
+        room = Conversation(provider, "1002", ChatKind.PRIVATE, sender.subject, sender.subject)
+        message = SimpleNamespace(sender=sender, conversation=room)
+        runtime = SimpleNamespace(authorize=lambda _: owner)
+        policy_file = gateway.path.with_name("ffa-external-operations.db")
+        self.ledger = PublicationStore(policy_file, clock=lambda: self.now)
+        self.worker.ledger = self.service.ledger = self.ledger
+        expiry = datetime.fromtimestamp(self.now + 10800, timezone.utc).isoformat()
+        with patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}), patch(
+                "fat_fish.external_platform.publication.PublicationStore", return_value=self.ledger):
+            receipt = gateway._bili_daily_policy(runtime, message, "owner", ("at", "UTC", "21:03", expiry, "highlight"))
+        self.assertIn("21:03", receipt)
+        self.assertFalse(self.worker.enqueue())
+        self.now += 180
+        self.assertTrue(self.worker.enqueue())
+        self.assertTrue(await self.executor.run_once())
+        self.assertIn("慢一点", self.received[0][0])
+        self.assertEqual(self.draft.await_args.args[1], "highlight")
+        self.assertTrue(self.worker.enqueue())
+        self.assertFalse(await self.executor.run_once())
+        self.post.assert_awaited_once()
+        self.now += 301
+        self.assertFalse(self.worker.enqueue())
+
     async def test_empty_or_revoked_evidence_does_not_publish(self):
         self.grant()
         self.memory.daily_bot_readings.return_value = ()
