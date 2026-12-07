@@ -39,6 +39,34 @@ class TaskStoreTests(unittest.TestCase):
 
 
 
+    def test_terminal_and_expired_tasks_discard_intermediate_evidence(self):
+        from contextlib import closing
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as root:
+            now = [10]
+            path = Path(root) / "queue.db"
+            store = TaskStore(path, clock=lambda: now[0])
+            for key in ("complete", "failed", "queued-expiry", "leased-expiry"):
+                ident = store.submit("owner", key, {}, priority=1, expires=now[0] + 20)
+                lease = store.claim(5)
+                self.assertTrue(store.finish(lease, state="queued", document={"intermediate": "fixture"}))
+                if key == "queued-expiry":
+                    now[0] += 21
+                    self.assertIsNone(store.claim(5))
+                else:
+                    lease = store.claim(5)
+                    self.assertEqual(lease.checkpoint, {"intermediate": "fixture"})
+                    if key == "leased-expiry":
+                        now[0] += 21
+                        self.assertTrue(store.recover(lease))
+                    else:
+                        state = "failed" if key == "failed" else "succeeded"
+                        self.assertTrue(store.finish(lease, state=state, document={"verified": True}))
+                with closing(sqlite3.connect(path)) as db:
+                    saved, = db.execute("SELECT checkpoint FROM external_read_task WHERE id=?", (ident,)).fetchone()
+                self.assertIsNone(saved)
+
     def test_in_flight_cancel_holds_slot_and_discards_late_artifact(self):
         with tempfile.TemporaryDirectory() as root:
             store = TaskStore(Path(root) / "queue.db", clock=lambda: 10)

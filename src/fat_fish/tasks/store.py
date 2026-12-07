@@ -233,7 +233,10 @@ class TaskStore:
             raise ValueError("Lease must have a positive lifetime")
         now = self.clock()
         with self.transaction() as db:
-            db.execute("UPDATE external_read_task SET state='expired' WHERE state='queued' AND expires<=?", (now,))
+            db.execute("""
+                UPDATE external_read_task SET state='expired', checkpoint=NULL
+                WHERE state='queued' AND expires<=?
+            """, (now,))
             if db.execute("SELECT 1 FROM external_read_task WHERE state IN ('leased','cancelling') LIMIT 1").fetchone():
                 return None
             row = db.execute("""
@@ -291,7 +294,7 @@ class TaskStore:
                 return True
             changed = db.execute("""
                 UPDATE external_read_task SET state=?, ready=?, token=NULL, lease_until=NULL,
-                    checkpoint=CASE WHEN ?='queued' THEN ? ELSE checkpoint END,
+                    checkpoint=CASE WHEN ?='queued' THEN ? ELSE NULL END,
                     result=CASE WHEN ?!='queued' THEN ? ELSE NULL END
                 WHERE id=? AND token=? AND state='leased' AND lease_until>?
             """, (state, now + delay, state, body, state, body, lease.task_id, lease.token, now)).rowcount == 1
@@ -316,8 +319,9 @@ class TaskStore:
                 return True
             changed = db.execute("""
                 UPDATE external_read_task SET state=CASE WHEN expires<=? THEN 'expired' ELSE 'queued' END,
+                    checkpoint=CASE WHEN expires<=? THEN NULL ELSE checkpoint END,
                     token=NULL, lease_until=NULL WHERE id=? AND token=? AND state='leased'
-            """, (now, lease.task_id, lease.token)).rowcount == 1
+            """, (now, now, lease.task_id, lease.token)).rowcount == 1
             if changed:
                 self._clear_supervision(db, lease.token)
             return changed
