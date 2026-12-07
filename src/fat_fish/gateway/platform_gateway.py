@@ -253,7 +253,11 @@ class PlatformGateway:
                     logger.warning("FFA DSH launcher configuration is invalid")
 
             async def publication_experiences():
-                await self.memory_bridge.flush_publication_experiences(self.path.with_name("ffa-external-operations.db"))
+                from fat_fish.external_platform.publication import PublicationStore
+
+                ledger = await asyncio.to_thread(PublicationStore, operations)
+                await asyncio.to_thread(ledger.expire_image_assets)
+                await self.memory_bridge.flush_publication_experiences(operations)
 
             operations = self.path.with_name("ffa-external-operations.db")
             interaction_settings = InteractionSettings(self.path.with_name("ffa-external-policy.db"))
@@ -1079,7 +1083,9 @@ class PlatformGateway:
         return None
 
     async def _bili_publication_command(self, runtime, message, admission, args, event):
+        from fat_fish.external_platform.image_publication import image_description
         from fat_fish.external_platform.publication import PublicationStore
+        from fat_fish.gateway.publication_image import publication_image
 
         usage = ("/bili publish draft <正文>、/bili publish edit <ID> <当前版本> <正文>、"
                  "/bili publish preview <ID> [pdf|word|text]、/bili publish <approve|send|reconcile> <ID> <版本> <指纹>")
@@ -1096,13 +1102,22 @@ class PlatformGateway:
 
         operation = args[1] if len(args) > 1 else ""
         action = args[0] if args else ""
+        if message.media and action not in {"draft", "edit"}:
+            return usage
         if action in {"send", "reconcile"} and len(args) == 4:
             ledger = await asyncio.to_thread(open_ledger)
-            service = self._bili_text_publication(ledger, for_send=action == "send")
+            kind = await asyncio.to_thread(ledger.operation_kind, principal, operation)
+            image_operation = kind == "bilibili_dynamic_image"
+            factory = self._bili_image_publication if image_operation else self._bili_text_publication
+            service = factory(ledger, for_send=action == "send")
             if service is None:
                 return "此实例尚未启用所需的 B 站动态能力。"
+            version = int(args[2])
             method = service.dispatch_manual if action == "send" else service.reconcile
-            status = await method(principal, operation, int(args[2]), args[3], authorize=is_owner)
+            options = {}
+            if image_operation and action == "send":
+                options["content"] = await asyncio.to_thread(ledger.image_asset, principal, operation, version, args[3])
+            status = await method(principal, operation, version, args[3], authorize=is_owner, **options)
             if status == "succeeded" and await asyncio.to_thread(is_owner):
                 verified = await asyncio.to_thread(ledger.verified_submission, principal, operation, int(args[2]), args[3])
                 if (verified and verified[0].get("kind") != "bilibili_comment"
@@ -1119,7 +1134,7 @@ class PlatformGateway:
             def approve():
                 ledger = open_ledger()
                 draft = ledger.draft(principal, operation)
-                if not draft or draft["payload"].get("kind") is not None:
+                if not draft or draft["payload"].get("kind") not in {None, "bilibili_dynamic_image"}:
                     return False
                 return ledger.approve(principal, operation, int(args[2]), args[3],
                                       message.event_id, expires=ledger.clock() + 240)
@@ -1141,29 +1156,70 @@ class PlatformGateway:
         if format not in {"pdf", "word", "text"}:
             return usage
 
+        attachment = None
+        if message.media:
+            if len(message.media) != 1 or message.media[0].kind != "image":
+                return "一次图文草稿支持一张图片，请将正文和图片放在同一条私聊消息。"
+            try:
+                attachment = await publication_image(event, message.conversation.provider.platform, is_owner)
+            except PermissionError:
+                raise
+            except (TimeoutError, ImportError, OSError, ValueError):
+                return "未能读取当前私聊的图片。请使用一张受支持的 PNG、JPEG 或 WebP 图片。"
+
         def prepare():
             ledger = open_ledger()
             if action != "preview":
-                # Preserve prose and line breaks from the authenticated original message.
+                # Keep the authenticated command's original prose and line breaks.
                 body = message.text.split(maxsplit=3 if action == "draft" else 5)[-1]
-                if not body.strip() or len(body.encode()) > 1500 or message.media:
-                    raise ValueError("This preview route accepts bounded text only")
-                ledger.save(principal, operation, {"body": body, "audience": "public", "media": [],
-                                                   "account": os.getenv("FFA_BILI_BOT_UID")},
-                            previous_version=previous)
-            return ledger, ledger.draft(principal, operation)
+                if not body.strip() or len(body.encode()) > 1500:
+                    raise ValueError("Invalid publication body")
+                document = {"body": body, "audience": "public", "media": [],
+                            "account": os.getenv("FFA_BILI_BOT_UID")}
+                attached = attachment
+                if action == "edit":
+                    old = ledger.draft(principal, operation)
+                    if old is None or old["version"] != previous:
+                        raise ValueError("Invalid publication version")
+                    if old["payload"].get("kind") == "bilibili_dynamic_image" and attached is None:
+                        attached = ledger.image_asset(principal, operation, previous, old["digest"])
+                        if attached is None:
+                            raise ValueError("Publication image expired")
+                if attached is not None:
+                    if not re.fullmatch(r"[1-9][0-9]{0,23}", document["account"] or ""):
+                        raise ValueError("Bound Bilibili account missing")
+                    document.update(kind="bilibili_dynamic_image", media=[image_description(attached)])
+                ledger.save(principal, operation, document, previous_version=previous, image=attached)
+            draft = ledger.draft(principal, operation)
+            image = None
+            if draft and draft["payload"].get("kind") == "bilibili_dynamic_image":
+                image = ledger.image_asset(principal, operation, draft["version"], draft["digest"])
+            return ledger, draft, image
 
-        ledger, draft = await asyncio.to_thread(prepare)
+        try:
+            ledger, draft, image = await asyncio.to_thread(prepare)
+        except ValueError:
+            return "草稿正文、当前版本或素材不可用。图片到期后可用当前版本重新附图。"
         if draft is None:
             return "没有该发布草稿。"
         document = draft["payload"]
-        if (set(document) not in ({"body", "audience", "media"}, {"body", "audience", "media", "account"}) or document["media"]
-                or document["audience"] != "public" or not isinstance(document["body"], str)):
+        shape = set(document) - {"account", "kind"}
+        image_operation = document.get("kind") == "bilibili_dynamic_image"
+        asset = image_description(image)
+        if (shape != {"body", "audience", "media"} or document["audience"] != "public"
+                or not isinstance(document["body"], str) or document.get("kind") not in {None, "bilibili_dynamic_image"}
+                or (image_operation and (asset is None or document["media"] != [asset]))
+                or (not image_operation and document["media"] != [])):
             return "此会话无法完整预览该草稿的素材或受众。"
         version, digest = draft["version"], draft["digest"]
-        receipt = (f"B 站动态完整文本预览（公开，纯文本）\n草稿 {operation} · 版本 {version}\n"
+        title = "B 站动态完整图文预览（公开）" if image_operation else "B 站动态完整文本预览（公开，纯文本）"
+        subtitle = (f"素材 1 · {asset['width']}×{asset['height']} · SHA-256 {asset['sha256']}\n"
+                    if image_operation else "")
+        account = f"发布账号 UID {document['account']}\n" if document.get("account") else ""
+        receipt = (f"{title}\n草稿 {operation} · 版本 {version}\n{account}{subtitle}"
                    f"{document['body']}\n\n确认命令：/bili publish approve {operation} {version} {digest}")
-        artifact = await self._deliver_publication_preview(runtime, message, event, format, receipt, is_owner)
+        artifact = await self._deliver_publication_preview(runtime, message, event, format, receipt, is_owner,
+                                                          image=image)
         if artifact is None:
             return f"未确认完整预览送达。若会话中未收到，可使用 /bili publish preview {operation} 重新预览。"
         if await asyncio.to_thread(is_owner):
@@ -1296,7 +1352,7 @@ class PlatformGateway:
             await asyncio.to_thread(ledger.previewed, principal, operation, version, digest, artifact=artifact)
         return None
 
-    async def _deliver_publication_preview(self, runtime, message, event, format, receipt, is_owner):
+    async def _deliver_publication_preview(self, runtime, message, event, format, receipt, is_owner, *, image=None):
         import hashlib
         from tempfile import TemporaryDirectory
 
@@ -1308,7 +1364,8 @@ class PlatformGateway:
         if format != "text" and slot is not None and Capability.FILE in slot.provider.capabilities:
             with TemporaryDirectory(prefix="ffa-bili-preview-", dir=self.path.parent) as folder:
                 try:
-                    path = await asyncio.to_thread(render_publication_preview, folder, receipt, format)
+                    options = {} if image is None else {"image": image}
+                    path = await asyncio.to_thread(render_publication_preview, folder, receipt, format, **options)
                     preview_sha = hashlib.sha256(path.read_bytes()).hexdigest()
                 except (ImportError, OSError, ValueError) as exc:
                     logger.info("FFA publication file preview unavailable (%s)", type(exc).__name__)
@@ -1323,18 +1380,44 @@ class PlatformGateway:
                         logger.info("FFA publication file preview not confirmed (%s)", type(exc).__name__)
                         return None
                     return (format, preview_sha) if confirmed else None
+        if image is not None:
+            if slot is None or Capability.IMAGE not in slot.provider.capabilities:
+                return None
+            with TemporaryDirectory(prefix="ffa-bili-image-preview-", dir=self.path.parent) as folder:
+                path = Path(folder) / "approved.png"
+                await asyncio.to_thread(path.write_bytes, image)
+                media = Media("image", str(path), "image/png", path.name)
+                try:
+                    confirmed = await runtime.send(
+                        message.sender, room, Outgoing(receipt, (media,)),
+                        "bili-preview:" + message.event_id, recheck=is_owner,
+                    )
+                except (LookupError, OSError, PermissionError, ValueError, RuntimeError) as exc:
+                    logger.info("FFA publication image preview not confirmed (%s)", type(exc).__name__)
+                    return None
+                return ("text", hashlib.sha256(receipt.encode() + b"\0" + image).hexdigest()) if confirmed else None
         if await self._send_command_receipt(
                 event, None, receipt, management=True, authorized=lambda: asyncio.to_thread(is_owner)) == "submitted":
             return "text", hashlib.sha256(receipt.encode()).hexdigest()
         return None
 
     @staticmethod
+    def _bili_image_publication(ledger, *, for_send):
+        return PlatformGateway._bili_publication_service(ledger, for_send=for_send, image=True)
+
+    @staticmethod
     def _bili_text_publication(ledger, *, for_send):
+        return PlatformGateway._bili_publication_service(ledger, for_send=for_send, image=False)
+
+    @staticmethod
+    def _bili_publication_service(ledger, *, for_send, image):
         from fat_fish.external_platform.bili_dynamic_detail import WhalePublicDynamicReader
         from fat_fish.external_platform.bili_dynamic_post import WhaleTextPublisher
+        from fat_fish.external_platform.image_publication import ImagePublication
         from fat_fish.external_platform.text_publication import TextPublication
 
-        if for_send and os.getenv("FFA_BILI_ENABLE_TEXT_PUBLICATION") != "1":
+        flag = "FFA_BILI_ENABLE_IMAGE_PUBLICATION" if image else "FFA_BILI_ENABLE_TEXT_PUBLICATION"
+        if for_send and os.getenv(flag) != "1":
             return None
         cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
         uid = os.getenv("FFA_BILI_BOT_UID") or ""
@@ -1343,6 +1426,8 @@ class PlatformGateway:
                 return None
             reader = WhalePublicDynamicReader(cli.parent)
             publisher = WhaleTextPublisher(cli.parent, os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "", uid) if for_send else None
+            if image:
+                return ImagePublication(ledger, publisher.submit_image if publisher else None, reader.read, uid)
             return TextPublication(ledger, publisher.submit if publisher else None, reader.read, uid)
         except ValueError:
             return None

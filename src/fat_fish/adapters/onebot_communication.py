@@ -1,8 +1,10 @@
 """SnowLuma and OneBot capabilities exposed to the communication runtime."""
 import asyncio
+import base64
 import logging
+from pathlib import Path
 
-from fat_fish.communication.model import Capability, ChatKind, MessageRetraction
+from fat_fish.communication.model import Capability, ChatKind, MessageRetraction, NotSubmitted
 from fat_fish.adapters.astrbot_communication import AstrBotCommunication, ONEBOT_NAME, convert
 from fat_fish.adapters.onebot_retraction import OneBotRetractions, qq_id
 
@@ -14,7 +16,7 @@ class OneBotCommunication(AstrBotCommunication):
     native_platform = ONEBOT_NAME
     requires_native_access = True
 
-    capabilities = AstrBotCommunication.capabilities | {Capability.RETRACT}
+    capabilities = AstrBotCommunication.capabilities | {Capability.RETRACT, Capability.MEDIA, Capability.IMAGE}
 
     def __init__(self, address, bot, context):
         super().__init__(address, bot, context)
@@ -81,6 +83,36 @@ class OneBotCommunication(AstrBotCommunication):
         )
         await AstrMessageEvent.send(event, result)
         return receipt
+
+    async def send_checked(self, target, message, allowed):
+        if not message.media:
+            return await super().send_checked(target, message, allowed)
+        if (target.kind is not ChatKind.PRIVATE or self.outbound_origin(target) is None
+                or qq_id(target.peer) is None or qq_id(self.bot) is None or message.mentions
+                or len(message.media) != 1 or not await self.healthy()):
+            raise NotSubmitted("Invalid OneBot private image route")
+        image = message.media[0]
+        if image.kind != "image" or not image.reference or not Path(image.reference).is_absolute():
+            raise NotSubmitted("Expected a local OneBot preview image")
+
+        def read_image():
+            with Path(image.reference).open("rb") as stream:
+                return stream.read(1024 * 1024 + 1)
+
+        data = await asyncio.to_thread(read_image)
+        if not 0 < len(data) <= 1024 * 1024:
+            raise NotSubmitted("OneBot image exceeds delivery size")
+        adapter = self.context.platform_instance()
+        if adapter is None or not allowed():
+            raise NotSubmitted("OneBot image delivery revoked")
+        segments = [{"type": "text", "data": {"text": message.text}}] if message.text else []
+        segments.append({"type": "image", "data": {"file": "base64://" + base64.b64encode(data).decode("ascii")}})
+        receipt = await asyncio.wait_for(adapter.get_client().call_action(
+            "send_private_msg", user_id=int(target.peer), self_id=int(self.bot), message=segments,
+        ), timeout=12)
+        ident = receipt.get("message_id") if isinstance(receipt, dict) else None
+        if isinstance(ident, bool) or not isinstance(ident, (str, int)) or not str(ident).lstrip("-").isdecimal():
+            raise ConnectionError("OneBot image delivery receipt unavailable")
 
     async def send_friend_notice(self, event, message, text):
         raw = getattr(event.message_obj, "raw_message", None)

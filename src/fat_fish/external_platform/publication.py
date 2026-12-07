@@ -27,6 +27,9 @@ class PublicationStore:
                     id TEXT NOT NULL, version INTEGER NOT NULL, body TEXT NOT NULL,
                     digest TEXT NOT NULL, PRIMARY KEY (id, version)
                 );
+                CREATE TABLE IF NOT EXISTS publication_image_asset (
+                    id TEXT PRIMARY KEY, version INTEGER NOT NULL, content BLOB NOT NULL, expires REAL NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS publication_preview (
                     id TEXT NOT NULL, version INTEGER NOT NULL, format TEXT NOT NULL,
                     sha256 TEXT NOT NULL, PRIMARY KEY (id, version, format, sha256)
@@ -90,7 +93,15 @@ class PublicationStore:
             raise ValueError("Publication exceeds payload budget")
         return body, hashlib.sha256(body.encode()).hexdigest()
 
-    def save(self, owner, operation, payload, *, previous_version):
+    def save(self, owner, operation, payload, *, previous_version, image=None):
+        if isinstance(payload, dict) and payload.get("kind") == "bilibili_dynamic_image":
+            from fat_fish.external_platform.image_publication import image_description
+
+            asset = image_description(image)
+            if asset is None or payload.get("media") != [asset]:
+                raise ValueError("Publication image does not match the version")
+        elif image is not None:
+            raise ValueError("Unexpected publication image")
         body, digest = self._encode_payload(owner, operation, payload)
         with self._transaction() as db:
             if previous_version == 0:
@@ -104,6 +115,15 @@ class PublicationStore:
                 raise ValueError("Publication is no longer editable at that version")
             db.execute("INSERT INTO publication_version VALUES (?, ?, ?, ?)",
                        (operation, previous_version + 1, body, digest))
+            if image is not None:
+                db.execute("PRAGMA secure_delete=ON")
+                now = self.clock()
+                db.execute("DELETE FROM publication_image_asset WHERE id=? OR expires<=?", (operation, now))
+                used = db.execute("SELECT coalesce(sum(length(content)), 0) FROM publication_image_asset").fetchone()[0]
+                if used + len(image) > 16 * 1024 * 1024:
+                    raise ValueError("Publication image storage budget exhausted")
+                db.execute("INSERT INTO publication_image_asset VALUES (?, ?, ?, ?)",
+                           (operation, previous_version + 1, image, now + 86400))
         return previous_version + 1, digest
 
 
@@ -118,6 +138,26 @@ class PublicationStore:
             return None
         return {"version": row["version"], "digest": row["digest"], "payload": json.loads(row["body"])}
 
+    def operation_kind(self, owner, operation):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            row = db.execute("SELECT json_extract(body, '$.kind') FROM publication WHERE id=? AND owner=?",
+                             (operation, owner)).fetchone()
+            return row[0] if row else None
+
+    def image_asset(self, owner, operation, version, digest):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            row = db.execute("""
+                SELECT content FROM publication JOIN publication_image_asset USING(id, version)
+                WHERE publication.id=? AND owner=? AND version=? AND digest=? AND publication_image_asset.expires>?
+            """,
+                            (operation, owner, version, digest, self.clock())).fetchone()
+            return row[0] if row else None
+
+    def expire_image_assets(self):
+        with self._transaction() as db:
+            db.execute("PRAGMA secure_delete=ON")
+            db.execute("DELETE FROM publication_image_asset WHERE expires<=?", (self.clock(),))
+
     def previewed(self, owner, operation, version, digest, *, artifact=None):
         if artifact is not None:
             format, sha256 = artifact
@@ -127,7 +167,11 @@ class PublicationStore:
             if not db.execute("""
                 UPDATE publication SET state='previewed'
                 WHERE id=? AND owner=? AND version=? AND digest=? AND state='draft'
-                        """, (operation, owner, version, digest)).rowcount:
+                  AND (json_extract(body, '$.kind') IS NOT 'bilibili_dynamic_image'
+                       OR (? AND EXISTS (SELECT 1 FROM publication_image_asset AS asset
+                                         WHERE asset.id=publication.id AND asset.version=publication.version
+                                           AND asset.expires>?)))
+                        """, (operation, owner, version, digest, artifact is not None, self.clock())).rowcount:
                 return False
             if artifact is not None:
                 db.execute("INSERT INTO publication_preview VALUES (?, ?, ?, ?)",
@@ -141,7 +185,10 @@ class PublicationStore:
             if not db.execute("""
                 UPDATE publication SET state='approved', approval=?, expires=?
                 WHERE id=? AND owner=? AND version=? AND digest=? AND state='previewed'
-            """, (event, expires, operation, owner, version, digest)).rowcount:
+                  AND (json_extract(body, '$.kind') IS NOT 'bilibili_dynamic_image'
+                       OR EXISTS (SELECT 1 FROM publication_image_asset AS asset
+                                 WHERE asset.id=publication.id AND asset.version=publication.version AND asset.expires>?))
+            """, (event, expires, operation, owner, version, digest, self.clock())).rowcount:
                 return False
             db.execute("INSERT INTO publication_approval_event VALUES (?)", (event,))
             return True
@@ -151,9 +198,13 @@ class PublicationStore:
         with self._transaction() as db:
             if not authorize():
                 raise PermissionError("Publication authorization revoked")
+            now = self.clock()
             row = db.execute("""
                 UPDATE publication SET state='unknown'
                 WHERE id=? AND owner=? AND version=? AND digest=? AND state='approved' AND expires>?
+                AND (json_extract(body, '$.kind') IS NOT 'bilibili_dynamic_image'
+                     OR EXISTS (SELECT 1 FROM publication_image_asset AS asset WHERE asset.id=publication.id
+                               AND asset.version=publication.version AND asset.expires>?))
                 AND NOT EXISTS (
                     SELECT 1 FROM publication AS pending
                     WHERE pending.state='unknown' AND pending.id!=publication.id
@@ -163,7 +214,7 @@ class PublicationStore:
                       AND json_extract(pending.body, '$.target')=json_extract(publication.body, '$.target')
                 )
                 RETURNING body
-            """, (operation, owner, version, digest, self.clock())).fetchone()
+            """, (operation, owner, version, digest, now, now)).fetchone()
             return json.loads(row["body"]) if row else None
 
 

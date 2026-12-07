@@ -36,7 +36,7 @@
 | 接收者分享 | 已送达的推荐回执附分享编号。当前接收者可在已认证私聊使用 `/bili share <推送编号> <qq\|lark\|bilibili_dm\|bilibili_mention>`。选择的渠道须有唯一、已绑定且获准的会话或账号。公开 @ 受主人的互动总闸控制。 |
 | 探索 | 配置隔离 DSH 后使用 `/bili explore`，也可提供一个已授权探索的公开视频或动态链接。 `/bili schedule on <IANA 时区> <开始 HH:MM> <结束 HH:MM> <带时区的到期时间>` 设置日内窗口，`/bili schedule off` 关闭。 |
 | 自主日总结 | `/bili policy` 查看策略，`/bili policy off` 撤销。`/bili policy on <IANA 时区> <有时区的到期时间> <范围> [每日额度] [开始HH:MM 结束HH:MM]` 配置；范围为 summary、highlight 或 both。默认每日一篇，默认时段为授权时区 21:00 至当天结束。 |
-| 纯文本动态 | `/bili publish draft <正文>` 生成公开纯文本预览，`/bili publish edit <草稿 ID> <当前版本> <正文>` 产生新版。按预览提示确认精确版本。启用平台发送后可用 `/bili publish send <草稿 ID> <版本> <指纹>`，结果待核验时用同参数的 `reconcile`。 |
+| 纯文本或单图动态 | `/bili publish draft <正文>` 生成公开动态预览，同消息附一张图片时生成图文版本。`/bili publish edit <草稿 ID> <当前版本> <正文>` 产生新版，可在同消息附图片替换原素材。图文必须收到完整正文和图片后才能确认。按预览提示确认精确版本。启用平台发送后可用 `/bili publish send <草稿 ID> <版本> <指纹>`，结果待核验时用同参数的 `reconcile`。 |
 | B 站公开视频音频转写 | 主人可使用 `/bili transcribe <已读短单分P视频任务ID> allow-upload`，同意将匿名可播放视频的开头最多 12 秒发送给已配置的 DeepSeek ASR。结果标为带明确覆盖范围的部分证据。 |
 | B 站公开视频画面分析 | 主人可使用 `/bili vision <已读短单分P视频任务ID> allow-upload`，同意将匿名可播放视频的四张抽样图片发送给已配置的视觉模型。结果提供采样点和模型观察。 |
 | B 站视频点赞 | 主人可使用 `/bili like status <已读视频任务ID>` 核验近期状态。实例配置并打开互动总闸后，可用 `/bili like add <已读视频任务ID>` 添加。通过 `/bili like pending` 或原操作的 `like reconcile` 命令处理待对账记录。 |

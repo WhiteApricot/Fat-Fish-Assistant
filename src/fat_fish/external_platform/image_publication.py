@@ -69,6 +69,7 @@ class ImagePublication:
         def check(account, stage):
             expected = "upload" if not stages else "create"
             if (account != self.account or stage in stages or stage != expected or not authorize()
+                    or self.ledger.image_asset(owner, operation, version, digest) != content
                     or self.ledger.operation_state(owner, operation, version, digest,
                                                    require_live_manual=True) != "unknown"):
                 raise PermissionError("Publication authorization changed")
