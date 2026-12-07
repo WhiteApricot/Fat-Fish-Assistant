@@ -748,7 +748,10 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(restarted.status(message, "owner-id", search_task)["result"]["status"], "candidates")
             self.assertIsNone(restarted.latest_discovery(replace(message, conversation=replace(room, thread="other")), "owner-id"))
             next_event = replace(message, message_id="next")
-            next_task = restarted.submit_next_search(next_event, "owner-id")
+            with self.assertRaises(ValueError):
+                restarted.submit_next_search(next_event, "owner-id", expected_task="different-search")
+            self.assertEqual(restarted.latest_discovery(message, "owner-id")["id"], search_task)
+            next_task = restarted.submit_next_search(next_event, "owner-id", expected_task=search_task)
             self.assertEqual(restarted.latest_discovery(message, "owner-id")["state"], "queued")
             second_page = AsyncMock(return_value={"status": "candidates", "page": 2, "items": []})
             with patch("fat_fish.tasks.owner_reads.search_videos", second_page):

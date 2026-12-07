@@ -85,6 +85,7 @@ class PlatformGateway:
         self._stopping = False
         self._native_pipelines = set()
         self._discovery_replies = {}
+        self._bili_page_context = OrderedDict()
         self._onebot_inbox = OneBotInbox(self.path.parent)
         self._onebot_pending = set()
         self._onebot_recovery = None
@@ -339,6 +340,40 @@ class PlatformGateway:
             return format_creator_activity(result)
         return format_search_result(result) or result.get("reason") or "B 站候选查询暂不可用。"
 
+    @staticmethod
+    def _bili_page_scope(message, principal):
+        return principal, message.sender.storage_key, message.conversation.storage_key
+
+    def _remember_bili_page(self, message, principal, task_id, snapshot):
+        if message.conversation.kind is not ChatKind.PRIVATE:
+            return
+        scope = self._bili_page_scope(message, principal)
+        result = snapshot.get("result") or {}
+        if snapshot["state"] != "succeeded" or result.get("status") != "candidates" or not result.get("items"):
+            self._bili_page_context.pop(scope, None)
+            return
+        self._bili_page_context[scope] = (time.monotonic() + 300, task_id, message)
+        self._bili_page_context.move_to_end(scope)
+        if len(self._bili_page_context) > 128:
+            self._bili_page_context.popitem(last=False)
+
+    async def _natural_bili_page(self, runtime, message, principal):
+        scope = self._bili_page_scope(message, principal)
+        previous = self._bili_page_context.get(scope)
+        if previous is None:
+            return None
+        expires, task_id, source = previous
+        if (expires <= time.monotonic() or message.reply_to or message.media or
+                not re.fullmatch(r"(?:请)?\s*(?:查|看|翻到|继续)?\s*下一页[。！!？?]?", message.text.strip())):
+            self._bili_page_context.pop(scope, None)
+            return None
+        slot = runtime.connections.get(message.conversation.provider)
+        recalled = getattr(slot.provider, "is_recalled", None) if slot else None
+        if recalled is not None and await asyncio.to_thread(recalled, source):
+            self._bili_page_context.pop(scope, None)
+            return None
+        return task_id
+
     def _notify_bili_discovery(self, tasks, runtime, message, principal, task_id):
         tasks.scheduler.notify()
         if task_id in self._discovery_replies:
@@ -372,8 +407,10 @@ class PlatformGateway:
                         return
                     if status["state"] in {"succeeded", "failed"}:
                         text = self._format_bili_discovery(status)
-                        await runtime.send(message.sender, target, Outgoing("【系统】" + text),
-                                           "bili-discovery:" + task_id, recheck=allowed)
+                        delivered = await runtime.send(message.sender, target, Outgoing("【系统】" + text),
+                                                       "bili-discovery:" + task_id, recheck=allowed)
+                        if delivered:
+                            self._remember_bili_page(message, principal, task_id, status)
                         return
         except (LookupError, OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
             logger.info("FFA Bilibili discovery result delivery unconfirmed (%s)", type(exc).__name__)
@@ -538,7 +575,9 @@ class PlatformGateway:
             tasks = self._start_external_reads()
             if args[-1] == "next":
                 try:
-                    task = await asyncio.to_thread(tasks.submit_next_search, message, admission.principal_id)
+                    expected = event.get_extra("_ffa_bili_expected_page") if hasattr(event, "get_extra") else None
+                    kwargs = {"expected_task": expected} if expected is not None else {}
+                    task = await asyncio.to_thread(tasks.submit_next_search, message, admission.principal_id, **kwargs)
                 except ValueError:
                     return "没有可继续的搜索页。可先用 /bili results 查看最近一次搜索。"
                 auto = self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task)
@@ -551,6 +590,7 @@ class PlatformGateway:
             if cancelling:
                 accepted = await asyncio.to_thread(tasks.cancel, message, admission.principal_id, snapshot["id"])
                 return "已接受取消最近的候选查询。" if accepted else "最近的候选查询已结束。"
+            event.set_extra("_ffa_bili_replayed_page", snapshot)
             return self._format_bili_discovery(snapshot)
         if len(args) == 2 and args[0] == "favorite-status":
             tasks = self._start_external_reads()
@@ -647,7 +687,23 @@ class PlatformGateway:
         if len(args) == 2 and args[0] in {"read", "status", "cancel"}:
             tasks = self._start_external_reads()
             if args[0] == "read":
-                task = await asyncio.to_thread(tasks.submit, message, admission.principal_id, args[1])
+                from fat_fish.integrations.bili_shortlink import expand_bilibili_shortlink
+                from fat_fish.integrations.bilibili_read import resolve
+
+                def may_read():
+                    return tasks.authorized(message, admission.principal_id)
+
+                if not await asyncio.to_thread(may_read):
+                    return "当前私聊未获准读取 B 站链接。"
+                reference = resolve(args[1])
+                if reference is None:
+                    try:
+                        reference = await expand_bilibili_shortlink(args[1], may_read)
+                    except PermissionError:
+                        return "联网权限已变化，本次未提交读取任务。"
+                if reference is None:
+                    return "链接未能解析，请发送完整的 B 站视频、动态或专栏链接。"
+                task = await asyncio.to_thread(tasks.submit, message, admission.principal_id, reference.url)
                 tasks.scheduler.notify()
                 return f"读取已入队：{task}。使用 /bili status {task} 查看。"
             if args[0] == "cancel":
@@ -3252,7 +3308,13 @@ class PlatformGateway:
                 if isinstance(text, str) and text.startswith("【系统】") and event.get_extra("_ffa_reply_is_command"):
                     words = message.text.strip().split()
                     if words:
-                        self._record_command(receipt_key, words, text.removeprefix("【系统】"))
+                        page = event.get_extra("_ffa_bili_replayed_page")
+                        if page is not None:
+                            event.set_extra("_ffa_bili_replayed_page", None)
+                            if delivered:
+                                self._remember_bili_page(message, admission.principal_id, page["id"], page)
+                        self._record_command(receipt_key, words, "已返回 B 站候选查询回执。" if page is not None
+                                             else text.removeprefix("【系统】"))
                 if delivered and not (receipt or progress):
                     await self.memory_bridge.sent(event, result)
                     if event.get_extra("_ffa_original_input") is None:
@@ -3405,10 +3467,15 @@ class PlatformGateway:
                 return (runtime.identities.resolve_principal(account)[1] != Role.BLOCKED
                         and not runtime.identities.is_room_blocked(message.conversation, account))
 
-            if private and not message.media and admission.role == Role.OWNER:
+            if private and admission.role == Role.OWNER:
                 from fat_fish.external_platform.bili_search import natural_search_query
 
-                if query := natural_search_query(message.text):
+                expected = await self._natural_bili_page(runtime, message, admission.principal_id)
+                if expected is not None:
+                    event.set_extra("_ffa_bili_expected_page", expected)
+                    event.set_extra("_ffa_reply_is_command", True)
+                    words = ["/bili", "results", "next"]
+                elif not message.media and (query := natural_search_query(message.text)):
                     words = ["/bili", "search", query]
 
             if (private and admission.role == Role.OWNER and message.conversation.provider.platform == "qq"

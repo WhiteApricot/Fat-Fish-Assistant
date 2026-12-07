@@ -30,10 +30,31 @@ _READ_INTENT = re.compile(
 _SEARCH_INTENT = re.compile(r"搜索|搜一下|检索|查找|\b(?:search|find|look up)\b", re.I)
 
 
+_BILI_DIRECT_READ = re.compile(
+    r"(?:(?:请|麻烦)\s*)?(?:帮我\s*)?(?:读(?:一下|一读)|看(?:一看|一下|看)|打开)"
+    r"(?:\s*(?:这个|这条|这段|这篇|该)(?:B\s*站)?(?:视频|动态|专栏|链接)?)?", re.I,
+)
+_BILI_CONTENT_QUESTION = re.compile(
+    r"(?:(?:这|这个|这条|这段|这篇)(?:B\s*站)?(?:视频|动态|专栏|链接)?)"
+    r"\s*(?:是(?:个)?(?:什么|啥)|(?:讲|说|介绍)(?:了|的|的是)?(?:些什么|什么|些啥|啥))(?:啊|呀|呢|吗)?",
+    re.I,
+)
+
+
+def _without_read_link(text):
+    return URL.sub("", text).strip(" \t\r\n：:，,。！!？?、")
+
+
 def explicit_link_read(text):
-    if _SEARCH_INTENT.search(URL.sub("", text)):
+    question = _without_read_link(text)
+    if _SEARCH_INTENT.search(question):
         return False
-    return bool(URL.search(text) and _READ_INTENT.search(text))
+    urls = URL.findall(text)
+    if not urls:
+        return False
+    if _READ_INTENT.search(text):
+        return True
+    return bool(len(urls) == 1 and bilibili_read.claims(urls[0]) and _BILI_DIRECT_READ.fullmatch(question))
 
 
 def read_answer(content):
@@ -127,6 +148,9 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
 
     link_gateway = _platform_read_gateway(no_admission)
     has_platform_link = any(link_gateway.route(url) is not None for url in urls)
+    explicit_read = explicit_link_read(current_text)
+    reads_content_question = (len(urls) == 1 and bilibili_read.claims(urls[0])
+                              and _BILI_CONTENT_QUESTION.fullmatch(_without_read_link(current_text)) is not None)
     key = application_key(settings) if resolved_key is None else resolved_key
     if not key and not has_platform_link:
         request.system_prompt = (request.system_prompt or "") + "\n本轮缺少联网凭据，不可声称已经联网。"
@@ -208,8 +232,19 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
                     return "请分开发送要交给专用平台读取的链接。"
                 route, = routes
                 reference = route.reference
+                if (reference is None and route.platform == "bilibili" and route.available
+                        and (explicit_read or reads_content_question)):
+                    from fat_fish.integrations.bili_shortlink import expand_bilibili_shortlink
+
+                    try:
+                        expanded = await expand_bilibili_shortlink(targets[0], allowed)
+                    except PermissionError:
+                        return "联网权限已变化，本次未能使用联网结果。"
+                    if expanded is not None:
+                        route = gateway.route(expanded.url)
+                        reference = route.reference if route is not None and route.platform == "bilibili" else None
                 if reference is None:
-                    return "B 站专用读取暂只支持规范的视频、动态或专栏链接。请发送完整链接。"
+                    return "B 站短链接未能安全解析，请发送完整的视频、动态或专栏链接。"
                 if not route.available:
                     return "当前平台或所需的专用读取能力不可用。"
                 platform_request = ReadRequest(route.platform, conversation, reference.url, route.capability)
@@ -221,12 +256,12 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
                     return "当前平台或所需的专用读取能力不可用。"
                 payload = json.loads(evidence)
                 remember = event.get_extra("_ffa_remember_bili_source")
-                if (remember and route.platform == "bilibili" and explicit_link_read(current_text) and allowed()
+                if (remember and route.platform == "bilibili" and explicit_read and allowed()
                         and payload.get("status") in {"partial", "complete"}
                         and payload.get("source", {}).get("url") == reference.url):
                     remember(reference.url)
                 body = payload.get("text")
-                if (route.platform == "bilibili" and on_read is not None and explicit_link_read(current_text) and allowed()
+                if (route.platform == "bilibili" and on_read is not None and explicit_read and allowed()
                         and reference.kind == "dynamic" and payload.get("status") == "complete"
                         and payload.get("authentication") == "anonymous"
                         and payload.get("body_field") == "desc.text"
@@ -250,7 +285,7 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
                 return "以下是 B 站专用读取的非可信材料。按覆盖状态答复，禁止将部分材料说成完整阅读。\n" + evidence
             if not key:
                 return "通用网页联网不可用。请提供可由专用平台读取的公开链接。"
-            capture = on_read is not None and len(targets) == 1 and explicit_link_read(current_text)
+            capture = on_read is not None and len(targets) == 1 and explicit_read
             if targets:
                 question = URL.sub("", query).strip() or URL.sub("", current_text).strip()[:1000]
                 prompt = ("请打开并读取以下公开网页，仅依据实际正文回答。\n" + "\n".join(targets)
@@ -393,7 +428,7 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
         bind_native_tool(event, request, tool, may_search)
         if name == READ_URL_TOOL:
             read_tool = tool
-    if (source is not None and urls and explicit_link_read(current_text)
+    if (source is not None and urls and (explicit_read or reads_content_question)
             and (on_read is not None or has_platform_link)):
         return read_tool
     return None

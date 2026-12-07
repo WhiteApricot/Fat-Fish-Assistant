@@ -1,0 +1,176 @@
+"""Short-link network bounds and fallback behavior using offline fixtures."""
+from contextlib import asynccontextmanager
+import json
+import sys
+from types import ModuleType, SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+from fat_fish.integrations import bili_shortlink, web_search
+
+
+class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
+    async def test_expansion_keeps_credentials_and_destination_out_of_transport(self):
+        resolver = SimpleNamespace(close=AsyncMock())
+        calls = []
+
+        @asynccontextmanager
+        async def send(url, **kwargs):
+            calls.append((url, kwargs))
+            location = "/Second?tracking=unused" if len(calls) == 1 else "//www.bilibili.com/opus/123?other=unused"
+            yield SimpleNamespace(status=302, headers=SimpleNamespace(getall=lambda *_: [location]))
+
+        client = SimpleNamespace(get=send)
+
+        @asynccontextmanager
+        async def client_context(**kwargs):
+            self.assertFalse(kwargs["trust_env"])
+            self.assertIsInstance(kwargs["cookie_jar"], bili_shortlink.aiohttp.DummyCookieJar)
+            self.assertNotIn("headers", kwargs)
+            self.assertNotIn("auth", kwargs)
+            yield client
+
+        with patch.object(bili_shortlink, "_PublicShortResolver", return_value=resolver), patch.object(
+            bili_shortlink.aiohttp, "TCPConnector"
+        ), patch.object(bili_shortlink.aiohttp, "ClientSession", side_effect=client_context):
+            result = await bili_shortlink.expand_bilibili_shortlink("https://b23.tv/First?tracking=unused#ignore",
+                                                                  lambda: True)
+        self.assertEqual(result.url, "https://www.bilibili.com/opus/123")
+        self.assertEqual(calls, [("https://b23.tv/First", {"allow_redirects": False}),
+                                 ("https://b23.tv/Second", {"allow_redirects": False})])
+        resolver.close.assert_awaited_once()
+
+    async def test_redirect_and_dns_boundaries_do_not_contact_foreign_or_private_addresses(self):
+        helper = Mock()
+        resolver = SimpleNamespace(close=AsyncMock())
+
+        @asynccontextmanager
+        async def send(url, **kwargs):
+            helper(url)
+            yield SimpleNamespace(status=302, headers=SimpleNamespace(getall=lambda *_: [location]))
+
+        client = SimpleNamespace(get=send)
+
+        @asynccontextmanager
+        async def client_context(**kwargs):
+            yield client
+
+        with patch.object(bili_shortlink, "_PublicShortResolver", return_value=resolver), patch.object(
+            bili_shortlink.aiohttp, "TCPConnector"
+        ), patch.object(bili_shortlink.aiohttp, "ClientSession", side_effect=client_context):
+            for location in ("//example.com/opus/123", "//127.0.0.1/opus/123", "//b23.tv@host.test/Next",
+                             "https://www.bilibili.com:80/opus/123", "http://t.bilibili.com/123",
+                             "https://www.bilibili.com/unsupported/123", "https://b23.tv/First"):
+                with self.subTest(location=location):
+                    helper.reset_mock()
+                    self.assertIsNone(await bili_shortlink.expand_bilibili_shortlink("https://b23.tv/First",
+                                                                                    lambda: True))
+                    helper.assert_called_once_with("https://b23.tv/First")
+            for original in ("https://b23.tv.evil.test/First", "https://user@b23.tv/First",
+                             "http://b23.tv/First", "https://b23.tv:80/First", "https://b23.tv/a/b"):
+                with self.subTest(original=original):
+                    helper.reset_mock()
+                    self.assertIsNone(await bili_shortlink.expand_bilibili_shortlink(original, lambda: True))
+                    helper.assert_not_called()
+
+        pinned = SimpleNamespace(resolve=AsyncMock(), close=AsyncMock())
+        with patch.object(bili_shortlink, "DefaultResolver", return_value=pinned):
+            check = bili_shortlink._PublicShortResolver()
+        for address in ("127.0.0.1", "169.254.169.254", "::ffff:127.0.0.1", "ff02::1"):
+            with self.subTest(address=address):
+                pinned.resolve.return_value = [{"host": "1.1.1.1"}, {"host": address}]
+                with self.assertRaises(OSError):
+                    await check.resolve("b23.tv", 443)
+        pinned.resolve.return_value = [{"host": "1.1.1.1"}]
+        self.assertEqual(await check.resolve("b23.tv", 443), pinned.resolve.return_value)
+        with self.assertRaises(OSError):
+            await check.resolve("example.com", 443)
+
+    async def test_web_read_uses_canonical_platform_evidence_and_rechecks_scope(self):
+        class FunctionTool:
+            def __init__(self, name, **options):
+                self.name = name
+
+        module = ModuleType("astrbot.core.agent.tool")
+        module.FunctionTool = FunctionTool
+        module.ToolSet = list
+        short = "https://b23.tv/First"
+        canonical = "https://www.bilibili.com/opus/123"
+        evidence = json.dumps({
+            "source": {"url": canonical}, "status": "partial", "text": "", "metadata": {},
+        })
+        direct = "https://www.bilibili.com/video/BV1K3s66sEaw"
+        for mode, text in (
+            ("accepted", f"请阅读 {short}"),
+            ("revoked", f"请阅读 {short}"),
+            ("unresolved", f"请阅读 {short}"),
+            ("coalesced", f"{direct}\n这是个啥啊"),
+            ("explicit", f"读一下这个：{direct}"),
+            ("bare", direct),
+            ("search", f"搜索这个视频 {direct}"),
+        ):
+            source = SimpleNamespace(text=text, conversation=SimpleNamespace(storage_key="scope"))
+            state = {"_ffa_message_event": source, "_ffa_platform_admission": SimpleNamespace(principal_id="principal")}
+            event = SimpleNamespace(message_str=source.text, get_extra=state.get, set_extra=state.__setitem__)
+            request = SimpleNamespace(func_tool=None, system_prompt="")
+
+            async def expand(url, allowed):
+                self.assertEqual(url, short)
+                self.assertTrue(allowed())
+                if mode == "revoked":
+                    state["_ffa_reply_superseded"] = True
+                return bili_shortlink.resolve(canonical) if mode != "unresolved" else None
+
+            read = AsyncMock(return_value=evidence)
+            with patch.dict(sys.modules, {module.__name__: module}), patch.object(
+                web_search, "bind_native_tool"
+            ), patch.object(web_search.bilibili_read, "read", read), patch.object(
+                bili_shortlink, "expand_bilibili_shortlink", side_effect=expand
+            ), patch.object(web_search, "DeepSeekChatBot") as generic_web:
+                tool = web_search.offer_search(event, request, {}, may_search=lambda: True, resolved_key="fixture")
+                await web_search.read_requested_page(event, request, tool)
+                generic_web.assert_not_called()
+            if mode in {"accepted", "coalesced", "explicit"}:
+                target = canonical if mode == "accepted" else direct
+                read.assert_awaited_once_with(bili_shortlink.resolve(target), include_comments=False,
+                                              owner_dynamic=False, public_only=True)
+            elif mode in {"revoked", "unresolved"}:
+                read.assert_not_awaited()
+                self.assertIn("权限已变化" if mode == "revoked" else "短链接未能安全解析", request.system_prompt)
+            else:
+                self.assertIsNone(tool)
+                read.assert_not_awaited()
+            self.assertEqual(web_search.explicit_link_read(text),
+                             mode not in {"coalesced", "bare", "search"})
+
+    async def test_owner_read_command_enqueues_only_canonical_authorized_target(self):
+        from pathlib import Path
+        import tempfile
+        from fat_fish.communication.model import ChatKind
+        from fat_fish.core.identity import Role
+        from fat_fish.gateway.platform_gateway import PlatformGateway
+
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        gateway = PlatformGateway(private=Path(folder))
+        message = SimpleNamespace(conversation=SimpleNamespace(kind=ChatKind.PRIVATE))
+        owner = SimpleNamespace(role=Role.OWNER, principal_id="principal")
+        tasks = SimpleNamespace(authorized=Mock(return_value=True), submit=Mock(return_value="task"),
+                                scheduler=SimpleNamespace(notify=Mock()))
+        link = "https://b23.tv/Valid"
+        canonical = "https://www.bilibili.com/opus/123"
+        with patch.object(gateway, "_start_external_reads", return_value=tasks), patch.object(
+                bili_shortlink, "expand_bilibili_shortlink", new=AsyncMock(return_value=bili_shortlink.resolve(canonical))
+        ) as expand:
+            result = await gateway._bili_command(None, message, owner, ("/bili", "read", link), object())
+            self.assertIn("已入队", result)
+            expand.assert_awaited_once()
+            tasks.submit.assert_called_once_with(message, "principal", canonical)
+            tasks.scheduler.notify.assert_called_once()
+
+            tasks.authorized.return_value = False
+            tasks.submit.reset_mock()
+            expand.reset_mock()
+            result = await gateway._bili_command(None, message, owner, ("/bili", "read", link), object())
+            self.assertIn("未获准", result)
+            expand.assert_not_awaited()
+            tasks.submit.assert_not_called()

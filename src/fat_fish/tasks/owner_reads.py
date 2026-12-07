@@ -104,9 +104,10 @@ class OwnerReadTasks:
         snapshot = self.store.latest_discovery(self.namespace(message, principal))
         return snapshot if snapshot and self._account_current(snapshot["seed"]) else None
 
-    def submit_next_search(self, message, principal):
+    def submit_next_search(self, message, principal, *, expected_task=None):
         previous = self.latest_discovery(message, principal)
-        if (not previous or previous["state"] != "succeeded" or not previous["result"]
+        if (not previous or (expected_task is not None and previous["id"] != expected_task)
+                or previous["state"] != "succeeded" or not previous["result"]
                 or previous["result"].get("status") != "candidates"):
             raise ValueError("No completed candidate page")
         seed = previous["seed"]

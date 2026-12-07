@@ -13,8 +13,9 @@ class BiliDiscoveryDeliveryTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.folder = self.enterContext(tempfile.TemporaryDirectory())
         self.gateway = PlatformGateway(private=Path(self.folder))
-        self.room = SimpleNamespace(provider="qq", kind=ChatKind.PRIVATE)
-        self.message = SimpleNamespace(conversation=self.room, sender="owner")
+        self.room = SimpleNamespace(provider="qq", kind=ChatKind.PRIVATE, storage_key="room")
+        self.sender = SimpleNamespace(storage_key="owner")
+        self.message = SimpleNamespace(conversation=self.room, sender=self.sender, reply_to=None, media=(), text="")
         self.recalled = Mock(return_value=False)
         self.runtime = SimpleNamespace(
             connections={"qq": SimpleNamespace(provider=SimpleNamespace(is_recalled=self.recalled))},
@@ -44,7 +45,7 @@ class BiliDiscoveryDeliveryTests(unittest.IsolatedAsyncioTestCase):
             await job
         self.runtime.send.assert_awaited_once()
         actor, room, text, operation = self.runtime.send.await_args.args
-        self.assertEqual((actor, room, operation), ("owner", self.room, "bili-discovery:task"))
+        self.assertEqual((actor, room, operation), (self.sender, self.room, "bili-discovery:task"))
         self.assertIn("相关视频候选", text.text)
         self.assertIn("BV11TCgz8EFb", text.text)
         self.assertNotIn("waiting_for_verified_teardown", text.text)
@@ -64,6 +65,43 @@ class BiliDiscoveryDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.tasks.status.assert_not_called()
         self.runtime.send.assert_not_awaited()
 
+    async def test_natural_next_page_requires_same_owner_chat_and_delivered_search(self):
+        snapshot = {"state": "succeeded", "result": {
+            "status": "candidates", "page": 1,
+            "items": [{"title": "候选", "url": "https://www.bilibili.com/video/BV1i24P6rEmt"}],
+        }}
+        self.tasks.status.side_effect = None
+        self.tasks.status.return_value = snapshot
+        self.message.text = "下一页"
+
+        self.assertIsNone(await self.gateway._natural_bili_page(self.runtime, self.message, "principal"))
+        with patch("fat_fish.gateway.platform_gateway.asyncio.sleep", AsyncMock()):
+            self.runtime.send.return_value = False
+            await self.gateway._deliver_bili_discovery(self.tasks, self.runtime, self.message, "principal", "first")
+            self.assertIsNone(await self.gateway._natural_bili_page(self.runtime, self.message, "principal"))
+            self.runtime.send.return_value = True
+            await self.gateway._deliver_bili_discovery(self.tasks, self.runtime, self.message, "principal", "first")
+        self.assertEqual(await self.gateway._natural_bili_page(self.runtime, self.message, "principal"), "first")
+        self.message.text = "查下一页"
+        self.assertEqual(await self.gateway._natural_bili_page(self.runtime, self.message, "principal"), "first")
+        self.assertIsNone(await self.gateway._natural_bili_page(self.runtime, self.message, "other-principal"))
+        other_room = SimpleNamespace(provider="qq", kind=ChatKind.PRIVATE, storage_key="other-room")
+        other = SimpleNamespace(**(vars(self.message) | {"conversation": other_room}))
+        self.assertIsNone(await self.gateway._natural_bili_page(self.runtime, other, "principal"))
+        self.message.text = "请继续写论文"
+        self.assertIsNone(await self.gateway._natural_bili_page(self.runtime, self.message, "principal"))
+        self.message.text = "下一页"
+        self.assertIsNone(await self.gateway._natural_bili_page(self.runtime, self.message, "principal"))
+
+        self.gateway._remember_bili_page(self.message, "principal", "first", snapshot)
+        self.recalled.return_value = True
+        self.assertIsNone(await self.gateway._natural_bili_page(self.runtime, self.message, "principal"))
+        self.recalled.return_value = False
+        self.gateway._remember_bili_page(self.message, "principal", "first", snapshot)
+        scope = self.gateway._bili_page_scope(self.message, "principal")
+        self.gateway._bili_page_context[scope] = (0, "first", self.message)
+        self.assertIsNone(await self.gateway._natural_bili_page(self.runtime, self.message, "principal"))
+
     async def test_search_and_next_page_attach_auto_delivery(self):
         self.tasks.submit_search = Mock(return_value="first")
         self.tasks.submit_next_search = Mock(return_value="second")
@@ -73,8 +111,10 @@ class BiliDiscoveryDeliveryTests(unittest.IsolatedAsyncioTestCase):
         ) as schedule:
             first = await self.gateway._bili_command(
                 self.runtime, self.message, admission, ("/bili", "search", "query"), object())
+            next_event = SimpleNamespace(get_extra=lambda key: {"_ffa_bili_expected_page": "first"}.get(key))
             second = await self.gateway._bili_command(
-                self.runtime, self.message, admission, ("/bili", "results", "next"), object())
+                self.runtime, self.message, admission, ("/bili", "results", "next"), next_event)
+        self.tasks.submit_next_search.assert_called_once_with(self.message, "principal", expected_task="first")
         self.assertIsNone(first)
         self.assertIsNone(second)
         self.assertEqual([call.args[-1] for call in schedule.call_args_list], ["first", "second"])
