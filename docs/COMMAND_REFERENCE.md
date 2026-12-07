@@ -32,7 +32,7 @@
 | --- | --- |
 | 提交和查看 | `/bili read <B 站链接>`、`/bili search <公开关键词>`、`/bili status <任务 ID>`、`/bili cancel <任务 ID>` |
 | 视频证据 | `/bili comments <视频任务 ID> <页码> [hot或time]`、`/bili thread <评论样本任务 ID> <根评论 ID> <页码>`、`/bili subtitles <视频任务 ID> <分 P 编号> <语言>` |
-| 兴趣和推荐 | `/bili interest mine` 管理自己的推荐兴趣，`/bili interest bot` 管理 FFA 探索兴趣。支持 `on`、`off`、`add <主题>`、`remove <主题>`。 `/bili recommend` 在当前私聊返回一项已读内容。 |
+| 兴趣和推荐 | `/bili interest mine` 管理自己的推荐兴趣，`/bili interest bot` 管理 FFA 探索兴趣。`/bili recommend` 在当前私聊返回一项已读内容。在本人 QQ 或飞书私聊可用 `/bili recommend on <IANA 时区> <开始 HH:MM> <结束 HH:MM> <带时区到期时间>` 开启主动推荐，最长 31 天，每天及滚动 24 小时最多一条。用 `/bili recommend status` 查询，`/bili recommend off` 停用。获准用户还需主人授予推荐能力。 |
 | 接收者分享 | 已送达的推荐回执附分享编号。当前接收者可在已认证私聊使用 `/bili share <推送编号> <qq\|lark\|bilibili_dm\|bilibili_mention>`。选择的渠道须有唯一、已绑定且获准的会话或账号。公开 @ 受主人的互动总闸控制。 |
 | 探索 | 配置隔离 DSH 后使用 `/bili explore`，也可提供一个已授权探索的公开视频或动态链接。 `/bili schedule on <IANA 时区> <开始 HH:MM> <结束 HH:MM> <带时区的到期时间>` 设置日内窗口，`/bili schedule off` 关闭。 |
 | 自主日总结 | `/bili policy` 查看策略，`/bili policy off` 撤销。`/bili policy on <IANA 时区> <有时区的到期时间> <范围> [每日额度] [开始HH:MM 结束HH:MM]` 配置；范围为 summary、highlight 或 both。默认每日一篇，默认时段为授权时区 21:00 至当天结束。 |

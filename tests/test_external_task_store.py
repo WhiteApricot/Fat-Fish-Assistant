@@ -1181,6 +1181,90 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(restarted.enqueue_due_exploration())
 
 
+class ScheduledRecommendationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_push_requires_origination_consent_and_reserves_unknown_delivery(self):
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.communication.model import Account, Capability, ChatKind, Conversation, MessageEvent, ProviderId
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+        from fat_fish.tasks.recommendations import ScheduledRecommendations
+
+        target = "https://www.bilibili.com/video/BV1xx411c7mD"
+        plan = ("on", "UTC", "12:00", "14:00", "2026-12-08T12:00:00+00:00")
+        config = {"external_interests": {"user": {"principal": {
+            "enabled": True, "revision": 3, "topics": {"动画小剧场": {}}
+        }}}}
+        proof = SimpleNamespace(memory_id="memo", event_id="evt", revision=1, card_id="card", card_version=2)
+
+        for case in ("success", "lark_success", "revoked", "last_mile_revoked", "unknown"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as folder, patch.dict(
+                    "os.environ", {"FFA_BILI_BOT_UID": "42"}):
+                address = ProviderId("lark" if case == "lark_success" else "qq", "fixture")
+                sender = Account(address, "owner")
+                room = Conversation(address, "bot", ChatKind.PRIVATE, "owner", "default")
+                message = MessageEvent(room, sender, "enable", 0, "")
+                current = True
+                stamp = datetime(2026, 12, 7, 11, 59, tzinfo=timezone.utc).timestamp()
+                provider = SimpleNamespace(bot="bot", capabilities={Capability.PUSH},
+                                           observed_private_rooms=lambda account: (room,) if account == sender else ())
+                async def send(actor, destination, outgoing, token, *, proactive, recheck):
+                    nonlocal current
+                    self.assertEqual((actor, destination), (sender, room))
+                    if case == "last_mile_revoked":
+                        current = False
+                        self.assertFalse(recheck())
+                        raise PermissionError("Fixture revoked before send")
+                    self.assertTrue(proactive and recheck())
+                    self.assertIn(target, outgoing.text)
+                    if case == "unknown":
+                        raise ConnectionError("fixture uncertain")
+                    return True
+
+                runtime = SimpleNamespace(
+                    authorize=lambda _: SimpleNamespace(principal_id="principal"),
+                    identities=SimpleNamespace(principal_id=lambda _: "principal"),
+                    connections={address: SimpleNamespace(enabled=True, provider=provider)},
+                    send=AsyncMock(side_effect=send), ready_for_push=AsyncMock(return_value=True),
+                    outbound_state=lambda *_: "retryable",
+                )
+                bridge = SimpleNamespace(
+                    runtime=SimpleNamespace(evidence_active=AsyncMock(return_value=True),
+                                            evidence_active_now=lambda _: True),
+                    recommend_read_experiences=AsyncMock(return_value=[(target, "动画小剧场", proof)]),
+                )
+                tasks = OwnerReadTasks(Path(folder) / "tasks.db", lambda: runtime, lambda: config)
+                tasks.store.clock = lambda: stamp
+                delivery = ScheduledRecommendations(tasks, bridge, lambda *_: current)
+                tasks.recommendations = delivery
+                delivery.configure(message, "principal", plan)
+                delivery.enqueue()
+                self.assertFalse(await tasks.scheduler.executor.run_once())
+                stamp += 120
+                delivery.enqueue()
+                current = case != "revoked"
+                self.assertTrue(await tasks.scheduler.executor.run_once())
+                if case == "revoked":
+                    runtime.send.assert_not_awaited()
+                    self.assertFalse(tasks.store.recommendation_day_reserved("principal", "2026-12-07"))
+                    continue
+                runtime.send.assert_awaited_once()
+                if case == "last_mile_revoked":
+                    self.assertFalse(tasks.store.recommendation_day_reserved("principal", "2026-12-07"))
+                    continue
+                bridge.recommend_read_experiences.assert_awaited_once_with("42", ("动画小剧场",))
+                token = runtime.send.await_args.args[3].split(":")[-1]
+                offer = tasks.store.share_offer(token, "principal")
+                self.assertEqual(offer["target"] if offer else None, None if case == "unknown" else target)
+                self.assertTrue(tasks.store.recommendation_day_reserved("principal", "2026-12-07"))
+                self.assertIsNone(tasks.store.claim_recommendation("principal", target))
+                self.assertIsNone(tasks.store.claim_recommendation("principal", "other", "2026-12-08"))
+                delivery.configure(message, "principal", plan)
+                delivery.enqueue()
+                self.assertTrue(await tasks.scheduler.executor.run_once())
+                runtime.send.assert_awaited_once()
+
+
 class ReadCancellationTests(unittest.IsolatedAsyncioTestCase):
     async def test_durable_cancel_interrupts_running_handler_but_holds_slot_through_cleanup(self):
         import asyncio

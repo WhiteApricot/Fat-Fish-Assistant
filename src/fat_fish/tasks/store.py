@@ -89,6 +89,17 @@ class TaskStore:
                     state TEXT NOT NULL, PRIMARY KEY(recipient, target)
                 )
             """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS external_recommendation_plan (
+                    recipient TEXT PRIMARY KEY, revision INTEGER NOT NULL, config TEXT
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS external_recommendation_day (
+                    recipient TEXT NOT NULL, local_day TEXT NOT NULL, token TEXT NOT NULL, reserved REAL NOT NULL,
+                    PRIMARY KEY(recipient, local_day)
+                )
+            """)
 
             db.execute("""
                 CREATE TABLE IF NOT EXISTS external_share_offer (
@@ -111,14 +122,53 @@ class TaskStore:
         with self.transaction() as db:
             db.execute("DELETE FROM external_recommendation WHERE recipient=?", (recipient,))
             db.execute("DELETE FROM external_share_offer WHERE recipient=?", (recipient,))
+            db.execute("UPDATE external_recommendation_plan SET revision=revision+1, config=NULL WHERE recipient=?",
+                       (recipient,))
+            db.execute("DELETE FROM external_recommendation_day WHERE recipient=?", (recipient,))
 
-    def claim_recommendation(self, recipient, target):
+    def recommendation_plans(self, recipient=None):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            rows = (db.execute("SELECT recipient,revision,config FROM external_recommendation_plan WHERE config IS NOT NULL")
+                    if recipient is None else db.execute("""
+                        SELECT recipient,revision,config FROM external_recommendation_plan
+                        WHERE recipient=? AND config IS NOT NULL
+                    """, (recipient,)))
+            return {owner: {"revision": revision, "config": json.loads(body)} for owner, revision, body in rows}
+
+    def set_recommendation_plan(self, recipient, config, *, authorize):
+        with self.transaction() as db:
+            if not authorize():
+                raise PermissionError("Recommendation plan authorization changed")
+            value = json.dumps(config, allow_nan=False) if config is not None else None
+            db.execute("""
+                INSERT INTO external_recommendation_plan VALUES (?, 1, ?)
+                ON CONFLICT(recipient) DO UPDATE SET revision=revision+1, config=excluded.config
+            """, (recipient, value))
+
+    def recommendation_day_reserved(self, recipient, day):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            return self._recommendation_day_reserved(db, recipient, day)
+
+    def _recommendation_day_reserved(self, db, recipient, day):
+        return db.execute("""
+            SELECT 1 FROM external_recommendation_day WHERE recipient=? AND (local_day=? OR reserved>?)
+        """, (recipient, day, self.clock() - 86400)).fetchone() is not None
+
+    def claim_recommendation(self, recipient, target, day=None):
         token = uuid4().hex
         with self.transaction() as db:
-            return token if db.execute("""
+            if day is not None and self._recommendation_day_reserved(db, recipient, day):
+                return None
+            if not db.execute("""
                 INSERT INTO external_recommendation VALUES (?, ?, ?, 'unknown')
                 ON CONFLICT(recipient,target) DO NOTHING
-            """, (recipient, target, token)).rowcount else None
+            """, (recipient, target, token)).rowcount:
+                return None
+            if day is not None:
+                db.execute("DELETE FROM external_recommendation_day WHERE reserved<=?", (self.clock() - 2678400,))
+                db.execute("INSERT INTO external_recommendation_day VALUES (?, ?, ?, ?)",
+                           (recipient, day, token, self.clock()))
+            return token
 
     def settle_recommendation(self, recipient, target, token, *, submitted, share_evidence=None):
         with self.transaction() as db:
@@ -133,10 +183,13 @@ class TaskStore:
                         token, recipient, json.dumps(share_evidence, allow_nan=False), self.clock() + 1800,
                     ))
             else:
-                db.execute("""
+                released = db.execute("""
                     DELETE FROM external_recommendation
                     WHERE recipient=? AND target=? AND token=? AND state='unknown'
-                """, (recipient, target, token))
+                """, (recipient, target, token)).rowcount
+                if released:
+                    db.execute("DELETE FROM external_recommendation_day WHERE recipient=? AND token=?",
+                               (recipient, token))
 
     def share_offer(self, token, recipient):
         with closing(sqlite3.connect(self.path, timeout=5)) as db:

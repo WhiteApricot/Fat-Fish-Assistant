@@ -118,6 +118,10 @@ class ManagementTest(unittest.TestCase):
         self.assertTrue(ledger.remember_submission(*pending, native_id="321", account="42", submitted_at=now))
         read = queue.submit("room", "read", {"target": "fixture"}, priority=2, expires=now+600)
         audio = queue.submit("room", "audio", {"audio_transcription": {}}, priority=2, expires=now+600)
+        queue.set_recommendation_plan("owner", {"bot": "42"}, authorize=lambda: True)
+        recommendation = queue.submit("room", "recommendation", {"recommendation": {}},
+                                      priority=3, expires=now+600)
+        self.assertIsNotNone(queue.claim_recommendation("owner", "fixture", "2030-01-01"))
 
         snapshot, target = self.root / "snapshot", self.root / "restored"
         ffmpeg = self.root / "ffmpeg-executable"
@@ -138,6 +142,10 @@ class ManagementTest(unittest.TestCase):
         copied_queue = TaskStore(restored / queue.path.name)
         self.assertEqual(copied_queue.status("room", read)["state"], "queued")
         self.assertEqual(copied_queue.status("room", audio)["state"], "cancelled")
+        self.assertEqual(copied_queue.status("room", recommendation)["state"], "cancelled")
+        self.assertFalse(copied_queue.recommendation_plans("owner"))
+        self.assertIsNone(copied_queue.claim_recommendation("owner", "fixture"))
+        self.assertTrue(queue.recommendation_plans("owner"))
         self.assertEqual(ledger.operation_state(*approval), "approved")
         self.assertTrue(policy.apply(owner).enabled)
 

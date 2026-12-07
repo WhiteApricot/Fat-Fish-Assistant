@@ -30,6 +30,7 @@ class OwnerReadTasks:
         self.summarizer = summarizer
         self.memory_handoff = memory_handoff
         self.daily_summary = None
+        self.recommendations = None
         self.autonomous_comments = autonomous_comments
         self.autonomous_likes = autonomous_likes
         self.autonomous_favorites = autonomous_favorites
@@ -276,6 +277,8 @@ class OwnerReadTasks:
         enqueue_reply_watch(self)
         if self.daily_summary is not None:
             self.daily_summary.enqueue()
+        if self.recommendations is not None:
+            self.recommendations.enqueue()
 
     def enqueue_due_exploration(self):
         bot = os.getenv("FFA_BILI_BOT_UID")
@@ -545,6 +548,10 @@ class OwnerReadTasks:
 
     async def _slice(self, lease):
         seed = lease.payload
+        if "recommendation" in seed:
+            if self.recommendations is None:
+                return ReadSlice({"status": "paused", "reason": "recommendation_unavailable"})
+            return await self.recommendations.run(lease)
         if "daily_summary" in seed:
             if self.daily_summary is None:
                 return ReadSlice({"status": "paused", "reason": "daily_publication_unavailable"})

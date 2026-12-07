@@ -53,6 +53,9 @@ def suspend_external_authority(private):
     _change(private / "ffa-external-reads.db", {
         "external_explore_plan": ("UPDATE external_explore_plan SET enabled=0, revision=revision+1 WHERE enabled=1",),
         "external_reply_watch": ("UPDATE external_reply_watch SET config=NULL, revision=revision+1 WHERE config IS NOT NULL",),
+        "external_recommendation_plan": (
+            "UPDATE external_recommendation_plan SET config=NULL, revision=revision+1 WHERE config IS NOT NULL",
+        ),
         "external_share_offer": ("DELETE FROM external_share_offer",),
         "external_read_task": ("""
             UPDATE external_read_task SET state='cancelled', checkpoint=NULL, result=NULL
@@ -61,6 +64,7 @@ def suspend_external_authority(private):
                 OR json_type(payload, '$.reply_auto_revision') IS NOT NULL
                 OR json_type(payload, '$.audio_transcription') IS NOT NULL
                 OR json_type(payload, '$.vision_analysis') IS NOT NULL
+                OR json_type(payload, '$.recommendation') IS NOT NULL
             )
         """,),
         "external_lease_guard": ("""

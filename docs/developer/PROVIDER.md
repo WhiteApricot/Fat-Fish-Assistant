@@ -123,7 +123,7 @@ Linux 宿主可配置 FFA_DSH_READONLY_LAUNCHER 与 FFA_DSH_READONLY_LAUNCHER_SH
 
 探索只在 Provider 声明完整阅读时，将证据交给另一个持久切片复用 N01 Content Card 与关联记忆。卡片主体是从 Bot 命名空间及执行账号派生的独立 UUID，来源授权复验主人身份及当前 Bot。未自动授予任何聊天会话召回权。当前指定视频属于部分材料，不产生 Bot 经历卡。
 
-主人私聊可用 `/bili recommend` 从已读 Bot 内容卡获得一条推荐。匹配使用本地已启用的用户兴趣、卡片元数据及既有有效记忆索引，兴趣不发送给 B 站或模型。回复直接回当前会话，按 Principal 和规范链接跨 QQ／飞书去重；结果未知时保留占位避免重发。自动推荐推送尚未启用。
+主人及具备推荐授权的获准用户可用 `/bili recommend` 从已读 Bot 内容卡获得一条推荐。匹配使用本地已启用的用户兴趣、卡片元数据及既有有效记忆索引，兴趣不发送给 B 站或模型。推荐默认按需。本人可在 QQ／飞书私聊用 `/bili recommend on <IANA 时区> <开始 HH:MM> <结束 HH:MM> <带时区到期时间>` 订阅原会话，最长 31 天。订阅独立于阅读计划和 B 站互动授权。队列按窗口检查当前账号和兴趣，计划撤销、授权消失、兴趣关闭或卡片失效将阻止发送。主动推荐每天和滚动 24 小时最多一条。跨 QQ／飞书及按需推荐共用 Principal 与规范链接去重。结果未知时保留占位和额度，确认送达才创建原收件人的分享回执。关闭用 `/bili recommend off`。
 
 Linux 的 FFA_EXTERNAL_CGROUP 可指向管理员预先创建的 cgroup v2 子树。要求启用 CPU、内存和 PID 控制器，并设置该子树的总内存上限。每个后台工具子树限制 640 MiB、最多 64 进程及一个 CPU 的带宽，512 MiB 开始内存压力控制。进程在执行工具前加入子树，退出后等待子树清空。清场异常时本宿主停止创建新的后台子树。examples/config/ffa-n02.service 提供宿主资源上限和停机示例，后台委派须根据部署拓扑另行配置。内核接口见 [cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)。
 

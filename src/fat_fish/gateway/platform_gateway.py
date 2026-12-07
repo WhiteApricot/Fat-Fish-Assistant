@@ -252,6 +252,7 @@ class PlatformGateway:
             from fat_fish.external_platform.autonomous_likes import AutonomousLikes
             from fat_fish.external_platform.dsh_launcher import configured_dsh
             from fat_fish.external_platform.interaction_settings import InteractionSettings
+            from fat_fish.tasks.recommendations import ScheduledRecommendations
 
             summarizer = self._external_summarizer
             if summarizer is None:
@@ -281,6 +282,11 @@ class PlatformGateway:
                                                   autonomous_likes=likes, autonomous_favorites=favorites,
                                                   vision_provider=getattr(manager, "get_provider_by_id", None))
             self._external_reads.daily_summary = self._daily_summaries(self._external_reads)
+            self._external_reads.recommendations = ScheduledRecommendations(
+                self._external_reads, self.memory_bridge,
+                lambda runtime, message, principal: not self._stopping
+                and self._share_actor(runtime, message, principal).may_recommend,
+            )
         self._external_reads.scheduler.start()
         return self._external_reads
 
@@ -317,6 +323,28 @@ class PlatformGateway:
             return await self._bili_share(runtime, message, admission, args[1], args[2])
         if args == ("recommend",):
             return await self._bili_recommend(runtime, message, admission, event)
+        if args[:1] == ("recommend",):
+            if args[1:2] == ("on",) and not (await self._refresh_share_actor(
+                    runtime, message, admission.principal_id)).may_recommend:
+                return "主动推荐需要主人的明确推荐授权和当前获准身份。"
+            tasks = self._start_external_reads()
+            try:
+                plan = await asyncio.to_thread(tasks.recommendations.configure, message, admission.principal_id,
+                                               args[1:])
+            except (ValueError, KeyError, OverflowError):
+                return ("用法：/bili recommend status|off，或 /bili recommend on "
+                        "<IANA 时区> <开始 HH:MM> <结束 HH:MM> <带时区到期时间>。仅限本人 QQ 或飞书私聊，最长 31 天。")
+            if not plan:
+                return "主动推荐已关闭。"
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+
+            config = plan["config"]
+            if config["expires"] <= tasks.store.clock():
+                return "主动推荐授权已过期。"
+            expires = datetime.fromtimestamp(config["expires"], ZoneInfo(config["timezone"])).isoformat()
+            tasks.scheduler.notify()
+            return f"主动推荐：{config['timezone']} {config['starts']}–{config['stops']}，到期 {expires}，每天最多一条。"
         if args[:2] == ("interest", "mine"):
             actor = await self._refresh_share_actor(runtime, message, admission.principal_id)
             if not actor.may_recommend:
@@ -720,6 +748,7 @@ class PlatformGateway:
         }[result]
 
     async def _bili_recommend(self, runtime, message, admission, event):
+        from fat_fish.tasks.recommendations import deliver_recommendation
 
         bot = os.getenv("FFA_BILI_BOT_UID")
         principal = admission.principal_id
@@ -735,33 +764,14 @@ class PlatformGateway:
             return (self._share_actor(runtime, message, principal).may_recommend
                     and snapshot() == (revision, topics) and os.getenv("FFA_BILI_BOT_UID") == bot)
 
-        candidates = await self.memory_bridge.recommend_read_experiences(bot, topics)
-        store = self._start_external_reads().store
-        for target, title, evidence in candidates:
-            if not await asyncio.to_thread(authorize):
-                raise PermissionError("Recommendation grant changed")
-            memory = self.memory_bridge.runtime
-            if memory is None or not await memory.evidence_active((evidence,)):
-                continue
-            token = await asyncio.to_thread(store.claim_recommendation, principal, target)
-            if token is None:
-                continue
-            if not await asyncio.to_thread(authorize) or not await memory.evidence_active((evidence,)):
-                await asyncio.to_thread(store.settle_recommendation, principal, target, token, submitted=False)
-                raise PermissionError("Recommendation evidence is no longer deliverable")
-            async def send_allowed():
-                return await asyncio.to_thread(authorize) and await memory.evidence_active((evidence,))
+        async def deliver(receipt, token, allowed, evidence, memory):
+            return await self._send_command_receipt(event, None, receipt, management=True, authorized=allowed)
 
-            receipt = f"已读内容推荐 · {title}\n{target}\n分享编号 {token}"
-            status = await self._send_command_receipt(event, None, receipt, management=True, authorized=send_allowed)
-            if status in {"submitted", "not_submitted"}:
-                proof = {"bot": bot, "memory_id": evidence.memory_id, "event_id": evidence.event_id,
-                         "revision": evidence.revision, "card_id": evidence.card_id,
-                         "card_version": evidence.card_version}
-                await asyncio.to_thread(store.settle_recommendation, principal, target, token,
-                                        submitted=status == "submitted", share_evidence=proof)
-            return None if status == "submitted" else "推荐回执未确认。"
-        return "当前没有符合兴趣且尚未推荐的已读内容。"
+        status = await deliver_recommendation(self._start_external_reads().store, self.memory_bridge, principal,
+                                              bot, topics, authorize, deliver)
+        if status == "empty":
+            return "当前没有符合兴趣且尚未推荐的已读内容。"
+        return None if status == "submitted" else "推荐回执未确认。"
 
     def _bili_interest_command(self, runtime, message, principal, args):
         def authorize():
