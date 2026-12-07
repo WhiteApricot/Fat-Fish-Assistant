@@ -97,6 +97,8 @@ class ChatTurns:
                 previous.native.untrack_temporary_local_file(path)
             previous.superseded = True
             previous.native.set_extra("_ffa_reply_superseded", True)
+            # The cancelled runner can remain registered while its read tool drains.
+            previous.native.set_extra("agent_stop_requested", True)
             previous.native.stop_event()
             previous.task.cancel()
         self.resolve(item)

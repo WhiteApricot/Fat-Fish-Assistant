@@ -1,6 +1,6 @@
 """AstrBot ingress for registered communication providers."""
 import asyncio
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from collections import OrderedDict, deque
 import json
 import logging
@@ -15,7 +15,7 @@ from contextlib import nullcontext
 
 from fat_fish.adapters.astrbot_communication import convert
 from fat_fish.adapters.group_media import GroupMedia
-from fat_fish.communication.model import Account, Capability, ChatKind, Conversation, MessageRetraction, NotSubmitted, ProviderId
+from fat_fish.communication.model import Account, Capability, ChatKind, Conversation, MessageEvent, MessageRetraction, NotSubmitted, ProviderId
 from fat_fish.communication.registry import ProviderContext, ProviderRegistry
 from fat_fish.communication.onebot_inbox import InboxAdmission, OneBotInbox
 from fat_fish.communication.runtime import CommunicationRuntime, IDENTITY_VERIFIED
@@ -44,6 +44,15 @@ from fat_fish.gateway.reply_schedule import DEFAULT_REPLY_WINDOW, ReplySchedule,
 
 IDENTITY_REQUEST = re.compile(r"^/(owner|invite|link|unlink)(?:\s|$)", re.I)
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _BiliPageContext:
+    expires: float
+    task_id: str
+    source: MessageEvent
+    digest: str
+    implicit: bool = True
 
 
 class _ManagementEvent:
@@ -352,27 +361,58 @@ class PlatformGateway:
         if snapshot["state"] != "succeeded" or result.get("status") != "candidates" or not result.get("items"):
             self._bili_page_context.pop(scope, None)
             return
-        self._bili_page_context[scope] = (time.monotonic() + 300, task_id, message)
+        from fat_fish.gateway.quote_context import quote_text_digest
+
+        text = "【系统】" + self._format_bili_discovery(snapshot)
+        self._bili_page_context[scope] = _BiliPageContext(
+            time.monotonic() + 300, task_id, message, quote_text_digest(text))
         self._bili_page_context.move_to_end(scope)
         if len(self._bili_page_context) > 128:
             self._bili_page_context.popitem(last=False)
 
-    async def _natural_bili_page(self, runtime, message, principal):
+    async def _natural_bili_page(self, runtime, message, principal, event=None):
+        from fat_fish.gateway.bili_search_intent import wants_next_bili_page
+
         scope = self._bili_page_scope(message, principal)
         previous = self._bili_page_context.get(scope)
         if previous is None:
             return None
-        expires, task_id, source = previous
-        if (expires <= time.monotonic() or message.reply_to or message.media or
-                not re.fullmatch(r"(?:请)?\s*(?:查|看|翻到|继续)?\s*下一页[。！!？?]?", message.text.strip())):
+        if previous.expires <= time.monotonic():
             self._bili_page_context.pop(scope, None)
+            return None
+        if not previous.implicit and not message.reply_to:
+            return None
+
+        def stop_implicit():
+            if self._bili_page_context.get(scope) is previous and previous.implicit:
+                self._bili_page_context[scope] = replace(previous, implicit=False)
+
+        text = message.text.strip()
+        if (message.media or not text or len(text) > 240 or text.startswith("/")
+                or re.search(r"https?://|www\.", text, re.I)):
+            stop_implicit()
             return None
         slot = runtime.connections.get(message.conversation.provider)
-        recalled = getattr(slot.provider, "is_recalled", None) if slot else None
-        if recalled is not None and await asyncio.to_thread(recalled, source):
-            self._bili_page_context.pop(scope, None)
+        if slot is None:
             return None
-        return task_id
+        if message.reply_to:
+            verify = getattr(slot.provider, "verify_private_bot_quote", None)
+            if verify is None or event is None or await verify(event, message) != (message.reply_to, previous.digest):
+                stop_implicit()
+                return None
+        exact = re.fullmatch(r"(?:请)?\s*(?:查|看|翻到|继续)?\s*下一页[。！!？?]?", text)
+        if not exact and (event is None or not await wants_next_bili_page(
+                self.context, event.unified_msg_origin, text, quoted=bool(message.reply_to))):
+            stop_implicit()
+            return None
+        recalled = getattr(slot.provider, "is_recalled", None)
+        if recalled is not None and await asyncio.to_thread(recalled, previous.source):
+            if self._bili_page_context.get(scope) is previous:
+                self._bili_page_context.pop(scope, None)
+            return None
+        if previous.expires > time.monotonic() and self._bili_page_context.get(scope) is previous:
+            return previous.task_id
+        return None
 
     def _notify_bili_discovery(self, tasks, runtime, message, principal, task_id):
         tasks.scheduler.notify()
@@ -411,6 +451,13 @@ class PlatformGateway:
                                                        "bili-discovery:" + task_id, recheck=allowed)
                         if delivered:
                             self._remember_bili_page(message, principal, task_id, status)
+                            result = status.get("result") or {}
+                            if result.get("status") in {"candidates", "empty_page"}:
+                                page = result.get("page", 1)
+                                title = f"B 站搜索第 {page} 页" if type(page) is int and 1 <= page <= 3 else "B 站搜索"
+                                detail = "候选，未阅读" if result["status"] == "candidates" else "没有候选"
+                                self._record_command((principal, target.storage_key), ("/bili", "search"),
+                                                     f"{title}结果已送达（{detail}）。")
                         return
         except (LookupError, OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
             logger.info("FFA Bilibili discovery result delivery unconfirmed (%s)", type(exc).__name__)
@@ -3470,7 +3517,7 @@ class PlatformGateway:
             if private and admission.role == Role.OWNER:
                 from fat_fish.external_platform.bili_search import natural_search_query
 
-                expected = await self._natural_bili_page(runtime, message, admission.principal_id)
+                expected = await self._natural_bili_page(runtime, message, admission.principal_id, event)
                 if expected is not None:
                     event.set_extra("_ffa_bili_expected_page", expected)
                     event.set_extra("_ffa_reply_is_command", True)
@@ -3599,6 +3646,7 @@ class PlatformGateway:
                 return None
             await asyncio.to_thread(self.chat_settings.prepare, event, message, admission)
             event.set_extra("_ffa_recent_command_receipts", self._followup_receipts(receipt_key, message.text))
+            event.set_extra("_ffa_command_intent_receipts", tuple(self._recent_commands(receipt_key)[-2:]))
             self._bind_management(runtime, message, admission, event, allowed, explicit_reminder, pending)
             if private and admission.role == Role.OWNER:
                 event.set_extra("_ffa_remember_bili_source", lambda url: self._remember_bili_source(

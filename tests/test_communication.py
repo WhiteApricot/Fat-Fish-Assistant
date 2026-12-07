@@ -346,6 +346,8 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
             turn = latest.get_extra("_ffa_chat_turn")
             self.assertEqual(turn.version, 2)
             self.assertEqual(latest.message_str, "第一句\n第二句")
+            self.assertIs(first.get_extra("agent_stop_requested"), True)
+            self.assertFalse(latest.get_extra("agent_stop_requested"))
             self.assertEqual(turn.schedule.deadline, min(turn.items[-1].arrived + turn.schedule.delay, turn.limit))
             await latest.send("合并回复")
 
@@ -376,6 +378,7 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         fresh = coordinator.admit(following, "same-principal")
         self.assertEqual(fresh.version, 1)
         self.assertFalse(turn.superseded)
+        self.assertFalse(event.get_extra("agent_stop_requested"))
 
     async def test_lark_uses_shared_ingress_deadline(self):
         from fat_fish.adapters.lark_communication import LarkCommunication

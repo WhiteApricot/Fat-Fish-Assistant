@@ -2,10 +2,11 @@
 import asyncio
 from html import escape
 from astrbot.api.message_components import Plain, Image, Reply
-from fat_fish.gateway.quote_context import QUOTE_DEPTH, with_neighbors
+from fat_fish.gateway.quote_context import QUOTE_DEPTH, quote_text_digest, with_neighbors
 from fat_fish.memory.experience import sensitive_information
 
-async def resolve_quote_thread(event, reply, formatter=None, *, author_allowed=None, message_allowed=None):
+async def resolve_quote_thread(event, reply, formatter=None, *, author_allowed=None, message_allowed=None,
+                               direct_only=False):
     blocked = set(event.get_extra('_ffa_blocked_ids', ()))
     seen, entries, images = set(), [], []
     current = reply
@@ -92,6 +93,10 @@ async def resolve_quote_thread(event, reply, formatter=None, *, author_allowed=N
             raw_text = ''.join(texts).strip()
             if sensitive_information(raw_text):
                 return False
+            if direct_only:
+                if event.is_private_chat() and sender == str(event.get_self_id()) and raw_text and not images:
+                    event.set_extra("_ffa_verified_bot_quote", (ident, quote_text_digest(raw_text)))
+                return False  # This probe does not publish quote context or fetch neighboring messages.
             if depth == 0 and event.is_private_chat() and sender == str(event.get_sender_id()):
                 own_quote = raw_text[:2500]
             body = raw_text[:min(2500, budget)] or '[图片或非文字消息]'

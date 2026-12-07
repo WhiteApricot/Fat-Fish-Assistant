@@ -92,6 +92,24 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await resolve_quote_thread(event, reply), ("", []))
                 event.bot.call_action.assert_awaited_once_with("get_msg", message_id=-42)
 
+    async def test_qq_direct_quote_fingerprint_requires_bot_and_current_authenticated_peer(self):
+        from fat_fish.adapters.onebot_communication import OneBotCommunication
+        from fat_fish.gateway.quote_context import quote_text_digest
+
+        event = NativeEvent(platform="aiocqhttp", sender="32", parts=[Reply(id="-42", sender_id="900")])
+        message = convert(event)
+        provider = OneBotCommunication(message.conversation.provider, message.conversation.bot, None)
+        raw = {"message_id": -42, "message_type": "private", "target_id": 32,
+               "sender": {"user_id": 900}, "message": [{"type": "text", "data": {"text": "【系统】结果\r\n一条"}}]}
+        event.bot.call_action = AsyncMock(return_value=raw)
+        self.assertEqual(await provider.verify_private_bot_quote(event, message),
+                         ("-42", quote_text_digest("【系统】结果\n一条")))
+        event.bot.call_action.assert_awaited_once_with("get_msg", message_id=-42)
+        event.bot.call_action = AsyncMock(return_value=dict(raw, sender={"user_id": 32}))
+        self.assertIsNone(await provider.verify_private_bot_quote(event, message))
+        event.bot.call_action = AsyncMock(side_effect=[dict(raw, target_id=99), {"messages": []}])
+        self.assertIsNone(await provider.verify_private_bot_quote(event, message))
+
     async def test_qq_private_quote_of_one_image_does_not_imply_two_images(self):
         from fat_fish.adapters.qq_quote import resolve_quote_thread
         from plugins.fat_fish_guard.main import FatFishGuard

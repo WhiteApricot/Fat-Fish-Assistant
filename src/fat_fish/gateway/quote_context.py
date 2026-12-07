@@ -1,10 +1,15 @@
 """Present explicit quotes separately from nearby conversation history."""
+from hashlib import sha256
 from html import escape
 
 from fat_fish.memory.experience import sensitive_information
 
 NEIGHBORS = 6
 QUOTE_DEPTH = 4
+
+
+def quote_text_digest(text):
+    return sha256(text.replace("\r\n", "\n").strip().encode()).hexdigest()
 
 
 def excerpt(text, limit=1200):

@@ -237,7 +237,14 @@ class OneBotCommunication(AstrBotCommunication):
                 present = {getattr(part, "url", None) or getattr(part, "file", None) for part in parts}
                 parts.extend(Image(file=ref, url=ref) for ref in dict.fromkeys(images) if ref not in present)
 
-    async def quote_context(self, event, message, author_allowed):
+    async def verify_private_bot_quote(self, event, message):
+        if message.conversation.kind is not ChatKind.PRIVATE:
+            return None
+        event.set_extra("_ffa_verified_bot_quote", None)
+        await self.quote_context(event, message, lambda sender: sender == self.bot, direct_only=True)
+        return event.get_extra("_ffa_verified_bot_quote")
+
+    async def quote_context(self, event, message, author_allowed, *, direct_only=False):
         if not message.reply_to:
             return "", []
         from fat_fish.adapters.qq_quote import resolve_quote_thread
@@ -250,5 +257,5 @@ class OneBotCommunication(AstrBotCommunication):
                     return not self.retractions or not self.retractions.is_recalled(room, author, ident)
 
                 return await resolve_quote_thread(event, part, author_allowed=author_allowed,
-                                                  message_allowed=message_allowed)
+                                                  message_allowed=message_allowed, direct_only=direct_only)
         return "", []
