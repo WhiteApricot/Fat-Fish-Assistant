@@ -73,6 +73,41 @@ class BilibiliReadTests(unittest.TestCase):
             self.assertLess(evidence["rms_dbfs"], 0)
             self.assertIn("未转写", evidence["coverage"])
 
+    def test_anonymous_video_uses_only_fixed_scope_and_never_claims_video_read(self):
+        import json
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+        from fat_fish.integrations.bilibili_read import read_public_video
+
+        reference = resolve("https://www.bilibili.com/video/BV1xx411c7mD")
+        video = {"bvid": reference.native_id, "title": "公开标题", "owner": {"name": "公开作者", "mid": 42},
+                 "aid": 80, "duration": 16, "pubdate": 12000, "part_count": 1,
+                 "pages": [{"page": 1, "cid": 99, "duration": 16, "part": "首分 P"}], "desc": "公开简介"}
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            cli, anonymous, bot = root / "bili.mjs", root / "anonymous", root / "bot"
+            cli.touch()
+            secret = bot / ".bili-ai" / "credentials.json"
+            secret.parent.mkdir(parents=True)
+            secret.write_text("fixture")
+            settings = {"FFA_BILI_WHALE_CLI": str(cli), "FFA_BILI_WHALE_PROFILE_DIR": str(bot),
+                        "FFA_BILI_PUBLIC_PROFILE_DIR": str(anonymous), "DEEPSEEK_API_KEY": "fixture"}
+            result = SimpleNamespace(returncode=0, stdout=json.dumps({"code": 0, "data": video}))
+            with patch.dict(os.environ, settings, clear=True), patch(
+                "fat_fish.integrations.bilibili_read._run_read_process", return_value=result,
+            ) as invoke:
+                evidence = read_public_video(reference)
+                self.assertEqual(evidence["status"], "partial")
+                self.assertEqual(evidence["authentication"], "anonymous")
+                self.assertEqual(evidence["metadata"]["part_count"], 1)
+                self.assertIn("未读取字幕", evidence["coverage"])
+                self.assertEqual(invoke.call_args.args[0][-2:], [str(root), reference.native_id])
+                self.assertEqual(invoke.call_args.kwargs["env"]["HOME"], str(anonymous))
+                self.assertNotIn("DEEPSEEK_API_KEY", invoke.call_args.kwargs["env"])
+                video["bvid"] = "BV1FAke00000"
+                result.stdout = json.dumps({"code": 0, "data": video})
+                self.assertEqual(read_public_video(reference)["status"], "unavailable")
+
     def test_only_known_hosts_and_paths(self):
         self.assertEqual(resolve("https://www.bilibili.com/video/BV1xx411c7mD?x=1").native_id, "BV1xx411c7mD")
         self.assertEqual(resolve("https://www.bilibili.com/read/cv123").kind, "article")
@@ -421,7 +456,7 @@ class BilibiliChatRoutingTests(unittest.IsolatedAsyncioTestCase):
                              "authentication": "anonymous", "text": "公开正文材料", "metadata": {"author": "示例"}})
         capture = AsyncMock()
         offered = []
-        async def read_and_maybe_revoke(reference, *, include_comments=False, owner_dynamic=False):
+        async def read_and_maybe_revoke(reference, *, include_comments=False, owner_dynamic=False, public_only=False):
             self.assertFalse(owner_dynamic)
             if revoke:
                 state["_ffa_reply_superseded"] = True
@@ -444,7 +479,7 @@ class BilibiliChatRoutingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNotNone(tool)
                 await web_search.read_requested_page(event, request, tool)
 
-        read.assert_awaited_once_with(resolve(url), include_comments=False, owner_dynamic=False)
+        read.assert_awaited_once_with(resolve(url), include_comments=False, owner_dynamic=False, public_only=False)
         generic_web.assert_not_called()
         if revoke:
             self.assertNotIn("body_available", request.system_prompt)

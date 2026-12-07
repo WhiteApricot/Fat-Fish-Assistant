@@ -743,7 +743,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             result = tasks.status(event, "owner", good)["result"]
             self.assertEqual(result["origin"], "bot_exploration")
             self.assertEqual(result["summary"]["status"], "generated")
-            read.assert_awaited_once_with(url.rstrip('/'), include_comments=True)
+            read.assert_awaited_once_with(url.rstrip('/'), include_comments=True, public_only=True)
 
             revoked = tasks.submit_exploration(replace(event, message_id="9"), "owner")
             self.assertTrue(await tasks.scheduler.executor.run_once())
@@ -782,7 +782,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             for _ in range(3):
                 self.assertTrue(await tasks.scheduler.executor.run_once())
             self.assertEqual(tasks.status(event, "owner", task)["result"]["experience"], "accepted")
-            read.assert_awaited_once_with(url, include_comments=True)
+            read.assert_awaited_once_with(url, include_comments=True, public_only=True)
             memory.assert_awaited_once()
             read.return_value = '{"status":"partial","authentication":"anonymous"}'
             partial = tasks.submit_exploration(replace(event, message_id="partial"), "owner", url)

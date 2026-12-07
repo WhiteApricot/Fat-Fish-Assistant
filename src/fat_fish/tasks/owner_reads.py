@@ -332,7 +332,7 @@ class OwnerReadTasks:
             reference = bilibili_read.resolve(selection)
             if reference is None or reference.kind not in {"video", "dynamic"}:
                 raise ValueError("Invalid selected candidate")
-            evidence = json.loads(await bilibili_read.read_target(reference.url, include_comments=True))
+            evidence = json.loads(await bilibili_read.read_target(reference.url, include_comments=True, public_only=True))
             if not await authorize():
                 raise PermissionError("Exploration grant changed")
             if evidence.get("status") in {"partial", "complete"} and permits_summary_evidence(evidence):

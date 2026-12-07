@@ -759,7 +759,33 @@ async def _finish_blocking_read(callback, *args):
         raise
 
 
-async def read(reference, *, include_comments=False, owner_dynamic=False):
+def read_public_video(reference):
+    cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
+    if not reference.native_id.startswith("BV") or not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
+        return {"status": "unavailable", "reason": "公开视频读取需要 BV 链接与固定工具"}
+    bridge = Path(__file__).parent.parent / "external_platform" / "bili_public_video_metadata.mjs"
+    with tool_scratch("ffa-bili-public-video-") as scratch:
+        result = _run_read_process(["node", str(bridge), str(cli.parent), reference.native_id],
+                                   cwd=scratch, env=whale_public_tool_environment(scratch))
+    if result.returncode or not 0 < len(result.stdout) <= 400_000:
+        return {"status": "unavailable", "reason": "匿名视频元数据不可用"}
+    document = json.loads(result.stdout)
+    metadata = video_metadata(reference, document, None)
+    if metadata is None:
+        return {"status": "unavailable", "reason": "匿名视频与请求标识不匹配"}
+    video = document["data"]
+    part_count = video.get("part_count")
+    if type(part_count) is not int or len(metadata["parts"]) != min(part_count, 100):
+        return {"status": "unavailable", "reason": "匿名视频分 P 元数据不完整"}
+    metadata["part_count"] = part_count
+    description = video.get("desc")
+    return {"status": "partial", "authentication": "anonymous", "metadata": metadata,
+            "description": _SENSITIVE_URL.sub("[已隐藏授权链接]", description[:5000])
+            if isinstance(description, str) else "",
+            "coverage": "仅核实公开视频元数据和简介，未读取字幕、视频画面、音频或互动区。"}
+
+
+async def read(reference, *, include_comments=False, owner_dynamic=False, public_only=False):
     try:
         if reference.kind == "dynamic":
             from fat_fish.external_platform.bili_dynamic_detail import WhalePublicDynamicReader
@@ -791,7 +817,10 @@ async def read(reference, *, include_comments=False, owner_dynamic=False):
                     result["comments"] = (await read_dynamic_comments(reference, cli, public_comment_target)
                                           if public_comment_target else {"status": "target_unverified"})
         elif reference.kind == "video":
-            result = await _finish_blocking_read(read_whale, reference, os.getenv("FFA_BILI_WHALE_CLI"), include_comments)
+            if public_only:
+                result = await _finish_blocking_read(read_public_video, reference)
+            else:
+                result = await _finish_blocking_read(read_whale, reference, os.getenv("FFA_BILI_WHALE_CLI"), include_comments)
         else:
             result = await _finish_blocking_read(read_article, reference)
     except HTTPError as error:
@@ -801,8 +830,10 @@ async def read(reference, *, include_comments=False, owner_dynamic=False):
     return json.dumps({"source": asdict(reference), **result}, ensure_ascii=False)
 
 
-async def read_target(target, *, include_comments=False, owner_dynamic=False):
+async def read_target(target, *, include_comments=False, owner_dynamic=False, public_only=False):
     reference = resolve(target)
     if reference is None:
         raise ValueError("Unsupported Bilibili source")
-    return await read(reference, include_comments=include_comments, owner_dynamic=owner_dynamic)
+    if public_only and owner_dynamic:
+        raise ValueError("Public platform reads cannot use Bot credentials")
+    return await read(reference, include_comments=include_comments, owner_dynamic=owner_dynamic, public_only=public_only)
