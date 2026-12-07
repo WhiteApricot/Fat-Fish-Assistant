@@ -571,7 +571,8 @@ class TaskStore:
             row = db.execute("""
                 SELECT id,payload,state,result FROM external_read_task
                 WHERE namespace=? AND expires>?
-                  AND (json_type(payload,'$.search')='text' OR json_type(payload,'$.related')='true')
+                  AND (json_type(payload,'$.search')='text' OR json_type(payload,'$.related')='true'
+                       OR json_type(payload,'$.creator')='text' OR json_type(payload,'$.creator_from_source')='true')
                 ORDER BY created DESC,rowid DESC LIMIT 1
             """, (namespace, self.clock())).fetchone()
         if row is None:

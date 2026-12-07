@@ -7,8 +7,8 @@ const canonical = /^[1-9][0-9]{0,23}$/
 if (!path.isAbsolute(tools) || !canonical.test(uid ?? '')) process.exit(2)
 const { guardedFetch } = await import(pathToFileURL(path.join(tools, 'lib', 'traffic.mjs')).href)
 const { exactJson } = await import(pathToFileURL(path.join(tools, 'lib', 'json-exact.mjs')).href)
-const endpoint = new URL('https://api.vc.bilibili.com/dynamic_svr/v1/dynamic_svr/space_history')
-endpoint.search = new URLSearchParams({ host_uid: uid, offset_dynamic_id: '0', need_top: '0' })
+const endpoint = new URL('https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space')
+endpoint.searchParams.set('host_mid', uid)
 const userSpace = 'https://space.bilibili.com/' + uid
 
 const realFetch = globalThis.fetch
@@ -40,15 +40,19 @@ try {
   const response = await guardedFetch(endpoint, { headers: { referer: userSpace }, redirect: 'error' })
   if (!response.ok || !response.body) process.exit(3)
   const raw = await exactJson(response)
-  if (raw.code !== 0 || !Array.isArray(raw.data?.cards)) process.exit(3)
+  if (raw.code !== 0 || !Array.isArray(raw.data?.items)) process.exit(3)
   const rows = []
-  for (const card of raw.data.cards.slice(0, 6)) {
-    const desc = card?.desc
-    if (String(desc?.uid ?? '') !== uid || !canonical.test(desc?.dynamic_id_str ?? '') ||
-        !Number.isSafeInteger(desc.timestamp) || desc.timestamp <= 0 || !Number.isSafeInteger(desc.type)) continue
-    rows.push({ id: desc.dynamic_id_str, published_at: desc.timestamp, type: desc.type })
+  let name
+  for (const item of raw.data.items.slice(0, 30)) {
+    const author = item?.modules?.module_author
+    if (String(author?.mid ?? '') !== uid || !canonical.test(item.id_str ?? '') ||
+        !Number.isSafeInteger(author.pub_ts) || author.pub_ts <= 0 ||
+        !/^DYNAMIC_TYPE_[A-Z_]{1,30}$/.test(item.type ?? '')) continue
+    if (!name && typeof author.name === 'string') name = author.name.slice(0, 120)
+    rows.push({ id: item.id_str, published_at: author.pub_ts, type: item.type })
+    if (rows.length === 6) break
   }
-  process.stdout.write(JSON.stringify({ creator: uid, rows }))
+  process.stdout.write(JSON.stringify({ creator: uid, rows, name }))
 } catch {
   process.exit(3)
 }

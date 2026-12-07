@@ -1,15 +1,40 @@
 """Bounded projection of a creator's publicly reachable activity references."""
 
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+from urllib.parse import urlsplit
 
 from fat_fish.external_platform.tool_scratch import tool_scratch
+from fat_fish.memory.experience import contains_secret
 from fat_fish.integrations.bilibili_read import (
     _finish_blocking_read, _run_read_process, resolve, whale_public_tool_environment,
 )
+
+
+_UID = re.compile(r"[1-9][0-9]{0,23}")
+_ACTIVITY_TYPE = re.compile(r"DYNAMIC_TYPE_[A-Z_]{1,30}")
+
+
+def creator_space_uid(target):
+    try:
+        url = urlsplit(target)
+        match = re.fullmatch(r"/([1-9][0-9]{0,23})(?:/dynamic)?/?", url.path)
+        if (url.scheme in {"https", "http"} and url.hostname == "space.bilibili.com" and not url.username
+                and not url.password and url.port is None and match):
+            return match[1]
+    except ValueError:
+        pass
+    return None
+
+
+def _creator_name(value):
+    if not isinstance(value, str) or contains_secret(value) or "://" in value:
+        return ""
+    return " ".join("".join(char for char in value if char.isprintable()).split())[:64]
 
 
 def _read(creator):
@@ -28,11 +53,16 @@ def _read(creator):
     return value
 
 
-async def read_creator_activity(creator):
-    if not isinstance(creator, str) or not re.fullmatch(r"[1-9][0-9]{0,23}", creator):
+async def read_creator_activity(creator, *, source_name=None):
+    if not isinstance(creator, str) or not _UID.fullmatch(creator):
         raise ValueError("Invalid Bilibili creator UID")
+    profile = {"id": creator, "url": "https://space.bilibili.com/" + creator}
+    if name := _creator_name(source_name):
+        profile["name"] = name
     try:
         value = await _finish_blocking_read(_read, creator)
+        if name := _creator_name(value.get("name")):
+            profile["name"] = name
         rows = value.get("rows")
         if not isinstance(rows, list) or len(rows) > 6:
             raise ValueError("Invalid activity results")
@@ -43,13 +73,31 @@ async def read_creator_activity(creator):
                 continue
             reference = resolve("https://www.bilibili.com/opus/" + item["id"])
             at, kind = item.get("published_at"), item.get("type")
-            if reference and type(at) is int and at > 0 and type(kind) is int:
+            valid_kind = type(kind) is int or (isinstance(kind, str) and bool(_ACTIVITY_TYPE.fullmatch(kind)))
+            if reference and type(at) is int and 0 < at < 4102444800 and valid_kind:
                 entries.setdefault(reference.url, {"url": reference.url, "published_at": at, "platform_type": kind})
     except (OSError, ValueError, subprocess.TimeoutExpired):
-        return {"status": "unavailable", "reason": "创作者公开活动未能核验"}
+        return {"status": "partial" if source_name else "unavailable", "creator": profile,
+                "items": [], "coverage": "公开活动列表暂不可读。"}
     return {
-        "status": "partial",
-        "creator": {"id": creator, "url": "https://space.bilibili.com/" + creator},
-        "items": list(entries.values()),
-        "coverage": "只保留首批已核验的公开活动链接。未读取正文，空结果无法证明创作者没有公开活动。",
+        "status": "partial", "creator": profile, "items": list(entries.values()),
+        "coverage": "只显示首批可核验的公开活动链接。未读取正文。",
     }
+
+
+def format_creator_activity(result):
+    profile = result["creator"]
+    name = profile.get("name") or "B 站创作者"
+    lines = [f"{name} · UID {profile['id']}", profile["url"]]
+    if source := result.get("anchor"):
+        lines.append("来源：" + source)
+    labels = {"DYNAMIC_TYPE_AV": "视频动态", "DYNAMIC_TYPE_WORD": "文字动态",
+              "DYNAMIC_TYPE_DRAW": "图文动态", "DYNAMIC_TYPE_ARTICLE": "专栏动态",
+              "DYNAMIC_TYPE_FORWARD": "转发动态"}
+    for item in result["items"]:
+        date = datetime.fromtimestamp(item["published_at"], timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+        lines.append(f"{date} · {labels.get(item['platform_type'], '公开动态')}\n" + item["url"])
+    lines.append(result["coverage"])
+    if result["items"]:
+        lines.append("需要阅读某条动态时，请发送链接并说明要阅读。")
+    return "\n\n".join(lines)

@@ -677,6 +677,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             summarize.assert_not_awaited()
 
     async def test_optional_summary_restarts_from_evidence_without_reading_again(self):
+        import json
         from dataclasses import replace
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch
@@ -731,6 +732,22 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(restarted.status(message, "owner-id", candidate_task)["result"]["status"], "related")
             with self.assertRaises(ValueError):
                 restarted.submit_related_videos(query_event, "owner-id", "https://www.bilibili.com/opus/1234")
+            creator_event = replace(message, message_id="creator")
+            creator_task = restarted.submit_creator_activity(creator_event, "owner-id", anchor)
+            source = AsyncMock(return_value=json.dumps({"status": "partial", "metadata": {
+                "author_id": "42", "author": "创作者"}}))
+            activity = AsyncMock(return_value={"status": "partial", "creator": {"id": "42"}, "items": []})
+            with patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", source), patch(
+                "fat_fish.external_platform.bili_creator_activity.read_creator_activity", activity,
+            ):
+                self.assertTrue(await restarted.scheduler.executor.run_once())
+                self.assertEqual(restarted.latest_discovery(message, "owner-id")["state"], "queued")
+                reopened = OwnerReadTasks(path, lambda: runtime, settings, summarizer=summarizer)
+                self.assertTrue(await reopened.scheduler.executor.run_once())
+            source.assert_awaited_once_with(anchor, public_only=True)
+            activity.assert_awaited_once_with("42", source_name="创作者")
+            self.assertEqual(reopened.status(message, "owner-id", creator_task)["result"]["anchor"], anchor)
+            self.assertEqual(reopened.latest_discovery(message, "owner-id")["result"]["creator"]["id"], "42")
             summary.assert_awaited_once()
             status = restarted.status(message, "owner-id", task)
             self.assertEqual(status["state"], "succeeded")

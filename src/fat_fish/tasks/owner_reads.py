@@ -201,15 +201,25 @@ class OwnerReadTasks:
             raise ValueError("Related videos require a Bilibili BV link")
         return self._enqueue(message, principal, reference.url, related=True)
 
-    def submit_creator_activity(self, message, principal, parent):
-        status = self.status(message, principal, parent)
+    def submit_creator_activity(self, message, principal, reference):
+        from fat_fish.external_platform.bili_creator_activity import creator_space_uid
+
+        if not self.authorized(message, principal):
+            raise PermissionError("Creator reading is disabled")
+        if uid := creator_space_uid(reference):
+            return self._enqueue(message, principal, "https://space.bilibili.com/" + uid, creator=uid)
+        source_ref = bilibili_read.resolve(reference)
+        if source_ref and source_ref.kind in {"video", "dynamic"}:
+            return self._enqueue(message, principal, source_ref.url, creator_from_source=True)
+        status = self.status(message, principal, reference)
         result = status["result"] if status and status["state"] == "succeeded" else None
         source = result.get("source", {}) if result else {}
         creator = result.get("metadata", {}).get("author_id") if result else None
         if (source.get("kind") not in {"video", "dynamic"} or not isinstance(creator, str)
                 or not re.fullmatch(r"[1-9][0-9]{0,23}", creator)):
             raise ValueError("Creator activity requires verified creator metadata")
-        return self._enqueue(message, principal, source["url"], creator=creator)
+        source_name = result.get("metadata", {}).get("author")
+        return self._enqueue(message, principal, source["url"], creator=creator, creator_name=source_name)
 
     def _verified_media_part(self, message, principal, parent):
         status = self.status(message, principal, parent)
@@ -692,10 +702,25 @@ class OwnerReadTasks:
             from fat_fish.external_platform.bili_reply_candidates import read_reply_candidates
 
             result = await read_reply_candidates(seed["target"], **candidates)
-        elif creator := seed.get("creator"):
+        elif seed.get("creator") or seed.get("creator_from_source"):
             from fat_fish.external_platform.bili_creator_activity import read_creator_activity
 
-            result = await read_creator_activity(creator)
+            if seed.get("creator_from_source"):
+                anchor = (lease.checkpoint or {}).get("creator_anchor")
+                if anchor is None:
+                    content = json.loads(await bilibili_read.read_target(seed["target"], public_only=True))
+                    if not await can_read():
+                        raise PermissionError("Creator reading grant changed")
+                    metadata = content.get("metadata", {})
+                    creator = metadata.get("author_id")
+                    if not isinstance(creator, str) or not re.fullmatch(r"[1-9][0-9]{0,23}", creator):
+                        return ReadSlice({"status": "unavailable", "reason": "无法核实这个内容的创作者。"}, failed=True)
+                    return ReadSlice({"creator_anchor": {"id": creator, "name": metadata.get("author")}}, resume_after=0)
+            else:
+                anchor = {"id": seed["creator"], "name": seed.get("creator_name")}
+            result = await read_creator_activity(anchor["id"], source_name=anchor["name"])
+            if seed.get("creator_from_source") or bilibili_read.resolve(seed["target"]):
+                result["anchor"] = seed["target"]
         elif audio := seed.get("audio_transcription"):
             from fat_fish.external_platform.bili_audio_transcription import transcribe_public_video
 
@@ -729,7 +754,7 @@ class OwnerReadTasks:
         if not await can_read():
             raise PermissionError("Owner external read grant changed")
         if (self.summarizer is not None and not any(key in seed for key in (
-                "comments", "thread", "subtitles", "search", "related", "frames", "creator", "reply_candidates",
+                "comments", "thread", "subtitles", "search", "related", "frames", "creator", "creator_from_source", "reply_candidates",
                 "favorite_state", "audio_transcription", "vision_analysis"))
                 and result.get("status") in {"partial", "complete"}
                 and permits_summary_evidence(result)):

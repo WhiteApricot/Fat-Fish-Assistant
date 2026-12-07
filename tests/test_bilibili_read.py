@@ -537,6 +537,24 @@ class BilibiliChatRoutingTests(unittest.IsolatedAsyncioTestCase):
         ])
         self.assertNotIn("text", result)
 
+    async def test_creator_homepage_can_be_shown_when_activity_is_unavailable(self):
+        from unittest.mock import patch
+        from fat_fish.external_platform.bili_creator_activity import (
+            creator_space_uid, format_creator_activity, read_creator_activity,
+        )
+
+        space = "https://space.bilibili.com/42"
+        self.assertEqual(creator_space_uid(space + "/dynamic"), "42")
+        self.assertIsNone(creator_space_uid(space + "@other.example"))
+        self.assertIsNone(creator_space_uid("https://space.bilibili.com.other.example/42"))
+        with patch("fat_fish.external_platform.bili_creator_activity._read", side_effect=OSError):
+            result = await read_creator_activity("42", source_name="公开作者")
+        self.assertEqual(result["status"], "partial")
+        rendered = format_creator_activity(result)
+        self.assertIn("公开作者", rendered)
+        self.assertIn(space, rendered)
+        self.assertIn("公开活动列表暂不可读", rendered)
+
     async def test_chat_read_gateway_keeps_account_access_separate_from_public_links(self):
         from unittest.mock import AsyncMock
         from fat_fish.external_platform.gateway import ReadCapability, ReadRequest

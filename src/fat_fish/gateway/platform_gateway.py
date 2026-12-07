@@ -496,7 +496,11 @@ class PlatformGateway:
             if result:
                 if result.get("status") == "related":
                     return format_video_candidates(result["items"], "B 站相关视频候选\n来源：" + result["anchor"])
-                return format_search_result(result) or "B 站候选查询暂不可用。"
+                if result.get("creator"):
+                    from fat_fish.external_platform.bili_creator_activity import format_creator_activity
+
+                    return format_creator_activity(result)
+                return format_search_result(result) or result.get("reason") or "B 站候选查询暂不可用。"
             return f"候选查询状态：{snapshot['state']}。"
         if len(args) == 2 and args[0] == "favorite-status":
             tasks = self._start_external_reads()
@@ -529,11 +533,11 @@ class PlatformGateway:
         if len(args) == 2 and args[0] == "creator":
             tasks = self._start_external_reads()
             try:
-                task = await asyncio.to_thread(tasks.submit_creator_activity, message, admission.principal_id, args[1])
+                await asyncio.to_thread(tasks.submit_creator_activity, message, admission.principal_id, args[1])
             except ValueError:
-                return "请提供当前私聊已核验创作者的视频或动态任务 ID。"
+                return "请提供 B 站视频、动态、创作者主页链接，或当前私聊已核验的读取任务。"
             tasks.scheduler.notify()
-            return f"创作者公开活动读取已入队：{task}。使用 /bili status {task} 查看。"
+            return "创作者公开活动读取已入队。发送 /bili results 查看。"
         if args[:1] == ("vision",):
             if len(args) != 3 or args[2] != "allow-upload" or message.media:
                 return "用法：/bili vision <已读视频任务 ID> allow-upload。该命令允许将公开视频的四张抽样图片发送给配置的视觉模型。"
@@ -610,6 +614,10 @@ class PlatformGateway:
                 from fat_fish.external_platform.bili_search import format_video_candidates
 
                 return format_video_candidates(result["items"], "B 站相关视频候选\n来源：" + result["anchor"])
+            if result.get("creator"):
+                from fat_fish.external_platform.bili_creator_activity import format_creator_activity
+
+                return format_creator_activity(result)
             data = json.dumps(result, ensure_ascii=False)
             suffix = "\n（回执截断）" if len(data) > 1600 else ""
             return f"任务状态：{status['state']}。\n{data[:1600]}{suffix}"
