@@ -29,6 +29,25 @@ _QUESTION = re.compile(
 )
 
 
+_SYNOPSIS_LINE = re.compile(r"^(?:内容概括|正文内容要点|正文要点|内容要点|视频内容概括|字幕内容概括)\s*[：:]\s*(.+)$")
+
+
+def _card_synopsis(summary):
+    if not isinstance(summary, dict) or summary.get("status") != "generated":
+        return ""
+    text = summary.get("text")
+    if not isinstance(text, str):
+        return ""
+    from fat_fish.external_platform.bili_plain_text import bili_plain_text
+
+    lines = [line.strip() for line in bili_plain_text(text).splitlines() if line.strip()]
+    candidates = [match[1] for line in lines if (match := _SYNOPSIS_LINE.fullmatch(line.lstrip("· ")))]
+    synopsis = candidates[0] if len(candidates) == 1 else lines[0] if len(lines) == 1 and not candidates else ""
+    if not synopsis or sensitive_information(synopsis) or re.search(r"https?://", synopsis, re.I):
+        return ""
+    return synopsis if len(synopsis) <= 140 else synopsis[:137].rstrip() + "…"
+
+
 class Mem0GatewayMemory:
     def __init__(self, gateway):
         self.gateway = gateway
@@ -215,17 +234,8 @@ class Mem0GatewayMemory:
             summary = f"FFA 自主阅读了《{label}》{scope_note}的公开字幕，未核验画面、音频或互动区。来源：{reference.url}"
         else:
             summary = f"FFA 完成自主阅读《{label}》。来源：{reference.url}"
-        reading_summary = result.get("summary")
-        if isinstance(reading_summary, dict) and reading_summary.get("status") == "generated":
-            from fat_fish.external_platform.bili_plain_text import bili_plain_text
-
-            model_text = reading_summary.get("text")
-            if isinstance(model_text, str) and not sensitive_information(model_text):
-                synopsis = " ".join(bili_plain_text(model_text).split())
-                if len(synopsis) > 140:
-                    synopsis = synopsis[:137].rstrip() + "…"
-                if synopsis:
-                    summary += "\n内容概括：" + synopsis
+        if synopsis := _card_synopsis(result.get("summary")):
+            summary += "\n内容概括：" + synopsis
         receipt = hashlib.sha256(key("bot-exploration", task, reference.url).encode()).hexdigest()
         auth_ref = key("bot-exploration", bot, principal, message.conversation.storage_key, message.sender.subject)
         return await runtime.submit(SourceEvent(

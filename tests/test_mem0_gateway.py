@@ -178,7 +178,10 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
                 message = self.event("/bili explore").get_extra("_ffa_message_event")
                 doc = {"origin": "bot_exploration", "status": "complete", "metadata": {"title": "公开素材"},
                        "reading_mode": "public_subtitles", "authentication": "anonymous",
-                       "summary": {"status": "generated", "text": "**字幕描述**了一段太空漫游。"},
+                       "summary": {"status": "generated", "text": (
+                           "**公开证据摘要**\n- **来源**：https://www.bilibili.com/video/BV1FAke00000\n"
+                           "**正文内容要点**：**字幕描述**了一段太空漫游。\n- **范围**：未核验画面。"
+                       )},
                        "source": {"kind": "video", "native_id": "BV1FAke00000",
                                   "url": "https://www.bilibili.com/video/BV1FAke00000"}}
 
