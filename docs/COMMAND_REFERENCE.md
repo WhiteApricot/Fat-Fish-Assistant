@@ -38,6 +38,7 @@
 | 自主日总结 | `/bili policy` 查看策略，`/bili policy off` 撤销。`/bili policy on <IANA 时区> <有时区的到期时间> <范围> [每日额度] [开始HH:MM 结束HH:MM]` 配置；范围为 summary、highlight 或 both。默认每日一篇，默认时段为授权时区 21:00 至当天结束。 |
 | 纯文本动态 | `/bili publish draft <正文>` 生成公开纯文本预览，`/bili publish edit <草稿 ID> <当前版本> <正文>` 产生新版。按预览提示确认精确版本。启用平台发送后可用 `/bili publish send <草稿 ID> <版本> <指纹>`，结果待核验时用同参数的 `reconcile`。 |
 | B 站视频点赞 | 主人可使用 `/bili like status <已读视频任务ID>` 核验近期状态。实例配置并打开互动总闸后，可用 `/bili like add <已读视频任务ID>` 添加。通过 `/bili like pending` 或原操作的 `like reconcile` 命令处理待对账记录。 |
+| B 站动态点赞 | 对已核验的公开动态使用 `/bili like-dynamic status <已读动态任务ID>`。开启点赞实例能力和互动总闸后，可使用 `/bili like-dynamic add <已读动态任务ID>`。通过同命令的 `pending` 和 `reconcile` 处理待核验操作。 |
 | B 站收藏状态 | 主人可用 `/bili favorite-status <已读视频任务ID>` 检查已配置的 Bot 私有收藏夹是否包含指定视频。该指令只读取远端成员状态。主人开启实例收藏能力和互动总闸后，可用 `/bili favorite add <已读视频任务ID> <理由>` 添加。用 `/bili favorite pending` 找回待对账操作，并用同一操作的 `favorite reconcile` 参数核验。 |
 | B 站评论与回复 | 主人使用 `/bili comment draft <已读任务ID> <正文>` 或 `/bili comment reply <评论样本任务ID> <评论ID> <正文>`。使用 `/bili comment edit <ID> <当前版本> <正文>` 修订正文，按预览提示确认新版。开启评论提交后可用 `/bili comment send <ID> <版本> <指纹>`，可用 `/bili reply-candidates <已读任务ID>` 查看该目标上已回读的近期直接回复或 @ 候选。候选检查只读。主人可用候选任务 ID 和其中的评论 ID 起草回复，仍走预览与确认。已开启自主互动和 DSH 时，主人可用 `/bili reply-auto <已读任务ID>` 发起一次自主候选检查，符合策略时可自动提交。用 `/bili reply-watch on <IANA时区> <开始HH:MM> <结束HH:MM> <带时区到期时间> <1至4个已读任务ID>` 设置定时检查，最长 31 天。`/bili reply-watch` 查看配置，`/bili reply-watch off` 撤销。回复发送前会重新核对公开父链。目标已不可见或归属不符时不会提交。结果未知时以同参数运行 `reconcile`。 |
 

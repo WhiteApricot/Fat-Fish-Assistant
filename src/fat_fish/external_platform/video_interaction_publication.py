@@ -9,9 +9,12 @@ import subprocess
 
 from fat_fish.communication.model import NotSubmitted
 from fat_fish.external_platform.bili_comment_post import CommentIntent
+from fat_fish.external_platform.bili_dynamic_detail import WhalePublicDynamicReader
 from fat_fish.external_platform.bili_favorite_state import read_favorite_state
 from fat_fish.external_platform.dsh_stdio import DshProtocolError, DshStdio
-from fat_fish.integrations.bilibili_read import _finish_blocking_read, _run_read_process, resolve, whale_tool_environment
+from fat_fish.integrations.bilibili_read import (
+    _finish_blocking_read, _run_read_process, dynamic_evidence, resolve, whale_tool_environment,
+)
 from fat_fish.memory.experience import sensitive_information
 
 
@@ -25,6 +28,26 @@ class VideoLikeIntent:
         if (ref is None or ref.kind != "video" or not ref.native_id.startswith("BV") or ref.url != self.target
                 or not CommentIntent._id(self.aid)):
             raise ValueError("Unverified video target")
+
+    @property
+    def native_id(self):
+        return self.aid
+
+
+@dataclass(frozen=True)
+class DynamicLikeIntent:
+    target: str
+    dynamic_id: str
+
+    def __post_init__(self):
+        reference = resolve(self.target) if isinstance(self.target, str) else None
+        if (reference is None or reference.kind != "dynamic" or reference.url != self.target
+                or reference.native_id != self.dynamic_id or not CommentIntent._id(self.dynamic_id)):
+            raise ValueError("Unverified dynamic target")
+
+    @property
+    def native_id(self):
+        return self.dynamic_id
 
 
 @dataclass(frozen=True)
@@ -85,38 +108,70 @@ class WhaleFavoritePublisher(WhaleVideoInteractionPublisher):
         return await read_favorite_state(intent.target, aid=intent.aid, folder=intent.folder)
 
 
-class WhaleVideoLikePublisher(WhaleVideoInteractionPublisher):
-    def _options(self, intent, mode):
-        return [self.account, resolve(intent.target).native_id, intent.aid, mode]
-
-    async def add(self, intent, check):
-        scope = {"bot": self.account, "aid": intent.aid}
-        return await self._submit("bili_video_like.mjs", self._options(intent, "add"), "like", scope, {}, check)
+class WhaleLikePublisher(WhaleVideoInteractionPublisher):
+    async def _add_like(self, intent, check):
+        options, scope, _ = self._invocation(intent, "add")
+        return await self._submit(self.script, options, "like", scope, {}, check)
 
     async def membership(self, intent):
         def read():
-            args = ["node", str(Path(__file__).with_name("bili_video_like.mjs")), str(self.cli.parent),
-                    *self._options(intent, "read")]
+            options, _, expected = self._invocation(intent, "read")
+            args = ["node", str(Path(__file__).with_name(self.script)), str(self.cli.parent), *options]
             result = _run_read_process(args, cwd=self.cli.parent, env=whale_tool_environment(self.profile))
             if result.returncode or not 0 < len(result.stdout) <= 1024:
-                raise OSError("Video like receipt unavailable")
+                raise OSError("Like receipt unavailable")
             proof = json.loads(result.stdout)
-            if (not isinstance(proof, dict) or proof.get("bot") != self.account
-                    or proof.get("bvid") != resolve(intent.target).native_id or proof.get("aid") != intent.aid
+            if (not isinstance(proof, dict) or any(proof.get(name) != value for name, value in expected.items())
                     or type(proof.get("present")) is not bool):
-                raise ValueError("Video like receipt scope changed")
-            return {"status": "present" if proof["present"] else "unconfirmed", "target": intent.target}
+                raise ValueError("Like receipt scope changed")
+            return {"status": "present" if proof["present"] else self.negative_status, "target": intent.target}
 
         try:
             return await _finish_blocking_read(read)
         except subprocess.TimeoutExpired:
-            raise OSError("Video like receipt timed out") from None
+            raise OSError("Like receipt timed out") from None
+
+
+class WhaleVideoLikePublisher(WhaleLikePublisher):
+    script = "bili_video_like.mjs"
+    negative_status = "unconfirmed"
+
+    def _invocation(self, intent, mode):
+        bvid = resolve(intent.target).native_id
+        scope = {"bot": self.account, "aid": intent.aid}
+        return [self.account, bvid, intent.aid, mode], scope, {**scope, "bvid": bvid}
+
+    async def add(self, intent, check):
+        return await self._add_like(intent, check)
+
+
+class WhaleDynamicLikePublisher(WhaleLikePublisher):
+    script = "bili_dynamic_like.mjs"
+    negative_status = "absent"
+
+    def _invocation(self, intent, mode):
+        scope = {"bot": self.account, "dynamic_id": intent.dynamic_id}
+        return [self.account, intent.dynamic_id, mode], scope, scope
+
+    async def add(self, intent, check):
+        try:
+            reader = WhalePublicDynamicReader(self.cli.parent)
+            detail = await reader.read(intent.dynamic_id)
+            public = dynamic_evidence(resolve(intent.target), detail)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            raise NotSubmitted("preflight") from None
+        metadata = public.get("metadata", {})
+        if (public.get("status") not in {"partial", "complete"} or public.get("authentication") != "anonymous"
+                or not metadata.get("type") or not CommentIntent._id(metadata.get("author_id"))):
+            raise NotSubmitted("preflight")
+        return await self._add_like(intent, check)
 
 
 class VideoInteractionPublication:
     def __init__(self, ledger, publisher, kind):
         self.ledger, self.publisher, self.kind = ledger, publisher, kind
-        self.intent_type = {"bilibili_favorite": FavoriteIntent, "bilibili_video_like": VideoLikeIntent}[kind]
+        self.intent_type = {"bilibili_favorite": FavoriteIntent, "bilibili_video_like": VideoLikeIntent,
+                            "bilibili_dynamic_like": DynamicLikeIntent}[kind]
 
     async def add(self, owner, operation, intent, *, authorize):
         if type(intent) is not self.intent_type:
@@ -132,7 +187,7 @@ class VideoInteractionPublication:
         def check():
             nonlocal attempted
             if (attempted or not authorize() or not self.ledger.remember_submission(
-                    owner, operation, version, digest, native_id=intent.aid, account=self.publisher.account,
+                    owner, operation, version, digest, native_id=intent.native_id, account=self.publisher.account,
                     submitted_at=self.ledger.clock())):
                 raise PermissionError("Favorite authorization or reservation changed")
             attempted = True
@@ -169,11 +224,13 @@ class VideoInteractionPublication:
                                              digest, kind=self.kind, account=self.publisher.account, folder=folder,
                                              authorize=authorize)
             return "not_submitted" if closed else "unknown"
-        payload, aid, account, _ = pending
+        payload, native_id, account, _ = pending
         if (payload.get("kind") != self.kind or payload.get("account") != account
-                or account != self.publisher.account or payload.get("aid") != aid or payload.get("folder") != folder):
+                or account != self.publisher.account or payload.get("folder") != folder):
             return "unknown"
         intent = self.intent_type(**{name: value for name, value in payload.items() if name not in {"kind", "account"}})
+        if intent.native_id != native_id:
+            return "unknown"
         try:
             receipt = await self.publisher.membership(intent)
         except (OSError, ValueError):

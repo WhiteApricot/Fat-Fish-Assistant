@@ -328,7 +328,7 @@ class PlatformGateway:
                                            admission.principal_id, args[1:])
         if args[:1] == ("access",) and len(args) in {2, 3}:
             return await self._bili_access_command(runtime, message, admission.principal_id, args[1:])
-        if args[:1] in {("favorite",), ("like",)}:
+        if args[:1] in {("favorite",), ("like",), ("like-dynamic",)}:
             return await self._bili_video_interaction_command(runtime, message, admission, args[0], args[1:])
         if args[:1] == ("comment",):
             return await self._bili_comment_command(runtime, message, admission, args[1:], event)
@@ -809,10 +809,13 @@ class PlatformGateway:
         from fat_fish.external_platform.policy import Admission
         from fat_fish.external_platform.publication import PublicationStore
         from fat_fish.external_platform.video_interaction_publication import (
-            FavoriteIntent, VideoInteractionPublication, VideoLikeIntent, WhaleFavoritePublisher, WhaleVideoLikePublisher,
+            FavoriteIntent, VideoInteractionPublication, VideoLikeIntent,
+            WhaleDynamicLikePublisher, WhaleFavoritePublisher, WhaleVideoLikePublisher,
         )
 
         favorite = action == "favorite"
+        dynamic = action == "like-dynamic"
+        object_name = "公开动态" if dynamic else "视频"
         label = "收藏" if favorite else "点赞"
         cmd = "/bili " + action
         length_ok = len(args) >= 3 if favorite else len(args) == 2
@@ -822,12 +825,16 @@ class PlatformGateway:
         status_only = not favorite and len(args) == 2 and args[0] == "status"
         if not (add or reconcile or pending or status_only):
             reason = " <理由>" if favorite else ""
-            query = "" if favorite else f"、{cmd} status <已读视频任务ID>"
-            return f"用法：{cmd} add <已读视频任务ID>{reason}{query}、{cmd} pending 或 {cmd} reconcile <操作ID> <版本> <指纹>。"
+            query = "" if favorite else f"、{cmd} status <已读{object_name}任务ID>"
+            return f"用法：{cmd} add <已读{object_name}任务ID>{reason}{query}、{cmd} pending 或 {cmd} reconcile <操作ID> <版本> <指纹>。"
         account = os.getenv("FFA_BILI_BOT_UID") or ""
         folder = (os.getenv("FFA_BILI_FAVORITE_FOLDER_ID") or "") if favorite else None
         principal = admission.principal_id
-        kind = "bilibili_favorite" if favorite else "bilibili_video_like"
+        kind, build_publisher, proof_text = {
+            "favorite": ("bilibili_favorite", WhaleFavoritePublisher, "已独立核验当前视频属于目标私有收藏夹。"),
+            "like": ("bilibili_video_like", WhaleVideoLikePublisher, "已独立核验当前 Bot 对此视频的近期点赞。"),
+            "like-dynamic": ("bilibili_dynamic_like", WhaleDynamicLikePublisher, "已独立核验当前 Bot 对此动态的点赞。"),
+        }[action]
 
         def owner_current():
             current = runtime.authorize(message)
@@ -846,14 +853,12 @@ class PlatformGateway:
             if operation is None:
                 return f"当前没有待对账的{label}操作。"
             return f"待对账。使用 {cmd} reconcile " + " ".join(map(str, operation))
-        build_publisher = WhaleFavoritePublisher if favorite else WhaleVideoLikePublisher
         try:
             publisher = build_publisher(os.getenv("FFA_BILI_WHALE_CLI") or "",
                                         os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "", account)
         except ValueError:
             return "尚未配置固定版 BiliWhale 和独立 Bot。"
         service = VideoInteractionPublication(ledger, publisher, kind)
-        proof_text = "已独立核验当前视频属于目标私有收藏夹。" if favorite else "已独立核验当前 Bot 对此视频的近期点赞。"
         if reconcile:
             try:
                 status = await service.reconcile(principal, args[1], int(args[2]), args[3], folder=folder,
@@ -878,22 +883,27 @@ class PlatformGateway:
         if add and not await asyncio.to_thread(may_add):
             return f"{label}提交需要开启实例能力及主人的互动总闸。"
         try:
-            target = await asyncio.to_thread(self._start_external_reads().verified_reply_target,
-                                             message, principal, args[1])
-            if target.comment_type != 1:
-                return f"{label}需要已读视频任务。"
-            intent = (FavoriteIntent(target.target, target.oid, folder, message.text.split(maxsplit=4)[-1].strip())
-                      if favorite else VideoLikeIntent(target.target, target.oid))
+            tasks = self._start_external_reads()
+            if dynamic:
+                intent = await asyncio.to_thread(tasks.verified_public_dynamic_target, message, principal, args[1])
+            else:
+                target = await asyncio.to_thread(tasks.verified_reply_target, message, principal, args[1])
+                if target.comment_type != 1:
+                    return f"{label}需要已读视频任务。"
+                intent = (FavoriteIntent(target.target, target.oid, folder, message.text.split(maxsplit=4)[-1].strip())
+                          if favorite else VideoLikeIntent(target.target, target.oid))
         except ValueError:
-            return f"请提供当前私聊内已核验的视频任务 ID{' 和不含敏感信息的收藏理由' if favorite else ''}。"
+            return f"请提供当前私聊内已核验的{object_name}任务 ID{' 和不含敏感信息的收藏理由' if favorite else ''}。"
         if status_only:
             try:
                 receipt = await publisher.membership(intent)
             except (OSError, ValueError):
-                return "当前无法核验视频点赞状态。"
+                return f"当前无法核验{object_name}点赞状态。"
             if not await asyncio.to_thread(owner_current):
-                raise PermissionError("Video interaction scope changed")
-            return proof_text if receipt.get("status") == "present" else "未确认近期点赞。"
+                raise PermissionError("Interaction scope changed")
+            return {"present": proof_text, "absent": "已核验当前 Bot 未点赞该动态。"}.get(
+                receipt.get("status"), "未确认近期点赞。",
+            )
         operation = sha256(key(f"bili-{action}", account, folder or "", message.event_id).encode()).hexdigest()
         result = await service.add(principal, operation, intent, authorize=may_add)
         if not await asyncio.to_thread(owner_current):
@@ -902,7 +912,7 @@ class PlatformGateway:
         if status == "succeeded":
             return proof_text
         if status == "already_present":
-            return "目标私有收藏夹中已有此视频。" if favorite else "当前 Bot 已有这条视频的近期点赞。"
+            return "目标私有收藏夹中已有此视频。" if favorite else proof_text
         if status == "not_submitted":
             return f"{label}预检未提交。"
         if status == "not_claimed":

@@ -233,6 +233,58 @@ class VideoLikePublicationTests(unittest.IsolatedAsyncioTestCase):
             writer.add.assert_awaited_once()
 
 
+class DynamicLikePublicationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_revalidates_public_item_without_account_before_launching_write(self):
+        from fat_fish.external_platform.video_interaction_publication import DynamicLikeIntent, WhaleDynamicLikePublisher
+
+        target = "https://www.bilibili.com/opus/9923451234567890123"
+        intent = DynamicLikeIntent(target, "9923451234567890123")
+        with TemporaryDirectory() as root:
+            cli = Path(root) / "bili.mjs"
+            cli.touch()
+            publisher = WhaleDynamicLikePublisher(cli, root, "42")
+            item = {"id_str": intent.dynamic_id, "type": "DYNAMIC_TYPE_WORD",
+                    "modules": {"module_author": {"mid": 84}, "module_dynamic": {"desc": {"text": "公开动态"}}}}
+            responses = [{"code": -352}, {"code": 0, "data": {"item": {**item, "id_str": "12"}}},
+                         {"code": 0, "data": {"item": item}}]
+            inspect = AsyncMock(side_effect=responses)
+            submit = AsyncMock(return_value="submitted")
+            with patch("fat_fish.external_platform.video_interaction_publication.WhalePublicDynamicReader",
+                       return_value=SimpleNamespace(read=inspect)), patch.object(publisher, "_add_like", submit):
+                for _ in range(2):
+                    with self.assertRaisesRegex(NotSubmitted, "preflight"):
+                        await publisher.add(intent, lambda: True)
+                    submit.assert_not_awaited()
+                self.assertEqual(await publisher.add(intent, lambda: True), "submitted")
+                self.assertEqual(inspect.await_args.args, (intent.dynamic_id,))
+                submit.assert_awaited_once()
+
+    async def test_reconciliation_uses_dynamic_id_and_cannot_use_video_like_kind(self):
+        from fat_fish.external_platform.video_interaction_publication import DynamicLikeIntent, VideoInteractionPublication
+
+        target = "https://www.bilibili.com/opus/9923451234567890123"
+        intent = DynamicLikeIntent(target, "9923451234567890123")
+        with TemporaryDirectory() as root:
+            ledger = PublicationStore(Path(root) / "ledger.db", clock=lambda: 100)
+
+            async def send(_, authorize):
+                await asyncio.to_thread(authorize)
+                return "submitted"
+
+            publisher = SimpleNamespace(account="42", add=AsyncMock(side_effect=send),
+                                         membership=AsyncMock(return_value={"status": "absent", "target": target}))
+            service = VideoInteractionPublication(ledger, publisher, "bilibili_dynamic_like")
+            result = await service.add("owner", "dynamic-event", intent, authorize=lambda: True)
+            self.assertEqual(result["status"], "unknown")
+            pending = ledger.unresolved_video_interaction("owner", "42", "bilibili_dynamic_like", None)
+            self.assertEqual(ledger.pending_submission("owner", *pending)[1], intent.dynamic_id)
+            publisher.membership.return_value = {"status": "present", "target": target}
+            video = VideoInteractionPublication(ledger, publisher, "bilibili_video_like")
+            self.assertEqual(await video.reconcile("owner", *pending, folder=None, authorize=lambda: True), "unknown")
+            self.assertEqual(await service.reconcile("owner", *pending, folder=None, authorize=lambda: True), "succeeded")
+            publisher.add.assert_awaited_once()
+
+
 class CommentPublicationTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         folder = TemporaryDirectory()

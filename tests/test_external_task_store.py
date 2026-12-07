@@ -814,6 +814,20 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                 send.assert_not_awaited()
                 self.assertFalse(enqueue_reply_watch(restarted))
 
+    async def test_dynamic_like_target_requires_anonymous_dynamic_detail(self):
+        from unittest.mock import patch
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        tasks = object.__new__(OwnerReadTasks)
+        target = "https://www.bilibili.com/opus/5656"
+        row = {"source": {"url": target, "native_id": "5656", "kind": "dynamic"},
+               "status": "partial", "authentication": "verified_bot", "metadata": {"type": "DYNAMIC_TYPE_WORD"}}
+        with patch.object(tasks, "status", return_value={"state": "succeeded", "result": row}):
+            with self.assertRaises(ValueError):
+                tasks.verified_public_dynamic_target(object(), "owner", "task")
+            row["authentication"] = "anonymous"
+            self.assertEqual(tasks.verified_public_dynamic_target(object(), "owner", "task").dynamic_id, "5656")
+
     async def test_scheduled_exploration_is_once_per_day_and_revision_bound(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch

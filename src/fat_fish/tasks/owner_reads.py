@@ -114,6 +114,17 @@ class OwnerReadTasks:
                   else metadata.get("comment_target") or {})
         return CommentIntent(source.get("url"), coords.get("oid"), coords.get("type"), "read-only")
 
+    def verified_public_dynamic_target(self, message, principal, parent):
+        from fat_fish.external_platform.video_interaction_publication import DynamicLikeIntent
+
+        status = self.status(message, principal, parent)
+        result = status["result"] if status and status["state"] == "succeeded" else None
+        if (not result or result.get("status") not in {"partial", "complete"}
+                or result.get("authentication") != "anonymous" or not result.get("metadata", {}).get("type")):
+            raise ValueError("Dynamic interaction requires anonymous source evidence")
+        source = result.get("source", {})
+        return DynamicLikeIntent(source.get("url"), source.get("native_id"))
+
     def submit_reply_candidates(self, message, principal, parent, *, autonomous=False):
         intent = self.verified_reply_target(message, principal, parent)
         options = {"oid": intent.oid, "comment_type": intent.comment_type}

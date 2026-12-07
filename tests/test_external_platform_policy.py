@@ -400,6 +400,11 @@ class FavoriteCommandTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(mock.await_args.args[2].target, url)
                     self.assertEqual(mock.await_args.args[2].aid, "88")
                     self.assertFalse(hasattr(mock.await_args.args[2], "folder"))
+                    from fat_fish.external_platform.video_interaction_publication import DynamicLikeIntent
+                    dynamic = DynamicLikeIntent("https://www.bilibili.com/opus/5656", "5656")
+                    gateway._start_external_reads = lambda: SimpleNamespace(verified_public_dynamic_target=lambda *_: dynamic)
+                    self.assertIn("动态的点赞", await command("/bili like-dynamic add parent"))
+                    self.assertEqual(mock.await_args.args[2], dynamic)
 
 
 class BiliAccessTests(unittest.IsolatedAsyncioTestCase):

@@ -166,7 +166,7 @@ class PublicationStore:
 
     def claim_video_interaction(self, owner, operation, payload, *, authorize):
         kind = payload.get("kind")
-        if kind not in {"bilibili_favorite", "bilibili_video_like"}:
+        if kind not in {"bilibili_favorite", "bilibili_video_like", "bilibili_dynamic_like"}:
             raise ValueError("Expected video interaction")
         body, digest = self._encode_payload(owner, operation, payload)
         account, target = payload["account"], payload["target"]
