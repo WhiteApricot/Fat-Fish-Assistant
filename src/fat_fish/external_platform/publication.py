@@ -61,6 +61,10 @@ class PublicationStore:
                 );
                 CREATE INDEX IF NOT EXISTS publication_autonomous_reply_window
                     ON publication_autonomous_reply(account, reserved);
+                CREATE TABLE IF NOT EXISTS publication_favorite (
+                    id TEXT PRIMARY KEY, account TEXT NOT NULL, target TEXT NOT NULL, claimed REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS publication_favorite_window ON publication_favorite(account, claimed);
                 CREATE TABLE IF NOT EXISTS publication_approval_event (
                     event TEXT PRIMARY KEY
                 );
@@ -158,6 +162,52 @@ class PublicationStore:
             """, (operation, owner, version, digest, self.clock())).fetchone()
             return json.loads(row["body"]) if row else None
 
+
+    def claim_favorite(self, owner, operation, payload, *, authorize):
+        if payload.get("kind") != "bilibili_favorite":
+            raise ValueError("Expected favorite operation")
+        body, digest = self._encode_payload(owner, operation, payload)
+        account, target = payload["account"], payload["target"]
+        with self._transaction() as db:
+            if not authorize():
+                return None
+            now = self.clock()
+            quota = db.execute("""
+                SELECT count(CASE WHEN c.claimed>? THEN 1 END),
+                    max(p.state='unknown' OR (c.target=? AND c.claimed>?))
+                FROM publication_favorite c JOIN publication p USING(id)
+                WHERE c.account=? AND p.state!='not_submitted'
+            """, (now - 86_400, target, now - 30 * 86_400, account)).fetchone()
+            if quota[0] >= 3 or quota[1]:
+                return None
+            if not db.execute("""
+                INSERT OR IGNORE INTO publication VALUES (?, ?, 1, ?, ?, 'unknown', NULL, NULL, NULL)
+            """, (operation, owner, body, digest)).rowcount:
+                return None
+            db.execute("INSERT INTO publication_version VALUES (?, 1, ?, ?)", (operation, body, digest))
+            db.execute("INSERT INTO publication_favorite VALUES (?, ?, ?, ?)", (operation, account, target, now))
+        return 1, digest
+
+    def unresolved_favorite(self, owner, account, folder):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            return db.execute("""
+                SELECT p.id,p.version,p.digest FROM publication p JOIN publication_favorite c USING(id)
+                WHERE p.owner=? AND c.account=? AND p.state='unknown' AND json_extract(p.body,'$.folder')=?
+                LIMIT 1
+            """, (owner, account, folder)).fetchone()
+
+    def close_abandoned_favorite(self, owner, operation, version, digest, *, account, folder, authorize):
+        with self._transaction() as db:
+            if not authorize():
+                return False
+            return db.execute("""
+                UPDATE publication SET state='not_submitted', evidence='preflight'
+                WHERE owner=? AND id=? AND version=? AND digest=? AND state='unknown'
+                  AND json_extract(body,'$.folder')=?
+                  AND EXISTS(SELECT 1 FROM publication_favorite c
+                             WHERE c.id=publication.id AND c.account=? AND c.claimed<=?)
+                  AND NOT EXISTS(SELECT 1 FROM publication_submission s WHERE s.id=publication.id)
+            """, (owner, operation, version, digest, folder, account, self.clock() - 60)).rowcount == 1
 
     def claim_autonomous_comment(self, owner, operation, payload, *, revision, authorize, reply_actor=None):
         """Reserve one authorized public comment or reply atomically with its rolling quota."""

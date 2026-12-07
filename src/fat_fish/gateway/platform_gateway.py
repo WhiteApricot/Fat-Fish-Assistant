@@ -328,6 +328,8 @@ class PlatformGateway:
                                            admission.principal_id, args[1:])
         if args[:1] == ("access",) and len(args) in {2, 3}:
             return await self._bili_access_command(runtime, message, admission.principal_id, args[1:])
+        if args[:1] == ("favorite",):
+            return await self._bili_favorite_command(runtime, message, admission, args[1:])
         if args[:1] == ("comment",):
             return await self._bili_comment_command(runtime, message, admission, args[1:], event)
         if args[:1] == ("publish",):
@@ -797,6 +799,93 @@ class PlatformGateway:
                 f"业务读取 {'允许' if state['may_read'] else '关闭'}，"
                 f"私信会话 {'已授权，仍需核验可达性' if state['dm_granted'] else '未授权'}，"
                 f"推荐 {'允许' if state['recommend_granted'] else '关闭'}。")
+
+    async def _bili_favorite_command(self, runtime, message, admission, args):
+        from hashlib import sha256
+
+        from fat_fish.communication.model import key
+        from fat_fish.external_platform.bili_comment_post import CommentIntent
+        from fat_fish.external_platform.favorite_publication import FavoriteIntent, FavoritePublication, WhaleFavoritePublisher
+        from fat_fish.external_platform.interaction_settings import InteractionSettings
+        from fat_fish.external_platform.policy import Admission
+        from fat_fish.external_platform.publication import PublicationStore
+
+        add = len(args) >= 3 and args[0] == "add" and not message.media
+        reconcile = len(args) == 4 and args[0] == "reconcile"
+        pending = args == ("pending",)
+        if not add and not reconcile and not pending:
+            return "用法：/bili favorite add <已读视频任务ID> <理由>、/bili favorite pending 或 /bili favorite reconcile <操作ID> <版本> <指纹>。"
+        account = os.getenv("FFA_BILI_BOT_UID") or ""
+        folder = os.getenv("FFA_BILI_FAVORITE_FOLDER_ID") or ""
+        principal = admission.principal_id
+
+        def owner_current():
+            current = runtime.authorize(message)
+            return (current is not None and current.role == Role.OWNER and current.principal_id == principal
+                    and os.getenv("FFA_BILI_BOT_UID") == account and os.getenv("FFA_BILI_FAVORITE_FOLDER_ID") == folder)
+
+        if not CommentIntent._id(folder) or not await asyncio.to_thread(owner_current):
+            return "当前主人会话或私有收藏夹未获准。"
+        ledger = await asyncio.to_thread(PublicationStore, self.path.with_name("ffa-external-operations.db"))
+        if pending:
+            operation = await asyncio.to_thread(ledger.unresolved_favorite, principal, account, folder)
+            if not await asyncio.to_thread(owner_current):
+                raise PermissionError("Favorite result scope changed")
+            if operation is None:
+                return "当前私有收藏夹没有待对账的收藏操作。"
+            return "待对账。使用 /bili favorite reconcile " + " ".join(map(str, operation))
+        try:
+            publisher = WhaleFavoritePublisher(os.getenv("FFA_BILI_WHALE_CLI") or "",
+                                               os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "", account)
+        except ValueError:
+            return "尚未配置固定版 BiliWhale 和独立 Bot。"
+        service = FavoritePublication(ledger, publisher)
+        if reconcile:
+            try:
+                status = await service.reconcile(principal, args[1], int(args[2]), args[3], folder=folder,
+                                                 authorize=owner_current)
+            except ValueError:
+                return "请使用原操作的版本和指纹。"
+            return {"succeeded": "已独立核验当前视频属于目标私有收藏夹。",
+                    "not_submitted": "预检未取得发送授权，原操作已结案。"}.get(status, "当前收藏状态待对账。")
+
+        settings = InteractionSettings(self.path.with_name("ffa-external-policy.db"))
+        def interaction():
+            return settings.apply(Admission(authenticated=False))
+
+        policy = await asyncio.to_thread(interaction)
+
+        def may_add():
+            current = interaction()
+            return (owner_current() and os.getenv("FFA_BILI_ENABLE_FAVORITE_PUBLICATION") == "1"
+                    and current.enabled and current.revision == policy.revision)
+
+        if not await asyncio.to_thread(may_add):
+            return "收藏提交需要开启实例收藏能力及主人的互动总闸。"
+        try:
+            target = await asyncio.to_thread(self._start_external_reads().verified_reply_target,
+                                             message, principal, args[1])
+            if target.comment_type != 1:
+                return "收藏提交需要已读视频任务。"
+            reason = message.text.split(maxsplit=4)[-1].strip()
+            intent = FavoriteIntent(target.target, target.oid, folder, reason)
+        except ValueError:
+            return "请提供当前私聊内已核验的视频任务 ID 和不含敏感信息的收藏理由。"
+        operation = sha256(key("bili-favorite", account, folder, message.event_id).encode()).hexdigest()
+        result = await service.add(principal, operation, intent, authorize=may_add)
+        if not await asyncio.to_thread(owner_current):
+            raise PermissionError("Favorite result scope changed")
+        status = result["status"]
+        if status == "succeeded":
+            return "已独立核验当前视频属于目标私有收藏夹。"
+        if status == "already_present":
+            return "目标私有收藏夹中已有此视频。"
+        if status == "not_submitted":
+            return "收藏预检未提交。"
+        if status == "not_claimed":
+            return "当前操作未领占。可能已有待核验收藏或达到收藏额度。"
+        return (f"收藏结果待对账。使用 /bili favorite reconcile {operation} "
+                f"{result['version']} {result['fingerprint']} 核验。")
 
     async def _bili_comment_command(self, runtime, message, admission, args, event):
         from fat_fish.external_platform.bili_comment_post import CommentIntent, WhaleCommentPublisher

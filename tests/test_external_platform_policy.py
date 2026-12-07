@@ -350,6 +350,52 @@ class DailyPolicyCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("回复根评论 72 · 目标评论 77", preview)
 
 
+class FavoriteCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_add_requires_owner_and_interaction_then_passes_the_verified_target(self):
+        from pathlib import Path
+        from os import environ
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.communication.model import ChatKind
+        from fat_fish.core.identity import Role as CoreRole
+        from fat_fish.gateway.platform_gateway import PlatformGateway
+
+        url = "https://www.bilibili.com/video/BV1FAke00000"
+        with tempfile.TemporaryDirectory() as root:
+            gateway = object.__new__(PlatformGateway)
+            gateway.path = Path(root) / "ffa.db"
+            tool = Path(root) / "bili.mjs"
+            tool.touch()
+            owner = SimpleNamespace(role=CoreRole.OWNER, principal_id="owner")
+            denied = SimpleNamespace(role=None, principal_id="other")
+            runtime = SimpleNamespace(authorize=lambda _: owner)
+            room = SimpleNamespace(kind=ChatKind.PRIVATE)
+            target = SimpleNamespace(oid="88", comment_type=1, target=url)
+            gateway._start_external_reads = lambda: SimpleNamespace(verified_reply_target=lambda *_: target)
+
+            async def command(text, admission=owner):
+                message = SimpleNamespace(text=text, event_id=text, media=(), conversation=room)
+                return await gateway._bili_command(runtime, message, admission, text.split(), object())
+
+            mock = AsyncMock(return_value={"status": "already_present"})
+            env = {"FFA_BILI_WHALE_CLI": str(tool), "FFA_BILI_WHALE_PROFILE_DIR": root,
+                   "FFA_BILI_BOT_UID": "42", "FFA_BILI_FAVORITE_FOLDER_ID": "74", "FFA_BILI_ENABLE_FAVORITE_PUBLICATION": "1"}
+            with patch.dict(environ, env), patch(
+                "fat_fish.external_platform.favorite_publication.FavoritePublication.add", mock
+            ):
+                text = "/bili favorite add parent 这个视频值得复看"
+                self.assertIn("主人", await command(text, denied))
+                self.assertIn("互动总闸", await command(text))
+                mock.assert_not_awaited()
+                await command("/bili interact on")
+                self.assertIn("已有此视频", await command(text))
+                args = mock.await_args.args
+                self.assertEqual((args[2].target, args[2].aid, args[2].folder, args[2].reason),
+                                 (url, "88", "74", "这个视频值得复看"))
+                self.assertIn("没有待对账", await command("/bili favorite pending"))
+
+
 class BiliAccessTests(unittest.IsolatedAsyncioTestCase):
     async def test_owner_refreshes_mutual_status_without_granting_dm_or_binding(self):
         from os import environ

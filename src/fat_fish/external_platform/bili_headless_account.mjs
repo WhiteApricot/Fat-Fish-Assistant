@@ -17,5 +17,5 @@ export async function boundAccount(tools, expected) {
   const nav = await exactJson(reply)
   if (nav.code !== 0 || nav.data?.isLogin !== true || String(nav.data?.mid) !== expected)
     throw new Error('Bot account mismatch')
-  return { credentials, headers, guardedFetch, exactJson }
+  return { credentials, headers, guardedFetch, exactJson, wbi: nav.data.wbi_img }
 }

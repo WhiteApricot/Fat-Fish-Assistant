@@ -127,6 +127,82 @@ class AutonomousReplyDispatchTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(PublicationStore(service.operations).has_unresolved_comments("42"))
 
 
+class FavoritePublicationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_receipt_unknown_blocks_further_writes_and_can_reconcile_exact_membership(self):
+        from fat_fish.external_platform.favorite_publication import FavoriteIntent, FavoritePublication
+
+        url = "https://www.bilibili.com/video/BV1FAke00000"
+        intent = FavoriteIntent(url, "80", "74", "保留这个资料作为未来查阅")
+        allowed = [True]
+        owner = lambda: allowed[0]
+        with TemporaryDirectory() as root:
+            ledger = PublicationStore(Path(root) / "ledger.db", clock=lambda: 100)
+
+            async def network(saved, authorize):
+                self.assertEqual(saved, intent)
+                await asyncio.to_thread(authorize)
+                raise OSError("simulated response lost")
+
+            writer = SimpleNamespace(account="42", add=AsyncMock(side_effect=network),
+                                     membership=AsyncMock(return_value={"status": "absent"}))
+            favorites = FavoritePublication(ledger, writer)
+            state = await favorites.add("owner", "event", intent, authorize=owner)
+            self.assertEqual(state["status"], "unknown")
+            self.assertEqual(await favorites.add("owner", "retry", intent, authorize=owner), {"status": "not_claimed"})
+            writer.add.assert_awaited_once()
+            args = "owner", state["operation"], state["version"], state["fingerprint"]
+            writer.membership.return_value = {"status": "present", "target": url, "folder": "75"}
+            self.assertEqual(await favorites.reconcile(*args, folder="74", authorize=owner), "unknown")
+            writer.membership.return_value = {"status": "present", "target": url, "folder": "74"}
+            allowed[0] = False
+            with self.assertRaises(PermissionError):
+                await favorites.reconcile(*args, folder="74", authorize=owner)
+            allowed[0] = True
+            self.assertEqual(await favorites.reconcile(*args, folder="75", authorize=owner), "unknown")
+            self.assertEqual(await favorites.reconcile(*args, folder="74", authorize=owner), "succeeded")
+            self.assertEqual(await favorites.reconcile(*args, folder="75", authorize=owner), "unknown")
+            self.assertEqual(await favorites.add("owner", "different-event", intent, authorize=owner),
+                             {"status": "not_claimed"})
+            writer.add.assert_awaited_once()
+
+    async def test_after_crash_marks_only_unapproved_preflight_as_unsubmitted(self):
+        from fat_fish.external_platform.favorite_publication import FavoritePublication
+
+        now = [100]
+        with TemporaryDirectory() as root:
+            ledger = PublicationStore(Path(root) / "ledger.db", clock=lambda: now[0])
+            authorizes = lambda: True
+            payload = {"kind": "bilibili_favorite", "account": "42", "target": "https://www.bilibili.com/video/BV1FAke00000",
+                       "aid": "80", "folder": "74", "reason": "测试收藏理由足够长"}
+            version, digest = ledger.claim_favorite("owner", "before-auth", payload, authorize=authorizes)
+            self.assertEqual(ledger.unresolved_favorite("owner", "42", "74"), ("before-auth", version, digest))
+            self.assertIsNone(ledger.unresolved_favorite("owner", "42", "75"))
+            writer = SimpleNamespace(account="42", membership=AsyncMock())
+            service = FavoritePublication(ledger, writer)
+            args = "owner", "before-auth", version, digest
+            self.assertEqual(await service.reconcile(*args, folder="74", authorize=authorizes), "unknown")
+            now[0] = 161
+            self.assertEqual(await service.reconcile(*args, folder="74", authorize=authorizes), "not_submitted")
+            self.assertFalse(ledger.remember_submission(*args, native_id="80", account="42", submitted_at=161))
+            writer.membership.assert_not_awaited()
+
+    async def test_already_present_records_no_new_submission(self):
+        from fat_fish.external_platform.favorite_publication import FavoriteIntent, FavoritePublication
+
+        intent = FavoriteIntent("https://www.bilibili.com/video/BV1FAke00000", "80", "74", "这是一段测试理由")
+        with TemporaryDirectory() as root:
+            ledger = PublicationStore(Path(root) / "ledger.db")
+            writer = SimpleNamespace(account="42", add=AsyncMock(return_value="already_present"),
+                                     membership=AsyncMock())
+            favorites = FavoritePublication(ledger, writer)
+            result = await favorites.add("owner", "event", intent, authorize=lambda: True)
+            self.assertEqual(result["status"], "already_present")
+            self.assertIsNone(ledger.pending_submission("owner", "event", result["version"], result["fingerprint"]))
+            self.assertEqual(ledger.operation_state("owner", "event", result["version"], result["fingerprint"]),
+                             "not_submitted")
+            writer.membership.assert_not_awaited()
+
+
 class CommentPublicationTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         folder = TemporaryDirectory()
