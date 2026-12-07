@@ -108,14 +108,25 @@ class ShareDispatch:
 
         if not submission_authorized:
             return "unknown"
-        await asyncio.to_thread(self.store.finish_share, token, channel.value, peer, "unknown", receipt=ident)
+        await asyncio.to_thread(self.store.finish_share, token, channel.value, peer, "unknown",
+                                receipt=ident, receipt_time=stamp)
+        return await self.reconcile_bilibili_dm(token, offer, peer, authorize=authorize, reader=reader)
+
+    async def reconcile_bilibili_dm(self, token, offer, peer, *, authorize, reader):
+        channel = Channel.BILIBILI_DM.value
+        if not await asyncio.to_thread(authorize):
+            return "unknown"
+        receipt = await asyncio.to_thread(self.store.share_receipt, token, channel, peer)
+        if not receipt:
+            return await asyncio.to_thread(self.store.share_state, token, channel, peer) or "already_chosen"
+        ident, stamp = receipt
         try:
-            checked = await asyncio.to_thread(authorize) and await reader.verify_reply(peer, ident, offer["target"], stamp)
+            checked = await reader.verify_reply(peer, ident, offer["target"], stamp)
         except (OSError, ValueError):
             return "unknown"
         if checked and await asyncio.to_thread(authorize):
-            if await asyncio.to_thread(self.store.finish_share, token, channel.value, peer, "submitted", receipt=ident):
-                return "submitted"
+            await asyncio.to_thread(self.store.finish_share, token, channel, peer, "submitted", receipt=ident)
+            return await asyncio.to_thread(self.store.share_state, token, channel, peer) or "unknown"
         return "unknown"
 
     async def bilibili_mention(self, token, principal, actor, intent, peer, *, authorize, publisher):

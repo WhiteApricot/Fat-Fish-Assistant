@@ -841,8 +841,23 @@ class ShareCommandTests(unittest.IsolatedAsyncioTestCase):
                 return "56789", 100
 
             dm = SimpleNamespace(reply=AsyncMock(side_effect=deliver))
-            history = SimpleNamespace(verify_reply=AsyncMock(return_value=True))
-            self.assertEqual(await dispatcher.bilibili_dm(dm_token, "principal", actor, store.share_offer(dm_token, "principal"),
+            history = SimpleNamespace(verify_reply=AsyncMock(return_value=False))
+            dm_offer = store.share_offer(dm_token, "principal")
+            self.assertEqual(await dispatcher.bilibili_dm(dm_token, "principal", actor, dm_offer,
                                                            "77", authorize=lambda: True, publisher=dm, reader=history),
+                             "unknown")
+            history.verify_reply.assert_awaited_once_with("77", "56789", dm_url, 100)
+
+            restored = ShareDispatch(None, TaskStore(store.path, clock=lambda: 101))
+            history.verify_reply.reset_mock()
+            history.verify_reply.return_value = True
+            args = dict(token=dm_token, offer=dm_offer, reader=history)
+            self.assertEqual(await restored.reconcile_bilibili_dm(**args, peer="77", authorize=lambda: False),
+                             "unknown")
+            self.assertEqual(await restored.reconcile_bilibili_dm(**args, peer="88", authorize=lambda: True),
+                             "already_chosen")
+            history.verify_reply.assert_not_awaited()
+            self.assertEqual(await restored.reconcile_bilibili_dm(**args, peer="77", authorize=lambda: True),
                              "submitted")
             history.verify_reply.assert_awaited_once_with("77", "56789", dm_url, 100)
+            dm.reply.assert_awaited_once()

@@ -321,6 +321,8 @@ class PlatformGateway:
             return "请在已认证的私聊中输入 /bili 指令。"
         if len(args) == 3 and args[0] == "share":
             return await self._bili_share(runtime, message, admission, args[1], args[2])
+        if len(args) == 4 and args[:2] == ("share", "reconcile") and args[3] == "bilibili_dm":
+            return await self._bili_share(runtime, message, admission, args[2], args[3], reconcile=True)
         if args[:1] == ("bind",):
             return await self._bili_bind(runtime, message, admission, args[1:])
         if args == ("recommend",):
@@ -611,7 +613,7 @@ class PlatformGateway:
             pass
         return ExternalAdmission(authenticated=False)
 
-    async def _bili_share(self, runtime, message, admission, token, selected):
+    async def _bili_share(self, runtime, message, admission, token, selected, *, reconcile=False):
         from fat_fish.external_platform.bili_access import BiliAccessStore
         from fat_fish.external_platform.bili_dm_reply import WhalePrivatePublisher
         from fat_fish.external_platform.bili_poller import WhalePrivateReader
@@ -684,7 +686,6 @@ class PlatformGateway:
             access = await asyncio.to_thread(BiliAccessStore, self.path.with_name("ffa-external-policy.db"), bot)
             try:
                 reader = WhalePrivateReader(tools=cli.parent, profile=profile, bot=bot)
-                publisher = WhalePrivatePublisher(tools=cli.parent, profile=profile, bot=bot)
                 if not await asyncio.to_thread(access.dm_revision, account.subject):
                     return "接收者的 B 站私信会话未获授权。"
                 observed = await reader.refresh_relationship(access, peer=account.subject)
@@ -700,10 +701,19 @@ class PlatformGateway:
             if not await asyncio.to_thread(can_dm):
                 return "接收者的互关、会话授权或账号绑定未通过复核。"
             try:
-                result = await dispatcher.bilibili_dm(token, principal, actor, offer, account.subject,
-                                                       authorize=can_dm, publisher=publisher, reader=reader)
+                if reconcile:
+                    result = await dispatcher.reconcile_bilibili_dm(token, offer, account.subject,
+                                                                    authorize=can_dm, reader=reader)
+                else:
+                    publisher = WhalePrivatePublisher(tools=cli.parent, profile=profile, bot=bot)
+                    result = await dispatcher.bilibili_dm(token, principal, actor, offer, account.subject,
+                                                          authorize=can_dm, publisher=publisher, reader=reader)
             except PermissionError:
                 return "接收者的 B 站私信授权已变化。"
+            except ValueError:
+                return "B 站私信工具配置不可用。"
+            if result == "unknown" and not reconcile:
+                return "B 站私信投递结果待对账。可在推送有效期内使用 /bili share reconcile " + token + " bilibili_dm。"
         else:
             from fat_fish.external_platform.bili_comment_post import CommentIntent, WhaleCommentPublisher
             from fat_fish.external_platform.interaction_settings import InteractionSettings

@@ -117,6 +117,8 @@ class TaskStore:
             columns = {row["name"] for row in db.execute("PRAGMA table_info(external_share_operation)")}
             if "digest" not in columns:
                 db.execute("ALTER TABLE external_share_operation ADD COLUMN digest TEXT")
+            if "receipt_time" not in columns:
+                db.execute("ALTER TABLE external_share_operation ADD COLUMN receipt_time INTEGER")
 
 
     def erase_recommendations(self, recipient):
@@ -218,7 +220,8 @@ class TaskStore:
             """, (channel, self.clock() - 86400)).fetchone()[0] >= 3:
                 raise ShareQuotaExceeded("Public share quota exhausted")
             db.execute("""
-                INSERT INTO external_share_operation VALUES (?, ?, ?, 'unknown', ?, NULL, ?)
+                INSERT INTO external_share_operation (token, channel, address, state, created, digest)
+                VALUES (?, ?, ?, 'unknown', ?, ?)
             """, (token, channel, address, self.clock(), digest))
             return True
 
@@ -229,14 +232,22 @@ class TaskStore:
             """, (token, channel, address)).fetchone()
         return row[0] if row else None
 
-    def finish_share(self, token, channel, address, state, *, receipt=None):
+    def share_receipt(self, token, channel, address):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            return db.execute("""
+                SELECT receipt, receipt_time FROM external_share_operation
+                WHERE token=? AND channel=? AND address=? AND state='unknown'
+                  AND receipt IS NOT NULL AND receipt_time IS NOT NULL
+            """, (token, channel, address)).fetchone()
+
+    def finish_share(self, token, channel, address, state, *, receipt=None, receipt_time=None):
         if state not in {"unknown", "submitted", "not_submitted"}:
             raise ValueError("Invalid private share settlement")
         with self.transaction() as db:
             return db.execute("""
-                UPDATE external_share_operation SET state=?, receipt=?
+                UPDATE external_share_operation SET state=?, receipt=?, receipt_time=COALESCE(?, receipt_time)
                 WHERE token=? AND channel=? AND address=? AND state='unknown'
-            """, (state, receipt, token, channel, address)).rowcount == 1
+            """, (state, receipt, receipt_time, token, channel, address)).rowcount == 1
 
     def plan(self, bot):
         with closing(sqlite3.connect(self.path, timeout=5)) as db:
