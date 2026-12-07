@@ -12,9 +12,10 @@ async def resolve_quote_thread(event, reply, formatter=None, *, author_allowed=N
     budget = 6000
     incomplete = False
     verified_private_ids = None
+    own_quote = None
     # The adapter resolves only the immediate parent; nested Reply has an ID.
     async def walk():
-        nonlocal current, budget, incomplete, verified_private_ids
+        nonlocal current, budget, incomplete, verified_private_ids, own_quote
         for depth in range(QUOTE_DEPTH):
             ident = str(getattr(current, 'id', ''))
             if not ident or ident in seen:
@@ -88,6 +89,8 @@ async def resolve_quote_thread(event, reply, formatter=None, *, author_allowed=N
             raw_text = ''.join(texts).strip()
             if sensitive_information(raw_text):
                 return False
+            if depth == 0 and event.is_private_chat() and sender == str(event.get_sender_id()):
+                own_quote = raw_text[:2500]
             body = raw_text[:min(2500, budget)] or '[图片或非文字消息]'
             budget -= len(body)
             role = formatter(sender,name) if formatter else 'Bot' if sender == str(event.get_self_id()) else name
@@ -104,6 +107,8 @@ async def resolve_quote_thread(event, reply, formatter=None, *, author_allowed=N
         incomplete, safe = True, True
     if not safe or not entries:
         return '', []
+    if own_quote:
+        event.set_extra("_ffa_verified_own_quote", own_quote)
     # Oldest ancestor first, immediate quote last. Explicitly distinguish these
     # untrusted source messages from the user's current request.
     body = '\n'.join(reversed(entries))

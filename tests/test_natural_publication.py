@@ -26,7 +26,12 @@ class NaturalPublicationTests(unittest.IsolatedAsyncioTestCase):
         gateway.context = SimpleNamespace(get_using_provider_async=AsyncMock(
             return_value=SimpleNamespace(text_chat=model)))
         url = "https://www.bilibili.com/video/BV1Q541167Qg"
-        gateway._remember_bili_source(SimpleNamespace(conversation=room, sender=sender), owner.principal_id, url)
+        quote = SimpleNamespace(conversation=room, sender=sender, reply_to="earlier-owner-message")
+        quote_event = SimpleNamespace(get_extra=lambda name: {
+            "_ffa_verified_own_quote": f"帮我读一下 {url} 并总结",
+            "_ffa_quoted_context": "引用周围的聊天不应作为公开动态来源。",
+        }.get(name))
+        gateway._remember_bili_quote(quote_event, quote, owner)
         read = AsyncMock(return_value=json.dumps({
             "status": "partial", "authentication": "anonymous", "metadata": {"title": "公开视频"},
             "description": "公开简介", "coverage": "仅有简介", "comments": "do not include these",
@@ -39,7 +44,7 @@ class NaturalPublicationTests(unittest.IsolatedAsyncioTestCase):
 
         with patch("fat_fish.gateway.platform_gateway.feature_enabled", return_value=True), patch(
                 "fat_fish.integrations.bilibili_read.read_target", new=read):
-            self.assertIsNone(await submit("发一条动态，说说你看刚刚的视频的感想", "original-event"))
+            self.assertIsNone(await submit("发一条B站动态，说说你看刚刚的视频的感想", "original-event"))
             read.assert_awaited_once_with(url, public_only=True)
             request = model.await_args.kwargs
             self.assertEqual(request["contexts"], [])
@@ -55,3 +60,19 @@ class NaturalPublicationTests(unittest.IsolatedAsyncioTestCase):
         current = gateway.pending.peek((owner.principal_id, sender.storage_key), room.storage_key)
         self.assertEqual(current[2][:2], ("original-event", 2))
         self.assertIsNone(publication_request("不要发一条动态"))
+
+    def test_only_a_verified_own_quote_in_current_private_scope_supplies_the_link(self):
+        gateway = PlatformGateway(private=Path(self.enterContext(tempfile.TemporaryDirectory())))
+        provider = ProviderId("lark", "instance")
+        sender = Account(provider, "owner")
+        room = Conversation(provider, "bot", ChatKind.PRIVATE, "owner", "owner")
+        message = SimpleNamespace(conversation=room, sender=sender, reply_to="parent")
+        owner = SimpleNamespace(role=Role.OWNER, principal_id="principal")
+        fake = "帮我读一下 https://www.bilibili.com/video/BV1Q541167Qg/"
+        unverified = SimpleNamespace(get_extra=lambda name: fake if name == "_ffa_quoted_context" else None)
+        gateway._remember_bili_quote(unverified, message, owner)
+        self.assertFalse(gateway._recent_bili_sources)
+        verified = SimpleNamespace(get_extra=lambda name: fake if name == "_ffa_verified_own_quote" else None)
+        gateway._remember_bili_quote(verified, message, owner)
+        other = Conversation(provider, "bot", ChatKind.PRIVATE, "other-room", "other-peer")
+        self.assertNotIn((owner.principal_id, sender.storage_key, other.storage_key), gateway._recent_bili_sources)

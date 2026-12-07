@@ -1095,6 +1095,18 @@ class PlatformGateway:
         if len(self._recent_bili_sources) > 128:
             self._recent_bili_sources.popitem(last=False)
 
+    def _remember_bili_quote(self, event, message, admission):
+        if message.conversation.kind is not ChatKind.PRIVATE or admission.role != Role.OWNER or not message.reply_to:
+            return
+        from fat_fish.integrations.bilibili_read import resolve
+        from fat_fish.integrations.web_search import URL, explicit_link_read
+
+        quote = event.get_extra("_ffa_verified_own_quote") or ""
+        urls = URL.findall(quote)
+        if (len(urls) == 1 and explicit_link_read(quote)
+                and (source := resolve(urls[0])) is not None):
+            self._remember_bili_source(message, admission.principal_id, source.url)
+
     async def _natural_bili_publication(self, runtime, message, admission, event, request, allowed):
         from fat_fish.external_platform.publication import PublicationStore
         from fat_fish.integrations.bilibili_read import read_target, resolve
@@ -1904,7 +1916,8 @@ class PlatformGateway:
         scope = message.conversation.storage_key
         actor = (admission.principal_id, message.sender.storage_key)
         latest = self.pending.peek(actor, scope)
-        if command in {"/confirm", "/cancel"} and event.get_extra("_ffa_confirmation_captured"):
+        if (command in {"/confirm", "/cancel"} and event is not None
+                and event.get_extra("_ffa_confirmation_captured")):
             if event.get_extra("_ffa_confirmation_at_arrival") != latest:
                 return "待确认操作已变化或过期，请重新核对。"
         if (command == "/confirm" and not args and latest
@@ -3054,6 +3067,18 @@ class PlatformGateway:
                     completed = True
                     return None
             words = message.text.strip().split()
+            media = getattr(slot.provider, "prepare_media", None)
+
+            def author_allowed(subject):
+                if subject == message.conversation.bot:
+                    return True
+                try:
+                    account = Account(message.conversation.provider, subject)
+                except ValueError:
+                    return False
+                return (runtime.identities.resolve_principal(account)[1] != Role.BLOCKED
+                        and not runtime.identities.is_room_blocked(message.conversation, account))
+
             request = publication_request(message.text)
             if request is not None and private:
                 event.stop_event()
@@ -3061,6 +3086,10 @@ class PlatformGateway:
                     token = event.get_extra("_ffa_inbox_token")
                     if token is not None:
                         await asyncio.to_thread(self._onebot_inbox.mark_mutation, *token)
+                    if message.reply_to and media is not None and admission.role == Role.OWNER:
+                        await media(event, message, allowed, author_allowed)
+                        if await asyncio.to_thread(allowed):
+                            self._remember_bili_quote(event, message, admission)
                     receipt = await self._natural_bili_publication(runtime, message, admission, event, request, allowed)
                 except (OSError, PermissionError, sqlite3.Error, TypeError, ValueError) as exc:
                     logger.warning("FFA publication preview unavailable (%s)", type(exc).__name__)
@@ -3093,22 +3122,13 @@ class PlatformGateway:
                     return None
             if timeline is not None:
                 timeline.mark("memory_start")
-            media = getattr(slot.provider, "prepare_media", None)
-            def author_allowed(subject):
-                if subject == message.conversation.bot:
-                    return True
-                try:
-                    account = Account(message.conversation.provider, subject)
-                except ValueError:
-                    return False
-                return (runtime.identities.resolve_principal(account)[1] != Role.BLOCKED
-                        and not runtime.identities.is_room_blocked(message.conversation, account))
-
             try:
                 if timeline is not None:
                     timeline.mark("media_start")
                 if media is not None:
                     await media(event, message, allowed, author_allowed)
+                    if private and message.reply_to and admission.role == Role.OWNER and await asyncio.to_thread(allowed):
+                        self._remember_bili_quote(event, message, admission)
                 if private:
                     await self.group_media.transcribe(event, None, self.context, allowed,
                                                      room=message.conversation.storage_key)

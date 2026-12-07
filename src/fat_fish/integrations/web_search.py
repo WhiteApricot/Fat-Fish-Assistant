@@ -21,7 +21,7 @@ from fat_fish.commands.agent_tool import bind_native_tool
 
 URL = re.compile(r'https?://[^\s<>"，。！？、；）\])]+', re.I)
 _READ_INTENT = re.compile(
-    r"请(?:帮我)?(?:阅读|读一下|读一读|打开|总结|概括)|(?:阅读|总结|概括)(?:这|下|一下)|"
+    r"(?:请(?:帮我)?|帮我)(?:阅读|读一下|读一读|打开|总结|概括)|(?:阅读|总结|概括)(?:这|下|一下)|"
     r"\b(?:read|summari[sz]e|open)\s+(?:this|the|https?://)|"
     r"(?:页面|网页|文章|栏目|链接|正文).{0,24}(?:有没有|是否|介绍|提到|说了|回答)|"
     r"(?:根据|依据|核对).{0,12}(?:页面|网页|文章|正文)|"

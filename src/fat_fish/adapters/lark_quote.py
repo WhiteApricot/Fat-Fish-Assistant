@@ -57,6 +57,9 @@ async def quote_context(event, message, author_allowed, allowed=lambda: True):
     quote = excerpt(content)
     if not quote:
         return ""
+    own_quote = _text(parent)
+    if parent.sender.id == message.sender.subject and own_quote and excerpt(own_quote):
+        event.set_extra("_ffa_verified_own_quote", own_quote[:2500])
     bot = message.conversation.bot
 
     async def ancestors():
