@@ -14,6 +14,15 @@ from fat_fish.memory.experience import contains_secret
 logger = logging.getLogger(__name__)
 
 
+def permits_summary_evidence(document):
+    """Treat legacy Bilibili video checkpoints with no read provenance as account-only."""
+    authentication = document.get("authentication")
+    source = document.get("source")
+    if isinstance(source, dict) and source.get("kind") == "video":
+        return authentication == "anonymous"
+    return authentication != "verified_bot"
+
+
 class DshEvidenceSummarizer:
     def __init__(self, open_runtime, *, model, provider="deepseek-official", scoped_evidence=False, timeout=18,
                  prepare_runtime=None):
@@ -27,6 +36,8 @@ class DshEvidenceSummarizer:
         self.prepare_runtime = prepare_runtime
 
     async def summarize(self, scope, document, authorize):
+        if not permits_summary_evidence(document):
+            return {"status": "unavailable", "reason": "public_evidence_unverified"}
         if contains_secret(document):
             return {"status": "unavailable", "reason": "sensitive_evidence"}
         evidence = json.dumps(document, ensure_ascii=False, allow_nan=False)

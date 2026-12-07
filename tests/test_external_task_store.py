@@ -623,6 +623,42 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             summarize.assert_not_awaited()
             read.assert_awaited_once_with(url, include_comments=True, owner_dynamic=True)
 
+    async def test_video_account_evidence_is_not_shared_with_dsh_even_after_restart(self):
+        from dataclasses import replace
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
+        from fat_fish.core.identity import Role
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        provider = ProviderId("qq", "fixture")
+        room = Conversation(provider, "bot", ChatKind.PRIVATE, "owner", "default")
+        message = MessageEvent(room, Account(provider, "owner"), "1", 0, "")
+        runtime = SimpleNamespace(authorize=lambda _: SimpleNamespace(role=Role.OWNER, principal_id="owner"))
+        summarize = AsyncMock()
+        url = "https://www.bilibili.com/video/BV1FAke00000"
+        evidence = {"status": "partial", "source": {"kind": "video", "url": url}, "description": "fixture"}
+        authenticated = {**evidence, "authentication": "verified_bot"}
+        with tempfile.TemporaryDirectory() as root:
+            settings = lambda: {"global_features": {"webresearch": True}}
+            tasks = OwnerReadTasks(Path(root) / "queue.db", lambda: runtime, settings,
+                                   summarizer=SimpleNamespace(summarize=summarize))
+            task = tasks.submit(message, "owner", url)
+            lease = tasks.store.claim(10)
+            self.assertTrue(tasks.store.finish(lease, state="queued", document={"summary_evidence": evidence}))
+            self.assertTrue(await tasks.scheduler.executor.run_once())
+            result = tasks.status(message, "owner", task)
+            self.assertEqual(result["result"]["summary"]["reason"], "public_evidence_unverified")
+            self.assertEqual(result["result"]["description"], "fixture")
+
+            second = tasks.submit(replace(message, message_id="2"), "owner", url)
+            read = AsyncMock(return_value=json.dumps(authenticated))
+            with patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", read):
+                self.assertTrue(await tasks.scheduler.executor.run_once())
+            self.assertEqual(tasks.status(message, "owner", second)["result"], authenticated)
+            summarize.assert_not_awaited()
+
     async def test_optional_summary_restarts_from_evidence_without_reading_again(self):
         from dataclasses import replace
         from types import SimpleNamespace
@@ -685,7 +721,8 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
         candidate = {"url": url, "title": "示例"}
         search = AsyncMock(return_value={"status": "candidates", "items": [candidate]})
         choose = AsyncMock(return_value="https://www.bilibili.com/video/BV1xx411c7mD/")
-        read = AsyncMock(return_value='{"status":"partial","text":"evidence"}')
+        read = AsyncMock(return_value='{"status":"partial","source":{"kind":"video"},'
+                                          '"authentication":"anonymous","text":"evidence"}')
         summary = AsyncMock(return_value={"status": "generated", "text": "fixture"})
         with tempfile.TemporaryDirectory() as root, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}), \
                 patch("fat_fish.tasks.owner_reads.search_videos", search), \

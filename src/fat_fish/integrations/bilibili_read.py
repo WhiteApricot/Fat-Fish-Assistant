@@ -580,7 +580,7 @@ def read_whale(reference, cli, include_comments=False):
             comments = None
         evidence["comments"] = comments or {"status": "unavailable"}
         evidence["coverage"] += " 热评仅尝试首屏，尚未核验后续页和楼中楼。"
-    return evidence
+    return {**evidence, "authentication": "verified_bot"}
 
 
 def _run_read_process(argv, *, cwd, env, timeout=10):

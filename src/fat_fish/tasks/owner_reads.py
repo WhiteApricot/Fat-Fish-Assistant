@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId, key
 from fat_fish.core.identity import Role
+from fat_fish.external_platform.dsh_evidence import permits_summary_evidence
 from fat_fish.integrations import bilibili_read
 from fat_fish.external_platform.dsh_sessions import SessionScope
 from fat_fish.external_platform.bili_search import public_query, search_videos
@@ -334,7 +335,7 @@ class OwnerReadTasks:
             evidence = json.loads(await bilibili_read.read_target(reference.url, include_comments=True))
             if not await authorize():
                 raise PermissionError("Exploration grant changed")
-            if evidence.get("status") in {"partial", "complete"} and evidence.get("authentication") != "verified_bot":
+            if evidence.get("status") in {"partial", "complete"} and permits_summary_evidence(evidence):
                 return ReadSlice({"summary_evidence": {**evidence, "origin": "bot_exploration"}}, resume_after=0)
             return ReadSlice(evidence, failed=True)
         if "candidates" in checkpoint:
@@ -545,6 +546,8 @@ class OwnerReadTasks:
             return ReadSlice(evidence)
         if lease.checkpoint and "summary_evidence" in lease.checkpoint:
             result = lease.checkpoint["summary_evidence"]
+            if not permits_summary_evidence(result):
+                return ReadSlice({**result, "summary": {"status": "unavailable", "reason": "public_evidence_unverified"}})
             scope = SessionScope(session_scope.instance, session_scope.principal, session_scope.conversation,
                                  lease.task_id + ":summary") if plan else session_scope
             summary = (await self.summarizer.summarize(scope, result, can_read)
@@ -615,7 +618,7 @@ class OwnerReadTasks:
                 "comments", "thread", "subtitles", "search", "frames", "creator", "reply_candidates",
                 "favorite_state", "audio_transcription", "vision_analysis"))
                 and result.get("status") in {"partial", "complete"}
-                and result.get("authentication") != "verified_bot"):
+                and permits_summary_evidence(result)):
             return ReadSlice({"summary_evidence": result}, resume_after=0)
         return ReadSlice(result, failed=result.get("status") == "unavailable")
 
