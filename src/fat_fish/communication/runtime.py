@@ -2,6 +2,7 @@
 import asyncio
 from functools import partial
 import logging
+import json
 import sqlite3
 import time
 from dataclasses import dataclass, field
@@ -292,42 +293,58 @@ class CommunicationRuntime:
             return "该账号已有身份或业务授权，请先在原渠道解除关联或请主人撤权。", None
         return None, self.identities.invite(actor, actor, target, context=context)
 
-    async def confirm_identity_proof(self, account, bot, context, digest, occurred, *, available, receipt=None):
-        """Consume a verified private-transport proof and acknowledge only its source."""
+    async def confirm_identity_proof(self, account, bot, context, digest, occurred, *, available, acknowledge):
+        """Consume a verified private-transport proof and durably queue its receipt."""
         slot = self.connections.get(account.provider)
         if slot is None:
             raise PermissionError("Identity transport unavailable")
 
-        def online():
-            return slot.enabled and slot.provider.bot == bot and available()
-
         async with slot.lock:
-            principal = await asyncio.to_thread(
-                self.identities.confirm_scoped_invitation, account, digest, context, occurred, authorize=online)
-            if receipt is None:
+            await asyncio.to_thread(
+                self.identities.confirm_scoped_invitation, account, digest, context, occurred,
+                authorize=lambda: slot.enabled and slot.provider.bot == bot and available(),
+                acknowledge=acknowledge)
+
+    async def send_binding_receipts(self, provider, bot, context, *, available, receipt):
+        slot = self.connections.get(provider)
+        if slot is None:
+            return
+        async with slot.lock:
+            if not slot.enabled or slot.provider.bot != bot:
                 return
+            for ident, address in await asyncio.to_thread(self.identities.pending_binding_receipts, context):
+                platform, instance, subject = json.loads(address)
+                account = Account(ProviderId(platform, instance), subject)
+                if account.provider != provider:
+                    continue
+                await self._send_binding_receipt(ident, account, context, available, receipt)
 
-            def current():
-                return online() and self.identities.principal_id(account) == principal
+    async def _send_binding_receipt(self, ident, account, context, available, receipt):
+        async def allowed():
+            return (available(account.subject)
+                    and await asyncio.to_thread(self.identities.binding_receipt_allowed, ident, account, context))
 
-            async def allowed():
-                return await asyncio.to_thread(current)
-
-            scope = "identity-binding-receipt"
-            if not await self._ledger_retry(self._claim_slots, self.seen.begin_delivery, scope, digest):
-                return
-            state = "unknown"
-            try:
-                if await allowed():
-                    state = "completed" if await receipt(account, "【系统】" + IDENTITY_VERIFIED, allowed) else "unknown"
-                else:
-                    state = "terminal"
-            except NotSubmitted:
+        scope = "identity-binding-receipt"
+        claimed = await self._ledger_retry(self._claim_slots, self.seen.begin_delivery, scope, ident)
+        if not claimed:
+            # An earlier process may have submitted the message after claiming it.
+            if await asyncio.to_thread(self.seen.delivery, scope, ident) == "processing":
+                await self._ledger_retry(self._settlement_slots, self.seen.finish_delivery, scope, ident, "unknown")
+            await asyncio.to_thread(self.identities.finish_binding_receipt, ident)
+            return
+        state = "unknown"
+        try:
+            if await allowed():
+                state = "completed" if await receipt(account, "【系统】" + IDENTITY_VERIFIED, allowed) else "unknown"
+            else:
                 state = "terminal"
-            except (OSError, ValueError):
-                logger.info("Private identity receipt unavailable")
-            finally:
-                await self._ledger_retry(self._settlement_slots, self.seen.finish_delivery, scope, digest, state)
+        except NotSubmitted:
+            state = "terminal"
+        except (OSError, ValueError):
+            logger.info("Private identity receipt unavailable")
+        finally:
+            await self._ledger_retry(self._settlement_slots, self.seen.finish_delivery, scope, ident, state)
+        await asyncio.to_thread(self.identities.finish_binding_receipt, ident)
 
     async def recover_replies(self):
         async with self._reply_recovery_lock:

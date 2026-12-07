@@ -35,7 +35,9 @@ def _change(path, tables):
 def suspend_external_authority(private):
     """Retain receipts and read tasks while requiring fresh authority for external effects."""
 
-    _change(private / "ffa-mem0-identities.sqlite3", {})
+    _change(private / "ffa-mem0-identities.sqlite3", {
+        "identity_binding_outbox": ("DELETE FROM identity_binding_outbox",),
+    })
     _change(private / "ffa-external-operations.db", {
         "publication": ("""
             UPDATE publication SET state='draft', approval=NULL, expires=NULL

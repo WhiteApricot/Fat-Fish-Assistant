@@ -84,6 +84,11 @@ class IdentityDirectory:
                 person TEXT NOT NULL REFERENCES people(id), issuer TEXT NOT NULL,
                 expires REAL NOT NULL, issuer_address TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS identity_binding_outbox (
+                id TEXT PRIMARY KEY, context TEXT NOT NULL,
+                binding_id TEXT NOT NULL REFERENCES identity_bindings(binding_id) ON DELETE CASCADE,
+                expires REAL NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS platform_link_codes (
                 digest TEXT PRIMARY KEY, issuer_address TEXT NOT NULL UNIQUE,
                 principal_id TEXT NOT NULL REFERENCES people(principal_id) ON DELETE CASCADE,
@@ -311,10 +316,12 @@ class IdentityDirectory:
     def _bind(self, db, address, person, method, *, issuer=None):
         now = self.clock()
         db.execute("INSERT OR IGNORE INTO accounts(address) VALUES (?)", (address,))
+        binding = str(uuid4())
         db.execute("""INSERT INTO identity_bindings
             (binding_id,principal_id,address,verification_status,verification_method,
              verified_at,created_at,issued_by) VALUES (?,?,?,'verified',?,?,?,?)""",
-                   (str(uuid4()), person, address, method, now, now, issuer))
+                   (binding, person, address, method, now, now, issuer))
+        return binding
 
     def admit_native_member(self, account, room):
         """Enroll a private contact after current provider membership verification."""
@@ -523,13 +530,40 @@ class IdentityDirectory:
                 DELETE FROM invitations WHERE issuer_address=? AND address=? AND context=?
             """, (issuer.storage_key, target.storage_key, context)).rowcount == 1
 
-    def confirm_scoped_invitation(self, target, digest, context, occurred, *, authorize):
+    def confirm_scoped_invitation(self, target, digest, context, occurred, *, authorize, acknowledge=False):
         with self.transaction(write=True) as db:
             if not authorize():
                 raise PermissionError("Scoped invitation authority changed")
-            return self._confirm_exact_invitation(db, target, digest, context=context, occurred=occurred)
+            return self._confirm_exact_invitation(
+                db, target, digest, context=context, occurred=occurred, acknowledge=acknowledge)
 
-    def _confirm_exact_invitation(self, db, authenticated_target, digest, *, context=None, occurred=None):
+    def pending_binding_receipts(self, context):
+        with self.transaction(write=True) as db:
+            db.execute("DELETE FROM identity_binding_outbox WHERE expires<=?", (self.clock(),))
+            return db.execute("""
+                SELECT o.id, b.address FROM identity_binding_outbox o JOIN identity_bindings b USING(binding_id)
+                WHERE o.context=? ORDER BY o.expires, o.id LIMIT 8
+            """, (context,)).fetchall()
+
+    def binding_receipt_allowed(self, ident, account, context):
+        with self.transaction() as db:
+            return db.execute("""
+                SELECT 1 FROM identity_binding_outbox o JOIN identity_bindings b USING(binding_id)
+                JOIN people target_role ON b.principal_id=target_role.principal_id
+                JOIN identity_bindings sender ON sender.address=b.issued_by AND sender.revoked_at IS NULL
+                JOIN people sender_role ON sender.principal_id=sender_role.principal_id
+                WHERE o.id=? AND o.context=? AND b.address=? AND o.expires>? AND b.revoked_at IS NULL
+                    AND target_role.role>=? AND sender_role.role>=?
+                    AND (sender.principal_id=b.principal_id OR sender_role.role=?)
+            """, (ident, context, account.storage_key, self.clock(), Role.MEMBER, Role.MEMBER, Role.OWNER)
+                              ).fetchone() is not None
+
+    def finish_binding_receipt(self, ident):
+        with self.transaction(write=True) as db:
+            db.execute("DELETE FROM identity_binding_outbox WHERE id=?", (ident,))
+
+    def _confirm_exact_invitation(self, db, authenticated_target, digest, *, context=None, occurred=None,
+                                  acknowledge=False):
         row = db.execute("SELECT address, person, issuer, expires, issuer_address, context FROM invitations WHERE digest=?",
                          (digest,)).fetchone()
         now = self.clock()
@@ -548,7 +582,10 @@ class IdentityDirectory:
             raise PermissionError("Binding authorization revoked")
         if self._lookup(db, authenticated_target)[0] is not None:
             raise ValueError("Target already has an identity")
-        self._bind(db, row[0], row[1], "adapter-invitation", issuer=row[4])
+        binding = self._bind(db, row[0], row[1], "adapter-invitation", issuer=row[4])
+        if acknowledge:
+            db.execute("INSERT INTO identity_binding_outbox VALUES (?,?,?,?)",
+                       (digest, context, binding, now + 120))
         db.execute("DELETE FROM retired_accounts WHERE address=?", (row[0],))
         db.execute("DELETE FROM invitations WHERE address=?", (row[0],))
         self._audit(db, "binding-confirmed", row[0], actor=row[0],
@@ -577,6 +614,8 @@ class IdentityDirectory:
         db.execute("DELETE FROM account_members WHERE address=?", (address,))
         db.execute("INSERT OR IGNORE INTO retired_accounts VALUES (?)", (address,))
         db.execute("DELETE FROM invitations WHERE address=? OR issuer_address=?", (address, address))
+        db.execute("""DELETE FROM identity_binding_outbox WHERE binding_id IN
+                   (SELECT binding_id FROM identity_bindings WHERE address=? OR issued_by=?)""", (address, address))
         if principal:
             self._audit(db, "binding-revoked", address, actor=actor, principal=principal[0])
 

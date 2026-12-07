@@ -98,6 +98,12 @@ class ManagementTest(unittest.TestCase):
         identities.confirm_owner_challenge(issuer, identities.issue_owner_challenge(issuer))
         target_account = Account(ProviderId("bilibili", "fixture"), "456")
         identities.invite(issuer, issuer, target_account, context="fixture-bot")
+        from hashlib import sha256
+        bound = Account(ProviderId("bilibili", "fixture"), "457")
+        token = identities.invite(issuer, issuer, bound, context="fixture-receipt")
+        digest = sha256(token.encode()).hexdigest()
+        identities.confirm_scoped_invitation(bound, digest, "fixture-receipt", identities.clock(),
+                                            authorize=lambda: True, acknowledge=True)
 
         owner = Admission(authenticated=True, owner=True)
         policy = InteractionSettings(private / "ffa-external-policy.db")
@@ -148,6 +154,9 @@ class ManagementTest(unittest.TestCase):
         copied_queue = TaskStore(restored / queue.path.name)
         copied_identities = IdentityDirectory(restored / "ffa-mem0-identities.sqlite3")
         self.assertFalse(copied_identities.scoped_invitation_peers("fixture-bot"))
+        self.assertTrue(identities.pending_binding_receipts("fixture-receipt"))
+        self.assertFalse(copied_identities.pending_binding_receipts("fixture-receipt"))
+        self.assertEqual(copied_identities.principal_id(bound), identities.principal_id(bound))
         self.assertEqual(identities.scoped_invitation_peers("fixture-bot"), ("456",))
         self.assertEqual(copied_queue.status("room", read)["state"], "queued")
         self.assertEqual(copied_queue.status("room", audio)["state"], "cancelled")

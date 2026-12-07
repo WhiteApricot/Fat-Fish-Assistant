@@ -169,12 +169,17 @@ class BiliDmService:
                         await runtime.confirm_identity_proof(
                             target, bot, context, proof["digest"], proof["ts"],
                             available=lambda: self.binding_enabled() and self.binding_allowed(peer),
-                            receipt=self.binding_receipt)
+                            acknowledge=self.binding_receipt is not None)
                     except (PermissionError, ValueError):
                         continue
                     break
             except (OSError, ValueError, sqlite3.Error):
                 logger.warning("Bilibili private binding proof unavailable")
+        if self.binding_receipt is not None:
+            await runtime.send_binding_receipts(
+                address, bot, context,
+                available=lambda peer: self.binding_enabled() and self.binding_allowed(peer),
+                receipt=self.binding_receipt)
 
     async def _poll_peer(self, runtime, peer, revision):
         scope = {"instance": self.instance, "bot": self.access.bot, "peer": peer}

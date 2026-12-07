@@ -70,7 +70,11 @@ class BiliIdentityBindingTests(unittest.IsolatedAsyncioTestCase):
             access = BiliAccessStore(root / "policy.db", "123")
             proofs = AsyncMock(return_value=())
             ordinary = AsyncMock()
-            receipt = AsyncMock(return_value=True)
+            async def deliver(account, body, allowed):
+                self.assertTrue(await allowed())
+                return True
+
+            receipt = AsyncMock(side_effect=deliver)
             enabled = True
             service = BiliDmService(instance="fixture", access=access, inbox=inbox, fetch_page=AsyncMock(),
                                     authorize_scope=AsyncMock(return_value=True), handle=ordinary,
@@ -116,17 +120,25 @@ class BiliIdentityBindingTests(unittest.IsolatedAsyncioTestCase):
             enabled = True
             proofs.side_effect = None
             proofs.return_value = ({"digest": digest, "ts": int(identities.clock())},)
-            await service.poll_once(runtime)
+            # Binding commits, then the original process exits before it claims the receipt.
+            with patch.object(runtime, "send_binding_receipts", AsyncMock()):
+                await service.poll_once(runtime)
             self.assertEqual(identities.principal_id(target), identities.principal_id(owner))
             self.assertFalse(identities.scoped_invitation_peers(service.binding_context))
+            receipt.assert_not_awaited()
+            from fat_fish.core.identity import IdentityDirectory
+            reopened = IdentityDirectory(identities.path)
+            self.assertEqual(reopened.pending_binding_receipts(service.binding_context),
+                             [(digest, target.storage_key)])
             await service.poll_once(runtime)
+            self.assertFalse(reopened.pending_binding_receipts(service.binding_context))
             self.assertEqual(proofs.await_count, 3)
             proofs.assert_awaited_with(bot="123", peer="456")
             receipt.assert_awaited_once()
             account, body, allowed = receipt.await_args.args
             self.assertEqual((account, body), (target, "【系统】账号验证已完成。"))
             self.assertEqual(runtime.seen.delivery("identity-binding-receipt", digest), "completed")
-            self.assertTrue(await allowed())
+            self.assertFalse(await allowed())
             ordinary.assert_not_awaited()
             service.fetch_page.assert_not_awaited()
             self.assertIsNone(inbox.cursor("fixture", "123", "456"))
@@ -145,11 +157,25 @@ class BiliIdentityBindingTests(unittest.IsolatedAsyncioTestCase):
             second_token = re.search(r"/link ([A-Za-z0-9_-]{43})", legacy)[1]
             second_digest = hashlib.sha256(second_token.encode()).hexdigest()
             proofs.return_value = ({"digest": second_digest, "ts": int(identities.clock())},)
+            receipt.side_effect = None
             receipt.return_value = False
             await service.poll_once(runtime)
             await service.poll_once(runtime)
             self.assertEqual(identities.principal_id(Account(address, "459")), identities.principal_id(owner))
             self.assertEqual(runtime.seen.delivery("identity-binding-receipt", second_digest), "unknown")
+            self.assertEqual(receipt.await_count, 2)
+
+            # A crash after claim leaves transmission uncertain and must not resend.
+            legacy = await gateway._bili_bind(runtime, message, admission, ("460",))
+            last_token = re.search(r"/link ([A-Za-z0-9_-]{43})", legacy)[1]
+            last_digest = hashlib.sha256(last_token.encode()).hexdigest()
+            proofs.return_value = ({"digest": last_digest, "ts": int(identities.clock())},)
+            with patch.object(runtime, "send_binding_receipts", AsyncMock()):
+                await service.poll_once(runtime)
+            runtime.seen.begin_delivery("identity-binding-receipt", last_digest)
+            await service.poll_once(runtime)
+            self.assertEqual(runtime.seen.delivery("identity-binding-receipt", last_digest), "unknown")
+            self.assertFalse(reopened.pending_binding_receipts(service.binding_context))
             self.assertEqual(receipt.await_count, 2)
 
 
