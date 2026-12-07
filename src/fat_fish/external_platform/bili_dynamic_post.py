@@ -52,7 +52,8 @@ class WhaleTextPublisher:
             raise NotSubmitted("preflight")
         bridge = Path(__file__).with_name("bili_dynamic_revision.mjs")
         params = {"target": payload["target"], "body": payload["body"],
-                  "previous": payload["previous_body"], "published": payload["published_at"]}
+                  "previous": payload["previous_body"], "published": payload["published_at"],
+                  "original_image": payload.get("original_image")}
         with tool_scratch("ffa-bili-edit-") as directory:
             method = "publication/delete" if deleting else "publication/edit"
             await self._request(bridge, method, params, authorize, directory)

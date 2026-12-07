@@ -1230,6 +1230,7 @@ class PlatformGateway:
         from fat_fish.external_platform.bili_dynamic_detail import WhalePublicDynamicReader
         from fat_fish.external_platform.bili_dynamic_post import WhaleTextPublisher
         from fat_fish.external_platform.dynamic_revision import DynamicRevision
+        from fat_fish.external_platform.image_publication import image_description
         from fat_fish.external_platform.publication import PublicationStore
         from fat_fish.integrations.bilibili_read import resolve
 
@@ -1237,7 +1238,7 @@ class PlatformGateway:
                  "/bili revise delete <动态链接>、/bili revise preview <ID> [pdf|word|text]、"
                  "/bili revise <approve|send|reconcile> <ID> <版本> <指纹>")
         action = args[0] if args else ""
-        if len(args) < 2:
+        if len(args) < 2 or message.media:
             return usage
         principal = admission.principal_id
         operation = args[1]
@@ -1267,7 +1268,8 @@ class PlatformGateway:
                 if enabled_flag is None or os.getenv(enabled_flag) != "1":
                     return "此实例尚未开启该动态变更，或没有可用草稿。"
                 adapter = WhaleTextPublisher(cli.parent, os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "", uid)
-            service = DynamicRevision(ledger, reader.read, adapter.revise if adapter is not None else None, account=uid)
+            service = DynamicRevision(ledger, reader.read, adapter.revise if adapter is not None else None,
+                                      account=uid, read_image=reader.read_image)
         except ValueError:
             return "尚未配置独立 Bot 动态工具。"
 
@@ -1295,8 +1297,8 @@ class PlatformGateway:
         preview_format = "pdf"
         if action == "edit" and len(args) >= 3:
             reference = resolve(operation)
-            if reference is None or reference.kind != "dynamic" or message.media:
-                return "请输入 Bot 自己已发布的纯文本动态链接和编辑后的完整正文。"
+            if reference is None or reference.kind != "dynamic":
+                return "请输入 Bot 自己已发布的纯文本或单图动态链接与新正文。"
             operation = message.event_id
             body = message.text.split(maxsplit=3)[-1]
             try:
@@ -1306,7 +1308,7 @@ class PlatformGateway:
         elif action == "delete" and len(args) == 2 and not message.media:
             reference = resolve(operation)
             if reference is None or reference.kind != "dynamic":
-                return "请输入 Bot 自己已发布的纯文本动态链接。"
+                return "请输入 Bot 自己已发布的纯文本或单图动态链接。"
             operation = message.event_id
             try:
                 await service.prepare_delete(principal, operation, reference.native_id, authorize=authorized)
@@ -1341,11 +1343,21 @@ class PlatformGateway:
         deleting = document["kind"] == "bilibili_dynamic_delete"
         operation_name = "删除" if deleting else "编辑"
         revised_text = "" if deleting else f"\n新正文\n{document['body']}\n"
+        image = None
+        image_note = ""
+        if "original_image" in document:
+            image = await asyncio.to_thread(ledger.image_asset, principal, operation, version, digest)
+            if image_description(image) != document["preview_asset"]:
+                return "原图预览已经不可用，需重新从原动态发起变更。"
+            original = document["original_image"]
+            effect = "将随动态删除" if deleting else "编辑后原样保留"
+            image_note = f"原图 {original['width']}×{original['height']} · {effect}\n"
         preview = (f"{operation_name}已发布的 B 站公开动态 · 版本 {version}\n"
-                   f"https://www.bilibili.com/opus/{document['target']}\n"
+                   f"https://www.bilibili.com/opus/{document['target']}\n发布账号 UID {uid}\n{image_note}"
                    f"原正文\n{document['previous_body']}\n{revised_text}\n"
                    f"确认命令：/bili revise approve {operation} {version} {digest}")
-        artifact = await self._deliver_publication_preview(runtime, message, event, preview_format, preview, authorized)
+        artifact = await self._deliver_publication_preview(runtime, message, event, preview_format, preview, authorized,
+                                                          image=image)
         if artifact is None:
             return f"未确认完整变更预览送达。可用 /bili revise preview {operation} 查看。"
         if await asyncio.to_thread(authorized):

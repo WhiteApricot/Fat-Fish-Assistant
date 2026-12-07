@@ -3,10 +3,9 @@
 import asyncio
 import base64
 import binascii
-from io import BytesIO
 from urllib.parse import urlsplit
 
-from fat_fish.external_platform.image_publication import image_description
+from fat_fish.external_platform.image_publication import normalize_image
 from fat_fish.integrations.text_files import fetch_bytes
 
 _INPUT_LIMIT = 3 * 1024 * 1024
@@ -52,28 +51,3 @@ async def publication_image(event, platform, allowed):
     if not await asyncio.to_thread(allowed):
         raise PermissionError("Publication image authorization changed")
     return await asyncio.to_thread(normalize_image, raw)
-
-
-def normalize_image(raw):
-    from PIL import Image, ImageOps
-
-    if not 0 < len(raw) <= _INPUT_LIMIT:
-        raise ValueError("Image exceeds input budget")
-    try:
-        with Image.open(BytesIO(raw), formats=("PNG", "JPEG", "WEBP")) as source:
-            if (source.width * source.height > 8_000_000 or max(source.size) > 8192
-                    or getattr(source, "n_frames", 1) != 1):
-                raise ValueError("Image dimension or frame budget exceeded")
-            oriented = ImageOps.exif_transpose(source)
-            image = oriented.convert("RGBA" if "A" in oriented.getbands() or "transparency" in oriented.info else "RGB")
-    except (OSError, Image.DecompressionBombError) as error:
-        raise ValueError("Invalid publication image") from error
-    image.info.clear()
-    for size in (1600, 1024, 640):
-        image.thumbnail((size, size))
-        output = BytesIO()
-        image.save(output, format="PNG")
-        result = output.getvalue()
-        if image_description(result) is not None:
-            return result
-    raise ValueError("Normalized image exceeds the publication size limit")

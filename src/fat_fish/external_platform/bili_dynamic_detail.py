@@ -26,6 +26,20 @@ class WhalePublicDynamicReader:
             raise ValueError("Invalid Bilibili dynamic ID")
         return await _finish_blocking_read(self._run, dynamic_id, home, whale_tool_environment(home), account)
 
+    async def read_image(self, url):
+        import aiohttp
+
+        from fat_fish.external_platform.image_publication import normalize_image, public_image_url
+        from fat_fish.integrations.text_files import fetch_bytes
+
+        if not public_image_url(url):
+            raise ValueError("Unverified dynamic image source")
+        try:
+            raw = await fetch_bytes(url, 3 * 1024 * 1024, allow_url=lambda value: value == url)
+        except aiohttp.ClientError as error:
+            raise OSError("Public dynamic image unavailable") from error
+        return await _finish_blocking_read(normalize_image, raw)
+
     async def read(self, dynamic_id):
         if not isinstance(dynamic_id, str) or not re.fullmatch(r"[1-9][0-9]{0,23}", dynamic_id):
             raise ValueError("Invalid Bilibili dynamic ID")

@@ -2,12 +2,14 @@
 
 import asyncio
 import hashlib
+from io import BytesIO
 import json
 import math
 import re
 
 from fat_fish.communication.model import NotSubmitted
 from fat_fish.integrations.bilibili_read import dynamic_timestamp
+from fat_fish.memory.experience import contains_secret
 
 
 _ID = re.compile(r"[1-9][0-9]{0,23}")
@@ -25,9 +27,78 @@ def image_description(content):
     return {"sha256": hashlib.sha256(content).hexdigest(), "width": width, "height": height}
 
 
+def public_image_url(value):
+    return isinstance(value, str) and _CDN.fullmatch(value) is not None
+
+def normalize_image(raw):
+    from PIL import Image, ImageOps
+
+    if not 0 < len(raw) <= 3 * 1024 * 1024:
+        raise ValueError("Image exceeds input budget")
+    try:
+        with Image.open(BytesIO(raw), formats=("PNG", "JPEG", "WEBP")) as source:
+            if (source.width * source.height > 8_000_000 or max(source.size) > 8192
+                    or getattr(source, "n_frames", 1) != 1):
+                raise ValueError("Image dimension or frame budget exceeded")
+            oriented = ImageOps.exif_transpose(source)
+            image = oriented.convert("RGBA" if "A" in oriented.getbands() or "transparency" in oriented.info else "RGB")
+    except (OSError, Image.DecompressionBombError) as error:
+        raise ValueError("Invalid publication image") from error
+    image.info.clear()
+    for size in (1600, 1024, 640):
+        image.thumbnail((size, size))
+        output = BytesIO()
+        image.save(output, format="PNG")
+        result = output.getvalue()
+        if image_description(result) is not None:
+            return result
+    raise ValueError("Normalized image exceeds the publication size limit")
+
+
 def _mapping(parent, key):
     value = parent.get(key)
     return value if isinstance(value, dict) else {}
+
+
+def public_single_image_snapshot(detail, *, dynamic_id, account):
+    if not isinstance(detail, dict) or type(detail.get("code")) is not int or detail["code"] != 0:
+        return None
+    item = _mapping(_mapping(detail, "data"), "item")
+    modules = _mapping(item, "modules")
+    author = _mapping(modules, "module_author")
+    dynamic = _mapping(modules, "module_dynamic")
+    body = _mapping(dynamic, "desc").get("text")
+    published = dynamic_timestamp(author.get("pub_ts"))
+    if (item.get("id_str") != dynamic_id or item.get("type") != "DYNAMIC_TYPE_DRAW"
+            or str(author.get("mid")) != account or published is None or item.get("orig")
+            or dynamic.get("additional") is not None or not isinstance(body, str)
+            or len(body.encode()) > 1500 or contains_secret(body)):
+        return None
+    major = _mapping(dynamic, "major")
+    if major.get("type") == "MAJOR_TYPE_DRAW":
+        entries = _mapping(major, "draw").get("items")
+    elif major.get("type") == "MAJOR_TYPE_OPUS":
+        opus = _mapping(major, "opus")
+        if opus.get("title") or _mapping(opus, "summary").get("text", body) != body:
+            return None
+        entries = opus.get("pics")
+    else:
+        return None
+    if not isinstance(entries, list) or len(entries) != 1 or not isinstance(entries[0], dict):
+        return None
+    picture = entries[0]
+    src = picture.get("src")
+    url = picture.get("url")
+    if src and url and src != url:
+        return None
+    image = {"url": src or url, "width": picture.get("width"), "height": picture.get("height")}
+    return (body, published, image) if valid_public_image(image) else None
+
+
+def valid_public_image(image):
+    return (isinstance(image, dict) and set(image) == {"url", "width", "height"}
+            and public_image_url(image["url"])
+            and all(type(image[axis]) is int and 1 <= image[axis] <= 1600 for axis in ("width", "height")))
 
 
 class ImagePublication:
@@ -91,7 +162,7 @@ class ImagePublication:
         if "create" not in stages or not isinstance(receipt, dict):
             return "unknown"
         native_id, image = receipt.get("id"), receipt.get("image")
-        if not isinstance(native_id, str) or not _ID.fullmatch(native_id) or not isinstance(image, str) or not _CDN.fullmatch(image):
+        if not isinstance(native_id, str) or not _ID.fullmatch(native_id) or not public_image_url(image):
             return "unknown"
         if not await asyncio.to_thread(self.ledger.remember_submission, owner, operation, version, digest,
                                        native_id=native_id, account=self.account, submitted_at=stages["create"],
@@ -130,23 +201,10 @@ class ImagePublication:
         return "succeeded" if settled else "unknown"
 
     def _matches(self, response, native_id, body, image, asset, submitted_at, now):
-        if not isinstance(response, dict) or type(response.get("code")) is not int or response["code"] != 0:
+        snapshot = public_single_image_snapshot(response, dynamic_id=native_id, account=self.account)
+        if not snapshot:
             return False
-        item = _mapping(_mapping(response, "data"), "item")
-        modules = _mapping(item, "modules")
-        author = _mapping(modules, "module_author")
-        dynamic = _mapping(modules, "module_dynamic")
-        major = _mapping(dynamic, "major")
-        published_at = dynamic_timestamp(author.get("pub_ts"))
-        if (item.get("id_str") != native_id or item.get("type") != "DYNAMIC_TYPE_DRAW"
-                or str(author.get("mid")) != self.account or _mapping(dynamic, "desc").get("text") != body
-                or major.get("type") != "MAJOR_TYPE_DRAW" or published_at is None
-                or not math.floor(submitted_at) <= published_at <= math.floor(now)):
-            return False
-        images = _mapping(major, "draw").get("items")
-        if not isinstance(images, list) or len(images) != 1 or not isinstance(images[0], dict):
-            return False
-        remote = images[0]
-        return (remote.get("src") == image and type(remote.get("width")) is int
-                and type(remote.get("height")) is int and remote["width"] == asset["width"]
-                and remote["height"] == asset["height"])
+        caption, published, picture = snapshot
+        expected = {"url": image, "width": asset["width"], "height": asset["height"]}
+        return (caption == body and picture == expected
+                and math.floor(submitted_at) <= published <= math.floor(now))

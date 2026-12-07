@@ -94,11 +94,15 @@ class PublicationStore:
         return body, hashlib.sha256(body.encode()).hexdigest()
 
     def save(self, owner, operation, payload, *, previous_version, image=None):
-        if isinstance(payload, dict) and payload.get("kind") == "bilibili_dynamic_image":
+        if isinstance(payload, dict) and (
+                payload.get("kind") == "bilibili_dynamic_image" or "original_image" in payload):
             from fat_fish.external_platform.image_publication import image_description
 
             asset = image_description(image)
-            if asset is None or payload.get("media") != [asset]:
+            expected = (payload.get("media") == [asset] if payload.get("kind") == "bilibili_dynamic_image"
+                        else payload.get("kind") in {"bilibili_dynamic_edit", "bilibili_dynamic_delete"}
+                        and payload.get("preview_asset") == asset)
+            if asset is None or not expected:
                 raise ValueError("Publication image does not match the version")
         elif image is not None:
             raise ValueError("Unexpected publication image")
@@ -167,7 +171,8 @@ class PublicationStore:
             if not db.execute("""
                 UPDATE publication SET state='previewed'
                 WHERE id=? AND owner=? AND version=? AND digest=? AND state='draft'
-                  AND (json_extract(body, '$.kind') IS NOT 'bilibili_dynamic_image'
+                  AND ((json_extract(body, '$.kind') IS NOT 'bilibili_dynamic_image'
+                        AND json_type(body, '$.original_image') IS NULL)
                        OR (? AND EXISTS (SELECT 1 FROM publication_image_asset AS asset
                                          WHERE asset.id=publication.id AND asset.version=publication.version
                                            AND asset.expires>?)))
@@ -185,7 +190,8 @@ class PublicationStore:
             if not db.execute("""
                 UPDATE publication SET state='approved', approval=?, expires=?
                 WHERE id=? AND owner=? AND version=? AND digest=? AND state='previewed'
-                  AND (json_extract(body, '$.kind') IS NOT 'bilibili_dynamic_image'
+                  AND ((json_extract(body, '$.kind') IS NOT 'bilibili_dynamic_image'
+                        AND json_type(body, '$.original_image') IS NULL)
                        OR EXISTS (SELECT 1 FROM publication_image_asset AS asset
                                  WHERE asset.id=publication.id AND asset.version=publication.version AND asset.expires>?))
             """, (event, expires, operation, owner, version, digest, self.clock())).rowcount:
@@ -202,7 +208,8 @@ class PublicationStore:
             row = db.execute("""
                 UPDATE publication SET state='unknown'
                 WHERE id=? AND owner=? AND version=? AND digest=? AND state='approved' AND expires>?
-                AND (json_extract(body, '$.kind') IS NOT 'bilibili_dynamic_image'
+                AND ((json_extract(body, '$.kind') IS NOT 'bilibili_dynamic_image'
+                        AND json_type(body, '$.original_image') IS NULL)
                      OR EXISTS (SELECT 1 FROM publication_image_asset AS asset WHERE asset.id=publication.id
                                AND asset.version=publication.version AND asset.expires>?))
                 AND NOT EXISTS (

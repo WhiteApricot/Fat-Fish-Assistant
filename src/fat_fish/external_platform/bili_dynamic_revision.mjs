@@ -14,10 +14,14 @@ const call = JSON.parse((await lines.next()).value)
 const deleting = call.method === 'publication/delete'
 if (call.jsonrpc !== '2.0' || (!deleting && call.method !== 'publication/edit') ||
     !Number.isSafeInteger(call.id)) process.exit(2)
-const { target, body, previous, published } = call.params ?? {}
+const { target, body, previous, published, original_image: image = null } = call.params ?? {}
+const validImage = image === null || (Object.keys(image ?? {}).sort().join(',') === 'height,url,width' &&
+  typeof image.url === 'string' &&
+  /^https:\/\/i[012]\.hdslb\.com\/bfs\/new_dyn\/[a-zA-Z0-9/_-]+\.(?:png|jpg|jpeg|webp)$/.test(image.url) &&
+  [image.width, image.height].every(x => Number.isInteger(x) && x > 0 && x <= 1600))
 const validBody = deleting ? body === null : typeof body === 'string' && body.trim() &&
   !body.includes('\r') && Buffer.byteLength(body) <= 1500 && previous !== body
-if (!id.test(target ?? '') || !validBody || typeof previous !== 'string' ||
+if (!id.test(target ?? '') || !validBody || !validImage || typeof previous !== 'string' ||
     !Number.isSafeInteger(published) || published < 1) process.exit(2)
 
 const origin = 'https://api.bilibili.com'
@@ -59,18 +63,35 @@ function allowedWrite(url, options, csrf) {
   const contents = request?.content?.contents
   return proposed.dyn_id_str === target && proposed.csrf === csrf &&
     Object.keys(proposed).sort().join(',') === 'csrf,dyn_id_str,dyn_req' &&
-    Object.keys(request ?? {}).sort().join(',') === 'content,meta,scene' &&
-    request?.scene === 1 && Array.isArray(contents) && contents.length === 1 &&
-    contents[0].type === 1 && contents[0].raw_text === body && contents[0].biz_id === ''
+    Object.keys(request ?? {}).sort().join(',') === (image ? 'content,meta,pics,scene' : 'content,meta,scene') &&
+    request?.scene === (image ? 2 : 1) && Array.isArray(contents) && contents.length === 1 &&
+    contents[0].type === 1 && contents[0].raw_text === body && contents[0].biz_id === '' &&
+    (!image || (Array.isArray(request.pics) && request.pics.length === 1 &&
+      Object.keys(request.pics[0] ?? {}).sort().join(',') === 'img_height,img_src,img_width' &&
+      request.pics[0].img_src === image.url && request.pics[0].img_width === image.width &&
+      request.pics[0].img_height === image.height))
 }
 
 function approvedOriginal(detail) {
   const item = detail.data?.item
   const author = item?.modules?.module_author
   const dynamic = item?.modules?.module_dynamic
-  return detail.code === 0 && item?.id_str === target && item.type === 'DYNAMIC_TYPE_WORD' &&
-    String(author?.mid) === uid && String(author?.pub_ts) === String(published) &&
-    dynamic?.desc?.text === previous && dynamic?.major == null && dynamic?.additional == null && !item.orig
+  if (detail.code !== 0 || item?.id_str !== target || String(author?.mid) !== uid ||
+      String(author?.pub_ts) !== String(published) || !dynamic || dynamic.additional != null || item.orig)
+    return false
+  if (!image) return item.type === 'DYNAMIC_TYPE_WORD' && dynamic.desc?.text === previous && dynamic.major == null
+  if (item.type !== 'DYNAMIC_TYPE_DRAW') return false
+  const major = dynamic.major
+  const draw = major?.type === 'MAJOR_TYPE_DRAW' ? major.draw : null
+  const opus = major?.type === 'MAJOR_TYPE_OPUS' ? major.opus : null
+  if (opus?.title || (dynamic.desc?.text ?? opus?.summary?.text) !== previous ||
+      (typeof opus?.summary?.text === 'string' && opus.summary.text !== previous)) return false
+  const entries = draw ? draw.items : opus?.pics
+  if (!Array.isArray(entries) || entries.length !== 1 || !entries[0]) return false
+  const picture = entries[0]
+  if (picture.src && picture.url && picture.src !== picture.url) return false
+  return (picture.src ?? picture.url) === image.url &&
+    picture.width === image.width && picture.height === image.height
 }
 
 async function run() {
@@ -101,8 +122,16 @@ async function run() {
           url.searchParams.get('id') === target && url.searchParams.get('features') === 'itemOpusStyle' &&
           !detailVerified && !attempt) {
         const response = await fetch(address, { ...options, redirect: 'error' })
-        if (!response.ok || !approvedOriginal(await response.clone().json())) throw new Error('Approved source changed')
+        const detail = await response.clone().json()
+        if (!response.ok || !approvedOriginal(detail)) throw new Error('Approved source changed')
         detailVerified = true
+        // The pinned edit tool consumes pics/url even when Bilibili returns draw/items/src.
+        if (image && !deleting) {
+          const major = detail.data.item.modules.module_dynamic.major
+          const media = major.type === 'MAJOR_TYPE_DRAW' ? major.draw : major.opus
+          media.pics = [{ url: image.url, width: image.width, height: image.height }]
+          return Response.json(detail)
+        }
         return response
       }
       if (method !== 'POST' || !detailVerified || attempt || !allowedWrite(url, options, cred.bili_jct)) {

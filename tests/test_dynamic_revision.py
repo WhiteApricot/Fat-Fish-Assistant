@@ -82,3 +82,64 @@ class DynamicRevisionTests(unittest.IsolatedAsyncioTestCase):
             await self.revision.prepare_edit("owner", "operation", "55", "new", authorize=lambda: False)
         self.assertIsNone(self.ledger.draft("owner", "operation"))
         self.submit.assert_not_awaited()
+
+    def image_detail(self, text, *, url="https://i0.hdslb.com/bfs/new_dyn/original.png", count=1):
+        result = detail(text)
+        item = result["data"]["item"]
+        item["type"] = "DYNAMIC_TYPE_DRAW"
+        image = {"src": url, "width": 1, "height": 1}
+        item["modules"]["module_dynamic"]["major"] = {"type": "MAJOR_TYPE_DRAW", "draw": {"items": [image] * count}}
+        return result
+
+    def setup_image(self):
+        from base64 import b64decode
+
+        self.png = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2Zt8AAAAASUVORK5CYII=")
+        self.reader.return_value = self.image_detail("original")
+        self.revision.read_image = AsyncMock(return_value=self.png)
+
+    def approve_image(self, version, digest):
+        self.assertFalse(self.ledger.previewed("owner", "operation", version, digest))
+        self.assertTrue(self.ledger.previewed("owner", "operation", version, digest, artifact=("pdf", "f" * 64)))
+        self.assertTrue(self.ledger.approve("owner", "operation", version, digest, "image-approval", expires=180))
+
+    async def test_image_edit_requires_full_preview_and_matching_readback(self):
+        self.setup_image()
+        args = await self.revision.prepare_edit("owner", "operation", "55", "next", authorize=lambda: True)
+        self.assertEqual(self.ledger.image_asset("owner", "operation", *args), self.png)
+        self.approve_image(*args)
+        self.assertEqual(await self.revision.dispatch("owner", "operation", *args, authorize=lambda: True), "unknown")
+        self.reader.return_value = self.image_detail("next", url="https://i0.hdslb.com/bfs/new_dyn/changed.png")
+        self.assertEqual(await self.revision.reconcile("owner", "operation", *args, authorize=lambda: True), "unknown")
+        self.reader.return_value = self.image_detail("next")
+        self.revision.read_image.return_value = self.png + b"changed fixture"
+        self.assertEqual(await self.revision.reconcile("owner", "operation", *args, authorize=lambda: True), "unknown")
+        self.revision.read_image.return_value = self.png
+        self.assertEqual(await self.revision.reconcile("owner", "operation", *args, authorize=lambda: True), "succeeded")
+        self.submit.assert_awaited_once()
+
+    async def test_image_delete_stops_if_original_cdn_bytes_changed(self):
+        self.setup_image()
+        args = await self.revision.prepare_delete("owner", "operation", "55", authorize=lambda: True)
+        self.approve_image(*args)
+        self.revision.read_image.return_value = self.png + b"changed fixture"
+        self.assertEqual(await self.revision.dispatch("owner", "operation", *args, authorize=lambda: True), "not_submitted")
+        self.submit.assert_not_awaited()
+
+    async def test_image_delete_requires_exact_readback_and_never_reuploads(self):
+        self.setup_image()
+        args = await self.revision.prepare_delete("owner", "operation", "55", authorize=lambda: True)
+        self.approve_image(*args)
+        self.reader.return_value = {"code": -404}
+        self.assertEqual(await self.revision.dispatch("owner", "operation", *args, authorize=lambda: True), "unknown")
+        self.reader.return_value = {"http_status": 410, "dynamic_id": "55", "authentication": "anonymous"}
+        self.assertEqual(await self.revision.reconcile("owner", "operation", *args, authorize=lambda: True), "succeeded")
+        self.assertEqual(self.revision.read_image.await_count, 2)
+        self.submit.assert_awaited_once()
+
+    async def test_multiple_images_never_become_single_image_preview(self):
+        self.setup_image()
+        self.reader.return_value = self.image_detail("original", count=2)
+        with self.assertRaises(ValueError):
+            await self.revision.prepare_delete("owner", "operation", "55", authorize=lambda: True)
+        self.revision.read_image.assert_not_awaited()
