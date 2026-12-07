@@ -2,6 +2,7 @@
 
 import asyncio
 from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import re
@@ -12,8 +13,16 @@ from fat_fish.external_platform.bili_reply_candidates import revalidate_reply_ca
 from fat_fish.external_platform.comment_publication import CommentPublication
 from fat_fish.external_platform.policy import Admission
 from fat_fish.external_platform.publication import PublicationStore
-from fat_fish.integrations.bilibili_read import resolve
+from fat_fish.integrations.bilibili_read import read_target, resolve
 from fat_fish.memory.experience import sensitive_information
+
+
+def public_video_commentable(evidence):
+    return (evidence.get("status") == "complete" and evidence.get("authentication") == "anonymous"
+            and evidence.get("reading_mode") == "public_subtitles"
+            and evidence.get("summary", {}).get("status") == "generated"
+            and evidence.get("source", {}).get("kind") == "video"
+            and CommentIntent._id(evidence.get("metadata", {}).get("aid")))
 
 
 class AutonomousComments:
@@ -55,8 +64,14 @@ class AutonomousComments:
 
         target = evidence.get("source", {}).get("url")
         reference = resolve(target) if isinstance(target, str) else None
-        coords = evidence.get("metadata", {}).get("comment_target") or {}
-        if reference is None or reference.url != target or reference.kind != "dynamic" or not isinstance(coords, dict):
+        if reference is None or reference.url != target:
+            return {"state": "unsupported_target"}
+        metadata = evidence.get("metadata", {})
+        if reference.kind == "video" and public_video_commentable(evidence):
+            coords = {"oid": metadata["aid"], "type": 1}
+        elif reference.kind == "dynamic" and isinstance(metadata.get("comment_target"), dict):
+            coords = metadata["comment_target"]
+        else:
             return {"state": "unsupported_target"}
         cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
         bot = os.getenv("FFA_BILI_BOT_UID") or ""
@@ -68,6 +83,15 @@ class AutonomousComments:
 
         if not await asyncio.to_thread(still_authorized):
             return {"state": "revoked"}
+        if reference.kind == "video":
+            fresh = json.loads(await read_target(target, public_only=True))
+            current = fresh.get("metadata", {})
+            if (fresh.get("authentication") != "anonymous" or fresh.get("source") != evidence.get("source")
+                    or any(current.get(field) != metadata.get(field)
+                           for field in ("aid", "parts", "part_count", "duration_seconds"))):
+                return {"state": "evidence_changed"}
+            if not await asyncio.to_thread(still_authorized):
+                return {"state": "revoked"}
         try:
             intent = CommentIntent(reference.url, coords.get("oid"), coords.get("type"), body)
             publisher = WhaleCommentPublisher(cli.parent, os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "", bot)

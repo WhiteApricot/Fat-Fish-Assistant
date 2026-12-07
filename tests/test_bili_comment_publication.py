@@ -324,6 +324,17 @@ class AutonomousLikePolicyTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CommentPublicationTests(unittest.IsolatedAsyncioTestCase):
+    def test_video_autonomous_comment_requires_anonymous_completed_subtitle_and_generated_summary(self):
+        from fat_fish.external_platform.autonomous_comments import public_video_commentable
+
+        evidence = {"status": "complete", "authentication": "anonymous", "reading_mode": "public_subtitles",
+                    "summary": {"status": "generated"}, "source": {"kind": "video"}, "metadata": {"aid": "5"}}
+        self.assertTrue(public_video_commentable(evidence))
+        for change in ({"status": "partial"}, {"authentication": "verified_bot"},
+                       {"summary": {"status": "unavailable"}}, {"metadata": {"aid": "invalid"}}):
+            with self.subTest(change=change):
+                self.assertFalse(public_video_commentable({**evidence, **change}))
+
     def setUp(self):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)

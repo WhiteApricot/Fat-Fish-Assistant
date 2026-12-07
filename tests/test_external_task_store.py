@@ -743,7 +743,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             result = tasks.status(event, "owner", good)["result"]
             self.assertEqual(result["origin"], "bot_exploration")
             self.assertEqual(result["summary"]["status"], "generated")
-            read.assert_awaited_once_with(url.rstrip('/'), include_comments=True, public_only=True)
+            read.assert_awaited_once_with(url.rstrip('/'), include_comments=True, public_only=True, read_subtitles=True)
 
             revoked = tasks.submit_exploration(replace(event, message_id="9"), "owner")
             self.assertTrue(await tasks.scheduler.executor.run_once())

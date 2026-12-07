@@ -104,9 +104,42 @@ class BilibiliReadTests(unittest.TestCase):
                 self.assertEqual(invoke.call_args.args[0][-2:], [str(root), reference.native_id])
                 self.assertEqual(invoke.call_args.kwargs["env"]["HOME"], str(anonymous))
                 self.assertNotIn("DEEPSEEK_API_KEY", invoke.call_args.kwargs["env"])
+                subtitle = SimpleNamespace(returncode=0, stdout=json.dumps({
+                    "bvid": reference.native_id, "cid": "99", "language": "ai-zh",
+                    "body": [{"from": 0, "to": 15, "content": "公开字幕样本"}],
+                }))
+                invoke.side_effect = [result, subtitle]
+                read = read_public_video(reference, read_subtitles=True)
+                self.assertEqual(read["status"], "complete")
+                self.assertEqual(read["text"], "公开字幕样本")
+                self.assertEqual(invoke.call_args.args[0][-3:], [str(root), reference.native_id, "99"])
+                self.assertEqual(invoke.call_args.kwargs["env"]["HOME"], str(anonymous))
+                invoke.side_effect = None
                 video["bvid"] = "BV1FAke00000"
                 result.stdout = json.dumps({"code": 0, "data": video})
                 self.assertEqual(read_public_video(reference)["status"], "unavailable")
+
+    def test_anonymous_subtitles_require_exact_source_and_actual_coverage(self):
+        from fat_fish.integrations.bilibili_read import project_public_video_reading
+
+        reference = resolve("https://www.bilibili.com/video/BV1xx411c7mD")
+        metadata = {"parts": [{"cid": "99", "duration_seconds": 16}]}
+        payload = {"bvid": reference.native_id, "cid": "99", "language": "ai-zh", "body": [
+            {"from": 0.1, "to": 4, "content": "清空待办。"},
+            {"from": 6, "to": 15, "content": "又有新任务。"},
+        ]}
+        result = project_public_video_reading(reference, metadata, payload)
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["reading_mode"], "public_subtitles")
+        self.assertIn("未核验画面、音频", result["coverage"])
+        self.assertEqual(result["subtitles"]["coverage_end_seconds"], 15)
+        self.assertEqual(project_public_video_reading(reference, metadata, {**payload, "cid": "98"}),
+                         {"subtitle_read": "source_unverified"})
+        for body in (payload["body"][:1], [{"from": 0, "to": 16, "content": "手机号：例"}],
+                     [{"from": 0, "to": 24, "content": "超出视频。"}]):
+            with self.subTest(body=body):
+                partial = project_public_video_reading(reference, metadata, {**payload, "body": body})
+                self.assertEqual(partial, {"subtitle_read": "incomplete"})
 
     def test_only_known_hosts_and_paths(self):
         self.assertEqual(resolve("https://www.bilibili.com/video/BV1xx411c7mD?x=1").native_id, "BV1xx411c7mD")

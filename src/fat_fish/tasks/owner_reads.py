@@ -333,7 +333,9 @@ class OwnerReadTasks:
             reference = bilibili_read.resolve(selection)
             if reference is None or reference.kind not in {"video", "dynamic"}:
                 raise ValueError("Invalid selected candidate")
-            evidence = json.loads(await bilibili_read.read_target(reference.url, include_comments=True, public_only=True))
+            options = {"read_subtitles": True} if reference.kind == "video" else {}
+            evidence = json.loads(await bilibili_read.read_target(reference.url, include_comments=True,
+                                                                 public_only=True, **options))
             if not await authorize():
                 raise PermissionError("Exploration grant changed")
             if evidence.get("status") in {"partial", "complete"} and permits_summary_evidence(evidence):
@@ -417,6 +419,8 @@ class OwnerReadTasks:
         return ReadSlice({"status": status}, failed=status == "unavailable")
 
     def _engagement_revisions(self, owner, evidence):
+        from fat_fish.external_platform.autonomous_comments import public_video_commentable
+
         options = {}
         if self.autonomous_likes is not None:
             revision = self.autonomous_likes.revision(owner, evidence)
@@ -427,7 +431,8 @@ class OwnerReadTasks:
             if revision is not None:
                 options["favorite"] = revision
         coords = evidence.get("metadata", {}).get("comment_target") or {}
-        if self.autonomous_comments is not None and coords.get("oid") and coords.get("type") in {11, 17}:
+        if self.autonomous_comments is not None and (
+                (coords.get("oid") and coords.get("type") in {11, 17}) or public_video_commentable(evidence)):
             revision = self.autonomous_comments.revision()
             if revision is not None:
                 options["comment"] = revision
@@ -562,6 +567,7 @@ class OwnerReadTasks:
                 raise PermissionError("Owner external read grant changed")
             evidence = {**result, "summary": summary}
             if (plan and evidence.get("status") == "complete"
+                    and (result.get("reading_mode") != "public_subtitles" or summary.get("status") == "generated")
                     and any(service is not None for service in
                             (self.memory_handoff, self.autonomous_comments, self.autonomous_likes, self.autonomous_favorites))):
                 return ReadSlice({"experience_evidence": evidence}, resume_after=0)

@@ -759,7 +759,37 @@ async def _finish_blocking_read(callback, *args):
         raise
 
 
-def read_public_video(reference):
+def project_public_video_reading(reference, metadata, payload):
+    """Only complete, bounded subtitle reading may become a textual experience."""
+    from fat_fish.memory.experience import sensitive_information
+
+    part, = metadata["parts"]
+    duration = part["duration_seconds"]
+    if (not isinstance(payload, dict) or payload.get("bvid") != reference.native_id
+            or payload.get("cid") != part["cid"]
+            or not re.fullmatch(r"[A-Za-z0-9-]{1,24}", str(payload.get("language") or ""))):
+        return {"subtitle_read": "source_unverified"}
+    track = project_subtitle_track(payload, payload["language"])
+    if track is None:
+        return {"subtitle_read": "unavailable"}
+    cues = track["sample"]
+    end = 0
+    for cue in cues:
+        if cue["start_seconds"] - end > 12 or cue["end_seconds"] > duration + 0.5:
+            return {"subtitle_read": "incomplete"}
+        end = max(end, cue["end_seconds"])
+    text = "\n".join(cue["text"].strip() for cue in cues)
+    if (track["truncated"] or track["coverage_start_seconds"] > 3 or end < duration - 3
+            or not text.strip() or len(text.encode()) > 4200 or len(cues) > 80
+            or "[已隐藏授权链接]" in text or sensitive_information(text)
+            or any(not cue["text"].strip() or cue["end_seconds"] <= cue["start_seconds"] for cue in cues)):
+        return {"subtitle_read": "incomplete"}
+    return {"status": "complete", "subtitle_read": "complete", "reading_mode": "public_subtitles",
+            "subtitles": track, "text": text,
+            "coverage": "完成首分 P 公开字幕阅读。未核验画面、音频、评论或弹幕。"}
+
+
+def read_public_video(reference, read_subtitles=False):
     cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
     if not reference.native_id.startswith("BV") or not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
         return {"status": "unavailable", "reason": "公开视频读取需要 BV 链接与固定工具"}
@@ -779,13 +809,37 @@ def read_public_video(reference):
         return {"status": "unavailable", "reason": "匿名视频分 P 元数据不完整"}
     metadata["part_count"] = part_count
     description = video.get("desc")
-    return {"status": "partial", "authentication": "anonymous", "metadata": metadata,
-            "description": _SENSITIVE_URL.sub("[已隐藏授权链接]", description[:5000])
-            if isinstance(description, str) else "",
-            "coverage": "仅核实公开视频元数据和简介，未读取字幕、视频画面、音频或互动区。"}
+    evidence = {"status": "partial", "authentication": "anonymous", "metadata": metadata,
+                "description": _SENSITIVE_URL.sub("[已隐藏授权链接]", description[:5000])
+                if isinstance(description, str) else "",
+                "coverage": "仅核实公开视频元数据和简介，未读取字幕、视频画面、音频或互动区。"}
+    if not read_subtitles:
+        return evidence
+    if part_count != 1 or not 0 < metadata["duration_seconds"] <= 300:
+        return {**evidence, "subtitle_read": "over_budget"}
+    part, = metadata["parts"]
+    if part["duration_seconds"] != metadata["duration_seconds"]:
+        return {**evidence, "subtitle_read": "source_unverified"}
+    bridge = bridge.with_name("bili_public_video_subtitles.mjs")
+    try:
+        with tool_scratch("ffa-bili-public-subtitles-") as scratch:
+            result = _run_read_process(["node", str(bridge), str(cli.parent), reference.native_id, part["cid"]],
+                                       cwd=scratch, env=whale_public_tool_environment(scratch))
+        if result.returncode or not 0 < len(result.stdout) <= 150_000:
+            return {**evidence, "subtitle_read": "unavailable"}
+        projected = project_public_video_reading(reference, metadata, json.loads(result.stdout))
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {**evidence, "subtitle_read": "unavailable"}
+    result = {**evidence, **projected}
+    if result["status"] == "complete":
+        result["description"] = result["description"][:400]
+        document = {**result, "source": asdict(reference), "origin": "bot_exploration"}
+        if len(json.dumps(document, ensure_ascii=False, allow_nan=False)) > 12_000:
+            return {**evidence, "subtitle_read": "over_budget"}
+    return result
 
 
-async def read(reference, *, include_comments=False, owner_dynamic=False, public_only=False):
+async def read(reference, *, include_comments=False, owner_dynamic=False, public_only=False, read_subtitles=False):
     try:
         if reference.kind == "dynamic":
             from fat_fish.external_platform.bili_dynamic_detail import WhalePublicDynamicReader
@@ -818,7 +872,7 @@ async def read(reference, *, include_comments=False, owner_dynamic=False, public
                                           if public_comment_target else {"status": "target_unverified"})
         elif reference.kind == "video":
             if public_only:
-                result = await _finish_blocking_read(read_public_video, reference)
+                result = await _finish_blocking_read(read_public_video, reference, read_subtitles)
             else:
                 result = await _finish_blocking_read(read_whale, reference, os.getenv("FFA_BILI_WHALE_CLI"), include_comments)
         else:
@@ -830,10 +884,14 @@ async def read(reference, *, include_comments=False, owner_dynamic=False, public
     return json.dumps({"source": asdict(reference), **result}, ensure_ascii=False)
 
 
-async def read_target(target, *, include_comments=False, owner_dynamic=False, public_only=False):
+async def read_target(target, *, include_comments=False, owner_dynamic=False, public_only=False, read_subtitles=False):
     reference = resolve(target)
     if reference is None:
         raise ValueError("Unsupported Bilibili source")
     if public_only and owner_dynamic:
         raise ValueError("Public platform reads cannot use Bot credentials")
-    return await read(reference, include_comments=include_comments, owner_dynamic=owner_dynamic, public_only=public_only)
+    if read_subtitles and not public_only:
+        raise ValueError("Exploration subtitle reading requires a credential-free route")
+    options = {"read_subtitles": True} if read_subtitles else {}
+    return await read(reference, include_comments=include_comments, owner_dynamic=owner_dynamic, public_only=public_only,
+                      **options)

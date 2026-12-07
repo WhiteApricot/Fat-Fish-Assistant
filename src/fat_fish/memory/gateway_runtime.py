@@ -191,6 +191,10 @@ class Mem0GatewayMemory:
         reference = resolve(source.get("url", ""))
         if reference is None or reference.kind != source.get("kind") or reference.native_id != source.get("native_id"):
             return "insufficient_evidence"
+        if reference.kind == "video" and (result.get("reading_mode") != "public_subtitles"
+                or result.get("authentication") != "anonymous"
+                or result.get("summary", {}).get("status") != "generated"):
+            return "insufficient_evidence"
         if not await authorize():
             raise PermissionError("Exploration memory grant revoked")
         subject = self.bot_experience_subject(bot)
@@ -204,7 +208,10 @@ class Mem0GatewayMemory:
                 label = next((line.strip()[:100] for line in content.splitlines() if line.strip()), None)
         if not isinstance(label, str) or len(label.encode()) > 400 or sensitive_information(label):
             label = "B 站公开内容"
-        summary = f"FFA 完成自主阅读《{label}》。来源：{reference.url}"
+        if reference.kind == "video":
+            summary = f"FFA 自主阅读了《{label}》首分 P 的公开字幕，未核验画面、音频或互动区。来源：{reference.url}"
+        else:
+            summary = f"FFA 完成自主阅读《{label}》。来源：{reference.url}"
         receipt = hashlib.sha256(key("bot-exploration", task, reference.url).encode()).hexdigest()
         auth_ref = key("bot-exploration", bot, principal, message.conversation.storage_key, message.sender.subject)
         return await runtime.submit(SourceEvent(

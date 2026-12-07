@@ -175,6 +175,8 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
             try:
                 message = self.event("/bili explore").get_extra("_ffa_message_event")
                 doc = {"origin": "bot_exploration", "status": "complete", "metadata": {"title": "公开素材"},
+                       "reading_mode": "public_subtitles", "authentication": "anonymous",
+                       "summary": {"status": "generated"},
                        "source": {"kind": "video", "native_id": "BV1FAke00000",
                                   "url": "https://www.bilibili.com/video/BV1FAke00000"}}
 
@@ -183,6 +185,8 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
 
                 self.assertEqual(await self.bridge.exploration_completed(message, "principal", "partial",
                                        {**doc, "status": "partial"}, allowed), "insufficient_evidence")
+                self.assertEqual(await self.bridge.exploration_completed(message, "principal", "no-summary",
+                                       {**doc, "summary": {"status": "unavailable"}}, allowed), "insufficient_evidence")
                 self.assertEqual(await self.bridge.exploration_completed(message, "principal", "task", doc, allowed),
                                  "accepted")
                 bot = self.bridge.bot_experience_subject("42")
@@ -194,6 +198,8 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
                         break
                     await asyncio.sleep(.02)
                 self.assertTrue(hits and hits[0].card_id)
+                self.assertIn("公开字幕", hits[0].text)
+                self.assertIn("未核验画面、音频", hits[0].text)
                 completed = hits[0].occurred_at
                 today = await self.bridge.daily_bot_readings("42", completed - 120, completed + 120)
                 previous_day = await self.bridge.daily_bot_readings("42", completed - 240, completed - 120)
