@@ -39,7 +39,7 @@ def window(path):
     from tkinter import ttk
 
     root = tk.Tk()
-    root.title("FFA 飞书计时")
+    root.title("肥鱼助手飞书计时")
     test = tk.StringVar()
     message = tk.StringVar(value="输入唯一测试编号。")
     ttk.Entry(root, textvariable=test, width=24).grid(row=0, column=0, columnspan=3, sticky="ew")

@@ -734,7 +734,7 @@ class PlatformGateway:
                 target = args[1] if len(args) == 2 else None
                 task = await asyncio.to_thread(tasks.submit_exploration, message, admission.principal_id, target)
             except ValueError:
-                return "探索需要启用 FFA 兴趣和 DSH。可附一个已授权探索的 B 站公开视频或动态链接。"
+                return "探索需要启用肥鱼助手的自主兴趣和 DeepSeek Harness。可附一个已授权探索的 B 站公开视频或动态链接。"
             tasks.scheduler.notify()
             return f"探索已入队：{task}。使用 /bili status {task} 查看。"
         if len(args) >= 2 and args[0] == "search":
@@ -1776,7 +1776,7 @@ class PlatformGateway:
                 body = await edited_publication_body(
                     event, still_current, operation=operation, version=previous, digest=digest)
             except (OSError, PermissionError, ValueError, TimeoutError):
-                return "未能读取当前版本的 Word 编辑稿。请发送 FFA 生成的 Word 文件，并附 /bili publish import。"
+                return "未能读取当前版本的 Word 编辑稿。请发送肥鱼助手生成的 Word 文件，并附 /bili publish import。"
             if not still_current():
                 return "草稿已变化或过期，请重新预览后修改。"
             return await self._bili_publication_command(
@@ -2649,7 +2649,7 @@ class PlatformGateway:
                 return "获准群的成员可直接对话。限制成员请使用 /blacklist add 或 /blacklist remove。"
             if message.conversation.provider.platform == "qq" and args[0] in {
                     "add", "remove", "set", "moderator-add", "moderator-remove"}:
-                return "QQ 群机器人管理资格由 QQ 群主、群管理员和 FFA 全局管理员身份决定。"
+                return "QQ 群机器人管理资格由 QQ 群主、群管理员和肥鱼助手全局管理员身份决定。"
             if args[0] in {"add", "remove", "set", "list"} and (
                     event.get_extra("_ffa_natural") or message.conversation.kind is ChatKind.PRIVATE
                     or args[0] == "set" or len(args) > 2):
@@ -2719,7 +2719,7 @@ class PlatformGateway:
                 await bridge.runtime.erase(bridge.public_scope(admission.principal_id))
             return "已清除当前范围的长期记忆。"
         if message.conversation.provider.platform == "qq" and pending[0] in {"group-moderator", "scoped-moderator"}:
-            return "QQ 群机器人管理资格随 QQ 或 FFA 全局管理身份更新。"
+            return "QQ 群机器人管理资格随 QQ 或肥鱼助手全局管理身份更新。"
         if pending[0] == "group-moderator":
             target, grant = pending[1]
             try:
@@ -2780,8 +2780,8 @@ class PlatformGateway:
         operation = args[0]
         if room.provider.platform == "qq":
             if operation == "list":
-                return "授权群由 QQ 群主、QQ 群管理员和 FFA 全局管理员管理。"
-            return "QQ 群机器人管理资格随 QQ 或 FFA 全局管理身份更新。"
+                return "授权群由 QQ 群主、QQ 群管理员和肥鱼助手全局管理员管理。"
+            return "QQ 群机器人管理资格随 QQ 或肥鱼助手全局管理身份更新。"
         if operation == "list" and len(args) in {1, 2}:
             if len(args) == 1 and room.kind is ChatKind.PRIVATE:
                 return "请指定要查询的群号。"

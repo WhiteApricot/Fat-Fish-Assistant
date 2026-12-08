@@ -314,7 +314,7 @@ class ManagementTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 configure(self.instance, '100000001')
         (self.instance / 'private/DIRTY').touch()
-        with self.assertRaisesRegex(ValueError, 'Stop FFA cleanly'):
+        with self.assertRaisesRegex(ValueError, '请先正常停止肥鱼助手'):
             configure(self.instance, '100000001')
 
     def test_lock_released_after_error_and_does_not_append(self):

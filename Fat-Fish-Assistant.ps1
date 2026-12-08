@@ -48,7 +48,7 @@ try{
  }
  $forward=@('--root',$Root,$Action)
  if($Action -eq 'install' -and -not $NonInteractive -and $Options -notcontains '--owner' -and $Options -notcontains '--no-instance'){
-  [Console]::Error.WriteLine('肥鱼助手 / Fat-Fish-Assistant: use your own QQ owner identity. No existing identity, group or database will be imported.')
+  [Console]::Error.WriteLine('请使用你自己的主人 QQ 号码。肥鱼助手不会导入既有身份、群聊或数据库。')
   $ownerValue=Read-Host 'Your QQ owner identity (digits only)'
   $forward+=@('--owner',$ownerValue)
  }
@@ -81,8 +81,8 @@ try{
  else{
   $result=$resultText|ConvertFrom-Json
   if($result.ok){
-   if($result.data.complete -eq $false){'FFA 操作已返回。请按结果中的指引完成 SnowLuma 官方操作并验证健康状态。'}
-   else{'肥鱼助手 / Fat-Fish-Assistant: '+$Action+' completed.'}
+   if($result.data.complete -eq $false){'肥鱼助手已返回操作结果。请按指引完成 SnowLuma 操作，再检查连接状态。'}
+   else{'肥鱼助手已完成操作。'}
    if($Action -eq 'install'){foreach($step in $result.data.next_steps){$step}}
    elseif($Action -eq 'wizard'){foreach($step in $result.data.manual_steps){$step}}
    else{$result.data|ConvertTo-Json -Depth 12}

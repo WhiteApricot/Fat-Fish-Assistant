@@ -96,7 +96,7 @@ async def publication_history(context, origin):
             source = reference.url if reference is not None else None
         text = URL.sub("[链接]", text).strip()
         if text:
-            selected.append({"说话方": "主人" if row["role"] == "user" else "FFA", "文字": text[:240]})
+            selected.append({"说话方": "主人" if row["role"] == "user" else "肥鱼助手", "文字": text[:240]})
     return tuple(selected[-6:]), source
 
 
@@ -144,7 +144,7 @@ async def generate_daily_reflection(context, origin, scope, readings):
                 prompt=json.dumps({"范围": scope, "公开阅读材料": readings}, ensure_ascii=False),
                 contexts=[], func_tool=None, request_max_retries=1,
                 system_prompt=(
-                    "为 FFA 写一小段可以公开发到 B 站的中文纯文本，像随手写下读后想法。"
+                    "为肥鱼助手写一小段可以公开发到 B 站的中文纯文本，像随手写下读后想法。"
                     "优先选第一篇作为重点，说一个材料中实际出现的细节，以及你对此的想法。"
                     "有其他材料时，可顺带说这一周期还读了什么。没有确切日期时别写「今天」或「本周」。用连贯的纯文本，不使用表格、清单或固定模板。"
                     "区分事实和主观感想；只有字幕时别说看过画面或听过声音。"

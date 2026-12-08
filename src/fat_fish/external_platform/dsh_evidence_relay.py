@@ -36,7 +36,7 @@ def serve(endpoint):
             reply(identifier, result={})
         elif method == "tools/list":
             reply(identifier, result={"tools": [{
-                "name": "read", "description": "Read the public evidence admitted for this FFA task.",
+                "name": "read", "description": "读取本次肥鱼助手任务获准使用的公开证据。",
                 "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
                 "annotations": {"readOnlyHint": True},
             }]})

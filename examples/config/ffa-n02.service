@@ -1,7 +1,7 @@
 # Example managed Linux host. Install pinned FFA code and its locked venv at /opt/ffa.
 # Requires systemd 254+ and the Linux Core installer.
 [Unit]
-Description=Fat Fish Assistant
+Description=肥鱼助手
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=300

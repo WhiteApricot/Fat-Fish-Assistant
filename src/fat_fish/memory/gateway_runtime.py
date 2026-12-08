@@ -257,9 +257,9 @@ class Mem0GatewayMemory:
         if reference.kind == "video":
             count = len(result.get("subtitle_parts") or ())
             scope_note = f"全部 {count} 个分 P" if count > 1 else "首分 P"
-            summary = f"FFA 自主阅读了《{label}》{scope_note}的公开字幕，未核验画面、音频或互动区。来源：{reference.url}"
+            summary = f"肥鱼助手自主阅读了《{label}》{scope_note}的公开字幕，未核验画面、音频或互动区。来源：{reference.url}"
         else:
-            summary = f"FFA 完成自主阅读《{label}》。来源：{reference.url}"
+            summary = f"肥鱼助手完成自主阅读《{label}》。来源：{reference.url}"
         if synopsis := _card_synopsis(result.get("summary")):
             summary += "\n内容概括：" + synopsis
         receipt = hashlib.sha256(key("bot-exploration", task, reference.url).encode()).hexdigest()
@@ -309,7 +309,7 @@ class Mem0GatewayMemory:
             return "denied"
         receipt = hashlib.sha256(key("bot-interaction", account, operation, reply_id).encode()).hexdigest()
         verb = "发布公开回复" if reply else "发布公开评论"
-        text = f"FFA {verb}，已独立核验。来源：{reference.url}"
+        text = f"肥鱼助手{verb}，已独立核验。来源：{reference.url}"
         return await runtime.submit(SourceEvent(
             receipt, scope, text, subject, source_kind="public_activity", role="confirmed",
             occurred_at=occurred, source_ref=reference.url, delivery_ref=receipt, authorization_ref=access,
@@ -451,7 +451,7 @@ class Mem0GatewayMemory:
                 request.system_prompt = (request.system_prompt or "") + "\n当前会话的长期记忆不可用或已暂停。"
                 return
             request.system_prompt = (request.system_prompt or "") + (
-                "\n本会话由 FFA 在回复确认送达后自动筛选合格事实并异步写入长期记忆。"
+                "\n本会话由肥鱼助手在回复确认送达后自动筛选合格事实并异步写入长期记忆。"
                 "如果用户问是否必须明确要求才会记，直接回答「不用」。"
                 "不要要求用户再发一遍或主动提出代为写入；本轮是否已经写入可用 /memory search 关键词核对。"
                 "只在用户询问记忆状态时解释此流程。"

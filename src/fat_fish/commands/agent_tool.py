@@ -239,7 +239,7 @@ async def offer_management(event, request):
     room = turn.message.conversation
     targets = tuple(subject for subject in turn.message.mentions if subject not in {room.bot, "all"})
     request.system_prompt = (request.system_prompt or "") + (
-        "\n当前用户明确要求执行、修改或查询 FFA，且目标及必要参数足够时，本轮应直接调用 ffa_manage。"
+        "\n当前用户明确要求执行、修改或查询肥鱼助手，且目标及必要参数足够时，本轮应直接调用 ffa_manage。"
         "即使怀疑用户权限不足，也先提交准确操作，由程序核对权限、当前状态和是否需要二次确认。"
         "礼貌询问能否帮忙执行某项具体操作仍属于操作请求。"
         "不要代替执行系统拒绝、预先要求用户确认，或让用户改用斜杠指令。"

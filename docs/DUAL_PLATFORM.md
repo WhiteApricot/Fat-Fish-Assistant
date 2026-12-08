@@ -12,9 +12,9 @@ QQ 与飞书使用同一 AstrBot 宿主、PlatformGateway、CommunicationRuntime
 
 受管启动入口在创建平台监听任务前，在同一 asyncio 循环中预加载启用的飞书 SDK。SDK 冷导入可能较慢，预加载避免后续同步导入阻塞已经启动的 OneBot ASGI lifespan。启动时保留固定依赖版本。
 
-Runtime 为每个 Provider 单独维护启动锁、启用状态、错误类型、启动次数和健康检查时间。health_snapshot 返回这些字段，restart_attempts 统计 FFA 接入包装层的重新启动尝试。原生 WebSocket 心跳和重连次数由宿主持有，健康检查时间以检查结果为准。
+Runtime 为每个 Provider 单独维护启动锁、启用状态、错误类型、启动次数和健康检查时间。health_snapshot 返回这些字段，restart_attempts 统计肥鱼助手接入包装层的重新启动尝试。原生 WebSocket 心跳和重连次数由宿主持有，健康检查时间以检查结果为准。
 
-FFA disable/enable 控制对应 Provider 的业务接入闸门和钩子。AstrBot 管理原生连接生命周期。宿主退出会停止两个平台，恢复单个平台的原生连接应通过 AstrBot 对应适配器管理入口或该平台自身重连机制执行。
+肥鱼助手通过 `disable` 和 `enable` 控制对应 Provider 的业务接入闸门和钩子。AstrBot 管理原生连接生命周期。宿主退出会停止两个平台，恢复单个平台的原生连接应通过 AstrBot 对应适配器管理入口或该平台自身重连机制执行。
 
 ## 提醒与主动投递
 

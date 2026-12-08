@@ -30,7 +30,7 @@ AstrBot Dashboard 用户名为 `astrbot`。首次启动时，肥鱼助手会用�
 
 只需双击 **Start-Fat-Fish-Assistant.cmd**。安装位置从当前用户的本地登记读取；已有服务直接复用，未安装的可选组件跳过。可选服务失败会单独报告，核心 Chat 会继续尝试启动；涉及脏记忆数据时，若恢复所需 Embedding 不可用，则保留保护并拒绝 Chat 启动。
 
-需要重新扫码时，从 SnowLuma 启动窗口进入官方 WebUI。关闭 FFA 窗口或用 Ctrl+C 停止 FFA 后，按 SnowLuma 官方方式单独停止通信服务。不要同时在两台主机启动同一个机器人身份。失败窗口会保留；按屏幕显示到安装根 logs 和 instance/logs 查看诊断，不要直接上传私人日志。
+需要重新扫码时，从 SnowLuma 启动窗口进入官方 WebUI。关闭肥鱼助手窗口或用 Ctrl+C 停止肥鱼助手后，按 SnowLuma 官方方式单独停止通信服务。不要同时在两台主机启动同一个机器人身份。失败窗口会保留；按屏幕显示到安装根 logs 和 instance/logs 查看诊断，不要直接上传私人日志。
 
 ## 重复安装与修复
 
@@ -40,6 +40,6 @@ AstrBot Dashboard 用户名为 `astrbot`。首次启动时，肥鱼助手会用�
 
 ## 迁移到新主机
 
-**Migrate-Fat-Fish-Assistant.cmd** 处理 FFA 自有数据。SnowLuma 由用户在源端通过官方方式停止，并在目标端通过官方流程重新接入。操作范围和源实例暂停要求见 [迁移指南](MIGRATION.md)。
+**Migrate-Fat-Fish-Assistant.cmd** 处理肥鱼助手自有数据。SnowLuma 由用户在源端通过官方方式停止，并在目标端通过官方流程重新接入。操作范围和源实例暂停要求见 [迁移指南](MIGRATION.md)。
 
 已安装 DeepSeek Harness 本机设置插件时，也可在「设置 → 聊天」启动肥鱼助手及打开本机控制台。双击脚本的启动方式继续可用。 [运维指南](OPERATIONS.md#deepseek-harness-桌面管理)

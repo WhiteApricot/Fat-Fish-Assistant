@@ -41,7 +41,7 @@ def program_hashes(directory):
 def release_path(root, destination):
     path = external(destination)
     if path == root or path.is_relative_to(root) or root.is_relative_to(path):
-        raise Fault('read_only', '请选择与 FFA 安装目录独立的 SnowLuma 目录。')
+        raise Fault('read_only', '请选择与肥鱼助手安装目录独立的 SnowLuma 目录。')
     return path
 
 
@@ -146,14 +146,14 @@ def webui_url(port):
 
 def connection_fields(instance):
     if instance is None:
-        raise Fault('needs_input', '请先初始化 FFA 的 AstrBot 实例。')
+        raise Fault('needs_input', '请先初始化肥鱼助手的 AstrBot 实例。')
     config = json.loads((instance / 'data/cmd_config.json').read_text(encoding='utf-8-sig'))
     platform = listener(config)
     if not platform or not (instance / 'private/bot-identity.json').is_file():
-        raise Fault('needs_input', '请先配置 FFA 的 OneBot 监听及机器人 QQ 号码。')
+        raise Fault('needs_input', '请先配置肥鱼助手的 OneBot 监听及机器人 QQ 号码。')
     token = (instance / 'private/onebot-token.txt').read_text(encoding='utf-8').strip()
     if platform['ws_reverse_token'] != token:
-        raise Fault('integrity', 'FFA 保存的 OneBot 令牌与 AstrBot 监听配置不一致。')
+        raise Fault('integrity', '肥鱼助手保存的 OneBot 令牌与 AstrBot 监听配置不一致。')
     return f"ws://127.0.0.1:{platform['ws_reverse_port']}/ws", token
 
 
@@ -169,9 +169,9 @@ def guidance(instance, port):
                 '首次启动请在官方界面阅读并自行确认协议。官方 Launcher 窗口提供 WebUI 初始登录信息。',
                 '从腾讯官方桌面 QQ 打开登录窗口，使用机器人账号扫码并完成设备确认。',
                 '进入 SnowLuma 官方 WebUI，在对应机器人账号的实例页面点击加载，确认账号在线。',
-                '在该账号的 OneBot 设置新增反向 WebSocket 客户端，粘贴 FFA 提供的 URL 和令牌。',
+                '在该账号的 OneBot 设置新增反向 WebSocket 客户端，粘贴肥鱼助手提供的 URL 和令牌。',
                 '选择 Universal 和 array，重连间隔填写 5000 毫秒。关闭自身消息上报与状态指令，然后保存并启用。',
-                '回到 FFA 检查连接状态。当账号匹配且 OneBot 就绪后，从 QQ 发送测试消息确认回复。',
+                '回到肥鱼助手检查连接状态。当账号匹配且 OneBot 就绪后，从 QQ 发送测试消息确认回复。',
             ]}
 
 

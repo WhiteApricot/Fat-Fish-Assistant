@@ -1,4 +1,4 @@
-"""Bind a stopped FFA instance to its expected OneBot account."""
+"""为已停止的肥鱼助手实例绑定指定的 OneBot 账号。"""
 if __package__ in (None, ''):
     import sys
     from pathlib import Path
@@ -18,7 +18,7 @@ def configure(instance, bot_id):
         raise ValueError('Invalid bot identity')
     with exclusive(instance, '.start-lock'), exclusive(instance):
         if any((instance / 'private' / name).exists() for name in ('RUNNING', 'DIRTY', 'upgrade-journal.json')):
-            raise ValueError('Stop FFA cleanly before binding its OneBot identity')
+            raise ValueError('绑定 OneBot 账号前，请先正常停止肥鱼助手。')
         cfg = json.loads((instance / 'data/cmd_config.json').read_text(encoding='utf-8-sig'))
         platform = listener(cfg)
         if platform is None:
@@ -37,7 +37,7 @@ def configure(instance, bot_id):
         if communication.is_file():
             providers = json.loads(communication.read_text(encoding='utf-8-sig'))
             if providers.get('schema') != 2 or not isinstance(providers.get('providers'), list):
-                raise ValueError('Invalid FFA communication configuration')
+                raise ValueError('肥鱼助手的通信配置无效。')
             row = {'provider': 'astrbot', 'platform': 'qq', 'instance': platform['id'], 'bot': bot_id}
             matches = [entry for entry in providers['providers']
                        if entry.get('platform') == 'qq' and entry.get('instance') == platform['id']]
