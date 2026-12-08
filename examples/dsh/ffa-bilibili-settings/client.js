@@ -511,6 +511,25 @@ window.__ModuleLoader__.load({
       return settings;
     }
 
+    function settingsConnectionError(current) {
+      if (current.state?.status) return "";
+      const {action,state} = current.lifecycle || {};
+      if (state==="running" && (action==="start" || action==="restart")) {
+        return "肥鱼助手正在启动。核心就绪后，页面会自动读取设置。";
+      }
+      if (state==="running" && action==="stop") {
+        return "肥鱼助手正在关闭。核心再次启动后，页面会自动读取设置。";
+      }
+      const core = current.health?.components?.find(item=>item.name==="肥鱼助手核心");
+      if (core?.status==="offline") return "肥鱼助手核心未运行。核心启动后，页面会自动读取设置。";
+      if (current.settings_pending) {
+        return "肥鱼助手仍有一条设置待处理，当前状态暂不可用。页面会自动刷新，请勿重复保存。";
+      }
+      if (core?.status==="degraded") return "肥鱼助手进程已运行，核心设置服务暂未响应。页面会自动重试。";
+      if (core?.status==="ready") return "肥鱼助手核心已就绪，设置状态暂未更新。页面会自动刷新。";
+      return "暂时无法确认肥鱼助手核心状态。页面会自动重试。";
+    }
+
     function Settings({chat=false}={}) {
       const [tab,setTab] = useState("account");
       const [data,setData] = useState(null);
@@ -527,9 +546,7 @@ window.__ModuleLoader__.load({
         if (!request.current) {
           request.current=api(endpoint,undefined,7000).then(current=>{
             setData(current);
-            setConnectionError(current.state?.status ? "" : current.settings_pending
-              ? "肥鱼助手仍有一条设置待处理，当前状态暂不可用。页面会自动刷新，请勿重复保存。"
-              : "桌面已连接，暂未收到肥鱼助手的最新设置状态。页面会自动刷新。");
+            setConnectionError(settingsConnectionError(current));
             return current;
           }).finally(()=>{request.current=null;});
         }
