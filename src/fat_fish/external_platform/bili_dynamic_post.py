@@ -2,7 +2,9 @@
 
 import asyncio
 import hashlib
+import json
 import logging
+import math
 from pathlib import Path
 import re
 import sqlite3
@@ -15,6 +17,25 @@ from fat_fish.integrations.bilibili_read import whale_tool_environment
 
 
 logger = logging.getLogger(__name__)
+_UPLOAD_DIAGNOSTICS = frozenset({
+    "upload_refused", "upload_invalid_data", "upload_invalid_cdn", "upload_dimensions_mismatch",
+    "upload_size_zero", "upload_invalid_size",
+})
+
+
+def public_write_gap_seconds(profile):
+    """Read the public write interval from the fixed BiliWhale profile."""
+    default = 120
+    if not profile:
+        return default
+    try:
+        with (Path(profile) / "dsh" / "bili-whale.config.json").open("rb") as stream:
+            raw = stream.read(65_537)
+        value = None if len(raw) > 65_536 else json.loads(raw).get("risk", {}).get("writeGapSec")
+        seconds = float(value or 0)
+    except (AttributeError, OSError, OverflowError, TypeError, ValueError):
+        return default
+    return max(30, math.floor(seconds)) if math.isfinite(seconds) and seconds > 0 else default
 
 
 class DynamicCsrfRejected(Exception):
@@ -167,8 +188,15 @@ class WhaleTextPublisher:
                     if (stage == "create" and method in {"publication/submit", "publication/submit-image"}
                             and http == 200 and platform_code == -111):
                         raise DynamicCsrfRejected
-                    logger.info("Bilibili publication needs reconciliation (%s, HTTP %d, platform code %s)",
-                                stage, http, platform_code if platform_code is not None else "unknown")
+                    reason, asset = receipt.get("reason"), receipt.get("asset")
+                    code = platform_code if platform_code is not None else "unknown"
+                    if (stage == "upload" and isinstance(reason, str) and reason in _UPLOAD_DIAGNOSTICS
+                            and type(asset) is int and 1 <= asset <= 3 and asset == checked):
+                        logger.info("Bilibili publication needs reconciliation (%s, HTTP %d, platform code %s, image %d, %s)",
+                                    stage, http, code, asset, reason)
+                    else:
+                        logger.info("Bilibili publication needs reconciliation (%s, HTTP %d, platform code %s)",
+                                    stage, http, code)
             return None
         if checked == len(stages) and isinstance(result, dict):
             return result

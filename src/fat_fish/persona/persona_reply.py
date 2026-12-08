@@ -5,9 +5,47 @@ import logging
 import re
 
 from fat_fish.persona.private_persona import apply_affix
+from fat_fish.memory.experience import sensitive_information
 
 
 logger = logging.getLogger(__name__)
+
+
+_PUBLIC_STYLE_TRAITS = {
+    "第一人称": re.compile(r"第一人称"),
+    "亲切温和": re.compile(r"亲切|温和|温柔|随和"),
+    "轻松口语": re.compile(r"轻松|口语|随意|像聊天"),
+    "简洁短句": re.compile(r"简洁|简短|精炼|短句|不啰嗦"),
+    "俏皮幽默": re.compile(r"幽默|俏皮|活泼|轻微吐槽"),
+    "克制冷静": re.compile(r"克制|冷静|冷幽默"),
+    "直接诚恳": re.compile(r"直接|诚恳|坦率|直白"),
+    "好奇细致": re.compile(r"好奇|细致|善于观察"),
+}
+_PUBLIC_STYLE_CUE = re.compile(r"风格|口吻|语气|表达|措辞|说话|语言|日常对话|声音")
+_PUBLIC_STYLE_NEGATION = re.compile(r"(?:不要|不能|避免|禁止|不必|不得|拒绝)[^，,。；;]{0,10}$")
+def public_voice_traits(voice):
+    """Project a configured persona onto a bounded vocabulary for public writing."""
+    if not isinstance(voice, str):
+        return ()
+    fragments = re.split(r"[。！？；;\r\n]+", voice[:8000])
+    style = [item for item in fragments if _PUBLIC_STYLE_CUE.search(item) and not sensitive_information(item)]
+    return tuple(label for label, pattern in _PUBLIC_STYLE_TRAITS.items()
+                 if any(not _PUBLIC_STYLE_NEGATION.search(item[:match.start()])
+                        for item in style for match in pattern.finditer(item)))[:4]
+
+
+async def public_default_voice(context):
+    """Read the installation's default voice without resolving any person's session."""
+    manager = getattr(context, "persona_manager", None)
+    if manager is None:
+        return ""
+    try:
+        async with asyncio.timeout(2):
+            selected = await manager.get_default_persona_v3()
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        return ""
+    prompt = selected.get("prompt") if isinstance(selected, dict) else None
+    return "、".join(public_voice_traits(prompt))
 
 
 def reply_segments(text):

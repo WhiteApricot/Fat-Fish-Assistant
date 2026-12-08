@@ -1,4 +1,5 @@
 import asyncio
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -68,6 +69,23 @@ class ReplyCandidateEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.publisher.read_public.side_effect = [self.public, {**self.parent, "author": "43"}]
         self.assertIsNone(await _verified_candidate(self.publisher, self.intent, self.notice, 100))
 
+    async def test_reply_parent_context_requires_public_exact_receipt_and_keeps_legacy_proof(self):
+        from fat_fish.external_platform.bili_reply_candidates import _verified_candidate, revalidate_reply_candidate
+
+        self.publisher.read_public.side_effect = [self.public, self.parent]
+        candidate = await _verified_candidate(self.publisher, self.intent, self.notice, 100, include_parent=True)
+        self.assertEqual(candidate["public_parent_comment"], self.parent["body"])
+        proof = {"notice": self.notice, "candidate": candidate}
+        self.publisher.read_public.side_effect = [self.public, {**self.parent, "body": "another comment"}]
+        with patch("fat_fish.external_platform.bili_reply_candidates.time.time", return_value=100):
+            self.assertFalse(await revalidate_reply_candidate(self.publisher, self.intent, proof))
+            legacy = {key: value for key, value in candidate.items() if key != "public_parent_comment"}
+            self.publisher.read_public.side_effect = [self.public, self.parent]
+            self.assertTrue(await revalidate_reply_candidate(self.publisher, self.intent, {**proof, "candidate": legacy}))
+        self.publisher.read_public.side_effect = [self.public, {**self.parent, "body": "QQ号：不纳入上下文"}]
+        public_candidate = await _verified_candidate(self.publisher, self.intent, self.notice, 100, include_parent=True)
+        self.assertNotIn("public_parent_comment", public_candidate)
+
     async def test_mentions_need_exact_public_mid_and_unrelated_rows_are_rejected(self):
         from fat_fish.external_platform.bili_reply_candidates import _verified_candidate
 
@@ -84,6 +102,66 @@ class ReplyCandidateEvidenceTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AutonomousReplyDispatchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_generated_reply_dispatch_uses_exact_thread_and_settles_only_public_receipt(self):
+        import time
+        from fat_fish.external_platform.autonomous_comments import AutonomousComments
+        from fat_fish.external_platform.bili_reply_candidates import _verified_candidate
+        from fat_fish.external_platform.dsh_evidence import DshEvidenceSummarizer
+
+        stamp = int(time.time())
+        target = "https://www.bilibili.com/opus/1234"
+        intent = CommentIntent(target, "5678", 11, "read-only")
+        notice = {"reply": "29", "root": "28", "author": "44", "time": stamp}
+        incoming = {"oid": "5678", "type": 11, "reply": "29", "root": "28", "parent": "28",
+                    "author": "44", "visibility": 0, "body": "你是在说故事的结尾吗？", "created": stamp}
+        parent = {**incoming, "reply": "28", "root": "0", "parent": "0", "author": "42",
+                  "body": "忙完还有新消息，那一刻特别想下班。"}
+        draft = "是结尾那条突然弹出的新任务，看得人好想下班。"
+        reply = {**incoming, "reply": "60", "parent": "29", "author": "42", "body": draft}
+        for outcome in ("succeeded", "unknown"):
+            with self.subTest(outcome=outcome), TemporaryDirectory() as folder:
+                path = Path(folder)
+                cli = path / "bili.mjs"
+                cli.touch()
+                settings = SimpleNamespace(apply=lambda _: SimpleNamespace(revision=7, enabled=True, mode="full"),
+                                           replies=lambda: {"quota": 2, "authors": []})
+                service = AutonomousComments(path / "ledger.db", settings)
+                message = SimpleNamespace(conversation=SimpleNamespace(storage_key="owner-room"),
+                                          sender=SimpleNamespace(subject="owner-account"))
+
+                async def read_public(query, native_id):
+                    self.assertEqual((query.target, query.oid, query.comment_type), (target, "5678", 11))
+                    return {"28": parent, "29": incoming, "60": reply if outcome == "succeeded" else None}[native_id]
+
+                async def send(proposed, authorize):
+                    self.assertEqual((proposed.root, proposed.parent, proposed.body), ("28", "29", draft))
+                    await asyncio.to_thread(authorize, "42")
+                    return "60"
+
+                publisher = SimpleNamespace(account="42", submit=AsyncMock(side_effect=send),
+                                            read_public=AsyncMock(side_effect=read_public))
+                candidate = await _verified_candidate(publisher, intent, notice, stamp, include_parent=True)
+                runner = DshEvidenceSummarizer(None, model="fixture")
+                with patch.object(runner, "_complete", AsyncMock(return_value=json.dumps({"reply": draft}))) as model:
+                    self.assertEqual(await runner.suggest_reply(None, candidate, AsyncMock(return_value=True)), draft)
+                    self.assertIn(parent["body"], model.await_args.args[1])
+                env = {"FFA_BILI_WHALE_CLI": str(cli), "FFA_BILI_WHALE_PROFILE_DIR": folder,
+                       "FFA_BILI_BOT_UID": "42", "FFA_BILI_ENABLE_COMMENT_PUBLICATION": "1"}
+                with patch.dict("os.environ", env), patch(
+                    "fat_fish.external_platform.autonomous_comments.WhaleCommentPublisher", return_value=publisher,
+                ), patch("fat_fish.external_platform.bili_poller.WhalePrivateReader.bot_follows",
+                         AsyncMock(return_value=False)):
+                    proof = {"candidate": candidate, "notice": notice}
+                    coords = {"oid": "5678", "comment_type": 11}
+                    send_args = (message, "owner", target, coords, proof, draft, 7)
+                    result = await service.submit_reply(*send_args, lambda: True)
+                    self.assertEqual(result["state"], outcome)
+                    self.assertEqual((await service.submit_reply(*send_args, lambda: True))["state"], "not_claimed")
+                publisher.submit.assert_awaited_once()
+                ledger = PublicationStore(service.operations)
+                self.assertEqual(ledger.has_unresolved_comments("42"), outcome == "unknown")
+                self.assertEqual(bool(ledger.due_experiences()), outcome == "succeeded")
+
     async def test_changed_proof_does_not_claim_and_unknown_never_replays(self):
         from os import environ
         from fat_fish.external_platform.autonomous_comments import AutonomousComments

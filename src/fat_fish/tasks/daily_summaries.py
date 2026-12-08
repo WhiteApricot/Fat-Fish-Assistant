@@ -14,7 +14,8 @@ from fat_fish.tasks.executor import ReadSlice
 
 
 class DailySummaries:
-    def __init__(self, tasks, ledger, *, bot, owner, authorize, memory, publication, draft):
+    def __init__(self, tasks, ledger, *, bot, owner, authorize, memory, publication, draft,
+                 write_gap_seconds=lambda: 120):
         self.tasks = tasks
         self.ledger = ledger
         self.bot = bot
@@ -23,6 +24,7 @@ class DailySummaries:
         self.memory = memory
         self.publication = publication
         self.draft = draft
+        self.write_gap_seconds = write_gap_seconds
 
     @staticmethod
     def _window(policy, now):
@@ -80,7 +82,7 @@ class DailySummaries:
         service = await asyncio.to_thread(self.publication)
         if current is None or service is None or service.account != bot:
             return ReadSlice({"status": "skipped", "reason": "authorization_or_tool_unavailable"})
-        policy, day, _ = current
+        policy, day, stops = current
         if day.isoformat() != seed["day"] or policy["revision"] != seed["revision"]:
             return ReadSlice({"status": "skipped", "reason": "authorization_changed"})
 
@@ -116,6 +118,16 @@ class DailySummaries:
             return ReadSlice({"status": "paused", "reason": "preflight_paused"})
         if len(attempts) >= policy["quota"]:
             return ReadSlice({"status": "paused", "reason": "daily_quota"})
+        gap = await asyncio.to_thread(self.write_gap_seconds)
+        last_verified = max((row["submitted_at"] for row in attempts
+                             if row["state"] == "succeeded" and row["submitted_at"] is not None), default=None)
+        if last_verified is not None:
+            # Allow the fixed tool's full interval before allocating another write.
+            ready = last_verified + gap + 1
+            if ready >= stops:
+                return ReadSlice({"status": "paused", "reason": "write_cooldown_outside_window"})
+            if (delay := ready - self.ledger.clock()) > 0:
+                return ReadSlice({"status": "waiting", "reason": "write_cooldown"}, resume_after=delay)
         _, start, end, _, _ = self._window(policy, self.ledger.clock())
         used = {source for row in attempts for source in row["payload"].get("daily_sources", ())}
         cards = await self.memory.daily_bot_readings(bot, start, end)
@@ -159,5 +171,6 @@ class DailySummaries:
             return ReadSlice({"status": result, "operation": operation, "reason": "preflight_paused"})
         if result == "failed":
             return ReadSlice({"status": result, "operation": operation, "reason": "platform_rejected"})
-        delay = 90 if result == "unknown" or len(attempts) + 1 < policy["quota"] else None
+        delay = (90 if result == "unknown"
+                 else max(90, gap + 1) if len(attempts) + 1 < policy["quota"] else None)
         return ReadSlice({"status": result, "operation": operation}, resume_after=delay)

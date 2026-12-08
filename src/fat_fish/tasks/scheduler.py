@@ -74,20 +74,17 @@ class ReadScheduler:
 
     async def _run(self):
         startup = None
-        if self.executor.prepare_runtime is not None and not self._stop.is_set():
-            try:
-                startup = await asyncio.to_thread(self.executor.store.schedule_readiness)
-                if startup is not None:
-                    self.executor.startup_readiness = "unknown"
-                if self._stop.is_set():
-                    await asyncio.to_thread(self.executor.store.cancel_readiness)
-            except Exception as exc:
-                logger.warning("DSH readiness scheduling unavailable (%s)", type(exc).__name__)
+        registration_pending = self.executor.prepare_runtime is not None
         next_plan = 0.0
         next_pressure_check = 0.0
         pressure = ()
         while not self._stop.is_set():
             self._wake.clear()
+            if registration_pending:
+                startup = await self._register_readiness()
+                registration_pending = startup is None
+                if self._stop.is_set():
+                    break
             if monotonic() >= next_plan:
                 next_plan = monotonic() + 30
                 try:
@@ -123,6 +120,23 @@ class ReadScheduler:
                 await asyncio.wait_for(self._wake.wait(), self.poll_interval)
             except TimeoutError:
                 pass
+
+    async def _register_readiness(self):
+        try:
+            generation = await asyncio.to_thread(self.executor.store.schedule_readiness)
+            if (generation is None and not self._stop.is_set()
+                    and await self.executor.recover_expired() and not self._stop.is_set()):
+                # Register after the previous owner and OS guards have closed,
+                # before a queued task can claim the newly available slot.
+                generation = await asyncio.to_thread(self.executor.store.schedule_readiness)
+            if generation is not None:
+                self.executor.startup_readiness = "unknown"
+            if self._stop.is_set():
+                await asyncio.to_thread(self.executor.store.cancel_readiness)
+            return generation
+        except Exception as exc:
+            logger.warning("DSH readiness scheduling unavailable (%s)", type(exc).__name__)
+            return None
 
     async def _retry_readiness(self, startup):
         try:

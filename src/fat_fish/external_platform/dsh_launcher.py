@@ -74,7 +74,7 @@ class DshLauncher:
         return True
 
 
-def configured_dsh(*, scratch_root):
+def configured_dsh(*, scratch_root, public_voice=None):
     """Load an audited Linux launcher, optionally hosted by WSL on Windows."""
     environment_override = (os.getenv("FFA_DSH_READONLY_LAUNCHER")
                             or os.getenv("FFA_DSH_READONLY_LAUNCHER_SHA256")
@@ -115,4 +115,5 @@ def configured_dsh(*, scratch_root):
     else:
         runtime = DshLauncher(launcher, digest, model_key=key, scratch_root=scratch_root, rpc_timeout=timeout)
     return DshEvidenceSummarizer(runtime.open, model=model, scoped_evidence=scoped == "1", timeout=timeout,
-                                 prepare_runtime=partial(runtime.prepare, model=model), wsl_timing=wsl_timing)
+                                 prepare_runtime=partial(runtime.prepare, model=model), wsl_timing=wsl_timing,
+                                 public_voice=public_voice)

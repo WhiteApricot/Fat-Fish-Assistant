@@ -442,6 +442,84 @@ asyncio.run(hold())
 
 
 class ReadSchedulerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_startup_registers_after_recovering_the_previous_expired_readiness(self):
+        import asyncio
+        from unittest.mock import patch
+        from fat_fish.tasks.executor import ReadExecutor, ReadSlice
+        from fat_fish.tasks.scheduler import ReadScheduler
+
+        with tempfile.TemporaryDirectory() as root:
+            now = [10.0]
+            store = TaskStore(Path(root) / "queue.db", clock=lambda: now[0])
+            original = store.schedule_readiness()
+            previous = {"platform": "windows", "machine": "fixture", "pid": 40, "started": 7}
+            lease = store.claim(75, worker=previous, readiness_seconds=80)
+            guard = ("wsl_dsh", '["Ubuntu", "ffa-dsh-fixture"]')
+            store.record_guard(lease, *guard)
+            now[0] += 185
+            registrations = []
+            attempts = []
+            settled = asyncio.Event()
+            original_schedule = store.schedule_readiness
+            original_retry = store.retry_readiness
+            provider = store.submit("owner", "waiting", {}, priority=1, expires=now[0] + 60)
+
+            def schedule():
+                generation = original_schedule()
+                registrations.append(generation)
+                return generation
+
+            def retry(generation, *, delay):
+                result = original_retry(generation, delay=delay)
+                now[0] += delay + 1
+                return result
+
+            def stopped(owner, guards, current):
+                self.assertEqual(owner, previous)
+                self.assertEqual(tuple(map(tuple, guards)), (guard,))
+                self.assertEqual(current["pid"], 41)
+                return True
+
+            async def prepare(_):
+                attempts.append("readiness")
+                if len(attempts) == 2:
+                    settled.set()
+                    return True
+                return False
+
+            async def handle(task):
+                self.assertEqual(task.task_id, provider)
+                attempts.append("provider")
+                return ReadSlice({"status": "complete"})
+
+            async def wait_for_settlement():
+                await settled.wait()
+                while (store.status("ffa.system.dsh-readiness", original)["state"] != "succeeded"
+                       or store.status("owner", provider)["state"] != "succeeded"):
+                    await asyncio.sleep(.01)
+
+            executor = ReadExecutor(store, handle, prepare_runtime=prepare)
+            executor.worker = {**previous, "pid": 41}
+            scheduler = ReadScheduler(executor, poll_interval=.01)
+            with patch.object(store, "schedule_readiness", side_effect=schedule), patch.object(
+                store, "retry_readiness", side_effect=retry,
+            ) as retry_store, patch("fat_fish.tasks.executor.prior_stopped", side_effect=stopped) as cleanup:
+                scheduler.start()
+                try:
+                    await asyncio.wait_for(wait_for_settlement(), 3)
+                finally:
+                    await asyncio.wait_for(scheduler.close(), 3)
+                cleanup.assert_called_once()
+                retry_store.assert_called_once_with(registrations[1], delay=2)
+
+            self.assertEqual(len(registrations), 2)
+            self.assertIsNone(registrations[0])
+            self.assertIsNotNone(registrations[1])
+            self.assertNotEqual(registrations[1], original)
+            self.assertEqual(attempts, ["readiness", "readiness", "provider"])
+            self.assertEqual(executor.startup_readiness, "ready")
+            self.assertIsNone(store.expired_execution())
+
     async def test_startup_readiness_retries_once_and_leaves_the_queue_available_during_backoff(self):
         import asyncio
         from unittest.mock import patch

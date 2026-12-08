@@ -47,8 +47,10 @@ async function authorize(stage) {
 }
 
 function approvedImageReference(value) {
-  return typeof value === 'string' &&
-    /^https:\/\/i[012]\.hdslb\.com\/bfs\/new_dyn\/[a-zA-Z0-9/_-]+\.(?:png|jpg|jpeg|webp)$/.test(value)
+  if (typeof value !== 'string' || value !== value.trim() ||
+      !/^https?:\/\/i[012]\.hdslb\.com\/bfs\/new_dyn\/[a-zA-Z0-9/_-]+\.(?:png|jpg|jpeg|webp)$/.test(value)) return null
+  // Older upload responses use HTTP for the asset identifier. Never fetch that URL.
+  return value.replace(/^http:/, 'https:')
 }
 
 globalThis.fetch = async (address, options = {}) => {
@@ -85,17 +87,27 @@ globalThis.fetch = async (address, options = {}) => {
       body.append('csrf', form.get('csrf'))
       await authorize('upload')
       const response = await fetch(address, { ...options, body, redirect: 'error' })
-      if (index === 0) firstResponse = response
-      platformReceipt = { http: response.status, code: null, stage: 'upload' }
-      const value = await response.clone().json()
+      platformReceipt = { http: response.status, code: null, stage: 'upload', asset: index + 1 }
+      const value = await response.clone().json().catch(() => null)
       if (Number.isSafeInteger(value?.code)) platformReceipt.code = value.code
-      const data = value.data
-      if (!response.ok || value.code !== 0 || !approvedImageReference(data?.image_url) ||
-          data.image_width !== asset.width || data.image_height !== asset.height ||
-          typeof data.img_size !== 'number' || !Number.isFinite(data.img_size) || data.img_size <= 0)
+      const data = value?.data
+      const reference = approvedImageReference(data?.image_url)
+      if (!response.ok) platformReceipt.reason = 'upload_refused'
+      else if (!Number.isSafeInteger(value?.code)) platformReceipt.reason = 'upload_invalid_data'
+      else if (value.code !== 0) platformReceipt.reason = 'upload_refused'
+      else if (!data || typeof data !== 'object' || Array.isArray(data)) platformReceipt.reason = 'upload_invalid_data'
+      else if (!reference) platformReceipt.reason = 'upload_invalid_cdn'
+      else if (data.image_width !== asset.width || data.image_height !== asset.height)
+        platformReceipt.reason = 'upload_dimensions_mismatch'
+      else if (data.img_size === 0) platformReceipt.reason = 'upload_size_zero'
+      else if (typeof data.img_size !== 'number' || !Number.isFinite(data.img_size) || data.img_size < 0)
+        platformReceipt.reason = 'upload_invalid_size'
+      if (platformReceipt.reason)
         throw new Error('Publication image upload unconfirmed')
-      uploads.push({ img_src: data.image_url, img_width: data.image_width, img_height: data.image_height,
+      uploads.push({ img_src: reference, img_width: data.image_width, img_height: data.image_height,
         img_size: data.img_size })
+      if (index === 0) firstResponse = Response.json({ code: 0, data: { image_url: reference,
+        image_width: data.image_width, image_height: data.image_height, img_size: data.img_size } })
     }
     return firstResponse
   }

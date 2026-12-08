@@ -404,6 +404,41 @@ class DshEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, {"status": "generated", "text": "摘要"})
 
 
+    async def test_public_interaction_uses_only_default_persona_and_bound_context(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, Mock, patch
+        from fat_fish.external_platform.dsh_evidence import DshEvidenceSummarizer
+        from fat_fish.persona.persona_reply import public_default_voice
+
+        manager = SimpleNamespace(
+            get_default_persona_v3=AsyncMock(return_value={"prompt": "说话简短，喜欢用具体的细节。\nQQ号：私人的信息"}),
+            resolve_selected_persona=AsyncMock(),
+        )
+        context = SimpleNamespace(persona_manager=manager, conversation_manager=Mock())
+        runner = DshEvidenceSummarizer(None, model="fixture", public_voice=lambda: public_default_voice(context))
+        evidence = {"source": {"kind": "video", "url": "https://www.bilibili.com/video/BV11TCgz8EFb"},
+                    "text": "字幕中提到刚做完一批任务。", "metadata": {"title": "小剧场"},
+                    "reading_mode": "public_subtitles"}
+        complete = AsyncMock(side_effect=('{"comment":"这个加班的转折太熟悉了。"}',
+                                          '{"action":"comment","text":"没想到做完又来了一批。"}',
+                                          '{"reply":"刚才那句是看完字幕的感想。"}'))
+        with patch.object(runner, "_complete", complete):
+            self.assertTrue(await runner.suggest_comment(None, evidence, AsyncMock()))
+            self.assertIsNotNone(await runner.suggest_engagement(None, evidence, "小剧场", ("comment",), AsyncMock()))
+            self.assertTrue(await runner.suggest_reply(None, {
+                "trigger": "direct_reply", "text": "你刚才说的是什么？",
+                "public_title": "小剧场", "public_parent_comment": "只看到了字幕。",
+            }, AsyncMock()))
+        for call in complete.await_args_list:
+            self.assertIn("简洁短句", call.args[1])
+            self.assertNotIn("说话简短，喜欢用具体的细节", call.args[1])
+            self.assertNotIn("私人的信息", call.args[1])
+            self.assertIn("小剧场", call.args[1])
+        self.assertIn('"reading_basis": "公开字幕"', complete.await_args_list[0].args[1])
+        self.assertIn('"public_parent_comment": "只看到了字幕。"', complete.await_args.args[1])
+        manager.resolve_selected_persona.assert_not_awaited()
+        context.conversation_manager.assert_not_called()
+
     async def test_engagement_rejects_unavailable_action_and_model_supplied_target(self):
         from unittest.mock import AsyncMock, patch
         from fat_fish.external_platform.dsh_evidence import DshEvidenceSummarizer

@@ -234,3 +234,38 @@ class MentionContextTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(tasks.status(first, "owner", accepted)["result"], {"state": "succeeded"})
                 self.assertEqual(publish.await_args.args[2:5], (TARGET, {"oid": "81", "comment_type": 11}, PROOF))
                 self.assertEqual(publish.await_count, 1)
+
+    async def test_account_notification_rechecks_owner_mention_admission_at_publication(self):
+        address = ProviderId("qq", "fixture")
+        room = Conversation(address, "900", ChatKind.PRIVATE, "owner", "owner")
+        message = MessageEvent(room, Account(address, "owner"), "notice", 0, "")
+        runtime = SimpleNamespace(connections={}, authorize=lambda _: SimpleNamespace(role=Role.OWNER, principal_id="owner"))
+        propose = AsyncMock(return_value="只依据同一条动态的公开正文。")
+        publish = AsyncMock()
+        service = SimpleNamespace(revision=lambda: 7, target_allowed=lambda _: True,
+                                  reply_recorded=lambda *_: False, submit_reply=publish)
+        proof = {**PROOF, "target": TARGET, "author": "42", "oid": "81", "comment_type": 11,
+                 "public_title": "公开动态标题"}
+        with tempfile.TemporaryDirectory() as folder, patch.dict("os.environ", {"FFA_BILI_BOT_UID": BOT}):
+            tasks = OwnerReadTasks(Path(folder) / "reads.db", lambda: runtime, dict,
+                                   summarizer=SimpleNamespace(suggest_reply=propose), autonomous_comments=service)
+            access = BiliAccessStore(Path(folder) / "ffa-external-policy.db", BOT)
+            access.change(AUTHOR, "grant-read", authorize_owner=lambda: True)
+            seed = {"room": room.storage_key, "sender": message.sender.subject, "message": message.message_id,
+                    "principal": "owner", "platform_account": tasks._platform_account(), "since": 0,
+                    "account_reply": 7, "target": None}
+            tasks.store.submit(tasks.namespace(message, "owner"), message.event_id, seed, priority=3,
+                               expires=tasks.store.clock() + 60)
+            with patch("fat_fish.external_platform.bili_reply_candidates.account_reply_notices",
+                       AsyncMock(return_value=({"time": 1},))), patch(
+                "fat_fish.external_platform.bili_reply_candidates.verify_account_notice", AsyncMock(return_value=proof)
+            ), patch("fat_fish.external_platform.bili_reply_candidates.read_mention_context",
+                     AsyncMock(return_value={"kind": "dynamic", "text": "同一动态的公开正文。"})):
+                for _ in range(4):
+                    self.assertTrue(await tasks.scheduler.executor.run_once())
+                material = propose.await_args.args[1]
+                self.assertEqual(material["public_title"], "公开动态标题")
+                self.assertEqual(material["context"]["text"], "同一动态的公开正文。")
+                access.change(AUTHOR, "revoke", authorize_owner=lambda: True)
+                self.assertTrue(await tasks.scheduler.executor.run_once())
+            publish.assert_not_awaited()

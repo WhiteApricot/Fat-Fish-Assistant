@@ -108,6 +108,9 @@ class ImagePublicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self._dispatch(service, content), "unknown")
         self.assertEqual(await self._dispatch(service, content), "not_claimed")
         pictures.reverse()
+        pictures[0]["src"] = CDN.replace("https://", "http://", 1)
+        pictures[0]["url"] = CDN
+        pictures[1]["src"] = other.replace("https://", "http://", 1)
         reopened = PublicationStore(self.path, clock=lambda: self.clock)
         service = ImagePublication(reopened, None, self.public_detail, "42")
         self.assertEqual(await service.reconcile("owner", "fixture", self.version, self.digest,
@@ -115,6 +118,101 @@ class ImagePublicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.stages, ["upload", "upload", "create"])
         single.assert_not_awaited()
         multi.assert_awaited_once()
+
+    async def test_anonymous_photo_detail_rejects_conflicting_or_unapproved_urls(self):
+        from fat_fish.external_platform.image_publication import public_image_snapshot, public_image_url
+
+        plain = CDN.replace("https://", "http://", 1)
+        self.assertFalse(public_image_url(plain))
+        for invalid in (CDN.replace("verified", "different"), plain + "?query=go",
+                        plain.replace("hdslb.com", "hdslb.com.example.test"), plain + "\n"):
+            with self.subTest(invalid=invalid):
+                data = self._detail(plain)
+                picture = data["data"]["item"]["modules"]["module_dynamic"]["major"]["draw"]["items"][0]
+                picture["url"] = invalid
+                self.assertIsNone(public_image_snapshot(data, dynamic_id=NATIVE, account="42"))
+
+    def test_image_bridge_projects_documented_upload_identifier_without_requesting_it(self):
+        import json
+        import os
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node is required for the image publication bridge fixture")
+        bridge = Path(__file__).resolve().parents[1] / "src/fat_fish/external_platform/bili_dynamic_post.mjs"
+        root = self.path.parent
+        (root / "commands").mkdir()
+        (root / "lib").mkdir()
+        (root / "approved.png").write_bytes(PNG)
+        second = PNG + b"other asset"
+        (root / "approved-2.png").write_bytes(second)
+        (root / "lib/bili-api.mjs").write_text(
+            "export const signWbi = ({csrf}) => 'csrf=' + csrf + '&wts=10&w_rid=' + 'a'.repeat(32)",
+            encoding="utf-8")
+        (root / "lib/json-exact.mjs").write_text("export const exactJson = response => response.json()", encoding="utf-8")
+        (root / "commands/dynamic-image.mjs").write_text("""
+import fs from 'node:fs'
+const csrf = 'a'.repeat(32), headers = {cookie: 'bili_jct=' + csrf}
+const form = new FormData()
+form.append('file_up', new Blob([fs.readFileSync(process.argv[3])], {type:'image/png'}), 'approved.png')
+form.append('category', 'daily')
+form.append('csrf', csrf)
+await fetch('https://api.bilibili.com/x/web-interface/nav', {headers})
+const upload = await fetch('https://api.bilibili.com/x/dynamic/feed/draw/upload_bfs',
+    {method:'POST',headers,body:form})
+const {data} = await upload.json()
+const pics = [{img_src:data.image_url,img_width:data.image_width,img_height:data.image_height,img_size:data.img_size}]
+const dyn_req = {scene:2,pics,meta:{},content:{contents:[{type:1,raw_text:'fixture',biz_id:''}]}}
+await fetch('https://api.bilibili.com/x/dynamic/feed/create/dyn?wts=10&w_rid='+'a'.repeat(32),
+    {method:'POST',headers,body:JSON.stringify({csrf,dyn_req})})
+""", encoding="utf-8")
+        transport = root / "network.mjs"
+        primary = "https://i0.hdslb.com/bfs/new_dyn/8ad5640045a114b62580614cb512bbc32095498218.png"
+        alternate = CDN.replace("verified", "second")
+        cases = (("accepted", "", 0), ("lookalike", "upload_invalid_cdn", 1),
+                 ("size-zero", "upload_size_zero", 2), ("dimensions", "upload_dimensions_mismatch", 1))
+        for mode, reason, failure_asset in cases:
+            with self.subTest(mode=mode):
+                transport.write_text(f"""
+import assert from 'node:assert/strict'
+let count = 0
+globalThis.fetch = async (address, options) => {{
+  const url = new URL(address), mode = {json.dumps(mode)}
+  assert.equal(url.origin,'https://api.bilibili.com')
+  assert.equal(options.redirect,'error')
+  if (url.pathname.endsWith('/nav')) return Response.json({{code:0,data:{{isLogin:true,mid:42}}}})
+  if (url.pathname.endsWith('/upload_bfs')) {{
+    count += 1
+    assert.equal((await options.body.get('file_up').arrayBuffer()).byteLength,count===1?{len(PNG)}:{len(second)})
+    let image_url = count===1 ? {json.dumps(primary.replace("https://", "http://", 1))} : {json.dumps(alternate)}
+    if (mode==='lookalike') image_url=image_url.replace('hdslb.com','hdslb.com.example.test')
+    return Response.json({{code:0,data:{{image_url,image_width:mode==='dimensions'?2:1,image_height:1,
+      img_size:mode==='size-zero'&&count===2?0:6.261}}}})
+  }}
+  assert.equal(mode,'accepted')
+  assert.ok(url.pathname.endsWith('/create/dyn'))
+  assert.deepEqual(JSON.parse(options.body).dyn_req.pics.map(pic=>pic.img_src),{json.dumps([primary, alternate])})
+  return Response.json({{code:0,data:{{dyn_id_str:{json.dumps(NATIVE)}}}}})
+}}
+""", encoding="utf-8")
+                request = {"jsonrpc": "2.0", "id": 1, "method": "publication/submit-image",
+                           "params": {"body": "fixture", "assets": [image_description(PNG), image_description(second)]}}
+                stages = ["upload", "upload", "create"] if not failure_asset else ["upload"] * failure_asset
+                frames = [request, *({"jsonrpc": "2.0", "id": f"authorize-{stage}", "result": True} for stage in stages)]
+                result = subprocess.run([node, "--import", transport.as_uri(), str(bridge), str(root), "42", str(root)],
+                    input="\n".join(map(json.dumps, frames)) + "\n", text=True, capture_output=True, timeout=12,
+                    env={key: value for key, value in os.environ.items() if key.upper() in {"PATH", "WINDIR", "SYSTEMROOT"}})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                outputs = [json.loads(line) for line in result.stdout.splitlines()]
+                self.assertEqual([item["params"]["stage"] for item in outputs[:-1]], stages)
+                if failure_asset:
+                    self.assertEqual(outputs[-1]["result"], {"status": "unknown", "platform": {
+                        "http": 200, "code": 0, "stage": "upload", "asset": failure_asset, "reason": reason,
+                    }})
+                else:
+                    self.assertEqual(outputs[-1]["result"], {"id": NATIVE, "images": [primary, alternate]})
 
     async def test_revocation_after_upload_preserves_unknown_without_create(self):
         async def revoke_after_upload(body, content, *, width, height, authorize):

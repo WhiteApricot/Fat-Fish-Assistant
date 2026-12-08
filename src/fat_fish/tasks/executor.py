@@ -51,6 +51,10 @@ class ReadExecutor:
             await attempt
             raise
 
+    async def recover_expired(self):
+        """Try the normal OS-supervised settlement without claiming a new task."""
+        return await asyncio.to_thread(self._recover_expired)
+
     async def _run_once(self, *, defer_background=False):
         options = {"worker": self.worker, "defer_background": defer_background}
         if self.prepare_runtime is not None:
@@ -60,7 +64,7 @@ class ReadExecutor:
             options["select_lease_seconds"] = self._lease_seconds
         lease = await asyncio.to_thread(self.store.claim, self.timeout + 5, **options)
         if lease is None:
-            if not await asyncio.to_thread(self._recover_expired):
+            if not await self.recover_expired():
                 return False
             lease = await asyncio.to_thread(self.store.claim, self.timeout + 5, **options)
             if lease is None:

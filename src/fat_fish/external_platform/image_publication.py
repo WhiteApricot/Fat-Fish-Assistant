@@ -68,6 +68,12 @@ def image_group_description(content):
 def public_image_url(value):
     return isinstance(value, str) and _CDN.fullmatch(value) is not None
 
+
+def _canonical_public_image_url(value):
+    if isinstance(value, str) and value.startswith("http://"):
+        value = "https://" + value[7:]
+    return value if public_image_url(value) else None
+
 def normalize_image(raw):
     from PIL import Image, ImageOps
 
@@ -128,8 +134,9 @@ def public_image_snapshot(detail, *, dynamic_id, account):
     for picture in entries:
         if not isinstance(picture, dict):
             return None
-        src, url = picture.get("src"), picture.get("url")
-        if src and url and src != url:
+        raw_src, raw_url = picture.get("src"), picture.get("url")
+        src, url = _canonical_public_image_url(raw_src), _canonical_public_image_url(raw_url)
+        if (raw_src and not src) or (raw_url and not url) or (src and url and src != url):
             return None
         image = {"url": src or url, "width": picture.get("width"), "height": picture.get("height")}
         if not valid_public_image(image):

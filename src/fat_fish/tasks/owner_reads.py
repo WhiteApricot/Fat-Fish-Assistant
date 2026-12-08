@@ -488,8 +488,18 @@ class OwnerReadTasks:
         proof = checkpoint.get("reply_proof")
 
         def allowed():
-            return (authorize() and self.store.authorizes_effect(lease) and service.revision() == revision
-                    and (proof is None or service.target_allowed(proof["author"])))
+            if not (authorize() and self.store.authorizes_effect(lease) and service.revision() == revision):
+                return False
+            if proof is None:
+                return True
+            candidate = proof["candidate"]
+            return (service.target_allowed(proof["author"])
+                    and (candidate.get("trigger") != "verified_mention" or (
+                        mention_requests_context(candidate) and mention_actor_allowed(
+                            self.runtime(), self.store.path.with_name("ffa-external-policy.db"),
+                            os.getenv("FFA_BILI_BOT_UID"), proof,
+                        )
+                    )))
 
         async def may_reply():
             return await asyncio.to_thread(allowed)
@@ -520,16 +530,16 @@ class OwnerReadTasks:
         target = proof["target"]
         if "reply_context" not in checkpoint:
             context = None
-            if mention_requests_context(candidate) and await asyncio.to_thread(
-                mention_actor_allowed, self.runtime(), self.store.path.with_name("ffa-external-policy.db"),
-                os.getenv("FFA_BILI_BOT_UID"), proof,
-            ):
+            if candidate.get("trigger") == "verified_mention":
                 context = await read_mention_context(target, proof, may_reply, coords=coords, allow_fetch=allowed)
             return ReadSlice({**checkpoint, "reply_context": context}, resume_after=0)
         if checkpoint.get("reply_text") is None:
             scope = SessionScope(session_scope.instance, session_scope.principal, session_scope.conversation,
                                  lease.task_id + ":" + candidate["comment_id"])
-            text = await self.summarizer.suggest_reply(scope, {**candidate, "context": checkpoint["reply_context"]}, may_reply)
+            material = {**candidate, "context": checkpoint["reply_context"]}
+            if title := proof.get("public_title"):
+                material["public_title"] = title
+            text = await self.summarizer.suggest_reply(scope, material, may_reply)
             if text and await may_reply():
                 return ReadSlice({**checkpoint, "reply_text": text}, resume_after=0)
         else:

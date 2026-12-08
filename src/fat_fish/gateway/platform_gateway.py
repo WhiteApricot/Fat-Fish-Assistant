@@ -277,12 +277,14 @@ class PlatformGateway:
             from fat_fish.external_platform.autonomous_likes import AutonomousLikes
             from fat_fish.external_platform.dsh_launcher import configured_dsh
             from fat_fish.external_platform.interaction_settings import InteractionSettings
+            from fat_fish.persona.persona_reply import public_default_voice
             from fat_fish.tasks.recommendations import ScheduledRecommendations
 
             summarizer = self._external_summarizer
             if summarizer is None:
                 try:
-                    summarizer = configured_dsh(scratch_root=self.path.parent.resolve())
+                    summarizer = configured_dsh(scratch_root=self.path.parent.resolve(),
+                                                public_voice=lambda: public_default_voice(self.context))
                 except ValueError:
                     logger.warning("FFA DSH launcher configuration is invalid")
 
@@ -324,6 +326,7 @@ class PlatformGateway:
         return self._external_reads
 
     def _daily_summaries(self, tasks):
+        from fat_fish.external_platform.bili_dynamic_post import public_write_gap_seconds
         from fat_fish.external_platform.publication import PublicationStore
         from fat_fish.tasks.daily_summaries import DailySummaries
 
@@ -347,11 +350,14 @@ class PlatformGateway:
             seed = {"room": schedule["room"], "sender": schedule["sender"], "message": "daily-summary"}
             room = tasks._source_message(seed).conversation
             origin = f"{room.provider.instance}:FriendMessage:{room.thread}"
-            return await generate_daily_reflection(self.context, origin, scope, readings)
+            platform = "aiocqhttp" if room.provider.platform == "qq" else room.provider.platform
+            return await generate_daily_reflection(self.context, origin, scope, readings, platform=platform)
 
         return DailySummaries(tasks.store, ledger, bot=lambda: os.getenv("FFA_BILI_BOT_UID"),
                               owner=owner, authorize=authorized, memory=self.memory_bridge, draft=draft,
-                              publication=lambda: self._bili_text_publication(ledger, for_send=True, owner=owner()))
+                              publication=lambda: self._bili_text_publication(ledger, for_send=True, owner=owner()),
+                              write_gap_seconds=lambda: public_write_gap_seconds(
+                                  os.getenv("FFA_BILI_WHALE_PROFILE_DIR")))
 
     @staticmethod
     def _format_bili_discovery(snapshot):

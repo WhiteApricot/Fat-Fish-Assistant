@@ -573,12 +573,14 @@ class PublicationStore:
         """Read only the immutable candidate versions allocated to this day."""
         with closing(sqlite3.connect(self.path, timeout=5)) as db:
             rows = db.execute("""
-                SELECT publication.id, version, digest, body, state FROM publication
-                JOIN publication_daily_claim USING(id) WHERE owner=? AND publication.id LIKE ?
-                ORDER BY claimed,id
+                SELECT p.id,p.version,p.digest,p.body,p.state,s.submitted_at FROM publication p
+                JOIN publication_daily_claim USING(id)
+                LEFT JOIN publication_submission s ON s.id=p.id AND s.version=p.version
+                WHERE p.owner=? AND p.id LIKE ? ORDER BY claimed,p.id
             """, (owner, prefix + "%")).fetchall()
-        return tuple({"id": ident, "version": version, "digest": digest, "payload": json.loads(body), "state": state}
-                     for ident, version, digest, body, state in rows)
+            return tuple({"id": ident, "version": version, "digest": digest, "payload": json.loads(body),
+                          "state": state, "submitted_at": submitted_at}
+                         for ident, version, digest, body, state, submitted_at in rows)
 
     def unresolved_daily(self, owner, account):
         with closing(sqlite3.connect(self.path, timeout=5)) as db:

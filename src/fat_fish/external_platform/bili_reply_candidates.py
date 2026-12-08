@@ -203,7 +203,7 @@ def _notification_coordinates(publisher, intent=None):
     return value["rows"]
 
 
-async def _verified_candidate(publisher, intent, coordinates, now):
+async def _verified_candidate(publisher, intent, coordinates, now, *, include_parent=False):
     if not isinstance(coordinates, dict):
         return None
     reply, root, author, stamp = (coordinates.get(name) for name in ("reply", "root", "author", "time"))
@@ -219,6 +219,7 @@ async def _verified_candidate(publisher, intent, coordinates, now):
     mentions, text = incoming.get("mentions"), incoming.get("body")
     if not isinstance(text, str) or not text.strip() or sensitive_information(text):
         return None
+    parent_text = None
     if isinstance(mentions, list) and publisher.account in mentions:
         trigger = "verified_mention"
     elif root != "0":
@@ -231,10 +232,16 @@ async def _verified_candidate(publisher, intent, coordinates, now):
                 or original["author"] != publisher.account):
             return None
         trigger = "direct_reply"
+        if include_parent:
+            previous = original.get("body")
+            if (isinstance(previous, str) and previous.strip()
+                    and not sensitive_information(previous) and "://" not in previous):
+                parent_text = previous.strip()[:300]
     else:
         return None
     return {"comment_id": reply, "thread_root": reply if root == "0" else root, "trigger": trigger,
-            "published_at": incoming["created"], "text": text.strip()[:300], "truncated": len(text.strip()) > 300}
+            "published_at": incoming["created"], "text": text.strip()[:300], "truncated": len(text.strip()) > 300,
+            **({"public_parent_comment": parent_text} if parent_text else {})}
 
 
 async def revalidate_reply_candidate(publisher, intent, proof):
@@ -243,7 +250,10 @@ async def revalidate_reply_candidate(publisher, intent, proof):
         return False
     try:
         async with asyncio.timeout(22):
-            verified = await _verified_candidate(publisher, intent, proof.get("notice"), int(time.time()))
+            verified = await _verified_candidate(
+                publisher, intent, proof.get("notice"), int(time.time()),
+                include_parent="public_parent_comment" in proof["candidate"],
+            )
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return False
     return verified is not None and verified == proof["candidate"]
@@ -275,13 +285,18 @@ async def verify_account_notice(notice):
                 or coordinates != {"oid": intent.oid, "type": intent.comment_type}):
             return None
         clean_notice = {name: notice.get(name) for name in ("reply", "root", "author", "time")}
-        candidate = await _verified_candidate(_reply_publisher(), intent, clean_notice, int(time.time()))
+        candidate = await _verified_candidate(_reply_publisher(), intent, clean_notice, int(time.time()),
+                                               include_parent=True)
     except (TypeError, OSError, ValueError, subprocess.TimeoutExpired):
         return None
     if candidate is None:
         return None
-    return {"target": reference.url, "author": metadata.get("author_id"), "oid": intent.oid,
-            "comment_type": intent.comment_type, "candidate": candidate, "notice": clean_notice}
+    proof = {"target": reference.url, "author": metadata.get("author_id"), "oid": intent.oid,
+             "comment_type": intent.comment_type, "candidate": candidate, "notice": clean_notice}
+    title = metadata.get("title")
+    if isinstance(title, str) and title.strip() and not sensitive_information(title):
+        proof["public_title"] = title.strip()[:150]
+    return proof
 
 
 async def read_reply_candidates(target, *, oid, comment_type, include_proof=False):
@@ -294,10 +309,11 @@ async def read_reply_candidates(target, *, oid, comment_type, include_proof=Fals
             proofs = {}
             now = int(time.time())
             for row in coordinates:
-                candidate = await _verified_candidate(publisher, intent, row, now)
+                candidate = await _verified_candidate(publisher, intent, row, now, include_parent=include_proof)
                 if candidate is not None:
                     ident = candidate["comment_id"]
-                    items.setdefault(ident, candidate)
+                    items.setdefault(ident, {key: value for key, value in candidate.items()
+                                             if key != "public_parent_comment"})
                     if include_proof:
                         proofs.setdefault(ident, {"notice": row, "candidate": candidate})
     except (OSError, ValueError, subprocess.TimeoutExpired):
