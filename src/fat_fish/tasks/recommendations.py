@@ -16,6 +16,7 @@ from fat_fish.tasks.executor import ReadSlice
 _BILI_CHANNELS = {Channel.BILIBILI_DM.value, Channel.BILIBILI_MENTION.value}
 _CHANNELS = {"here", *(item.value for item in Channel)}
 _TIMED_GRACE_SECONDS = 300
+_MAX_DAILY_RECOMMENDATIONS = 10
 
 
 def recommendation_evidence(bot, evidence):
@@ -42,7 +43,7 @@ def _canonical_video(target):
 
 
 async def deliver_recommendation(store, memory, recipient, bot, topics, authorize, deliver, *, day=None,
-                                 target_allowed=None):
+                                 quota=1, slot_start=None, target_allowed=None):
     runtime = memory.runtime
     if runtime is None:
         return "empty"
@@ -57,8 +58,11 @@ async def deliver_recommendation(store, memory, recipient, bot, topics, authoriz
             raise PermissionError("Recommendation grant changed")
         if not await runtime.evidence_active((evidence,)):
             continue
-        claim = (recipient, target) if day is None else (recipient, target, day)
-        token = await asyncio.to_thread(store.claim_recommendation, *claim)
+        if day is None:
+            token = await asyncio.to_thread(store.claim_recommendation, recipient, target)
+        else:
+            token = await asyncio.to_thread(store.claim_recommendation, recipient, target, day,
+                                            quota=quota, slot_start=slot_start)
         if token is None:
             continue
         async def allowed():
@@ -110,21 +114,26 @@ class ScheduledRecommendations:
         elif args == ("status",):
             return self.store.recommendation_plans(recipient).get(recipient)
         else:
-            if len(args) == 5 and args[0] == "on":
-                _, timezone, starts, stops, expiration = args
+            if 5 <= len(args) <= 7 and args[0] == "on":
+                _, timezone, starts, stops, expiration, *options = args
                 from fat_fish.tasks.activity_window import validate_window
                 validate_window(starts, stops)
                 cadence = {"starts": starts, "stops": stops}
-                channel = "here"
-            elif len(args) in {4, 5} and args[0] == "at":
-                _, timezone, at, expiration, *channels = args
+            elif 4 <= len(args) <= 6 and args[0] == "at":
+                _, timezone, at, expiration, *options = args
                 if not re.fullmatch(r"[0-9]{2}:[0-9]{2}", at):
                     raise ValueError("Invalid recommendation time")
                 time.fromisoformat(at)
                 cadence = {"at": at}
-                channel = channels[0] if channels else "here"
             else:
                 raise ValueError("Invalid recommendation schedule")
+            channel = options.pop(0) if options and options[0] in _CHANNELS else "here"
+            limit = options[0] if options else "1"
+            if len(options) > 1 or not re.fullmatch(r"[0-9]{1,2}", limit):
+                raise ValueError("Invalid recommendation channel or quota")
+            quota = int(limit)
+            if not 1 <= quota <= _MAX_DAILY_RECOMMENDATIONS:
+                raise ValueError("Invalid recommendation quota")
             if channel not in _CHANNELS or (channel in _BILI_CHANNELS and self.dispatch_external is None):
                 raise ValueError("Selected recommendation channel is unavailable")
             if not self.authorized(runtime, message, recipient):
@@ -135,7 +144,7 @@ class ScheduledRecommendations:
             if not bot:
                 raise ValueError("Invalid recommendation lifetime or Bot")
             config = {"room": source.storage_key, "sender": message.sender.subject,
-                      "timezone": zone.key, "channel": channel, **cadence,
+                      "timezone": zone.key, "channel": channel, "quota": quota, **cadence,
                       "expires": expires, "bot": bot}
             if channel in {"qq", "lark"} and channel != source.provider.platform:
                 account, destination = ShareDispatch(runtime, self.store).observed_messaging_route(
@@ -154,12 +163,18 @@ class ScheduledRecommendations:
             wall = datetime.combine(local.date(), time.fromisoformat(at))
             start = wall.replace(tzinfo=local.tzinfo, fold=0).timestamp()
             if datetime.fromtimestamp(start, local.tzinfo).replace(tzinfo=None) != wall:
-                return day, False, now  # DST skipped this local minute.
+                return day, False, now, 0, now  # DST skipped this local minute.
             end = start + _TIMED_GRACE_SECONDS
         else:
             start, end = window(local, config["starts"], config["stops"])
         stop = min(end, config["expires"])
-        return day, start <= now < stop, stop
+        if not start <= now < stop:
+            return day, False, stop, 0, start
+        quota = config.get("quota", 1)
+        span = (end - start) / quota
+        slot = min(quota - 1, int((now - start) / span))
+        slot_start = start + slot * span
+        return day, True, min(start + (slot + 1) * span, stop), slot, slot_start
 
     @staticmethod
     def _delivery(config):
@@ -169,14 +184,19 @@ class ScheduledRecommendations:
     def enqueue(self):
         for recipient, plan in self.store.recommendation_plans().items():
             config = plan["config"]
-            day, active, stop = self._window(config)
+            day, active, stop, slot, slot_start = self._window(config)
             if not active or config["bot"] != os.getenv("FFA_BILI_BOT_UID"):
                 continue
+            quota = config.get("quota", 1)
             channel, delivery_room, delivery_sender = self._delivery(config)
+            dedupe = ("recommendation", recipient, day, plan["revision"])
+            recommendation = {"day": day, "revision": plan["revision"], "bot": config["bot"],
+                              "channel": channel, "room": delivery_room, "sender": delivery_sender}
+            if quota > 1:
+                dedupe += (slot,)
+                recommendation.update(slot=slot, quota=quota, slot_start=slot_start)
             seed = {"room": config["room"], "sender": config["sender"],
-                    "message": key("recommendation", recipient, day, plan["revision"]), "principal": recipient,
-                    "recommendation": {"day": day, "revision": plan["revision"], "bot": config["bot"],
-                                       "channel": channel, "room": delivery_room, "sender": delivery_sender}}
+                    "message": key(*dedupe), "principal": recipient, "recommendation": recommendation}
             message = self.tasks._source_message(seed)
             if self.authorized(self.tasks.runtime(), message, recipient) and stop > self.store.clock():
                 self.store.submit(self.tasks.namespace(message, recipient), seed["message"], seed,
@@ -190,6 +210,7 @@ class ScheduledRecommendations:
         source = message.conversation
         bot, day = spec["bot"], spec["day"]
         channel = spec.get("channel", "here")
+        quota, slot_start = spec.get("quota", 1), spec.get("slot_start")
         delivery = self.tasks._source_message({
             "room": spec.get("room", seed["room"]), "sender": spec.get("sender", seed["sender"]),
             "message": seed["message"],
@@ -204,9 +225,11 @@ class ScheduledRecommendations:
             if plan is None or plan["revision"] != spec["revision"] or os.getenv("FFA_BILI_BOT_UID") != bot:
                 return False
             config = plan["config"]
-            actual_day, active, _ = self._window(config)
+            actual_day, active, _, active_slot, active_start = self._window(config)
             return (active and day == actual_day and config["room"] == source.storage_key
                     and config["sender"] == message.sender.subject and config["bot"] == bot
+                    and config.get("quota", 1) == quota and active_slot == spec.get("slot", 0)
+                    and (slot_start is None or active_start == slot_start)
                     and self._delivery(config) == (channel, room.storage_key, delivery.sender.subject)
                     and self.store.authorizes_effect(lease) and self.authorized(runtime, message, recipient))
 
@@ -245,7 +268,8 @@ class ScheduledRecommendations:
 
         if not await asyncio.to_thread(current):
             return ReadSlice({"status": "revoked"})
-        if await asyncio.to_thread(self.store.recommendation_day_reserved, recipient, day):
+        if await asyncio.to_thread(self.store.recommendation_day_reserved, recipient, day,
+                                   quota=quota, slot_start=slot_start):
             return ReadSlice({"status": "quota_reserved"})
         revision, topics = await asyncio.to_thread(snapshot)
         external = channel in _BILI_CHANNELS
@@ -310,7 +334,8 @@ class ScheduledRecommendations:
 
         try:
             status = await deliver_recommendation(self.store, self.memory, recipient, bot, topics, authorize, deliver,
-                                                  day=day, target_allowed=_canonical_video if external else None)
+                                                  day=day, quota=quota, slot_start=slot_start,
+                                                  target_allowed=_canonical_video if external else None)
         except PermissionError:
             return ReadSlice({"status": "revoked"})
         if delivery_reason is None:

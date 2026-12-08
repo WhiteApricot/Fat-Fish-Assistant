@@ -37,6 +37,15 @@ class DesktopSettingsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "authorization time"):
             SettingsRequest.parse(data)
 
+    def test_desktop_accepts_channel_and_quota_for_both_recommendation_modes(self):
+        for mode, values in (
+            ("on", ["Asia/Taipei", "00:00", "24:00", "permanent", "bilibili_mention", "3"]),
+            ("at", ["Asia/Taipei", "21:00", "permanent", "bilibili_dm", "2"]),
+        ):
+            with self.subTest(mode=mode):
+                request = SettingsRequest.parse(self.request("recommend", mode, values))
+                self.assertEqual(request.command, ("recommend", mode, *values))
+
     def test_desktop_values_preserve_schedule_modes_and_exclude_private_routing(self):
         from fat_fish.external_platform.dsh_bili_settings import desktop_values
 
@@ -53,6 +62,7 @@ class DesktopSettingsTests(unittest.TestCase):
         self.assertEqual(value["mine"], {"enabled": False, "topics": ["漫画"]})
         self.assertEqual(value["schedule"]["stops"], "09:55")
         self.assertEqual(value["recommend"]["channel"], "bilibili_dm")
+        self.assertEqual(value["recommend"]["quota"], 1)
         self.assertEqual(value["policy"]["mode"], "at")
         self.assertEqual(value["reply-watch"]["targets"], ["https://www.bilibili.com/opus/123"])
         self.assertNotIn("internal", json.dumps(value))

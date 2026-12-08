@@ -1,12 +1,13 @@
 from datetime import datetime
 from pathlib import Path
+import sqlite3
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
-from fat_fish.communication.model import Account, Capability, ChatKind, Conversation, MessageEvent, ProviderId
+from fat_fish.communication.model import Account, Capability, ChatKind, Conversation, MessageEvent, ProviderId, key
 from fat_fish.external_platform.policy import Admission
 from fat_fish.external_platform.share import ShareDispatch
 from fat_fish.tasks.owner_reads import OwnerReadTasks
@@ -139,6 +140,105 @@ class TimedRecommendationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(service._window(repeated)[1])
         self.now = first.replace(fold=1).timestamp()
         self.assertFalse(service._window(repeated)[1])
+
+    async def test_window_dm_spreads_distinct_targets_and_keeps_unknown_reservation(self):
+        selected = []
+        other = "https://www.bilibili.com/video/BV1i24P6rEmt"
+        other_proof = SimpleNamespace(**{**vars(self.proof), "source_ref": other})
+        candidates = ((self.target, "测试视频", self.proof), (other, "第二个视频", other_proof))
+
+        async def discover(bot, topics, *, excluded_targets):
+            return tuple(item for item in candidates if item[0] not in excluded_targets)
+
+        async def dispatch(_runtime, message, recipient, token, channel, *, authorize):
+            self.assertTrue(authorize())
+            self.assertEqual((message.sender, recipient, channel), (self.qq_actor, self.recipient, "bilibili_dm"))
+            offer = self.store.share_offer(token, recipient, scheduled_channel=channel)
+            selected.append(offer["target"])
+            return "unknown" if len(selected) == 1 else "submitted"
+
+        self.bridge.recommend_read_experiences.side_effect = discover
+        service = ScheduledRecommendations(self.tasks, self.bridge, lambda *_: True, dispatch_external=dispatch)
+        self.tasks.recommendations = service
+        args = ("on", "Asia/Taipei", "09:30", "09:34", "permanent", "bilibili_dm", "2")
+        config = service.configure(self.source, self.recipient, args)["config"]
+        self.assertEqual((config["quota"], config["channel"]), (2, "bilibili_dm"))
+        self.now += 15
+        service.enqueue()
+        self.assertTrue(await self.tasks.scheduler.executor.run_once())
+        self.now += 60
+        service.configure(self.source, self.recipient, args)
+        service.enqueue()
+        self.assertTrue(await self.tasks.scheduler.executor.run_once())
+        self.assertEqual(selected, [self.target])
+        self.now += 60
+        service.enqueue()
+        self.assertTrue(await self.tasks.scheduler.executor.run_once())
+        self.assertEqual(selected, [self.target, other])
+        self.assertTrue(self.store.recommendation_day_reserved(self.recipient, "2026-12-08", quota=2))
+        self.runtime.send.assert_not_awaited()
+
+    async def test_fixed_quota_fits_five_minutes_and_does_not_backfill_slots(self):
+        service = self.configure("here")
+        args = ("at", "Asia/Taipei", "09:30", "permanent", "here")
+        with self.assertRaises(ValueError):
+            service.configure(self.source, self.recipient, (*args, "11"))
+        config = service.configure(self.source, self.recipient, (*args, "10"))["config"]
+        starts = self.now + 15
+        for slot in range(10):
+            self.now = starts + (slot * 30) + 1
+            _, active, stop, current_slot, slot_start = service._window(config)
+            self.assertTrue(active)
+            self.assertEqual((current_slot, slot_start, stop), (slot, starts + slot * 30, starts + (slot + 1) * 30))
+        service.enqueue()
+        self.assertTrue(await self.tasks.scheduler.executor.run_once())
+        self.runtime.send.assert_awaited_once()
+        service.enqueue()
+        self.assertFalse(await self.tasks.scheduler.executor.run_once())
+        self.now = starts + 300
+        service.enqueue()
+        self.assertFalse(await self.tasks.scheduler.executor.run_once())
+
+    async def test_legacy_plan_and_queued_seed_keep_default_delivery(self):
+        service = self.configure("here")
+        original = dict(self.store.recommendation_plans(self.recipient)[self.recipient]["config"])
+        original.pop("quota")
+        original.pop("channel")
+        self.store.set_recommendation_plan(self.recipient, original, authorize=lambda: True)
+        revision = self.store.recommendation_plans(self.recipient)[self.recipient]["revision"]
+        day = "2026-12-08"
+        dedupe = key("recommendation", self.recipient, day, revision)
+        seed = {"room": self.qq_room.storage_key, "sender": self.qq_actor.subject,
+                "message": dedupe, "principal": self.recipient,
+                "recommendation": {"day": day, "revision": revision, "bot": "42", "channel": "here",
+                                   "room": self.qq_room.storage_key, "sender": self.qq_actor.subject}}
+        self.now += 15
+        self.store.submit(self.tasks.namespace(self.source, self.recipient), dedupe, seed,
+                          priority=3, expires=self.now + 300)
+        service.enqueue()
+        self.assertTrue(await self.tasks.scheduler.executor.run_once())
+        self.runtime.send.assert_awaited_once()
+        self.assertTrue(self.store.recommendation_day_reserved(self.recipient, day))
+
+    def test_daily_quota_schema_migrates_existing_reservations(self):
+        from contextlib import closing
+
+        path = self.root / "legacy.db"
+        day = "2026-12-08"
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("""CREATE TABLE external_recommendation_day (
+                recipient TEXT NOT NULL, local_day TEXT NOT NULL, token TEXT NOT NULL, reserved REAL NOT NULL,
+                PRIMARY KEY(recipient, local_day)
+            )""")
+            db.execute("INSERT INTO external_recommendation_day VALUES (?, ?, ?, ?)",
+                       (self.recipient, day, "legacy", self.now - 60))
+        store = TaskStore(path, clock=lambda: self.now)
+        self.assertTrue(store.recommendation_day_reserved(self.recipient, day))
+        self.assertFalse(store.recommendation_day_reserved(self.recipient, day, quota=2))
+        self.assertIsNotNone(store.claim_recommendation(self.recipient, self.target, day, quota=2, slot_start=self.now))
+        self.assertTrue(store.recommendation_day_reserved(self.recipient, day, quota=3, slot_start=self.now))
+        self.assertTrue(store.recommendation_day_reserved(self.recipient, "2026-12-09", quota=2))
+        self.assertIsNone(store.claim_recommendation(self.recipient, "different", "2026-12-09", quota=2))
 
     async def test_scheduled_dm_verifies_exact_body_without_relaxing_manual_offer_gate(self):
         store = TaskStore(self.root / "dm.sqlite3")

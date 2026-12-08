@@ -33,11 +33,11 @@
 | --- | --- |
 | 提交和查看 | 主人可说「帮我在 B 站搜一下 DeepSeek」或使用 `/bili search <公开关键词>`。完成后自动在原会话回复。`/bili results` 可再查看最近结果，`/bili results next` 请求下一页并等待自动回复，`/bili results cancel` 取消当前搜索。阅读时另发链接并说明要读，或用 `/bili read <B 站链接>`。其他读取任务可用 `/bili status <任务 ID>` 和 `/bili cancel <任务 ID>`。用 `/bili related <B 站 BV 链接>` 查询平台返回的相关视频，完成后在原会话自动回复。用 `/bili creator <B 站链接>` 查看视频或动态作者的主页与公开活动，也可直接提供创作者主页或 UID，例如 `/bili creator 42`。列表来自公开空间动态，视频动态可附原视频链接。平台限制读取时会提示原因并保留主页。结果提示可继续时，在原私聊用 `/bili creator next` 查看最新创作者查询的下一批，最多三批。 |
 | 按需阅读 | 在允许联网的私聊中发 B 站视频链接，并说明希望读字幕、弹幕、评论、楼中楼或封面。回复会区分原文、样本和不可访问的材料。 |
-| 定点推荐 | `/bili recommend at <IANA 时区> <HH:MM> <带时区到期时间> [here或qq或lark或bilibili_dm或bilibili_mention]`。仅发送给该订阅的当前接收者，B 站渠道需要该接收者的绑定及相应授权。 |
+| 定时推荐 | 定点用 `/bili recommend at <时区> <HH:MM> <到期时间> [渠道] [每日上限]`，时段用 `/bili recommend on <时区> <开始> <结束> <到期时间> [渠道] [每日上限]`。渠道可填 `here`（原私聊）、`qq`、`lark`、`bilibili_dm`（B 站私信）或 `bilibili_mention`（视频评论区 @）。省略时默认在原私聊每天最多推荐 1 条，上限可设 1 至 10 条。仅发送给订阅接收者本人，B 站渠道需要绑定和相应授权。 |
 | 定点日总结 | `/bili policy at <IANA 时区> <HH:MM> <带时区到期时间> <summary或highlight或both> [额度] [间隔天数]`。默认关闭，主人启用后默认每日最多一篇。定点设置可指定 1～31 天，间隔超过一天时每个发布日最多一篇。策略允许的发布无需逐条确认。 |
 | Word 修改稿 | 暂存预览期间发 `/bili publish word`。在收到 Word 后 30 分钟内，将同名 Word 作为独立附件发回原私聊。改名时，在发送文件的同一条消息中附 `/bili publish import`。编辑稿确认后重新预览，再用 `/confirm`。 |
 | 视频证据 | `/bili comments <视频任务 ID> <页码> [hot或time]`、`/bili thread <评论样本任务 ID> <根评论 ID> <页码>`、`/bili subtitles <视频任务 ID> <分 P 编号> <list或语言> [开始秒 结束秒]` |
-| 兴趣和推荐 | `/bili interest mine` 管理自己的推荐兴趣，`/bili interest bot` 管理肥鱼助手的探索兴趣。`/bili recommend` 在当前私聊返回一项已读内容。在本人 QQ 或飞书私聊可用 `/bili recommend on <IANA 时区> <开始 HH:MM> <结束 HH:MM> <带时区到期时间>` 开启主动推荐，指定日期时最长 31 天，也可填 permanent，每天及滚动 24 小时最多一条。用 `/bili recommend status` 查询，`/bili recommend off` 停用。获准用户除了验证并绑定 B 站账号，还需主人用 `/bili access <UID> grant-recommend` 授予推荐能力。 |
+| 兴趣和推荐 | `/bili interest mine` 管理自己的推荐兴趣，`/bili interest bot` 管理肥鱼助手的探索兴趣。`/bili recommend` 在当前私聊返回一项已读内容。在本人 QQ 或飞书私聊设置定时推荐，到期可填写带时区日期（最长 31 天）或 `permanent`。用 `/bili recommend status` 查询，`/bili recommend off` 停用。获准用户除了验证并绑定 B 站账号，还需主人用 `/bili access <UID> grant-recommend` 授予推荐能力。 |
 | 接收者分享 | 当前接收者可在已认证私聊使用 `/bili share <qq\|lark\|bilibili_dm\|bilibili_mention>` 分享本人最新有效推荐。已有推送编号的旧命令仍可使用。只发给原推荐接收者本人。QQ 和飞书优先选择接收者当前已获准的私聊，否则要求该渠道只有一个已验证且获准的私聊。B 站私信和公开 @ 须验证接收者的 B 站账号。公开 @ 还需主人开启相应的互动权限。分享入口有效 30 分钟。结果待对账时，私信用 `/bili share reconcile`，公开 @ 用 `/bili share reconcile bilibili_mention`。 |
 | 探索 | 配置隔离 DeepSeek Harness 后使用 `/bili explore`，也可提供一个已授权探索的公开视频或动态链接。 `/bili schedule on <IANA 时区> <开始 HH:MM> <结束 HH:MM> <带时区的到期时间>` 设置日内窗口，`/bili schedule off` 关闭。 |
 | 自主日总结 | `/bili policy` 查看策略，`/bili policy reconcile` 只读核验待对账的自主日总结，`/bili policy off` 撤销。`/bili policy on <IANA 时区> <有时区的到期时间> <范围> [每日额度] [开始HH:MM 结束HH:MM]` 配置；范围为 summary、highlight 或 both。默认每日一篇，默认时段为授权时区 21:00 至当天结束。日总结会选一条当日公开阅读谈感想并附来源。缺少可用阅读概括时跳过。 |
@@ -85,7 +85,9 @@
 
 ### B 站全天日程及 QQ 分享卡片
 
-定时探索可选择全天或指定时段，并设定每天最多探索 1 至 12 条。先在「设置 → 聊天」启用肥鱼助手的自主兴趣并添加至少一个主题。在允许时段内分散安排，每次最多读取一条，不补跑错过的时段。命令为 `/bili schedule on <时区> <开始HH:MM> <结束HH:MM或24:00> <到期时间或permanent> [每日条数]`。全天填写 `00:00 24:00`。每日推荐可选全天窗口，仍每天最多一次，也可继续选择每日定点。
+定时探索可选择全天或指定时段，并设定每天最多探索 1 至 12 条。先在「设置 → 聊天」启用肥鱼助手的自主兴趣并添加至少一个主题。在允许时段内分散安排，每次最多读取一条，不补跑错过的时段。命令为 `/bili schedule on <时区> <开始HH:MM> <结束HH:MM或24:00> <到期时间或permanent> [每日条数]`。全天填写 `00:00 24:00`。
+
+每日推荐可选每日定点或指定时段。全天填写 `00:00 24:00`。每日上限高于 1 条时，合格推荐会分散送达。定点从指定时间起开放五分钟。错过的推荐机会不补发，实际数量取决于合格内容和渠道是否可用。每日上限也适用于连续 24 小时。
 
 用 `/bili reply-policy` 查看回复规则，或用 `/bili reply-policy save <陌生用户七天额度> [作者UID…]` 保存。以 `0` 禁止对陌生用户自动回复。旧的定时链接监听已停用。
 

@@ -84,6 +84,7 @@ window.__ModuleLoader__.load({
     const minutes = Array.from({length: 60}, (_, value) => String(value).padStart(2, "0"));
     const channelNames = {here:"原私聊", qq:"QQ 私聊", lark:"飞书私聊", bilibili_dm:"B 站私信",
       bilibili_mention:"视频评论 @ 我"};
+    const recommendationQuotaLimit = 10;
     const display = text => typeof text === "string" ? text.replace(/\bFFA\b/g, "肥鱼助手")
       .replace(/[（(]修订\s*\d+[）)]|修订\s*\d+[，、：]?/g, "")
       .replace(/本轮任务\s+[a-f0-9]{32}[^\n]*/g, "").trim() : "";
@@ -211,7 +212,7 @@ window.__ModuleLoader__.load({
 
     const schedules = [
       ["schedule","定时探索","每条探索随机落在允许时段，每次只读一条。"],
-      ["recommend","每日推荐","按你的兴趣，从已经读过的内容中挑选，每天最多一条。"],
+      ["recommend","每日推荐","按你的兴趣，从已经读过的内容中挑选。"],
       ["policy","自主日总结","从本周期的公开阅读中选一篇谈感想。开启后会按授权自动发布。"],
     ];
 
@@ -222,7 +223,7 @@ window.__ModuleLoader__.load({
       const savedExpiry = state.expires && !state.permanent && state.expires * 1000 > now;
       return {zone, permanent:state.permanent===true, mode:section==="recommend"&&state.starts&&!state.at ? "window" : state.mode || "at",
         start:state.at || state.starts || (section==="schedule" ? "20:30" : "21:00"),
-        stop:state.stops ?? "22:00", channel:state.channel || "here", scope:state.scope || "both",
+        stop:state.stops ?? "22:00", channel:Object.hasOwn(channelNames,state.channel) ? state.channel : "here", scope:state.scope || "both",
         allDay:state.starts==="00:00"&&state.stops==="24:00", quota:String(state.quota || 1), interval:String(state.interval || 1),
         ...(savedExpiry ? timeParts(state.expires * 1000, zone) : {...fallback,expiryTime:"23:59"})};
     }
@@ -251,6 +252,13 @@ window.__ModuleLoader__.load({
         const start = permitsAllDay && next.allDay ? "00:00" : next.start;
         const stop = permitsAllDay && next.allDay ? "24:00" : next.stop || "24:00";
         if (windowed && start >= stop) {setError("结束时间须晚于开始时间。");return;}
+        if (section==="recommend") {
+          const quota=Number(next.quota);
+          if (!Object.hasOwn(channelNames,next.channel)) {setError("请选择有效的送达方式。");return;}
+          if (!Number.isInteger(quota) || quota<1 || quota>recommendationQuotaLimit) {
+            setError("每日最多推荐须为 1 至 "+recommendationQuotaLimit+" 条。");return;
+          }
+        }
         const civil = next.date + "T" + next.expiryTime;
         const expiry = next.permanent ? "permanent" : legacy ? expiresWithOffset(civil,next.zone) : civil;
         if (!expiry) {setError("此时区在所选日期没有这个时刻，请选择其他时间。");return;}
@@ -258,7 +266,8 @@ window.__ModuleLoader__.load({
         const point = [next.zone,next.start,expiry];
         const actions = {
           schedule:["on",[...window,next.quota]],
-          recommend:windowed?["on",window]:["at",[...point,next.channel]],
+          recommend:windowed?["on",[...window,next.channel,next.quota]]
+                           :["at",[...point,next.channel,...(legacy?[]:[next.quota])]],
           policy:windowed?["on",[next.zone,expiry,next.scope,next.quota,next.start,stop]]
                           :["at",[...point,next.scope,next.interval==="1"?next.quota:"1",...(legacy?[]:[next.interval])]],
         };
@@ -268,22 +277,20 @@ window.__ModuleLoader__.load({
       return h(Card,{title,hint,action:h("span",{className:"fb-state","data-on":state?.enabled===true},
         state?.enabled?"已开启":state?.expires?"已到期":"已关闭")},
         outcome?h("p",{className:"fb-note"},outcome):null,
-        legacyWindow?h("p",{className:"fb-note"},"现有时段会保留。若要在此页重新设置，请选择每日定点。"):null,
+        legacyWindow?h("p",{className:"fb-note"},"现有时段会保留。请更新肥鱼助手后再修改每日时段。"):null,
         missingExpiry?h("p",{className:"fb-note"},"现有到期日暂无法显示。保存更改时请重新选择。"):null,
         missingBotTopics?h("p",{className:"fb-note"},explorationHint):null,
         h("form",{onSubmit:save},
           h("fieldset",{disabled:busy,style:{border:0,margin:0,padding:0,minWidth:0}},
             h("div",{className:"fb-fields"},
               canChooseMode?label("执行方式",pick([["at","每日定点"],["window","每日时段"]],next.mode,
-                value=>{setDraft({...next,mode:value,channel:value==="window"?"here":next.channel});setError("");})):null,
+                value=>change("mode",value))):null,
               permitsAllDay?label("允许时段",pick([["custom","指定时段"],["all","全天"]],next.allDay?"all":"custom",
                 value=>change("allDay",value==="all"))):null,
               permitsAllDay&&next.allDay?null:clock(windowed?"开始时间":"每日时间",next.start,value=>change("start",value)),
-              windowed&&!(permitsAllDay&&next.allDay)?clock("结束时间",next.stop || "24:00",value=>change("stop",value),section==="policy"):null,
+              windowed&&!(permitsAllDay&&next.allDay)?clock("结束时间",next.stop || "24:00",value=>change("stop",value),true):null,
               section==="schedule"?label("每日最多探索",h("input",{type:"number",min:1,max:12,step:1,required:true,
                 value:next.quota,onChange:e=>change("quota",e.target.value),style:{width:"80px"}})):null,
-              section==="recommend" ? label("送达方式",pick(Object.entries(channelNames),next.channel,
-                value=>change("channel",value),{disabled:windowed})) : null,
               section==="policy" ? label("内容偏重",pick([["both","按当日内容选择"],["summary","汇总阅读"],
                 ["highlight","重点写一篇"]],next.scope,value=>change("scope",value))) : null,
               section==="policy" && !windowed && !legacy ? label("多久发一次",
@@ -293,6 +300,11 @@ window.__ModuleLoader__.load({
                 }),next.interval,value=>change("interval",value))) : null,
               section==="policy" && (windowed || next.interval==="1") ? label("发布日最多几篇",h("input",{type:"number",min:1,step:1,required:true,
                 value:next.quota,onChange:e=>change("quota",e.target.value),style:{width:"80px"}})) : null),
+            section==="recommend"?h("div",{className:"fb-fields"},
+              label("送达方式",pick(Object.entries(channelNames),next.channel,value=>change("channel",value))),
+              label("每日最多推荐",h("input",{type:"number",min:1,max:recommendationQuotaLimit,step:1,
+                required:true,disabled:legacy,value:next.quota,onChange:e=>change("quota",e.target.value),
+                style:{width:"80px"}}))):null,
             h("div",{className:"fb-authorization"},
               label("授权有效期",pick([["date","指定到期时间"],["permanent","永久有效"]],
                 next.permanent?"permanent":"date",value=>change("permanent",value==="permanent"))),

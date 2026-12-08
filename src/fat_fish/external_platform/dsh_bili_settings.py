@@ -25,7 +25,7 @@ _SECTIONS = {
              "persona": (1, 1), "persona-reset": (0, 0)},
     "schedule": {"status": (0, 0), "off": (0, 0), "on": (4, 5)},
     "reply-policy": {"save": (1, 31)},
-    "recommend": {"status": (0, 0), "off": (0, 0), "at": (4, 4), "on": (4, 4)},
+    "recommend": {"status": (0, 0), "off": (0, 0), "at": (3, 5), "on": (4, 6)},
     "policy": {"status": (0, 0), "off": (0, 0), "at": (5, 6), "on": (6, 6)},
     "reply-watch": {"status": (0, 0), "off": (0, 0), "on": (4, 8)},
     "access": {"refresh": (1, 1), "grant-read": (1, 1), "grant-dm": (1, 1),
@@ -171,6 +171,9 @@ def desktop_values(*, interests, interaction, exploration, recommendation, daily
                         scope=next(iter(scopes)) if len(scopes) == 1 else "both")
     watch_values = window(watch)
     watch_values["targets"] = [item["target"] for item in ((watch or {}).get("config") or {}).get("targets", ())]
+    recommendation_values = {"channel": "here", "quota": 1, **window(
+        recommendation, keys=("timezone", "starts", "stops", "expires", "at", "channel", "quota"),
+    )}
     return {
         **{name: {"enabled": state.get("enabled") is True, "topics": list(state.get("topics", ())),
                     **({"learning": state.get("learning") is True} if name == "bot" else {})}
@@ -178,7 +181,7 @@ def desktop_values(*, interests, interaction, exploration, recommendation, daily
         "interaction": ({"enabled": interaction.enabled, "mode": interaction.mode}
                         if hasattr(interaction, "mode") else {"enabled": interaction}),
         "schedule": window(exploration, enabled=bool(exploration and exploration["enabled"])),
-        "recommend": window(recommendation, keys=("timezone", "starts", "stops", "expires", "at", "channel")),
+        "recommend": recommendation_values,
         "policy": daily_values,
         "reply-watch": watch_values,
     }

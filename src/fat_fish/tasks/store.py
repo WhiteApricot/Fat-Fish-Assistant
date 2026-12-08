@@ -105,12 +105,21 @@ class TaskStore:
                     recipient TEXT PRIMARY KEY, revision INTEGER NOT NULL, config TEXT
                 )
             """)
+            legacy_recommendation_day = any(
+                row["name"] == "token" and row["pk"] == 0
+                for row in db.execute("PRAGMA table_info(external_recommendation_day)")
+            )
+            if legacy_recommendation_day:
+                db.execute("ALTER TABLE external_recommendation_day RENAME TO external_recommendation_day_legacy")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS external_recommendation_day (
                     recipient TEXT NOT NULL, local_day TEXT NOT NULL, token TEXT NOT NULL, reserved REAL NOT NULL,
-                    PRIMARY KEY(recipient, local_day)
+                    PRIMARY KEY(recipient, local_day, token)
                 )
             """)
+            if legacy_recommendation_day:
+                db.execute("INSERT INTO external_recommendation_day SELECT * FROM external_recommendation_day_legacy")
+                db.execute("DROP TABLE external_recommendation_day_legacy")
 
             db.execute("""
                 CREATE TABLE IF NOT EXISTS external_share_offer (
@@ -155,7 +164,7 @@ class TaskStore:
             row = db.execute("""
                 SELECT state,result FROM external_read_task WHERE namespace=?
                   AND json_extract(payload,'$.recommendation.revision')=?
-                ORDER BY created DESC LIMIT 1
+                ORDER BY created DESC, rowid DESC LIMIT 1
             """, (namespace, revision)).fetchone()
         return {"state": row[0], "result": json.loads(row[1]) if row[1] else {}} if row else None
 
@@ -177,19 +186,23 @@ class TaskStore:
             """, (recipient,))
             return tuple(target for (target,) in rows)
 
-    def recommendation_day_reserved(self, recipient, day):
+    def recommendation_day_reserved(self, recipient, day, *, quota=1, slot_start=None):
         with closing(sqlite3.connect(self.path, timeout=5)) as db:
-            return self._recommendation_day_reserved(db, recipient, day)
+            return self._recommendation_day_reserved(db, recipient, day, quota, slot_start)
 
-    def _recommendation_day_reserved(self, db, recipient, day):
-        return db.execute("""
-            SELECT 1 FROM external_recommendation_day WHERE recipient=? AND (local_day=? OR reserved>?)
-        """, (recipient, day, self.clock() - 86400)).fetchone() is not None
+    def _recommendation_day_reserved(self, db, recipient, day, quota, slot_start):
+        daily, rolling, slot = db.execute("""
+            SELECT count(CASE WHEN local_day=? THEN 1 END),
+                   count(CASE WHEN reserved>? THEN 1 END),
+                   count(CASE WHEN reserved>=? THEN 1 END)
+            FROM external_recommendation_day WHERE recipient=?
+        """, (day, self.clock() - 86400, slot_start, recipient)).fetchone()
+        return max(daily, rolling) >= quota or slot > 0
 
-    def claim_recommendation(self, recipient, target, day=None):
+    def claim_recommendation(self, recipient, target, day=None, *, quota=1, slot_start=None):
         token = uuid4().hex
         with self.transaction() as db:
-            if day is not None and self._recommendation_day_reserved(db, recipient, day):
+            if day is not None and self._recommendation_day_reserved(db, recipient, day, quota, slot_start):
                 return None
             if not db.execute("""
                 INSERT INTO external_recommendation VALUES (?, ?, ?, 'unknown')

@@ -648,19 +648,22 @@ class PlatformGateway:
                                                args[1:])
             except (PermissionError, ValueError, KeyError, OverflowError):
                 return ("用法：/bili recommend status|off，或 /bili recommend at "
-                        "<IANA 时区> <HH:MM> <带时区到期时间> [here|qq|lark|bilibili_dm|bilibili_mention]。"
-                        "也可用 on 配置时间窗口。仅限本人 QQ 或飞书私聊。可填 permanent，或选择 31 天内到期。")
+                        "<时区> <HH:MM> <到期时间> [渠道] [每日上限]。"
+                        "时段用 /bili recommend on <时区> <开始> <结束> <到期时间> [渠道] [每日上限]。"
+                        "渠道可选 here、qq、lark、bilibili_dm、bilibili_mention，额度 1–10。"
+                        "仅限本人 QQ 或飞书私聊。可填 permanent，或选择 31 天内到期。")
             if not plan:
                 return "主动推荐已关闭。"
-            from datetime import datetime
             config = plan["config"]
             if config["expires"] <= tasks.store.clock():
                 return "主动推荐授权已过期。"
             expires = format_expiry(config["expires"], ZoneInfo(config["timezone"]))
             tasks.scheduler.notify()
-            slot = (f"每日 {config['at']}，渠道 {config['channel']}" if config.get("at")
-                    else f"{config['starts']}–{config['stops']}")
-            status = f"主动推荐：{config['timezone']} {slot}，到期 {expires}，每天最多一条。"
+            slot = f"每日 {config['at']}" if config.get("at") else f"{config['starts']}–{config['stops']}"
+            channel = {"here": "当前私聊", "qq": "QQ", "lark": "飞书", "bilibili_dm": "B 站私信",
+                       "bilibili_mention": "B 站评论 @"}.get(config.get("channel", "here"), "不可用")
+            status = (f"主动推荐：{config['timezone']} {slot}，渠道 {channel}，到期 {expires}，"
+                      f"每天最多 {config.get('quota', 1)} 条。")
             if args[1:] == ("status",):
                 last = await asyncio.to_thread(tasks.store.latest_recommendation_outcome,
                                                tasks.namespace(message, admission.principal_id), plan["revision"])
