@@ -6,15 +6,15 @@ import { execFile, spawn } from 'node:child_process';
 const route = '/ffa-bilibili/api/settings';
 const instanceFile = new URL('./local-instance.json', import.meta.url);
 
-function localDirectory() {
+async function localDirectory() {
   const value = process.env.FFA_DSH_BILI_SETTINGS_DIR
-    ?? JSON.parse(fs.readFileSync(instanceFile, 'utf8')).directory;
+    ?? JSON.parse(await fs.promises.readFile(instanceFile, 'utf8')).directory;
   if (typeof value !== 'string' || !path.isAbsolute(value)
       || path.basename(value) !== 'ffa-dsh-bili-settings' || path.basename(path.dirname(value)) !== 'private') {
     throw new Error('Unconfigured FFA settings directory');
   }
-  const stat = fs.lstatSync(value);
-  if (!stat.isDirectory() || stat.isSymbolicLink() || fs.realpathSync(value) !== path.normalize(value)) {
+  const stat = await fs.promises.lstat(value);
+  if (!stat.isDirectory() || stat.isSymbolicLink() || await fs.promises.realpath(value) !== path.normalize(value)) {
     throw new Error('FFA settings directory is not a local directory');
   }
   return value;
@@ -38,15 +38,22 @@ export function browserRequestAllowed(req, connection) {
     && connection.requestRejection(req) == null;
 }
 
-function readSafe(directory, name, maxAgeMs = Infinity) {
+async function readSafe(directory, name, maxAgeMs = Infinity) {
   const target = path.join(directory, name);
   try {
-    const stat = fs.lstatSync(target);
+    const stat = await fs.promises.lstat(target);
     if (!stat.isFile() || stat.nlink !== 1 || stat.size > (name === 'state.json' ? 49152 : 16384) || Date.now() - stat.mtimeMs > maxAgeMs) return null;
-    return JSON.parse(fs.readFileSync(target, 'utf8'));
+    return JSON.parse(await fs.promises.readFile(target, 'utf8'));
   } catch {
     return null;
   }
+}
+
+async function settingsPending(directory) {
+  for (const name of ['request.json', 'processing.json']) {
+    if (await fs.promises.lstat(path.join(directory, name)).then(() => true, () => false)) return true;
+  }
+  return false;
 }
 
 function respond(res, code, payload) {
@@ -71,13 +78,15 @@ function enqueue(dir, request) {
 }
 
 let lifecycle = null;
-function hostCommand(directory, action, values = null) {
-  const { python, controls, snowlumaPort = 5099, snowlumaRoot } = JSON.parse(fs.readFileSync(instanceFile, "utf8"));
+async function hostCommand(directory, action, values = null) {
+  const { python, controls, snowlumaPort = 5099, snowlumaRoot } = JSON.parse(await fs.promises.readFile(instanceFile, "utf8"));
   const port = Number(snowlumaPort);
-  if (![python, controls].every(value => typeof value === "string" && path.isAbsolute(value) && fs.statSync(value).isFile()) ||
+  if (![python, controls].every(value => typeof value === "string" && path.isAbsolute(value)) ||
       path.basename(controls) !== "desktop_controls.py" || !Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error("Unconfigured local controls");
   }
+  const files = await Promise.all([fs.promises.stat(python), fs.promises.stat(controls)]);
+  if (!files.every(file => file.isFile())) throw new Error("Unconfigured local controls");
   const instance = path.dirname(path.dirname(directory));
   const argv = ["-B", controls, action, "--instance", instance, "--snowluma-port", String(port)];
   if (["snowluma", "snowluma-start", "health", "start", "restart"].includes(action) && typeof snowlumaRoot === "string" && path.isAbsolute(snowlumaRoot)) {
@@ -91,15 +100,14 @@ function hostCommand(directory, action, values = null) {
 }
 
 let hostProbe = null;
-function readHostHealth(directory) {
+async function refreshHostHealth(directory, explicit) {
   const now = Date.now();
-  if (hostProbe?.directory === directory && (hostProbe.running || now - hostProbe.started < 2500)) {
-    return hostProbe.result;
-  }
+  const cooldown = explicit ? 3000 : 30000;
+  if (hostProbe?.directory === directory && (hostProbe.running || now - hostProbe.started < cooldown)) return;
   const probe = {directory, started: now, running: true, result: hostProbe?.directory === directory ? hostProbe.result : null};
   hostProbe = probe;
   try {
-    const {python, argv} = hostCommand(directory, "health");
+    const {python, argv} = await hostCommand(directory, "health");
     execFile(python, argv, {windowsHide: true, timeout: 5000, maxBuffer: 4096}, (error, stdout) => {
       probe.running = false;
       try {
@@ -112,7 +120,6 @@ function readHostHealth(directory) {
     probe.running = false;
     probe.result = {checkedAt: now, data: null};
   }
-  return probe.result;
 }
 
 export function biliHealthView(probe, snapshot) {
@@ -166,7 +173,7 @@ async function hostAction(directory, requestAction, values) {
   const set = new Set(values);
   if (set.size !== values.length || values.some(item => !["qq", "lark", "bilibili"].includes(item))
       || (values.length && !selected)) throw new Error("Invalid platform selection");
-  const {python, argv} = hostCommand(directory, action, selected ? values : null);
+  const {python, argv} = await hostCommand(directory, action, selected ? values : null);
   if (["start", "restart", "stop"].includes(action)) {
     if (lifecycle?.state === "running") return "正在处理上一项服务操作。";
     lifecycle = { action, state: "running" };
@@ -199,18 +206,21 @@ export default {
           if (!browserRequestAllowed(req, ctx.get?.('connection') || ctx.connection)) {
             return respond(res, 403, { ok: false, error: '请通过本机 DeepSeek Harness 设置页访问。' });
           }
-          const dir = localDirectory();
-          const result = req.method === 'GET' ? readSafe(dir, 'result.json') : null;
-          const state = readSafe(dir, 'state.json', 25000);
+          const dir = await localDirectory();
           if (req.method === 'GET') {
-            const probe = readHostHealth(dir);
+            const [result, state, pending] = await Promise.all([
+              readSafe(dir, 'result.json'), readSafe(dir, 'state.json', 25000), settingsPending(dir),
+            ]);
+            const probe = hostProbe?.directory === dir ? hostProbe.result : null;
             const health = healthView(probe, state?.health);
             const bili_health = biliHealthView(probe, state?.health);
             const settings = state && {status: state.status, features: state.features, settings: state.settings};
-            const settings_pending = ['request.json', 'processing.json'].some(name => fs.existsSync(path.join(dir, name)));
-            return respond(res, 200, { ok: true, state: settings, settings_pending, lifecycle, health, bili_health,
+            respond(res, 200, { ok: true, state: settings, settings_pending: pending, lifecycle, health, bili_health,
               platforms: probe?.data?.platforms ?? null, result });
+            setImmediate(()=>{ void refreshHostHealth(dir, req.headers['x-ffa-refresh-health'] === '1'); });
+            return;
           }
+          const state = await readSafe(dir, 'state.json', 25000);
           const chunks = [];
           let total = 0;
           for await (const chunk of req) {

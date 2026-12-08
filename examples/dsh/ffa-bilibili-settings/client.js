@@ -4,13 +4,14 @@ window.__ModuleLoader__.load({
     const { createElement: h, useEffect, useRef, useState } = require("react");
     const endpoint = "/ffa-bilibili/api/settings";
     const auth = "/dsh-bili/api";
-    async function api(url, body, timeout) {
+    async function api(url, body, timeout, refreshHealth=false) {
       const controller = timeout ? new AbortController() : null;
       const timer = controller && setTimeout(() => controller.abort(), timeout);
       try {
         const options = body === undefined ? {} : {
           method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
         };
+        if (refreshHealth) options.headers = {"X-FFA-Refresh-Health":"1"};
         if (controller) options.signal = controller.signal;
         const response = await fetch(url, options);
         const data = await response.json().catch(() => ({}));
@@ -542,9 +543,9 @@ window.__ModuleLoader__.load({
       const [biliDeps,setBiliDeps] = useState(null);
       const sent = useRef(false);
       const request = useRef(null);
-      const read = () => {
+      const read = (refreshHost=false) => {
         if (!request.current) {
-          request.current=api(endpoint,undefined,7000).then(current=>{
+          request.current=api(endpoint,undefined,7000,refreshHost).then(current=>{
             setData(current);
             setConnectionError(settingsConnectionError(current));
             return current;
@@ -559,7 +560,10 @@ window.__ModuleLoader__.load({
       }
       async function refreshHealth() {
         setRefreshing(true);
-        try { await Promise.all([read(), readBiliDeps()]); }
+        try {
+          if (request.current) await request.current.catch(()=>null);
+          await Promise.all([read(true), readBiliDeps()]);
+        }
         catch (err) { setConnectionError(err.message); }
         finally { setRefreshing(false); }
       }
