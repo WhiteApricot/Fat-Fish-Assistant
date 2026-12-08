@@ -1,9 +1,8 @@
 """Recognize an owner follow-up to an already delivered Bilibili search page."""
 
-import asyncio
-import json
 import re
 
+from fat_fish.commands.contextual_intent import classify_scoped_intent
 from fat_fish.memory.experience import sensitive_information
 
 
@@ -24,20 +23,8 @@ async def wants_next_bili_page(context, origin, text, *, quoted=False):
     if (context is None or not origin or not isinstance(text, str) or not 1 <= len(text.strip()) <= 200
             or _LINK.search(text) or sensitive_information(text)):
         return False
-    try:
-        async with asyncio.timeout(4):
-            provider = await context.get_using_provider_async(origin)
-            if provider is None:
-                return False
-            result = await provider.text_chat(
-                prompt=json.dumps({"已核验引用当前搜索结果": bool(quoted), "当前用户消息": text.strip()},
-                                  ensure_ascii=False),
-                system_prompt=_PROMPT,
-                contexts=[],
-                func_tool=None,
-                request_max_retries=1,
-            )
-    except Exception:
-        return False
-    answer = getattr(result, "completion_text", None)
-    return isinstance(answer, str) and answer.strip().casefold() == "next"
+    choice = await classify_scoped_intent(
+        context, origin, data={"已核验引用当前搜索结果": bool(quoted), "当前用户消息": text.strip()},
+        guidance=_PROMPT, choices={"next", "other"},
+    )
+    return choice == "next"

@@ -32,6 +32,49 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
                          (frozenset({"danmaku", "thread"}), 2))
         self.assertEqual(bili_chat_video.video_focus("这条评论不错"), (frozenset(), 1))
 
+    async def test_comments_and_thread_prefetch_can_be_replayed_once_without_a_second_fetch(self):
+        class FunctionTool:
+            def __init__(self, name, **options):
+                self.name = name
+
+        module = ModuleType("astrbot.core.agent.tool")
+        module.FunctionTool = FunctionTool
+        module.ToolSet = list
+        text = (f"读一下 {TARGET}/ 的热评。挑一条确实有回复的，"
+                "分开说原评论、楼中楼实际可见的回复，再说明看到了多少。只读评论，不要发布。")
+        source = SimpleNamespace(text=text, conversation=SimpleNamespace(
+            storage_key="qq", kind=ChatKind.PRIVATE, provider=SimpleNamespace(platform="qq"),
+        ))
+        state = {"_ffa_message_event": source, "_ffa_platform_admission": SimpleNamespace(
+            principal_id="owner", role=Role.OWNER,
+        )}
+        event = SimpleNamespace(message_str=text, get_extra=state.get, set_extra=state.__setitem__)
+        tools = SimpleNamespace(remove_tool=Mock())
+        request = SimpleNamespace(func_tool=tools, system_prompt="")
+        card = AsyncMock()
+        permitted = True
+        evidence = {**PUBLIC_META, "thread": {"root": "20", "items": [{"text": "本轮楼中楼样本"}]}}
+        focused = AsyncMock(return_value=json.dumps(evidence, ensure_ascii=False))
+        with patch.dict(sys.modules, {module.__name__: module}), patch.object(
+            web_search, "bind_native_tool"
+        ), patch.object(bili_chat_video, "focused_video_read", focused):
+            tool = web_search.offer_search(event, request, {}, may_search=lambda: permitted,
+                                          resolved_key="", on_read=card)
+            tools.remove_tool.reset_mock()
+            await web_search.read_requested_page(event, request, tool)
+            focused.assert_awaited_once()
+            self.assertEqual(focused.await_args.args, (TARGET, frozenset({"comments", "thread"}), 1))
+            tools.remove_tool.assert_not_called()
+            context = SimpleNamespace(context=SimpleNamespace(event=event))
+            self.assertIn("只能读取用户明确提供", await tool.call(context, query="读取 https://example.org/"))
+            permitted = False
+            self.assertIn("权限已变化", await tool.call(context, query="楼中楼"))
+            permitted = True
+            self.assertIn("本轮楼中楼样本", await tool.call(context, query="楼中楼"))
+            self.assertIn("本轮已请求联网", await tool.call(context, query="楼中楼"))
+        focused.assert_awaited_once()
+        card.assert_not_awaited()
+
     async def test_ordinary_platform_guard_uses_exact_user_intent_without_granting_cards(self):
         class FunctionTool:
             def __init__(self, name, **options):
@@ -154,6 +197,30 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("DeepSeek Harness", request.system_prompt)
         self.assertIn("metadata", request.system_prompt)
         receipt.assert_not_awaited()
+
+    async def test_refresh_prompt_separates_current_results_from_same_part_subtitle_history(self):
+        for target, historical_subtitles_allowed in (
+            (TARGET, True),
+            ("https://www.bilibili.com/opus/1278682442032480294", False),
+            ("https://example.org/", False),
+        ):
+            with self.subTest(target=target):
+                state = {"_ffa_message_event": SimpleNamespace(text=f"用字幕说说 {target}")}
+                event = SimpleNamespace(get_extra=state.get)
+                request = SimpleNamespace(func_tool=None, system_prompt="当前会话的已授权上下文。")
+                failed_read = "这次未取得资料"
+                tool = SimpleNamespace(call=AsyncMock(return_value=failed_read))
+                await web_search.read_requested_page(event, request, tool)
+                tool.call.assert_awaited_once()
+                self.assertIn("本轮读取只认以下工具结果", request.system_prompt)
+                self.assertIn(failed_read, request.system_prompt)
+                if historical_subtitles_allowed:
+                    self.assertIn("同一视频同一分 P 的明确旧字幕证据", request.system_prompt)
+                    self.assertIn("这次没拿到新字幕，下面根据上次留存的字幕", request.system_prompt)
+                    self.assertIn("不猜测登录状态、权限或风控", request.system_prompt)
+                else:
+                    self.assertNotIn("上次留存的字幕", request.system_prompt)
+                    self.assertIn("不要用过往记录代替本轮读取", request.system_prompt)
 
     @unittest.skipUnless(shutil.which("node"), "Requires BiliWhale Node runtime")
     def test_exact_subtitle_bridge_classifies_auth_mismatch_and_rate_before_querying_track(self):

@@ -355,9 +355,7 @@ class ImagePublicationCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(publication_request("发一条 B 站动态，写一句今晚收工的感想。"),
                          ("draft", "写一句今晚收工的感想"))
         draft = AsyncMock(return_value="看漫画时记下的一点想法。")
-        with patch("fat_fish.gateway.platform_gateway.generate_publication", draft), patch(
-            "fat_fish.gateway.platform_gateway.publication_history", AsyncMock(return_value=((), None)),
-        ):
+        with patch("fat_fish.gateway.platform_gateway.generate_publication", draft):
             response = await gateway._natural_bili_publication(
                 None, message, owner, event, publication_request(command), lambda: True)
             self.assertEqual(response, "preview")
@@ -387,9 +385,7 @@ class ImagePublicationCommandTests(unittest.IsolatedAsyncioTestCase):
         owner = SimpleNamespace(role=Role.OWNER, principal_id="owner")
         event = SimpleNamespace(get_extra=lambda *_: None, unified_msg_origin="test")
         draft = AsyncMock(return_value="晚安，今天就到这里。")
-        with patch("fat_fish.gateway.platform_gateway.generate_publication", draft), patch(
-            "fat_fish.gateway.platform_gateway.publication_history", AsyncMock(return_value=((), None)),
-        ):
+        with patch("fat_fish.gateway.platform_gateway.generate_publication", draft):
             response = await gateway._natural_bili_publication(
                 None, message, owner, event, ("draft", "配上这两张图，写一句晚安"), lambda: True)
             self.assertEqual(response, "preview")

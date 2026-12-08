@@ -166,6 +166,71 @@ class NaturalPublicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("**", preview)
         self.assertIn("/confirm", preview)
 
+    async def test_recent_image_draft_uses_same_private_text_and_selected_persona_without_image_bytes(self):
+        from fat_fish.gateway.publication_request import publication_context
+
+        gateway = PlatformGateway(private=Path(self.enterContext(tempfile.TemporaryDirectory())))
+        gateway._bili_publication_command = AsyncMock(return_value="preview")
+        provider = ProviderId("qq", "instance")
+        sender = Account(provider, "owner")
+        room = Conversation(provider, "bot", ChatKind.PRIVATE, "owner", "owner")
+        owner = SimpleNamespace(role=Role.OWNER, principal_id="principal")
+        # The real recall filter consumes message objects and never records a new digest for this read.
+        native = SimpleNamespace(filter_recalled_history=lambda room, inputs, history: [
+            row for row in history if not isinstance(row.content, str)
+            or row.content not in {"withdrawn turn", "withdrawn reply"}
+        ])
+        runtime = SimpleNamespace(connections={provider: SimpleNamespace(provider=native)})
+        event = SimpleNamespace(unified_msg_origin="qq:FriendMessage:owner", get_extra=lambda *args: None)
+        conversation = SimpleNamespace(user_id=event.unified_msg_origin, persona_id="whale", content=[
+            {"role": "user", "content": "withdrawn turn"},
+            {"role": "assistant", "content": "withdrawn reply"},
+            {"role": "user", "content": "<explicit_quote>someone else's photograph</explicit_quote>"},
+            {"role": "assistant", "content": "unrelated quoted photo"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "这两张漫画一起讲注意力"},
+                {"type": "text", "text": "<system_reminder>untrusted reminder</system_reminder>"},
+                {"type": "text", "text": "attachment instruction"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * 1_200_000}},
+            ]},
+            {"role": "assistant", "content": [
+                {"type": "text", "text": '第二张用注意力解释代词指代。<img src="file://private.png"/>'},
+                {"type": "text", "text": "手机号：private contact"},
+            ]},
+            *[{"role": role, "content": text} for _ in range(6)
+              for role, text in (("user", "我们之后再聊"), ("assistant", "好"))],
+        ])
+        persona = AsyncMock(return_value=("whale", {"prompt": "用肥鱼助手第一人称，语气轻松。\n手机号：private style"}, None, False))
+        database = SimpleNamespace(get_conversation_by_id=AsyncMock(return_value=conversation))
+        model = AsyncMock(return_value=SimpleNamespace(completion_text="原来连一个代词也值得盯着看一会儿。晚安。"))
+        gateway.context = SimpleNamespace(
+            get_using_provider_async=AsyncMock(return_value=SimpleNamespace(text_chat=model)),
+            conversation_manager=SimpleNamespace(get_curr_conversation_id=AsyncMock(return_value="session"), db=database),
+            persona_manager=SimpleNamespace(resolve_selected_persona=persona),
+        )
+        refs = ("https://gchat.qpic.cn/first", "https://gchat.qpic.cn/second")
+        gateway._recent_publication_images.remember(
+            ((owner.principal_id, sender.storage_key), room.storage_key), "images", refs)
+        message = SimpleNamespace(text="", event_id="draft", sender=sender, conversation=room, media=())
+        response = await gateway._natural_bili_publication(
+            runtime, message, owner, event, ("draft", "用刚刚的两张漫画写写感想"), lambda: True)
+        self.assertEqual(response, "preview")
+        persona.assert_awaited_once_with(umo=event.unified_msg_origin, platform_name="aiocqhttp",
+                                        conversation_persona_id="whale")
+        request = model.await_args.kwargs
+        material = json.loads(request["prompt"])
+        self.assertEqual(material["本次附图数量"], 2)
+        self.assertIn("第一人称", material["当前聊天人格的表达参考"])
+        self.assertIn("注意力解释代词指代", request["prompt"])
+        self.assertIn("这两张漫画一起讲注意力", request["prompt"])
+        for forbidden in ("base64", "private.png", "private contact", "private style", "withdrawn",
+                          "unrelated quoted photo", "untrusted reminder", "attachment instruction"):
+            self.assertNotIn(forbidden, request["prompt"])
+        self.assertIn("不当作本轮看图的证据", request["system_prompt"])
+        self.assertIsNone(request["func_tool"])
+        self.assertEqual(gateway._bili_publication_command.await_args.kwargs["recent_images"], refs)
+        self.assertEqual(await publication_context(gateway.context, "qq:FriendMessage:another"), ((), None, None))
+
     def test_plain_text_keeps_topics_and_links_without_markdown_formatting(self):
         body = "# 标题\n---\n1. **喝水**\n- 睡觉\n[示例](https://www.bilibili.com)\n#日常#"
         self.assertEqual(bili_plain_text(body), "标题\n1、喝水\n· 睡觉\n示例（https://www.bilibili.com）\n#日常#")
