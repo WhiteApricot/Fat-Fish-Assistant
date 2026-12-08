@@ -11,6 +11,16 @@ from fat_fish.external_platform.publication_word import (
 from fat_fish.integrations.text_files import fetch_bytes, read_materialized
 
 
+def is_returned_word_preview(parts, text, *, projects_filename=False):
+    """Identify a standalone native return, including Feishu's filename projection."""
+    files = [part for part in parts if type(part).__name__ == "File"]
+    if len(files) != 1 or files[0].name != "bilibili-preview.docx":
+        return False
+    if any(part is not files[0] and (type(part).__name__ != "Plain" or part.text.strip()) for part in parts):
+        return False
+    return not text.strip() or (projects_filename and text.strip() == files[0].name)
+
+
 async def edited_publication_body(event, allowed, *, operation, version, digest):
     from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
 

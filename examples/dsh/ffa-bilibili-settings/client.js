@@ -4,13 +4,27 @@ window.__ModuleLoader__.load({
     const { createElement: h, useEffect, useRef, useState } = require("react");
     const endpoint = "/ffa-bilibili/api/settings";
     const auth = "/dsh-bili/api";
-    async function api(url, body) {
-      const response = await fetch(url, body === undefined ? {} : {
-        method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
-      });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok || !data.ok) throw new Error(data.error || "接口暂不可用");
-      return data;
+    async function api(url, body, timeout) {
+      const controller = timeout ? new AbortController() : null;
+      const timer = controller && setTimeout(() => controller.abort(), timeout);
+      try {
+        const options = body === undefined ? {} : {
+          method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
+        };
+        if (controller) options.signal = controller.signal;
+        const response = await fetch(url, options);
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || !data.ok) throw new Error(data.error || "接口暂不可用");
+        return data;
+      } catch (err) {
+        if (controller?.signal.aborted) {
+          throw new Error(body === undefined ? "读取设置超时，页面会自动重试。"
+            : "设置请求结果暂未确认，请先核对当前值再操作。");
+        }
+        throw err;
+      } finally {
+        if (controller) clearTimeout(timer);
+      }
     }
 
     function BotLogin() {
@@ -202,15 +216,17 @@ window.__ModuleLoader__.load({
 
     function initialSchedule(section, state={}) {
       const zone = state.timezone || localZone;
-      const fallback = timeParts(Date.now() + 7 * 86400000, zone);
+      const now = Date.now();
+      const fallback = timeParts(now + 7 * 86400000, zone);
+      const savedExpiry = state.expires && !state.permanent && state.expires * 1000 > now;
       return {zone, permanent:state.permanent===true, mode:section==="recommend"&&state.starts&&!state.at ? "window" : state.mode || "at",
         start:state.at || state.starts || (section==="schedule" ? "20:30" : "21:00"),
         stop:state.stops ?? "22:00", channel:state.channel || "here", scope:state.scope || "both",
         allDay:state.starts==="00:00"&&state.stops==="24:00", quota:String(state.quota || 1), interval:String(state.interval || 1),
-        ...(state.expires && !state.permanent ? timeParts(state.expires * 1000, zone) : {...fallback,expiryTime:"23:59"})};
+        ...(savedExpiry ? timeParts(state.expires * 1000, zone) : {...fallback,expiryTime:"23:59"})};
     }
 
-    function Schedule({section,title,hint,state,outcome,busy,legacy,submit}) {
+    function Schedule({section,title,hint,state,outcome,busy,legacy,botInterest,submit}) {
       const [draft,setDraft] = useState(null);
       const [error,setError] = useState("");
       const next = draft || initialSchedule(section,state);
@@ -220,10 +236,13 @@ window.__ModuleLoader__.load({
       const permitsAllDay=windowed&&(section==="schedule"||section==="recommend");
       const legacyWindow = legacy && canChooseMode && windowed;
       const missingExpiry = legacy && state?.enabled && !state.expires;
+      const missingBotTopics = section==="schedule" && botInterest &&
+        (!botInterest.enabled || !botInterest.topics?.length);
+      const explorationHint = "请先在「设置 → 聊天」启用肥鱼助手的自主兴趣，并添加至少一个主题。";
       const today = timeParts(Date.now(),next.zone).date;
       async function save(event) {
         event.preventDefault(); setError("");
-        if (legacyWindow) return;
+        if (legacyWindow || missingBotTopics) return;
         const now = timeParts(Date.now(),next.zone);
         if (!next.permanent && (!next.date || next.date + "T" + next.expiryTime <= now.date + "T" + now.expiryTime)) {
           setError("请选择未来的授权到期时间。");return;
@@ -250,6 +269,7 @@ window.__ModuleLoader__.load({
         outcome?h("p",{className:"fb-note"},outcome):null,
         legacyWindow?h("p",{className:"fb-note"},"现有时段会保留。若要在此页重新设置，请选择每日定点。"):null,
         missingExpiry?h("p",{className:"fb-note"},"现有到期日暂无法显示。保存更改时请重新选择。"):null,
+        missingBotTopics?h("p",{className:"fb-note"},explorationHint):null,
         h("form",{onSubmit:save},
           h("fieldset",{disabled:busy,style:{border:0,margin:0,padding:0,minWidth:0}},
             h("div",{className:"fb-fields"},
@@ -283,7 +303,7 @@ window.__ModuleLoader__.load({
                 [zone,zone===localZone?zone+"（本机）":zone]),next.zone,value=>change("zone",value)),true)),
             error?h("p",{className:"fb-note",role:"alert"},error):null,
             h("div",{className:"fb-actions"},
-              h("button",{className:"fb-btn fb-primary",type:"submit",disabled:legacyWindow},state?.enabled?"保存更改":"保存并开启"),
+              h("button",{className:"fb-btn fb-primary",type:"submit",disabled:legacyWindow||missingBotTopics},state?.enabled?"保存更改":"保存并开启"),
               state?.enabled?h("button",{className:"fb-btn",type:"button",onClick:async()=>{
                 if(await submit(section,"off"))setDraft(null);
               }},"关闭"):null,
@@ -505,8 +525,11 @@ window.__ModuleLoader__.load({
       const request = useRef(null);
       const read = () => {
         if (!request.current) {
-          request.current=api(endpoint).then(current=>{
-            setData(current);setConnectionError("");
+          request.current=api(endpoint,undefined,7000).then(current=>{
+            setData(current);
+            setConnectionError(current.state?.status ? "" : current.settings_pending
+              ? "肥鱼助手仍有一条设置待处理，当前状态暂不可用。页面会自动刷新，请勿重复保存。"
+              : "桌面已连接，暂未收到肥鱼助手的最新设置状态。页面会自动刷新。");
             return current;
           }).finally(()=>{request.current=null;});
         }
@@ -514,7 +537,7 @@ window.__ModuleLoader__.load({
       };
       async function readBiliDeps() {
         if (chat) return;
-        try { setBiliDeps(await api(auth + "/deps")); }
+        try { setBiliDeps(await api(auth + "/deps",undefined,7000)); }
         catch { setBiliDeps(false); }
       }
       async function refreshHealth() {
@@ -541,7 +564,7 @@ window.__ModuleLoader__.load({
         sent.current=true;setPending({section,action,values});setError("");setReceipt("");
         const slowTimer = setTimeout(()=>setSlowSave(true),650);
         try {
-          const {id}=await api(endpoint,{section,action,values});
+          const {id}=await api(endpoint,{section,action,values},7000);
           const deadline = Date.now()+24000;
           let delay = 0;
           while (Date.now()<deadline) {
@@ -574,12 +597,15 @@ window.__ModuleLoader__.load({
       const qqExpected=data?.platforms?.enabled?.includes("qq");
       const readiness=(chat&&snowOffline&&qqExpected ? "SnowLuma 不在运行中，QQ 暂未连接。"
         : display(data?.state?.status?.owner)) || (!values?"正在连接肥鱼助手的设置服务。":"");
-      const busy=!!pending || !!connectionError || !values;
+      const busy=!!pending || !!connectionError || !!data?.settings_pending || !values;
       const recommendationOutcome=display(data?.state?.status?.recommend).split("\n")
         .find(line=>line.startsWith("最近一次："));
-      const notice=error || connectionError || receipt || slowSave || readiness
-        ? h("p",{className:"fb-note",role:error||connectionError?"alert":"status"},
-            display(error||connectionError)||(slowSave?"正在保存，请稍候。":receipt||readiness)) : null;
+      const queued=data?.settings_pending && !pending ? "肥鱼助手正在处理一条设置，页面会自动刷新。" : "";
+      const notice=error || connectionError || receipt || slowSave || queued || readiness
+        ? h("div",null,h("p",{className:"fb-note",role:error||connectionError?"alert":"status"},
+            display(error||connectionError)||(slowSave?"正在保存，请稍候。":receipt||queued||readiness)),
+          connectionError?h("button",{type:"button",className:"fb-btn",disabled:refreshing,onClick:refreshHealth},
+            refreshing?"正在刷新…":"刷新设置状态"):null) : null;
       const biliRows=(biliDeps && Array.isArray(biliDeps.items))
         ? biliDeps.items.filter(item=>typeof item?.name==="string"&&typeof item.ok==="boolean")
             .map(item=>({name:item.name,status:item.ok?"ready":"offline"}))
@@ -615,7 +641,7 @@ window.__ModuleLoader__.load({
             state:values?.mine,busy,submit}),
           h("p",{className:"fb-muted"},"肥鱼助手自己的兴趣可以在「聊天」设置。")),
         h("div",{className:"fb-stack",hidden:tab!=="schedules"},...schedules.map(([section,title,hint])=>
-          h(Schedule,{key:section,section,title,hint,state:values?.[section],busy,legacy,submit,
+          h(Schedule,{key:section,section,title,hint,state:values?.[section],busy,legacy,botInterest:values?.bot,submit,
             outcome:section==="recommend"?recommendationOutcome:undefined}))),
         h("div",{className:"fb-stack",hidden:tab!=="interaction"},
           h(Card,{title:"互动模式",hint:"完全模式会对读完并生成内容卡的公开视频或动态发表评论，并处理评论区回复。受限模式只在自己与获准用户发布的内容下互动。禁用后仍可聊天、阅读和执行日程。"},

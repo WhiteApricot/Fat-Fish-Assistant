@@ -84,6 +84,33 @@ class DesktopSettingsTests(unittest.TestCase):
         self.assertEqual(SettingsRequest.parse(data).command, ("access", "123", "grant-dm"))
 
 class DesktopOwnerRouteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_enabled_all_day_schedule_returns_save_and_status_receipts(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        from fat_fish.communication.model import ChatKind
+        from fat_fish.core.identity import Role
+        from fat_fish.external_platform.authorization_expiry import PERMANENT_EXPIRY
+        from fat_fish.gateway.platform_gateway import PlatformGateway
+
+        tasks = SimpleNamespace(exploration_configured=True, configure_schedule=Mock(return_value={
+            "revision": 1, "enabled": True, "latest": None,
+            "config": {"starts": "00:00", "stops": "24:00", "timezone": "Asia/Taipei",
+                       "expires": PERMANENT_EXPIRY, "quota": 2},
+        }))
+        gateway = SimpleNamespace(_start_external_reads=lambda: tasks)
+        message = SimpleNamespace(conversation=SimpleNamespace(kind=ChatKind.PRIVATE))
+        admission = SimpleNamespace(principal_id="owner", role=Role.OWNER)
+        save = ("on", "Asia/Taipei", "00:00", "24:00", "permanent", "2")
+        with patch.dict("os.environ", {"FFA_BILI_RUNTIME_DISABLED": "0"}):
+            for args in (save, ()):
+                result = await PlatformGateway._bili_command(gateway, None, message, admission,
+                                                            ("/bili", "schedule", *args), None)
+                self.assertIn("00:00–24:00", result)
+                self.assertIn("永久有效", result)
+                self.assertIn("每天最多探索 2 条", result)
+                tasks.configure_schedule.assert_called_with(message, "owner", args)
+
     async def test_restore_unique_verified_qq_owner_before_any_message(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock

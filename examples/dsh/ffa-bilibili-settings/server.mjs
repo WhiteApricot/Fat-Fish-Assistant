@@ -207,7 +207,9 @@ export default {
             const health = healthView(probe, state?.health);
             const bili_health = biliHealthView(probe, state?.health);
             const settings = state && {status: state.status, features: state.features, settings: state.settings};
-            return respond(res, 200, { ok: true, state: settings, lifecycle, health, bili_health, platforms: probe?.data?.platforms ?? null, result });
+            const settings_pending = ['request.json', 'processing.json'].some(name => fs.existsSync(path.join(dir, name)));
+            return respond(res, 200, { ok: true, state: settings, settings_pending, lifecycle, health, bili_health,
+              platforms: probe?.data?.platforms ?? null, result });
           }
           const chunks = [];
           let total = 0;

@@ -2,12 +2,14 @@ from io import BytesIO
 import importlib.util
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from xml.sax.saxutils import escape
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from fat_fish.external_platform.publication_preview import WordPublicationBody, render_publication_preview
 from fat_fish.external_platform.publication_word import MAX_PUBLICATION_WORD_BYTES, read_publication_word_body
+from fat_fish.gateway.publication_attachment import is_returned_word_preview
 
 
 VERSION = {"operation": "source-message-42", "version": 3, "digest": "a" * 64}
@@ -46,6 +48,23 @@ def paragraph(text):
 
 
 class WordPublicationTests(unittest.TestCase):
+    def test_recognizes_feishu_filename_projection_only_for_native_return(self):
+        class File(SimpleNamespace):
+            pass
+
+        class Plain(SimpleNamespace):
+            pass
+
+        preview = File(name="bilibili-preview.docx")
+        self.assertTrue(is_returned_word_preview([preview], preview.name, projects_filename=True))
+        self.assertTrue(is_returned_word_preview([preview], ""))
+        self.assertFalse(is_returned_word_preview([preview], preview.name))
+        self.assertFalse(is_returned_word_preview([Plain(text=preview.name), preview], preview.name,
+                                                  projects_filename=True))
+        self.assertFalse(is_returned_word_preview([File(name="other.docx")], "other.docx",
+                                                  projects_filename=True))
+        self.assertFalse(is_returned_word_preview([preview, preview], "", projects_filename=True))
+
     def test_reads_visible_body_only_with_line_breaks_and_version_binding(self):
         xml = editable_xml(paragraph("一") + '<w:p><w:r><w:t>二</w:t><w:br/><w:t>三</w:t></w:r></w:p>')
         data = document_package(xml)

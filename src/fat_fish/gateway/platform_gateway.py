@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 import time
 from contextlib import nullcontext
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fat_fish.external_platform.authorization_expiry import format_expiry, parse_expiry
 from fat_fish.adapters.astrbot_communication import convert
@@ -619,8 +620,6 @@ class PlatformGateway:
             if not plan:
                 return "主动推荐已关闭。"
             from datetime import datetime
-            from zoneinfo import ZoneInfo
-
             config = plan["config"]
             if config["expires"] <= tasks.store.clock():
                 return "主动推荐授权已过期。"
@@ -714,8 +713,6 @@ class PlatformGateway:
             reply = await asyncio.to_thread(settings.replies)
             return f"陌生用户每七天最多 {reply['quota']} 条，受限作者 " + ("、".join(reply["authors"]) or "无") + "。"
         if args[:1] == ("schedule",):
-            from zoneinfo import ZoneInfoNotFoundError
-
             tasks = self._start_external_reads()
             if args[1:2] == ("on",) and not tasks.exploration_configured:
                 return "当前实例未配置隔离 DSH，无法开启 B 站定时探索。"
@@ -729,7 +726,7 @@ class PlatformGateway:
                 return "已保留定时探索计划。当前实例未配置隔离 DSH，任务不会入队。"
             config = plan["config"]
             return (f"B 站定时探索修订 {plan['revision']}，每日 {config['starts']}–{config['stops']} "
-                    f"（{config['timezone']}，{format_expiry(config['expires'], ZoneInfo(config['timezone']))}），窗口内最多入队一次。"
+                    f"（{config['timezone']}，{format_expiry(config['expires'], ZoneInfo(config['timezone']))}），每天最多探索 {config.get('quota', 1)} 条。"
                     + (f"本轮任务 {plan['latest'][0]}（{plan['latest'][1]}）。" if plan["latest"] else ""))
         if args[:1] == ("explore",) and len(args) <= 2:
             tasks = self._start_external_reads()
@@ -3294,8 +3291,12 @@ class PlatformGateway:
                     if request:
                         await asyncio.to_thread(mailbox.finish, request, accepted, receipt or "设置请求已处理。")
                     next_status = now + 10
-            except (OSError, PermissionError, ValueError, sqlite3.Error) as exc:
+            except Exception as exc:
+                # A claimed mutation may already have committed. The next mailbox
+                # pass reports it as unknown and refreshes state without replaying it.
                 logger.info("FFA desktop Bilibili settings unavailable (%s)", type(exc).__name__)
+                next_status = 0
+                await asyncio.sleep(1)
             await asyncio.sleep(0.15)
 
     async def start_configured(self):
@@ -4188,9 +4189,11 @@ class PlatformGateway:
 
                 actor = (admission.principal_id, message.sender.storage_key)
                 editable = self._editable_bili_word_previews.get((actor, message.conversation.storage_key))
-                if not words and editable and editable[0] > time.monotonic() and not message.reply_to:
-                    files = [part for part in event.get_messages() if type(part).__name__ == "File"]
-                    if len(files) == 1 and files[0].name == "bilibili-preview.docx":
+                if editable and editable[0] > time.monotonic() and not message.reply_to:
+                    from fat_fish.gateway.publication_attachment import is_returned_word_preview
+
+                    if is_returned_word_preview(event.get_messages(), message.text,
+                                                projects_filename=message.conversation.provider.platform == "lark"):
                         words = ["/bili", "publish", "import"]
 
                 expected = await self._natural_bili_page(runtime, message, admission.principal_id, event)
