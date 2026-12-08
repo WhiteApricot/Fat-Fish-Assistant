@@ -30,6 +30,33 @@ class DesktopSettingsTests(unittest.TestCase):
             with self.subTest(forbidden=forbidden), self.assertRaises(ValueError):
                 SettingsRequest.parse(self.request(*forbidden))
 
+    def test_browser_dates_are_interpreted_in_selected_zone(self):
+        data = self.request("recommend", "at", ["America/New_York", "21:00", "2027-01-02T18:30", "bilibili_dm"])
+        self.assertEqual(SettingsRequest.parse(data).command[4], "2027-01-02T18:30:00-05:00")
+        data["values"][2] = "2027-03-14T02:30"
+        with self.assertRaisesRegex(ValueError, "authorization time"):
+            SettingsRequest.parse(data)
+
+    def test_desktop_values_preserve_schedule_modes_and_exclude_private_routing(self):
+        from fat_fish.external_platform.dsh_bili_settings import desktop_values
+
+        scope = {"room": "internal room", "sender": "internal sender", "starts": "08:20",
+                 "stops": "09:55", "expires": 2000, "timezone": "Europe/Paris"}
+        value = desktop_values(
+            interests={"mine": {"enabled": False, "topics": {"漫画": {"source": "internal event"}}}},
+            interaction=False, exploration={"enabled": True, "config": scope},
+            recommendation={"config": {**scope, "at": "08:20", "channel": "bilibili_dm"}},
+            daily={"enabled": True, "schedule": {**scope, "mode": "at"}, "expires": 2000, "timezone": "Europe/Paris"},
+            watch={"config": {**scope, "targets": [{"target": "https://www.bilibili.com/opus/123", "oid": "internal"}]}},
+            now=1000,
+        )
+        self.assertEqual(value["mine"], {"enabled": False, "topics": ["漫画"]})
+        self.assertEqual(value["schedule"]["stops"], "09:55")
+        self.assertEqual(value["recommend"]["channel"], "bilibili_dm")
+        self.assertEqual(value["policy"]["mode"], "at")
+        self.assertEqual(value["reply-watch"]["targets"], ["https://www.bilibili.com/opus/123"])
+        self.assertNotIn("internal", json.dumps(value))
+
     def test_command_queued_for_an_offline_instance_expires_without_replay(self):
         data = self.request("interaction", "on", [])
         data["created_at"] -= 31

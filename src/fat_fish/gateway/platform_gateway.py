@@ -2145,7 +2145,8 @@ class PlatformGateway:
         usage = ("用法：/bili policy [off|on <IANA 时区> <带时区的 ISO 到期时间> "
                  "<summary|highlight|both> [每日额度] [开始HH:MM 结束HH:MM]]，"
                  "或 /bili policy at <IANA 时区> <HH:MM> <带时区到期时间> <summary|highlight|both> [每日额度]")
-        if args[:1] == ("at",):
+        timing = "at" if args[:1] == ("at",) else "window"
+        if timing == "at":
             if len(args) not in {5, 6} or not re.fullmatch(r"[0-9]{2}:[0-9]{2}", args[2]):
                 return usage
             try:
@@ -2168,12 +2169,17 @@ class PlatformGateway:
                 optional = args[4:]
                 quota = int(optional[0]) if len(optional) in {1, 3} else 1
                 starts, stops = optional[-2:] if len(optional) >= 2 else ("21:00", "")
+                if stops == "24:00":
+                    stops = ""
+                if not re.fullmatch(r"[0-9]{2}:[0-9]{2}", starts):
+                    return usage
+                daytime.fromisoformat(starts)
                 if stops and (any(not re.fullmatch(r"[0-9]{2}:[0-9]{2}", value) for value in (starts, stops))
                               or daytime.fromisoformat(starts) >= daytime.fromisoformat(stops)):
                     return usage
                 bot = os.getenv("FFA_BILI_BOT_UID")
                 schedule = {"account": bot, "room": message.conversation.storage_key, "sender": message.sender.subject,
-                            "starts": starts, "stops": stops} if bot else None
+                            "starts": starts, "stops": stops, "mode": timing} if bot else None
                 ledger.configure_daily(principal, authorize_owner=is_owner, timezone=args[1], expires=expiry.timestamp(),
                                        scopes=modes[args[3]], quota=quota, schedule=schedule)
             except (KeyError, ZoneInfoNotFoundError, ValueError, OverflowError, OSError):
@@ -2992,6 +2998,26 @@ class PlatformGateway:
             return source, current
         return None
 
+    def _desktop_bili_values(self, principal, store):
+        from fat_fish.external_platform.dsh_bili_settings import desktop_values
+        from fat_fish.external_platform.interaction_settings import InteractionSettings
+        from fat_fish.external_platform.policy import Admission
+        from fat_fish.external_platform.publication import PublicationStore
+
+        bot = os.getenv("FFA_BILI_BOT_UID")
+        interests = self.chat_settings.read().get("external_interests", {})
+        interaction = InteractionSettings(self.path.with_name("ffa-external-policy.db"))
+        publication = PublicationStore(self.path.with_name("ffa-external-operations.db"))
+        return desktop_values(
+            interests={"mine": interests.get("user", {}).get(principal, {}),
+                       "bot": interests.get("bot", {}).get(bot, {})},
+            interaction=interaction.apply(Admission(authenticated=True, owner=True)).enabled,
+            exploration=store.plan(bot) if bot else None,
+            recommendation=store.recommendation_plans(principal).get(principal),
+            daily=publication.daily_policy(principal), watch=store.reply_watch(bot) if bot else None,
+            now=store.clock(),
+        )
+
     async def _desktop_bili_settings(self, mailbox):
         from types import SimpleNamespace
 
@@ -3017,9 +3043,10 @@ class PlatformGateway:
                 if request or now >= next_status:
                     source = await self._settings_owner_source(
                         runtime, request.request_id if request else "dsh-settings-status")
+                    receipt = None
                     if request:
                         if source is None:
-                            await asyncio.to_thread(mailbox.finish, request, False, "没有可用的主人私聊授权。")
+                            receipt = "没有可用的主人私聊授权。"
                         else:
                             message, admission = source
                             command = request.command
@@ -3027,7 +3054,7 @@ class PlatformGateway:
                                 command = ("interact", *command[1:])
                             receipt = await self._bili_command(runtime, message, admission, ("/bili", *command),
                                                                SimpleNamespace())
-                            await asyncio.to_thread(mailbox.finish, request, True, receipt or "设置请求已处理。")
+                    values = None
                     if source is None:
                         status = {"owner": "未找到已认证的主人私聊。"}
                     else:
@@ -3036,7 +3063,12 @@ class PlatformGateway:
                         for name, command in status_commands.items():
                             status[name] = await self._bili_command(runtime, message, admission, ("/bili", *command),
                                                                     SimpleNamespace())
-                    await asyncio.to_thread(mailbox.state, status, features)
+                        values = await asyncio.to_thread(self._desktop_bili_values, admission.principal_id,
+                                                         self._external_reads.store)
+                    await asyncio.to_thread(mailbox.state, status, features, settings=values)
+                    if request:
+                        await asyncio.to_thread(mailbox.finish, request, source is not None,
+                                                receipt or "设置请求已处理。")
                     next_status = now + 10
             except (OSError, PermissionError, ValueError, sqlite3.Error) as exc:
                 logger.info("FFA desktop Bilibili settings unavailable (%s)", type(exc).__name__)

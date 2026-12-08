@@ -34,7 +34,7 @@ function readSafe(directory, name, maxAgeMs = Infinity) {
   const target = path.join(directory, name);
   try {
     const stat = fs.lstatSync(target);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 16384 || Date.now() - stat.mtimeMs > maxAgeMs) return null;
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > (name === 'state.json' ? 49152 : 16384) || Date.now() - stat.mtimeMs > maxAgeMs) return null;
     return JSON.parse(fs.readFileSync(target, 'utf8'));
   } catch {
     return null;
@@ -72,7 +72,7 @@ export default {
       handler: async (req, res) => {
         try {
           if (!browserRequestAllowed(req, ctx.get('connection') || ctx.connection)) {
-            return respond(res, 403, { ok: false, error: '仅允许已认证的本机 DSH 设置页。' });
+            return respond(res, 403, { ok: false, error: '请通过本机 DSH 设置页访问。' });
           }
           const dir = localDirectory();
           const state = readSafe(dir, 'state.json', 25000);
@@ -80,7 +80,7 @@ export default {
             return respond(res, 200, { ok: true, state, result: readSafe(dir, 'result.json') });
           }
           if (!state?.status || state.status.owner) {
-            return respond(res, 409, { ok: false, error: '未能核验在用 FFA 的主人私聊，请稍后刷新。' });
+            return respond(res, 409, { ok: false, error: '未能核验肥鱼助手的主人私聊，请稍后刷新。' });
           }
           const chunks = [];
           let total = 0;
@@ -96,9 +96,9 @@ export default {
           }
           const id = enqueue(dir, { section: body.section, action: body.action, values: body.values });
           return id ? respond(res, 202, { ok: true, id })
-            : respond(res, 409, { ok: false, error: 'FFA 正在处理上一条设置，请稍候。' });
+            : respond(res, 409, { ok: false, error: '肥鱼助手正在处理上一条设置，请稍候。' });
         } catch {
-          return respond(res, 503, { ok: false, error: '本机 FFA 设置通道不可用。请检查在用实例及插件配置。' });
+          return respond(res, 503, { ok: false, error: '未能连接本机的肥鱼助手，请确认它已启动。' });
         }
       },
     });

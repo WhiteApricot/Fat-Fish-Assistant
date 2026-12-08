@@ -1,5 +1,6 @@
 """Local DSH desktop settings transport. FFA remains the only policy writer."""
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ import re
 import stat
 import tempfile
 import time
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 _MAX_BYTES = 8192
@@ -16,8 +18,8 @@ _SECTIONS = {
     "mine": {"status": (0, 0), "on": (0, 0), "off": (0, 0), "add": (1, 1), "remove": (1, 1)},
     "bot": {"status": (0, 0), "on": (0, 0), "off": (0, 0), "add": (1, 1), "remove": (1, 1)},
     "schedule": {"status": (0, 0), "off": (0, 0), "on": (4, 4)},
-    "recommend": {"status": (0, 0), "off": (0, 0), "at": (4, 4)},
-    "policy": {"status": (0, 0), "off": (0, 0), "at": (5, 5)},
+    "recommend": {"status": (0, 0), "off": (0, 0), "at": (4, 4), "on": (4, 4)},
+    "policy": {"status": (0, 0), "off": (0, 0), "at": (5, 5), "on": (6, 6)},
     "reply-watch": {"status": (0, 0), "off": (0, 0), "on": (4, 8)},
     "access": {"refresh": (1, 1), "grant-read": (1, 1), "grant-dm": (1, 1),
                "grant-recommend": (1, 1), "revoke-dm": (1, 1), "revoke-recommend": (1, 1), "revoke": (1, 1)},
@@ -47,6 +49,17 @@ class SettingsRequest:
                        or any(ord(c) < 32 for c in value) for value in values)):
             raise ValueError("Desktop settings change is outside the supported scope")
         values = [value.strip() for value in values]
+        expiry = {("schedule", "on"): 3, ("recommend", "at"): 2, ("recommend", "on"): 3,
+                  ("policy", "at"): 2, ("policy", "on"): 1, ("reply-watch", "on"): 3}.get((section, action))
+        if expiry is not None and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}", values[expiry]):
+            try:
+                local = datetime.fromisoformat(values[expiry])
+                selected = local.replace(tzinfo=ZoneInfo(values[0]))
+                if selected.astimezone(timezone.utc).astimezone(selected.tzinfo).replace(tzinfo=None) != local:
+                    raise ValueError("Nonexistent local time")
+                values[expiry] = selected.isoformat()
+            except (ValueError, ZoneInfoNotFoundError, OverflowError) as exc:
+                raise ValueError("Invalid local authorization time") from exc
         if section == "access":
             if not re.fullmatch(r"[1-9][0-9]{0,23}", values[0]):
                 raise ValueError("Invalid Bilibili peer")
@@ -116,5 +129,36 @@ class BiliSettingsMailbox:
         self._publish("result.json", {"id": request.request_id if request else None, "ok": ok, "message": message})
         self.processing.unlink(missing_ok=True)
 
-    def state(self, status, features):
-        self._publish("state.json", {"status": status, "features": features})
+    def state(self, status, features, *, settings=None):
+        result = {"status": status, "features": features}
+        if settings is not None:
+            result["settings"] = settings
+        self._publish("state.json", result)
+
+def desktop_values(*, interests, interaction, exploration, recommendation, daily, watch, now):
+    """Project stored policies without exposing account identifiers, routing or audit metadata."""
+    def window(entry, *, keys=("timezone", "starts", "stops", "expires"), enabled=True):
+        values = (entry or {}).get("config") or {}
+        return {**{key: values[key] for key in keys if key in values},
+                "enabled": enabled and values.get("expires", 0) > now}
+
+    daily = daily or {}
+    schedule = daily.get("schedule") or {}
+    daily_values = {key: daily[key] for key in ("timezone", "expires", "quota") if daily.get(key) is not None}
+    if schedule:
+        daily_values.update(starts=schedule["starts"], stops=schedule["stops"],
+                            mode=schedule.get("mode", "window"))
+    scopes = set(daily.get("scopes") or ())
+    daily_values.update(enabled=daily.get("enabled") is True,
+                        scope=next(iter(scopes)) if len(scopes) == 1 else "both")
+    watch_values = window(watch)
+    watch_values["targets"] = [item["target"] for item in ((watch or {}).get("config") or {}).get("targets", ())]
+    return {
+        **{name: {"enabled": state.get("enabled") is True, "topics": list(state.get("topics", ()))}
+           for name, state in interests.items()},
+        "interaction": {"enabled": interaction},
+        "schedule": window(exploration, enabled=bool(exploration and exploration["enabled"])),
+        "recommend": window(recommendation, keys=("timezone", "starts", "stops", "expires", "at", "channel")),
+        "policy": daily_values,
+        "reply-watch": watch_values,
+    }
