@@ -167,7 +167,10 @@ window.__ModuleLoader__.load({
       const today = timeParts(Date.now(),next.zone).date;
       async function save(event) {
         event.preventDefault(); setError("");
-        if (!next.date || next.date < today) {setError("请选择未来的授权到期时间。");return;}
+        const now = timeParts(Date.now(),next.zone);
+        if (!next.date || next.date + "T" + next.expiryTime <= now.date + "T" + now.expiryTime) {
+          setError("请选择未来的授权到期时间。");return;
+        }
         const stop = next.stop || "24:00";
         if (windowed && next.start >= stop) {setError("结束时间须晚于开始时间。");return;}
         const expiry = next.date + "T" + next.expiryTime;
@@ -266,7 +269,11 @@ window.__ModuleLoader__.load({
             const current=await read();
             if (current.result?.id===id) {
               const message=display(current.result.message);
-              if (!current.result.ok || /^用法[：:]|^当前实例未配置|^此实例未启用|^请提供/.test(message)) {
+              if (/^用法[：:]/.test(message)) {
+                setError(section === "reply-watch" ? "保存失败。请检查公开链接、授权日期和互动设置。"
+                  : "保存失败。请检查日程时间、授权到期日或送达方式。");return false;
+              }
+              if (!current.result.ok || /^当前实例未配置|^此实例未启用|^请提供/.test(message)) {
                 setError(message);return false;
               }
               setReceipt(message);return true;
@@ -313,7 +320,7 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         ctx.effect(() => ctx.slots.inject("settings.section", () => ctx.slots.register(
           {name:"settings.section",id:"ffa-bilibili-settings",order:7,label:() => "Bilibili"}, Settings),
-        "FFA Bilibili: settings section"), "FFA Bilibili: settings section");
+        "肥鱼助手 Bilibili 设置"), "肥鱼助手 Bilibili 设置");
       },
     };
   },
