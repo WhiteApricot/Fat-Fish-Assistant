@@ -38,6 +38,7 @@ from fat_fish.gateway.media_ingress import UnsupportedMedia, prepare_media
 from fat_fish.gateway.publication_request import (
     generate_publication, needs_previous_source, publication_context, publication_request,
 )
+from fat_fish.integrations.qq_bili_card import RecentCardReads
 from fat_fish.integrations.text_files import release_attachments, upload_attachments
 from fat_fish.integrations.voice_input import VOICE_UNAVAILABLE
 from fat_fish.gateway.chat_turn import ChatTurns, Superseded
@@ -108,6 +109,7 @@ class PlatformGateway:
         self.participation.salt = secrets.token_hex(32)
         self.pending = PendingActions()
         self._recent_bili_sources = OrderedDict()
+        self._qq_card_reads = RecentCardReads()
         self._recent_bili_publications = OrderedDict()
         self._bili_draft_quotes = OrderedDict()
         self._editable_bili_word_previews = OrderedDict()
@@ -3060,6 +3062,11 @@ class PlatformGateway:
             from fat_fish.communication.model import NativeReplyReceipt
 
             peer = message.conversation.peer
+            intake_reply_at = await asyncio.to_thread(
+                runtime.seen.delivery_receipt_time, f"reply:{message.conversation.storage_key}",
+                f"{message.event_id}:1",
+            )
+            await publisher.wait_for_reply_gap(intake_reply_at, allowed, clock=runtime.seen.clock)
             native = None
 
             async def submit(authorize):
@@ -3961,6 +3968,30 @@ class PlatformGateway:
         recalled_inputs = getattr(slot.provider, "recalled_inputs", None)
         is_recalled = getattr(slot.provider, "is_recalled", None)
         source_message = message
+        qq_card_scope = None
+        previous_qq_read = None
+        if message.conversation.kind is ChatKind.PRIVATE and message.conversation.provider.platform == "qq":
+            qq_card_scope = (admission.principal_id, message.sender.storage_key, message.conversation.storage_key)
+            qq_card_turn, previous_qq_read = self._qq_card_reads.begin(qq_card_scope)
+            if previous_qq_read is not None:
+                def previous_qq_read_allowed():
+                    return (self._qq_card_reads.current(previous_qq_read)
+                            and not (is_recalled and any(is_recalled(item) for item in previous_qq_read.inputs)))
+
+                event.set_extra("_ffa_qq_previous_card_read", (previous_qq_read.url, previous_qq_read_allowed))
+
+        def remember_delivered_qq_read():
+            if qq_card_scope is None:
+                return
+            receipt = event.get_extra("_ffa_qq_card_read_receipt")
+            if receipt is None:
+                return
+            event.set_extra("_ffa_qq_card_read_receipt", None)
+            url, followed_previous = receipt
+            inputs = tuple(item.message for item in turn.items) if turn else (source_message,)
+            previous = previous_qq_read if followed_previous else None
+            if not followed_previous or previous is not None and previous_qq_read_allowed():
+                self._qq_card_reads.remember(qq_card_scope, qq_card_turn, url, inputs, previous)
 
         def source_recalled():
             if turn and recalled_inputs:
@@ -3969,7 +4000,9 @@ class PlatformGateway:
 
         def current_context():
             group_current = event.get_extra("_ffa_canonical_group_current")
-            return not source_recalled() and (group_current is None or group_current())
+            card_current = event.get_extra("_ffa_qq_card_followup_authorized")
+            return (not source_recalled() and (group_current is None or group_current())
+                    and (card_current is None or card_current()))
 
         transport = event.get_extra("_ffa_bili_transport_live")
         fenced_send = getattr(event, "fenced_send", None)
@@ -4149,6 +4182,8 @@ class PlatformGateway:
                         self._record_command(receipt_key, words, "已返回 B 站候选查询回执。" if page is not None
                                              else text.removeprefix("【系统】"))
                 if delivered and not (receipt or progress):
+                    if not persona:
+                        remember_delivered_qq_read()
                     await self.memory_bridge.sent(event, result)
                     if event.get_extra("_ffa_original_input") is None:
                         self._record_group_reply(message, admission, event,
@@ -4215,6 +4250,7 @@ class PlatformGateway:
                     result = await original_stream(guarded(), *args, **kwargs)
                 if streamed and result is not False:
                     event.set_extra("_ffa_native_reply_complete", time.monotonic())
+                    remember_delivered_qq_read()
                     await self.memory_bridge.sent(event, streamed_text=preview)
                     if event.get_extra("_ffa_original_input") is None:
                         self._record_group_reply(message, admission, event, preview)
@@ -4480,6 +4516,10 @@ class PlatformGateway:
             event.set_extra("_ffa_recent_command_receipts", self._followup_receipts(receipt_key, message.text))
             event.set_extra("_ffa_command_intent_receipts", tuple(self._recent_commands(receipt_key)[-2:]))
             self._bind_management(runtime, message, admission, event, allowed, explicit_reminder, pending)
+            if qq_card_scope is not None:
+                native_inputs = tuple(item.native for item in turn.items) if turn else (event,)
+                event.set_extra("_ffa_qq_card_links", tuple(dict.fromkeys(
+                    link for native in native_inputs if (link := native.get_extra("_ffa_qq_bili_card_link")))))
             if private and admission.role == Role.OWNER:
                 event.set_extra("_ffa_remember_bili_source", lambda url: self._remember_bili_source(
                     message, admission.principal_id, url))

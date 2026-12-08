@@ -1,12 +1,65 @@
 """Extract one public Bilibili source from a structured OneBot share card."""
 import json
 import re
+from collections import OrderedDict
+from dataclasses import dataclass
+from time import monotonic
 from urllib.parse import parse_qs, urlsplit
 
 from fat_fish.integrations.bilibili_read import resolve
 
 _SHORT = re.compile(r"/[A-Za-z0-9]{2,32}/?")
 _BV = re.compile(r"BV[0-9A-Za-z]{10}")
+_FOLLOWUP = re.compile(
+    r"(?:(?:请|求|帮我|再|继续)\s*)*"
+    r"(?:(?:说说|讲讲|解释(?:一下)?|分析(?:一下)?|解析(?:一下)?|拆解(?:一下)?|解读(?:一下)?)\s*)?"
+    r"(?:(?:这个|这条|这段|刚才的|刚看过的)(?:视频|片段)?\s*(?:的)?)?"
+    r"(?:笑点(?:解析|在哪(?:儿|里)?|是什么)?|梗(?:解析|是什么|在哪(?:儿|里)?)?|"
+    r"看点(?:是什么|在哪(?:儿|里)?)?|为什么(?:好笑|搞笑)|哪里好笑)(?:啊|呢|吗|呀)?",
+)
+
+
+def is_card_followup(question):
+    return len(question) <= 48 and _FOLLOWUP.fullmatch(question) is not None
+
+
+@dataclass(frozen=True)
+class CardRead:
+    url: str
+    inputs: tuple
+    expires: float
+
+
+class RecentCardReads:
+    """Retain only the last delivered read for each admitted QQ private scope."""
+
+    def __init__(self, *, clock=monotonic):
+        self.clock = clock
+        self.entries = OrderedDict()
+
+    def begin(self, scope):
+        previous = self.entries.pop(scope, (None, None))[1]
+        turn = object()
+        self.entries[scope] = (turn, None)
+        if len(self.entries) > 128:
+            self.entries.popitem(last=False)
+        return turn, previous if previous and self.current(previous) else None
+
+    def current(self, read):
+        return self.clock() < read.expires
+
+    def remember(self, scope, turn, url, inputs, previous=None):
+        reference = resolve(url)
+        if (self.entries.get(scope, (None,))[0] is not turn or reference is None
+                or reference.kind != "video" or not inputs):
+            return
+        if previous:
+            if reference.url != previous.url or not self.current(previous):
+                return
+            read = previous
+        else:
+            read = CardRead(reference.url, tuple(inputs), self.clock() + 120)
+        self.entries[scope] = (turn, read)
 
 
 def _public_url(value):

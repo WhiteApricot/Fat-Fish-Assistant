@@ -32,6 +32,24 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
                          (frozenset({"danmaku", "thread"}), 2))
         self.assertEqual(bili_chat_video.video_focus("这条评论不错"), (frozenset(), 1))
 
+    def test_missing_subtitles_proposes_only_configured_samples_without_claiming_media(self):
+        document = {**PUBLIC_META, "metadata": {"parts": [{"number": 1, "duration_seconds": 86}]}}
+        fallback = bili_chat_video.media_fallback_for_unsubtitled_video
+        media = "fat_fish.external_platform.bili_media.media_tools_configured"
+        vision = "fat_fish.external_platform.bili_video_vision.vision_config"
+        audio = "fat_fish.external_platform.bili_audio_transcription.audio_transcription_configured"
+        with patch(media, return_value=False), patch(vision) as vision_ready, patch(audio) as audio_ready:
+            self.assertIn("没有可用的受控", fallback(document, part_number=1)["reason"])
+            vision_ready.assert_not_called()
+            audio_ready.assert_not_called()
+        with patch(media, return_value=True), patch(vision, return_value={"provider": "fixture"}), patch(
+            audio, return_value=False,
+        ):
+            self.assertEqual(fallback(document, part_number=1)["samples"], ["少量视频画面"])
+            self.assertEqual(fallback(document, part_number=1)["status"], "requires_owner_upload_consent")
+            self.assertEqual(fallback(document, part_number=2)["status"], "unavailable")
+            self.assertIsNone(fallback({**document, "subtitles": {"sample_lines": 1}}, part_number=1))
+
     async def test_comments_and_thread_prefetch_can_be_replayed_once_without_a_second_fetch(self):
         class FunctionTool:
             def __init__(self, name, **options):
@@ -199,13 +217,16 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
         receipt.assert_not_awaited()
 
     async def test_refresh_prompt_separates_current_results_from_same_part_subtitle_history(self):
-        for target, historical_subtitles_allowed in (
+        for target, subtitle_evidence in (
             (TARGET, True),
-            ("https://www.bilibili.com/opus/1278682442032480294", False),
-            ("https://example.org/", False),
+            (TARGET, False),
+            ("https://www.bilibili.com/opus/1278682442032480294", None),
+            ("https://example.org/", None),
         ):
-            with self.subTest(target=target):
-                state = {"_ffa_message_event": SimpleNamespace(text=f"用字幕说说 {target}")}
+            with self.subTest(target=target, subtitle_evidence=subtitle_evidence):
+                question = "用字幕说说" if subtitle_evidence else "概括一下内容"
+                state = {"_ffa_message_event": SimpleNamespace(text=f"{question} {target}"),
+                         "_ffa_bili_read_video": subtitle_evidence}
                 event = SimpleNamespace(get_extra=state.get)
                 request = SimpleNamespace(func_tool=None, system_prompt="当前会话的已授权上下文。")
                 failed_read = "这次未取得资料"
@@ -214,13 +235,16 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
                 tool.call.assert_awaited_once()
                 self.assertIn("本轮读取只认以下工具结果", request.system_prompt)
                 self.assertIn(failed_read, request.system_prompt)
-                if historical_subtitles_allowed:
+                if subtitle_evidence:
                     self.assertIn("同一视频同一分 P 的明确旧字幕证据", request.system_prompt)
                     self.assertIn("这次没拿到新字幕，下面根据上次留存的字幕", request.system_prompt)
                     self.assertIn("不猜测登录状态、权限或风控", request.system_prompt)
                 else:
                     self.assertNotIn("上次留存的字幕", request.system_prompt)
-                    self.assertIn("不要用过往记录代替本轮读取", request.system_prompt)
+                    if subtitle_evidence is False:
+                        self.assertIn("相同 BV、相同分 P", request.system_prompt)
+                    else:
+                        self.assertIn("不要用过往记录代替本轮读取", request.system_prompt)
 
     @unittest.skipUnless(shutil.which("node"), "Requires BiliWhale Node runtime")
     def test_exact_subtitle_bridge_classifies_auth_mismatch_and_rate_before_querying_track(self):

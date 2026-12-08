@@ -143,6 +143,96 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(web_search.explicit_link_read(text),
                              mode not in {"coalesced", "bare", "search"})
 
+    def test_qq_card_followup_expires_and_cannot_reuse_an_intervening_turn(self):
+        from fat_fish.integrations.qq_bili_card import RecentCardReads
+
+        now = [100]
+        history = RecentCardReads(clock=lambda: now[0])
+        scope = ("principal", "account", "private-room")
+        other = ("principal", "account", "other-room")
+        url = "https://www.bilibili.com/video/BV11TCgz8EFb"
+        turn, previous = history.begin(scope)
+        self.assertIsNone(previous)
+        history.remember(scope, turn, url, ("source-input",))
+        self.assertIsNone(history.begin(other)[1])
+        followed, previous = history.begin(scope)
+        self.assertEqual(previous.url, url)
+        self.assertEqual(previous.inputs, ("source-input",))
+        now[0] += 119
+        history.remember(scope, followed, url, ("followup-input",), previous)
+        self.assertEqual(history.begin(scope)[1].expires, 220)
+        now[0] += 2
+        history.remember(scope, followed, url, ("late-finish",), previous)
+        self.assertIsNone(history.begin(scope)[1])
+
+    async def test_qq_card_then_short_followup_reads_the_same_bv_with_recall_checks(self):
+        from fat_fish.communication.model import ChatKind
+        from fat_fish.core.identity import Role
+
+        class FunctionTool:
+            def __init__(self, name, **options):
+                self.name = name
+
+        module = ModuleType("astrbot.core.agent.tool")
+        module.FunctionTool = FunctionTool
+        module.ToolSet = list
+        short = "https://b23.tv/First"
+        url = "https://www.bilibili.com/video/BV11TCgz8EFb"
+        old = "https://www.bilibili.com/video/BV1K3s66sEaw"
+        evidence = json.dumps({"source": {"url": url}, "status": "partial",
+                               "metadata": {"title": "指定视频"}, "danmaku": {"status": "sampled"}}, ensure_ascii=False)
+
+        def entry(text, **extras):
+            room = SimpleNamespace(kind=ChatKind.PRIVATE, storage_key="scope", provider=SimpleNamespace(platform="qq"))
+            state = {"_ffa_message_event": SimpleNamespace(text=text, conversation=room),
+                     "_ffa_platform_admission": SimpleNamespace(principal_id="principal", role=Role.OWNER), **extras}
+            event = SimpleNamespace(message_str=text, get_extra=state.get, set_extra=state.__setitem__)
+            request = SimpleNamespace(func_tool=None, system_prompt=f"另一视频 {old} 的上下文。")
+            return event, request, state
+
+        read = AsyncMock(return_value=evidence)
+        expand = AsyncMock(return_value=bili_shortlink.resolve(url))
+        unrevoked = [True]
+        with patch.dict(sys.modules, {module.__name__: module}), patch.object(
+            web_search, "bind_native_tool"
+        ), patch.object(web_search.bilibili_read, "read", read), patch.object(
+            bili_shortlink, "expand_bilibili_shortlink", expand
+        ), patch.object(web_search, "DeepSeekChatBot") as generic:
+            card_event, card_request, card_state = entry(
+                f"{short}\n概括一下视频内容", _ffa_qq_card_links=(short,))
+            tool = web_search.offer_search(card_event, card_request, {}, may_search=lambda: True, resolved_key="")
+            self.assertIsNotNone(tool)
+            await web_search.read_requested_page(card_event, card_request, tool)
+            self.assertEqual(card_state["_ffa_qq_card_read_receipt"], (url, False))
+            self.assertIn("media_fallback", card_request.system_prompt)
+            self.assertNotIn("上次留存的字幕", card_request.system_prompt)
+            expand.assert_awaited_once()
+
+            linked = (url, lambda: unrevoked[0])
+            for question in ("求笑点解析", "帮我解释一下这段视频的笑点", "这个梗是什么"):
+                with self.subTest(question=question):
+                    event, request, state = entry(question, _ffa_qq_previous_card_read=linked)
+                    tool = web_search.offer_search(event, request, {}, may_search=lambda: True, resolved_key="")
+                    self.assertIsNotNone(tool)
+                    await web_search.read_requested_page(event, request, tool)
+                    self.assertEqual(read.await_args.args[0].url, url)
+                    self.assertEqual(state["_ffa_qq_card_read_receipt"], (url, True))
+                    self.assertIn("只回答这条视频", request.system_prompt)
+                    self.assertNotIn("上次留存的字幕", request.system_prompt)
+            expand.assert_awaited_once()
+            for question in ("晚安", "请再搜一下这个梗"):
+                event, request, _ = entry(question, _ffa_qq_previous_card_read=linked)
+                self.assertIsNone(web_search.offer_search(event, request, {}, may_search=lambda: True, resolved_key=""))
+            event, request, state = entry("求笑点解析", _ffa_qq_previous_card_read=linked)
+            tool = web_search.offer_search(event, request, {}, may_search=lambda: True, resolved_key="")
+            count = read.await_count
+            unrevoked[0] = False
+            await web_search.read_requested_page(event, request, tool)
+            self.assertEqual(read.await_count, count)
+            self.assertNotIn("_ffa_qq_card_read_receipt", state)
+            self.assertIn("权限已变化", request.system_prompt)
+            generic.assert_not_called()
+
     async def test_owner_read_command_enqueues_only_canonical_authorized_target(self):
         from pathlib import Path
         import tempfile

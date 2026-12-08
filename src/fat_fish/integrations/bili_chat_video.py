@@ -45,6 +45,41 @@ def video_focus(question):
     return frozenset(fields), int(part[1] or part[2]) if part else 1
 
 
+def media_fallback_for_unsubtitled_video(document, *, part_number):
+    """Describe available evidence paths without fetching media or granting upload."""
+    if document.get("status") != "partial":
+        return None
+    subtitles = document.get("subtitles") or {}
+    if subtitles.get("sample_lines") or subtitles.get("sample"):
+        return None
+
+    from fat_fish.external_platform.bili_audio_transcription import audio_transcription_configured
+    from fat_fish.external_platform.bili_media import media_tools_configured
+    from fat_fish.external_platform.bili_video_vision import vision_config
+
+    parts = document.get("metadata", {}).get("parts") or ()
+    part = next((row for row in parts if row.get("number") == part_number), None)
+    duration = part.get("duration_seconds") if part else None
+    if type(duration) is not int or not 1 <= duration <= 90 or len(parts) != 1:
+        reason = "本轮未取得该分 P 的字幕。现有进阶采样只支持可核验的短单分 P 视频。"
+    elif not media_tools_configured():
+        reason = "本轮未取得字幕，当前实例没有可用的受控音视频采样环境。"
+    else:
+        available = []
+        if vision_config():
+            available.append("少量视频画面")
+        if audio_transcription_configured():
+            available.append("开头最多 12 秒音频")
+        if available:
+            return {
+                "status": "requires_owner_upload_consent",
+                "samples": available,
+                "reason": "本轮未取得字幕。若笑点或情节依赖画面或声音，可由主人授权后分析相应的公开视频样本。",
+            }
+        reason = "本轮未取得字幕，当前未启用可用的画面分析或音频转写服务。"
+    return {"status": "unavailable", "reason": reason}
+
+
 def _tool():
     cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
     if cli.is_absolute() and cli.name == "bili.mjs" and cli.is_file():
