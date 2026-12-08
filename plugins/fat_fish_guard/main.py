@@ -25,7 +25,7 @@ class FatFishGuard(Star):
         self.platform_gateway = gateway
         await self.platform_gateway.start_configured()
         self.memory_bridge = gateway.memory_bridge
-        await self.memory_bridge.start()
+        self.memory_startup = asyncio.create_task(self.memory_bridge.start(), name="ffa-memory-startup")
 
     async def terminate(self):
         if getattr(self, "restore_file_support", None):
@@ -35,6 +35,9 @@ class FatFishGuard(Star):
         if getattr(self, "restore_tool_boundary", None):
             self.restore_tool_boundary()
         if getattr(self, "memory_bridge", None) is not None:
+            if getattr(self, "memory_startup", None) is not None:
+                # The worker may still own startup resources until its open completes.
+                await asyncio.gather(self.memory_startup, return_exceptions=True)
             await self.memory_bridge.close()
         if getattr(self, "platform_gateway", None) is not None:
             await self.platform_gateway.stop_configured()

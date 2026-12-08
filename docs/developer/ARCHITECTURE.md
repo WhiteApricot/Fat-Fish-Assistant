@@ -2,6 +2,8 @@
 
 以 main 中的代码和锁定依赖为准。FFA Core 是由多个 Python 模块组成的进程内业务层。受管入口启动固定版本的 AstrBot。AstrBot 持有 OneBot 和 Lark 的原生连接，负责模型运行、原生会话历史和调度器。补丁把平台消息交给 FFA 处理，再由 AstrBot 完成下游执行。两个平台共用同一个 Core。
 
+Mem0 在后台预热。平台连接和普通聊天可以先启动，长期记忆的召回与写入从预热成功后开始。停止时先等待预热交还其资源，再关闭记忆运行时。
+
 | 模块 | 职责 | 源码 |
 | --- | --- | --- |
 | PlatformGateway | 转换后接入、身份命令、会话准入、回复协调、上下文准备 | [platform_gateway.py](../../src/fat_fish/gateway/platform_gateway.py) |
