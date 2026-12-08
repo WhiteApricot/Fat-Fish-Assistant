@@ -385,6 +385,45 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(first, second)
         self.assertEqual(responses, ["one reply"])
 
+    async def test_qq_publication_observation_tracks_only_images_in_a_delivered_current_turn(self):
+        from astrbot.core.agent.message import ImageURLPart, Message, TextPart
+        from fat_fish.communication.model import Account
+        from plugins.fat_fish_guard.main import FatFishGuard
+        from test_communication import QQ, VerifiedIdentityTests
+
+        fixture = VerifiedIdentityTests()
+        await fixture.asyncSetUp()
+        self.addCleanup(fixture.doCleanups)
+        owner = Account(QQ, "31")
+        principal = fixture.ids.confirm_owner_challenge(owner, fixture.ids.issue_owner_challenge(owner))
+        for number, has_image, delivered in ((61, False, True), (62, True, False), (63, True, True)):
+            with self.subTest(has_image=has_image, delivered=delivered):
+                ref = f"https://gchat.qpic.cn/image-{number}"
+                event = NativeEvent(platform="aiocqhttp", instance=QQ.instance, sender="31", ident=str(number),
+                                    text="这张图的笑点在哪？", parts=[Image(file=ref, url=ref)])
+                message = convert(event)
+                scope = ((principal, owner.storage_key), message.conversation.storage_key)
+
+                async def deliver(result):
+                    return delivered
+
+                event.send = deliver
+
+                async def bot_reply():
+                    parts = [TextPart(text="这张图的笑点在哪？")]
+                    if has_image:
+                        parts.append(ImageURLPart(image_url={"url": ref}))
+                    context = SimpleNamespace(messages=[Message(role="user", content=parts)])
+                    await FatFishGuard.track_chat_request(None, event, context)
+                    await event.send("哆啦A梦把普通道具拿来解决一个大难题。")
+
+                await fixture.gateway.run(event, bot_reply)
+                observation = fixture.gateway._recent_publication_images.observation(scope, (ref,))
+                self.assertEqual(observation is not None, has_image and delivered)
+                if observation:
+                    self.assertEqual(observation.inputs, (message,))
+                    self.assertIn("哆啦A梦", observation.text)
+
     async def test_deepseek_file_ids_only_enter_active_provider_payload(self):
         from astrbot.core.provider.sources.openai_source import ProviderOpenAIOfficial
         from fat_fish.integrations.text_files import MARKER, file_request, install_deepseek_files

@@ -4,11 +4,14 @@ import asyncio
 import base64
 import binascii
 from collections import OrderedDict
+from dataclasses import dataclass
+import re
 from time import monotonic
 from urllib.parse import urlsplit
 
 from fat_fish.external_platform.image_publication import MAX_PUBLICATION_IMAGES, normalize_image, pack_images
 from fat_fish.integrations.text_files import fetch_bytes
+from fat_fish.memory.experience import sensitive_information
 
 _INPUT_LIMIT = 3 * 1024 * 1024
 _QQ_CDN_DOMAINS = ("qpic.cn", "gtimg.cn", "multimedia.nt.qq.com.cn")
@@ -30,12 +33,22 @@ def native_publication_images(event):
                  for part in event.get_messages() if type(part).__name__ == "Image")
 
 
+@dataclass(frozen=True)
+class ImageObservation:
+    expires: float
+    turn: str
+    inputs: tuple
+    text: str
+
+
 class RecentPublicationImages:
     def __init__(self, *, clock=monotonic):
         self.clock = clock
         self.rooms = OrderedDict()
+        self.observations = OrderedDict()
+        self.drafts = OrderedDict()
 
-    def remember(self, scope, event, references):
+    def remember(self, scope, event, references, inputs=()):
         if (not 1 <= len(references) <= MAX_PUBLICATION_IMAGES
                 or any(not isinstance(ref, str) or not _qq_image_url(ref) for ref in references)):
             return
@@ -43,20 +56,61 @@ class RecentPublicationImages:
         visible = [row for row in self.rooms.get(scope, ()) if row[0] > now]
         if any(row[1] == event for row in visible):
             return
-        self.rooms[scope] = (*visible[-2:], (now + 900, event, references))
+        self.rooms[scope] = (*visible[-2:], (now + 900, event, references, tuple(inputs)))
         self.rooms.move_to_end(scope)
         if len(self.rooms) > 8:
             self.rooms.popitem(last=False)
 
     def resolve(self, scope, count):
         now = self.clock()
-        batches = [refs for expires, _, refs in self.rooms.get(scope, ()) if expires > now]
+        batches = [refs for expires, _, refs, _ in self.rooms.get(scope, ()) if expires > now]
         if not batches:
             return ()
         if count is None:
             return batches[-1]
         images = tuple(image for refs in batches for image in refs)
         return images[-count:] if 1 <= count <= MAX_PUBLICATION_IMAGES and len(images) >= count else ()
+
+    def source_inputs(self, scope, references):
+        now = self.clock()
+        return tuple(item for expires, _, refs, inputs in self.rooms.get(scope, ())
+                     if expires > now and set(refs).intersection(references) for item in inputs)
+
+    def observe_delivery(self, scope, references, turn, inputs, text):
+        now = self.clock()
+        if not inputs or not any(event == turn and expires > now and refs == references
+                                 for expires, event, refs, _ in self.rooms.get(scope, ())):
+            return
+        text = " ".join(text.split())
+        if (len(text) < 6 or sensitive_information(text) or re.search(r"<[/!]?\w|【系统】|://", text)
+                or re.search(r"没(?:能)?看(?:到|见)(?:这|您|你|图片|图)|无法看图|看不到(?:图片|图)|没有收到(?:图片|图)", text)):
+            return
+        key = (scope, references)
+        previous = self.observations.get(key)
+        if previous and previous.turn == turn and self.current(previous):
+            text = previous.text + "\n" + text
+        self.observations[key] = ImageObservation(now + 300, turn, tuple(inputs), text[:900])
+        self.observations.move_to_end(key)
+        if len(self.observations) > 24:
+            self.observations.popitem(last=False)
+
+    def current(self, observation):
+        return self.clock() < observation.expires
+
+    def observation(self, scope, references):
+        result = self.observations.get((scope, references))
+        return result if result and self.current(result) else None
+
+    def bind_draft(self, scope, version, references):
+        key = (scope, version)
+        self.drafts[key] = (self.clock() + 900, references)
+        self.drafts.move_to_end(key)
+        if len(self.drafts) > 24:
+            self.drafts.popitem(last=False)
+
+    def draft_references(self, scope, version):
+        item = self.drafts.get((scope, version))
+        return item[1] if item and item[0] > self.clock() else ()
 
 
 async def publication_image(event, platform, allowed):

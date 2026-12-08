@@ -534,6 +534,101 @@ export async function guardedFetch(url, options) {
             self.assertNotIn("fixture response hidden", logs.output[0])
             self.assertEqual(submissions.read_text().splitlines(), ["one", "one"])
 
+    async def test_background_failed_read_waits_for_native_ack_gap_before_dispatch(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, NotSubmitted, ProviderId
+        from fat_fish.external_platform.bili_dm_reply import WhalePrivatePublisher
+        from fat_fish.external_platform.bili_poller import WhalePrivateReader
+        from fat_fish.gateway.dedup import SeenMessages
+        from fat_fish.gateway.platform_gateway import PlatformGateway
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        tools = root / "tools"
+        (tools / "commands").mkdir(parents=True)
+        (tools / "commands" / "dm.mjs").touch()
+        (tools / "bili.mjs").touch()
+        profile = root / "profile"
+        profile.mkdir()
+        self.enterContext(patch.dict("os.environ", {
+            "FFA_BILI_BOT_UID": "123", "FFA_BILI_ENABLE_PRIVATE_CHAT": "1",
+            "FFA_BILI_WHALE_CLI": str(tools / "bili.mjs"), "FFA_BILI_WHALE_PROFILE_DIR": str(profile),
+        }))
+        gateway = PlatformGateway(private=root)
+        address = ProviderId("bilibili", "fixture")
+        room = Conversation(address, "123", ChatKind.PRIVATE, "456", "dm")
+        service = gateway._configured_bili_dm({address: (SimpleNamespace(provider_id="bilibili-inbox"), "123", {})})
+        clock = [100.0]
+        seen = SeenMessages(root / "seen.sqlite3", clock=lambda: clock[0])
+        seen.open()
+        self.addCleanup(seen.close)
+        body = "【系统】本次 B 站读取未取得可核验结果。"
+        admission = SimpleNamespace(principal_id="owner")
+
+        async def transport_reply(peer, content, allowed):
+            self.assertEqual((peer, content, clock[0]), ("456", body, 160.0))
+            self.assertTrue(await allowed())
+            return "400", 160
+
+        async def submit_reply(event, current_admission, sequence, submit, **options):
+            self.assertEqual((current_admission, sequence), (admission, "bili-read"))
+            receipt = await submit(lambda: self.assertTrue(options["commit"]()))
+            self.assertTrue(await options["verify_receipt"](receipt))
+            return receipt
+
+        runtime = SimpleNamespace(seen=seen, reply=AsyncMock(side_effect=submit_reply))
+        for case in ("deliver", "revoked", "expired"):
+            with self.subTest(case=case):
+                clock[0] = 100.0
+                message = MessageEvent(room, Account(address, "456"), case, 0, "")
+                scope, operation = f"reply:{room.storage_key}", f"{message.event_id}:1"
+                self.assertTrue(seen.begin_delivery(scope, operation))
+                self.assertTrue(seen.finish_delivery(scope, operation, "submitted", receipt="300"))
+                self.assertEqual(seen.delivery_receipt_time(scope, operation), 100.0)
+                clock[0] = 114.0
+                waits = []
+                revoked = False
+
+                async def sleep(seconds):
+                    nonlocal revoked
+                    waits.append(seconds)
+                    clock[0] += seconds
+                    revoked = case == "revoked"
+
+                def allowed():
+                    return not revoked and (case != "expired" or clock[0] < 140)
+
+                runtime.reply.reset_mock()
+                with patch("fat_fish.external_platform.bili_dm_reply.asyncio.sleep", side_effect=sleep), patch.object(
+                    WhalePrivatePublisher, "reply", side_effect=transport_reply,
+                ) as transport, patch.object(WhalePrivateReader, "verify_reply", AsyncMock(return_value=True)):
+                    if case == "deliver":
+                        await service.task_reply(runtime, message, admission, body, allowed)
+                        self.assertEqual(waits, [30, 16])
+                        runtime.reply.assert_awaited_once()
+                        transport.assert_awaited_once()
+                    else:
+                        with self.assertRaises(NotSubmitted):
+                            await service.task_reply(runtime, message, admission, body, allowed)
+                        self.assertEqual(waits, [30])
+                        runtime.reply.assert_not_awaited()
+                        transport.assert_not_awaited()
+
+    def test_background_reply_uses_independent_pinned_gap_configuration(self):
+        from fat_fish.external_platform.bili_dm_reply import WhalePrivatePublisher
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "commands").mkdir()
+        (root / "commands" / "dm.mjs").touch()
+        config = root / "dsh" / "bili-whale.config.json"
+        config.parent.mkdir()
+        publisher = WhalePrivatePublisher(tools=root, profile=root, bot="123")
+        self.assertEqual(publisher.reply_gap_seconds(), 60)
+        config.write_text('{"risk":{"dmGapSec":90}}', encoding="utf-8")
+        self.assertEqual(publisher.reply_gap_seconds(), 90)
+        config.write_text('{"risk":{"dmGapSec":0}}', encoding="utf-8")
+        self.assertEqual(publisher.reply_gap_seconds(), 0)
+
     async def test_service_regrant_rebaselines_and_drops_old_staged_text(self):
         from unittest.mock import AsyncMock
         from fat_fish.communication.runtime import CommunicationRuntime

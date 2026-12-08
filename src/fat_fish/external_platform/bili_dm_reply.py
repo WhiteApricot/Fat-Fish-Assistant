@@ -1,6 +1,9 @@
 """Transport for confirmed, recipient-bound Bilibili private replies."""
 
+import asyncio
+import json
 import logging
+import math
 from pathlib import Path
 import re
 
@@ -9,6 +12,7 @@ from fat_fish.external_platform.dsh_stdio import DshProtocolError, DshStdio
 from fat_fish.integrations.bilibili_read import whale_tool_environment
 
 _UID = re.compile(r"[1-9][0-9]{0,23}")
+_PINNED_DEFAULT_DM_GAP_SECONDS = 60
 logger = logging.getLogger(__name__)
 
 
@@ -20,6 +24,27 @@ class WhalePrivatePublisher:
         if (not self.tools.is_absolute() or not self.profile.is_absolute()
                 or not _UID.fullmatch(bot) or not (self.tools / "commands" / "dm.mjs").is_file()):
             raise ValueError("Fixed BiliWhale DM tools and an independent account required")
+
+    def reply_gap_seconds(self):
+        # Match the pinned traffic.mjs configuration path and default for the independent profile.
+        try:
+            raw = json.loads((self.profile / "dsh" / "bili-whale.config.json").read_text(encoding="utf-8"))
+            value = raw.get("risk", {}).get("dmGapSec", _PINNED_DEFAULT_DM_GAP_SECONDS)
+            seconds = float(value or 0)  # The fixed tool's Number() treats null and empty strings as zero.
+        except (AttributeError, OSError, TypeError, ValueError, OverflowError):
+            return _PINNED_DEFAULT_DM_GAP_SECONDS
+        return max(0, math.floor(seconds)) if math.isfinite(seconds) else _PINNED_DEFAULT_DM_GAP_SECONDS
+
+    async def wait_for_reply_gap(self, previous_receipt_at, allowed, *, clock):
+        if previous_receipt_at is None:
+            return
+        ready = previous_receipt_at + await asyncio.to_thread(self.reply_gap_seconds)
+        while (remaining := ready - clock()) > 0:
+            if remaining >= 1800 or not await asyncio.to_thread(allowed):
+                raise NotSubmitted("Bilibili task reply cannot wait within its delivery window")
+            await asyncio.sleep(min(remaining, 30))
+        if not await asyncio.to_thread(allowed):
+            raise NotSubmitted("Bilibili task reply authorization or deadline changed")
 
     async def reply(self, peer, body, allowed):
         if (not isinstance(peer, str) or not _UID.fullmatch(peer) or peer == self.bot

@@ -170,6 +170,14 @@ class FatFishGuard(Star):
         allowed = event.get_extra('_ffa_platform_authorize')
         if not allowed or not await asyncio.to_thread(allowed):
             raise asyncio.CancelledError('Fat-Fish-Assistant platform access revoked')
+        if event.get_extra("_ffa_publication_photo_count") == 1:
+            # AstrBot adds this part only after its caption provider describes the prepared image.
+            captioned = any(
+                getattr(part, "type", None) == "text"
+                and getattr(part, "text", "").startswith("<image_caption>")
+                and part.text.endswith("</image_caption>")
+                for part in (getattr(request, "extra_user_content_parts", None) or ()))
+            event.set_extra("_ffa_publication_single_picture_captioned", captioned)
         if documents := event.get_extra("_ffa_document_texts"):
             from astrbot.core.agent.message import TextPart
 
@@ -252,6 +260,13 @@ class FatFishGuard(Star):
             run_context.messages[:] = clean_assistant_history(run_context.messages)
             if filter_history := event.get_extra("_ffa_filter_recalled_history"):
                 run_context.messages[:] = await asyncio.to_thread(filter_history, run_context.messages)
+            if expected_images := event.get_extra("_ffa_publication_photo_count"):
+                current = run_context.messages[-1] if run_context.messages else None
+                content = current.content if current is not None and current.role == "user" else None
+                attached = sum(getattr(part, "type", None) == "image_url" for part in content) if isinstance(content, list) else 0
+                event.set_extra("_ffa_publication_photo_observed",
+                                attached == expected_images or expected_images == 1
+                                and event.get_extra("_ffa_publication_single_picture_captioned"))
             if (event.get_extra("_ffa_original_input") is not None
                     or event.get_extra("_ffa_management_turn") is not None
                     or event.get_extra("_ffa_source_recalled") is not None):

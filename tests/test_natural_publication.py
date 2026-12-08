@@ -199,6 +199,8 @@ class NaturalPublicationTests(unittest.IsolatedAsyncioTestCase):
             ]},
             *[{"role": role, "content": text} for _ in range(6)
               for role, text in (("user", "我们之后再聊"), ("assistant", "好"))],
+            {"role": "user", "content": "今天的约定是按时喝水。"},
+            {"role": "assistant", "content": "好，我会记得提醒你。"},
         ])
         persona = AsyncMock(return_value=("whale", {"prompt": "用肥鱼助手第一人称，语气轻松。\n手机号：private style"}, None, False))
         database = SimpleNamespace(get_conversation_by_id=AsyncMock(return_value=conversation))
@@ -209,9 +211,21 @@ class NaturalPublicationTests(unittest.IsolatedAsyncioTestCase):
             persona_manager=SimpleNamespace(resolve_selected_persona=persona),
         )
         refs = ("https://gchat.qpic.cn/first", "https://gchat.qpic.cn/second")
-        gateway._recent_publication_images.remember(
-            ((owner.principal_id, sender.storage_key), room.storage_key), "images", refs)
+        scope = ((owner.principal_id, sender.storage_key), room.storage_key)
+        older = ("https://gchat.qpic.cn/old-cat",)
+        photos = gateway._recent_publication_images
+        photos.remember(scope, "old", older, ("old-source",))
+        photos.observe_delivery(scope, older, "old", ("old-source",), "上一张猫娘的表情很有趣。")
+        photos.remember(scope, "images", refs, ("current-source",))
+        photos.observe_delivery(scope, refs[::-1], "images", ("current-source",), "反向图序应被丢弃。")
+        native.is_recalled = lambda item: item == "old-source"
         message = SimpleNamespace(text="", event_id="draft", sender=sender, conversation=room, media=())
+        response = await gateway._natural_bili_publication(
+            runtime, message, owner, event, ("draft", "用刚刚的两张漫画写写笑点"), lambda: True)
+        self.assertIn("没有这组图的描述", response)
+        model.assert_not_awaited()
+        photos.observe_delivery(scope, refs, "images", ("current-source",), "这两张漫画一起讲注意力。")
+        photos.observe_delivery(scope, refs, "images", ("current-source",), "第二张用注意力解释代词指代。")
         response = await gateway._natural_bili_publication(
             runtime, message, owner, event, ("draft", "用刚刚的两张漫画写写感想"), lambda: True)
         self.assertEqual(response, "preview")
@@ -220,16 +234,40 @@ class NaturalPublicationTests(unittest.IsolatedAsyncioTestCase):
         request = model.await_args.kwargs
         material = json.loads(request["prompt"])
         self.assertEqual(material["本次附图数量"], 2)
+        self.assertEqual(material["同一私聊近期背景"], [])
         self.assertIn("第一人称", material["当前聊天人格的表达参考"])
         self.assertIn("注意力解释代词指代", request["prompt"])
         self.assertIn("这两张漫画一起讲注意力", request["prompt"])
-        for forbidden in ("base64", "private.png", "private contact", "private style", "withdrawn",
+        for forbidden in ("base64", "private.png", "private contact", "private style", "withdrawn", "猫娘", "反向图序",
                           "unrelated quoted photo", "untrusted reminder", "attachment instruction"):
             self.assertNotIn(forbidden, request["prompt"])
         self.assertIn("不当作本轮看图的证据", request["system_prompt"])
         self.assertIsNone(request["func_tool"])
         self.assertEqual(gateway._bili_publication_command.await_args.kwargs["recent_images"], refs)
         self.assertEqual(await publication_context(gateway.context, "qq:FriendMessage:another"), ((), None, None))
+        native.is_recalled = lambda item: item == "current-source"
+        reply = await gateway._natural_bili_publication(
+            runtime, message, owner, event, ("draft", "用刚刚的两张漫画写写笑点"), lambda: True)
+        self.assertIn("变化或过期", reply)
+        model.assert_awaited_once()
+        native.is_recalled = lambda _: False
+        await gateway._natural_bili_publication(runtime, message, owner, event,
+            ("draft", "用刚刚的两张漫画配图，只写上文约好的喝水提醒"), lambda: True)
+        editorial = json.loads(model.await_args.kwargs["prompt"])
+        self.assertIn("今天的约定是按时喝水", json.dumps(editorial["同一私聊近期背景"], ensure_ascii=False))
+
+        photos.remember(scope, "later", ("https://gchat.qpic.cn/later",), ("later-source",))
+        version = ("old-draft", 1, "old-digest")
+        photos.bind_draft(scope, version, refs)
+        gateway.pending.issue(scope[0], scope[1], "bili-dynamic", (*version, None))
+        previous = {"version": 1, "payload": {"body": "上一版草稿。", "media": [{}, {}]}}
+        ledger = SimpleNamespace(draft=lambda *_: previous)
+        with patch("fat_fish.external_platform.publication.PublicationStore", return_value=ledger):
+            result = await gateway._natural_bili_publication(runtime, message, owner, event,
+                ("edit", "把文案换成说说那张漫画的笑点"), lambda: True)
+        self.assertEqual(result, "preview")
+        self.assertEqual(gateway._bili_publication_command.await_args.kwargs["recent_images"], ())
+        self.assertIn("注意力解释代词指代", model.await_args.kwargs["prompt"])
 
     def test_plain_text_keeps_topics_and_links_without_markdown_formatting(self):
         body = "# 标题\n---\n1. **喝水**\n- 睡觉\n[示例](https://www.bilibili.com)\n#日常#"

@@ -1700,6 +1700,28 @@ class PlatformGateway:
                 proof = None
             verified_quote = bool(proof and proof[0] == message.reply_to and proof[1] in quote[2])
         if action is None:
+            from fat_fish.external_platform.publication import PublicationStore
+
+            operation, version, digest, _ = pending[2]
+
+            def preview_context():
+                ledger = PublicationStore(self.path.with_name("ffa-external-operations.db"))
+                draft = ledger.draft(actor[0], operation)
+                if not draft or draft["version"] != version or draft["digest"] != digest:
+                    return None
+                body = draft["payload"].get("body")
+                media = draft["payload"].get("media")
+                return {
+                    "正文节选": body[:300] if isinstance(body, str) and not sensitive_information(body) else "",
+                    "附图数量": len(media) if isinstance(media, list) else 0,
+                }
+
+            try:
+                preview = await asyncio.to_thread(preview_context)
+            except (OSError, sqlite3.Error, ValueError):
+                return "changed"
+            if preview is None:
+                return "changed"
             native_filter = getattr(slot.provider, "filter_recalled_history", None)
             filter_recalled = (lambda rows: native_filter(message.conversation, (), rows)) if native_filter else None
             chat, _, _ = await publication_context(
@@ -1708,8 +1730,9 @@ class PlatformGateway:
             if not await asyncio.to_thread(allowed) or self.pending.peek(actor, room) != pending:
                 return "changed"
             action = await pending_publication_followup(
-                self.context, event.unified_msg_origin, text, chat=chat, quoted=verified_quote,
+                self.context, event.unified_msg_origin, text, preview=preview, chat=chat, quoted=verified_quote,
             )
+            logger.info("FFA Bilibili publication follow-up classified as %s", action)
         if action == "chat":
             return "chat"
         if quoted and not verified_quote:
@@ -1730,6 +1753,7 @@ class PlatformGateway:
         principal = admission.principal_id
         room = message.conversation.storage_key
         actor = (principal, message.sender.storage_key)
+        photo_scope = (actor, room)
         if (message.conversation.kind is not ChatKind.PRIVATE or admission.role != Role.OWNER
                 or event.get_extra("_ffa_material") or not await asyncio.to_thread(allowed)):
             return "请由主人在已认证的私聊中发送发布要求。"
@@ -1737,14 +1761,16 @@ class PlatformGateway:
             return f"图文草稿最多可附 {MAX_PUBLICATION_IMAGES} 张图片。"
         recent = ()
         wants_recent, count = publication_image_reference(instruction)
-        if wants_recent and not message.media:
+        replaces_image = action == "edit" and re.search(
+            r"(?:附图|配图|图片|照片).{0,5}(?:换成|替换)|(?:换用|改用)(?:刚才|刚刚|之前|上面|这|那).{0,8}(?:图|漫画|照片)",
+            instruction,
+        )
+        if wants_recent and not message.media and (action == "draft" or replaces_image):
             if count is not None and not 1 <= count <= MAX_PUBLICATION_IMAGES:
                 return f"一次图文草稿最多可附 {MAX_PUBLICATION_IMAGES} 张图片。"
-            recent = self._recent_publication_images.resolve((actor, room), count)
+            recent = self._recent_publication_images.resolve(photo_scope, count)
             if not recent:
                 return "当前私聊里没有足够的近期图片，请重新发送要附的图。"
-        if message.media and needs_image_observation(instruction):
-            return "我能附上这些图片，但当前模型无法看图。请简述画面，或告诉我正文想表达什么。"
         prior = self.pending.peek(actor, room)
         evidence = None
         previous = None
@@ -1762,24 +1788,38 @@ class PlatformGateway:
             args = ("edit", operation, str(version))
         if not instruction:
             return "请告诉我想发布什么，或希望怎样修改草稿。"
+        refs = tuple(part.reference for part in message.media) or recent
+        attachments = len(refs)
+        if previous and not refs:
+            refs = self._recent_publication_images.draft_references(photo_scope, prior[2][:3])
+            attachments = len(previous["payload"].get("media") or ())
+        observation = self._recent_publication_images.observation(photo_scope, refs) if refs else None
+        photo_inputs = self._recent_publication_images.source_inputs(photo_scope, refs)
+        if observation is not None:
+            photo_inputs += observation.inputs
+        slot = getattr(runtime, "connections", {}).get(message.conversation.provider)
+        native = getattr(slot, "provider", None)
+        is_recalled = getattr(native, "is_recalled", None)
         self._editable_bili_word_previews.pop((actor, room), None)
         self.pending.issue(actor, room, "bili-dynamic-preparing", (message.event_id,))
         preparing = self.pending.peek(actor, room)
 
         def current():
-            return allowed() and self.pending.peek(actor, room) == preparing
+            return (allowed() and self.pending.peek(actor, room) == preparing
+                    and (observation is None or self._recent_publication_images.current(observation))
+                    and not (is_recalled and any(is_recalled(item) for item in photo_inputs)))
 
-        slot = getattr(runtime, "connections", {}).get(message.conversation.provider)
-        native_filter = getattr(getattr(slot, "provider", None), "filter_recalled_history", None)
+        native_filter = getattr(native, "filter_recalled_history", None)
         filter_recalled = (lambda rows: native_filter(message.conversation, (), rows)) if native_filter else None
         chat, recent_history_source, persona_id = await publication_context(
-            self.context, event.unified_msg_origin, filter_recalled=filter_recalled, include_image_context=bool(recent))
+            self.context, event.unified_msg_origin, filter_recalled=filter_recalled)
         if not await asyncio.to_thread(current):
             return "本次发布要求已变化或过期。"
-        if (recent and needs_image_observation(instruction)
-                and not any(row.get("来源") == "此前附图对话" for row in chat)):
+        described = re.search(r"(?:画面描述|图片描述|图里内容|图中内容)\s*[：:]\s*\S", instruction)
+        visual = bool(attachments and needs_image_observation(instruction))
+        if visual and observation is None and not described:
             self.pending.consume_latest(actor, room)
-            return "可以附上这些图片。要写具体感想，请在发布要求里补一句画面描述。"
+            return "可以附上这些图片。目前没有这组图的描述。请在发布要求里加一句「画面描述：……」，我再写具体感想。"
         links = [url for url in URL.findall(instruction) if claims(url)]
         if links or (previous is None and needs_previous_source(instruction)):
             recent_source = self._recent_bili_sources.get((*actor, room))
@@ -1805,8 +1845,9 @@ class PlatformGateway:
         if not await asyncio.to_thread(current):
             return "本次发布要求已变化或过期。"
         body = await generate_publication(self.context, event.unified_msg_origin, instruction, evidence=evidence,
-                                          previous=previous["payload"]["body"] if previous else None, chat=chat,
-                                          attachments=len(message.media) or len(recent), uses_recent_images=bool(recent),
+                                          previous=previous["payload"]["body"] if previous else None,
+                                          chat=() if visual else chat, attachments=attachments,
+                                          picture_observation=observation.text if observation else None,
                                           platform="aiocqhttp" if message.conversation.provider.platform == "qq"
                                           else message.conversation.provider.platform, persona_id=persona_id)
         if not await asyncio.to_thread(current):
@@ -1814,8 +1855,13 @@ class PlatformGateway:
         if body is None:
             self.pending.consume_latest(actor, room)
             return "这次未能生成可用的动态草稿，请换一种说法再试。"
-        return await self._bili_publication_command(runtime, message, admission, args, event, generated=body,
-                                                    preparing=preparing, evidence=evidence, recent_images=recent)
+        receipt = await self._bili_publication_command(runtime, message, admission, args, event, generated=body,
+                                                       preparing=preparing, evidence=evidence, recent_images=recent)
+        preview = self.pending.peek(actor, room)
+        expected = (message.event_id, 1) if previous is None else (operation, version + 1)
+        if refs and preview and preview[1] == "bili-dynamic" and preview[2][:2] == expected:
+            self._recent_publication_images.bind_draft(photo_scope, preview[2][:3], refs)
+        return receipt
 
     async def _bili_publication_command(self, runtime, message, admission, args, event, *, generated=None,
                                         preparing=None, evidence=None, confirmed=False, recent_images=(),
@@ -3993,6 +4039,15 @@ class PlatformGateway:
             if not followed_previous or previous is not None and previous_qq_read_allowed():
                 self._qq_card_reads.remember(qq_card_scope, qq_card_turn, url, inputs, previous)
 
+        publication_photo_candidate = None
+
+        def remember_delivered_photo_observation(text):
+            if (publication_photo_candidate and isinstance(text, str)
+                    and event.get_extra("_ffa_publication_photo_observed")
+                    and not (event.get_extra("_ffa_web_material") or event.get_extra("_ffa_reply_is_command"))):
+                photo_scope, refs, inputs = publication_photo_candidate
+                self._recent_publication_images.observe_delivery(photo_scope, refs, message.event_id, inputs, text)
+
         def source_recalled():
             if turn and recalled_inputs:
                 return recalled_inputs(turn.items)
@@ -4184,6 +4239,7 @@ class PlatformGateway:
                 if delivered and not (receipt or progress):
                     if not persona:
                         remember_delivered_qq_read()
+                        remember_delivered_photo_observation(text)
                     await self.memory_bridge.sent(event, result)
                     if event.get_extra("_ffa_original_input") is None:
                         self._record_group_reply(message, admission, event,
@@ -4251,6 +4307,7 @@ class PlatformGateway:
                 if streamed and result is not False:
                     event.set_extra("_ffa_native_reply_complete", time.monotonic())
                     remember_delivered_qq_read()
+                    remember_delivered_photo_observation(preview)
                     await self.memory_bridge.sent(event, streamed_text=preview)
                     if event.get_extra("_ffa_original_input") is None:
                         self._record_group_reply(message, admission, event, preview)
@@ -4398,8 +4455,11 @@ class PlatformGateway:
                 refs = native_publication_images(event)
                 if len(refs) == len(message.media):
                     actor = (admission.principal_id, message.sender.storage_key)
-                    self._recent_publication_images.remember((actor, message.conversation.storage_key),
-                                                             message.event_id, refs)
+                    photo_scope = (actor, message.conversation.storage_key)
+                    source_inputs = tuple(item.message for item in turn.items) if turn else (source_message,)
+                    self._recent_publication_images.remember(photo_scope, message.event_id, refs, source_inputs)
+                    publication_photo_candidate = (photo_scope, refs, source_inputs)
+                    event.set_extra("_ffa_publication_photo_count", len(refs))
             if request is not None and private:
                 event.stop_event()
                 try:

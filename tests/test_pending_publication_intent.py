@@ -3,11 +3,14 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from fat_fish.adapters.astrbot_communication import convert
 from fat_fish.communication.model import Account, ProviderId
+from fat_fish.external_platform.image_publication import image_description
+from fat_fish.external_platform.publication import PublicationStore
 from fat_fish.gateway.platform_gateway import PlatformGateway
+from test_bili_image_publication import PNG
 from test_communication import NativeEvent, Reply, VerifiedProvider
 
 
@@ -78,6 +81,59 @@ class PendingPublicationIntentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pending[2][:2], (original[2][0], 2))
         self.assertNotEqual(pending[2][2], original[2][2])
         self.assertEqual(pending[3], self.time + 90)
+
+    async def test_qq_image_revision_keeps_concrete_correction_in_preview_flow(self):
+        address = ProviderId("qq", "preview-qq")
+        self.runtime.register(VerifiedProvider(address))
+        await self.runtime.enable(address)
+        qq_owner = Account(address, "32")
+        identities = self.runtime.identities
+        invite = identities.invite(self.owner, self.owner, qq_owner)
+        identities.confirm_platform_link(qq_owner, invite)
+        event = NativeEvent("aiocqhttp", address.instance, ident="3002",
+                            text="内容不对，应该是针对那张哆啦A梦漫画的笑点解析")
+        source = convert(event)
+        actor = (identities.principal_id(qq_owner), qq_owner.storage_key)
+        scope = source.conversation.storage_key
+        store = PublicationStore(self.gateway.path.with_name("ffa-external-operations.db"))
+        operation = "image-preview"
+        body = "这是一段泛泛的晚安感想。"
+        version, digest = store.save(actor[0], operation, {
+            "body": body, "audience": "public", "kind": "bilibili_dynamic_image",
+            "account": "42", "media": [image_description(PNG)],
+        }, previous_version=0, image=PNG)
+        self.assertTrue(store.previewed(actor[0], operation, version, digest, artifact=("text", "a" * 64)))
+        self.gateway.pending.issue(actor, scope, "bili-dynamic", (operation, version, digest, None))
+        original = self.gateway.pending.peek(actor, scope)
+        self.time += 58
+        self.model.return_value = SimpleNamespace(completion_text="chat")
+        downstream = AsyncMock()
+
+        async def generate(runtime, message, admission, native_event, request, allowed, *, expected_pending):
+            self.assertEqual(request, ("edit", event.message_str))
+            self.assertEqual(expected_pending, original)
+            self.assertTrue(allowed())
+            return await self.gateway._bili_publication_command(
+                runtime, message, admission, ("edit", operation, str(version)), native_event,
+                generated="新草稿聚焦漫画中的笑点。",
+            )
+
+        with patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}), patch.object(
+            self.gateway, "_natural_bili_publication", side_effect=generate,
+        ) as generate_preview:
+            await self.gateway.run(event, downstream)
+
+        downstream.assert_not_awaited()
+        generate_preview.assert_awaited_once()
+        self.assertTrue(event.stopped)
+        inputs = json.loads(self.model.await_args.kwargs["prompt"])
+        self.assertEqual(inputs["最新预览"], {"正文节选": body, "附图数量": 1})
+        current = self.gateway.pending.peek(actor, scope)
+        self.assertEqual(current[2][:2], (operation, version + 1))
+        self.assertEqual(current[3], self.time + 90)
+        draft = store.draft(actor[0], operation)
+        self.assertEqual(draft["payload"]["media"], [image_description(PNG)])
+        self.assertIn("笑点", draft["payload"]["body"])
 
     async def test_natural_confirmation_only_gives_command_and_cancel_sends_once(self):
         original = await self.create_draft()
