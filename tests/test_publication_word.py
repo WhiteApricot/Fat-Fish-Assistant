@@ -101,6 +101,15 @@ class WordPublicationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 read_publication_word_body(data, **VERSION)
 
+    def test_word_resave_accepts_empty_directories_without_relaxing_package_checks(self):
+        body = editable_xml(paragraph("保存后的正文"))
+        folders = {name: b"" for name in ("_rels/", "customXml/", "word/", "word/_rels/", "word/theme/")}
+        self.assertEqual(read_publication_word_body(document_package(body, extra=folders), **VERSION), "保存后的正文")
+        for name, content in (("word/theme/", b"extra contents"), ("word/../", b""),
+                              ("word/embeddings/", b""), ("WORD/", b"")):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                read_publication_word_body(document_package(body, extra={**folders, name: content}), **VERSION)
+
     @unittest.skipUnless(importlib.util.find_spec("docx"), "Word renderer is optional")
     def test_generated_word_preview_restores_only_edited_body(self):
         from PIL import Image
@@ -118,6 +127,7 @@ class WordPublicationTests(unittest.TestCase):
             preview = render_publication_preview(Path(directory), BEFORE + original.body + AFTER, "word",
                                                  editable=original, image=pack_images((first, second)))
             with ZipFile(preview) as bundle:
+                self.assertIn('w:eastAsia="宋体"'.encode(), bundle.read("word/styles.xml"))
                 self.assertEqual(bundle.read("word/media/image1.png"), first)
                 self.assertEqual(bundle.read("word/media/image2.png"), second)
                 edited = BytesIO()

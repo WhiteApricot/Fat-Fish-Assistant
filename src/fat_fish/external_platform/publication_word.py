@@ -4,7 +4,6 @@ from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
 import json
-from pathlib import PurePosixPath
 import re
 from xml.etree import ElementTree
 from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile
@@ -79,16 +78,21 @@ def _entries(archive):
     result = {}
     for entry in entries:
         name = entry.filename
-        folded = name.casefold()
-        parts = PurePosixPath(folded).parts
+        folded = name.casefold().removesuffix("/")
+        parts = folded.split("/")
         if (not parts or not name or name.startswith("/") or "\\" in name or ":" in name
-                or "." in folded.split("/") or ".." in parts or folded in seen
-                or entry.flag_bits & 1 or entry.is_dir()
+                or {"", ".", ".."}.intersection(parts) or folded in seen
+                or entry.flag_bits & 1
                 or entry.compress_type not in {ZIP_STORED, ZIP_DEFLATED}
                 or {"embeddings", "activex", "externallinks"}.intersection(parts)
                 or folded.endswith(".bin")):
             raise ValueError("Unsupported member in Word preview")
         seen.add(folded)
+        if entry.is_dir():
+            # Word may add explicit folder records when saving an otherwise valid package.
+            if entry.file_size:
+                raise ValueError("Unexpected content in Word package directory")
+            continue
         result[name] = entry
     if not {"[Content_Types].xml", "_rels/.rels", "word/document.xml"}.issubset(result):
         raise ValueError("Incomplete Word preview")

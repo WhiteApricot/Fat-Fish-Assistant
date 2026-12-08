@@ -1,6 +1,7 @@
 """Trusted previews of the exact content approved for public publication."""
 
 from io import BytesIO
+import os
 from pathlib import Path
 from xml.sax.saxutils import escape
 
@@ -39,6 +40,7 @@ def _pdf(path, text, pictures):
     from reportlab.lib.styles import ParagraphStyle
     from reportlab.pdfbase import pdfmetrics
     from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+    from reportlab.pdfbase.ttfonts import TTFont, TTFError
     from reportlab.platypus import Image, Paragraph, SimpleDocTemplate, Spacer
 
     # The predefined CJK font covers our default Chinese UI. Characters that
@@ -46,7 +48,15 @@ def _pdf(path, text, pictures):
     if any(ord(char) > 0xFFFF for char in text):
         raise ValueError("Publication preview needs native text for supplementary characters")
     font = "STSong-Light"
-    pdfmetrics.registerFont(UnicodeCIDFont(font))
+    system_fonts = os.getenv("SystemRoot") if os.name == "nt" else None
+    if system_fonts:
+        try:
+            pdfmetrics.registerFont(TTFont("SimSun", str(Path(system_fonts) / "Fonts" / "simsun.ttc")))
+            font = "SimSun"
+        except (OSError, TTFError):
+            pass
+    if font == "STSong-Light":
+        pdfmetrics.registerFont(UnicodeCIDFont(font))
     style = ParagraphStyle("Publication", fontName=font, fontSize=11, leading=16, wordWrap="CJK")
     content = [Paragraph(escape(line).replace(" ", "&#160;"), style) if line else Spacer(1, 10)
                for line in text.split("\n")]
@@ -63,6 +73,9 @@ def _word(path, text, pictures, editable):
     from docx.shared import Pt
 
     document = Document()
+    normal = document.styles["Normal"]
+    normal.font.name = "宋体"
+    normal.element.get_or_add_rPr().rFonts.set(qn("w:eastAsia"), "宋体")
     if editable is None:
         for line in text.split("\n"):
             document.add_paragraph(line)
@@ -74,7 +87,7 @@ def _word(path, text, pictures, editable):
         section = OxmlElement("w:sdt")
         properties = OxmlElement("w:sdtPr")
         title = OxmlElement("w:alias")
-        title.set(qn("w:val"), "FFA 动态正文")
+        title.set(qn("w:val"), "动态正文")
         properties.append(title)
         tag = OxmlElement("w:tag")
         tag.set(qn("w:val"), editable.tag)
