@@ -79,6 +79,55 @@ window.__ModuleLoader__.load({
       return {date:[values.year,values.month,values.day].join("-"), expiryTime:values.hour + ":" + values.minute};
     };
 
+    function legacyValues(status) {
+      if (!status?.recommend || status.owner) return null;
+      const scalar = text => Date.parse(text) / 1000 || undefined;
+      const expiration = text => scalar(text.match(/到期\s*(\d{4}-\d\d-\d\dT[^，。\s]+)/)?.[1]);
+      const titles = name => {
+        const match=(status[name]||"").match(/[（(](开启|关闭)[^）)]*[）)]\s*[：:]\s*(.*?)。?$/);
+        return {enabled:match?.[1]==="开启",topics:match?.[2]&&match[2]!=="暂无"?match[2].split("、"):[]};
+      };
+      const readWindow = (text, zone) => {
+        const match = text.match(/(\d\d:\d\d)\s*[–—-]\s*(\d\d:\d\d)/);
+        return {enabled:!!match, timezone:zone, starts:match?.[1], stops:match?.[2], expires:expiration(text)};
+      };
+      const zonePattern = "([A-Za-z][A-Za-z0-9_+/-]*)";
+      const explore = status.schedule || "";
+      const recommend = status.recommend;
+      const policy = status.policy || "";
+      const watch = status["reply-watch"] || "";
+      const recZone = recommend.match(new RegExp("^主动推荐[：:]\\s*" + zonePattern))?.[1];
+      const recAt = recommend.match(/每日 (\d\d:\d\d)，渠道 ([a-z_]+)/);
+      const rec = recAt ? {enabled:true,at:recAt[1],channel:recAt[2],timezone:recZone,expires:expiration(recommend)}
+        : readWindow(recommend,recZone);
+      const modes = policy.match(/范围 (summary|highlight)([、,](?:summary|highlight))?/);
+      return {
+        mine:titles("mine"), bot:titles("bot"), interaction:{enabled:/[：:]开启/.test(status.interaction || "")},
+        schedule:readWindow(explore,explore.match(new RegExp("[（(]" + zonePattern + "[）)]"))?.[1]),
+        recommend:rec,
+        policy:{...readWindow(policy,policy.match(new RegExp("时区 " + zonePattern))?.[1]),mode:/时段 \d\d:\d\d/.test(policy)?"window":"at",
+          scope:modes?.[2]?"both":modes?.[1],quota:Number(policy.match(/每日额度 (\d+)/)?.[1])||1},
+        "reply-watch":{...readWindow(watch,watch.match(new RegExp("[：:]\\s*" + zonePattern))?.[1]),
+          targets:watch.split("\n").filter(line=>/^https:\/\/www\.bilibili\.com\//.test(line))},
+      };
+    }
+
+    function expiresWithOffset(value, zone) {
+      const goal = Date.parse(value + ":00Z");
+      let guess=goal;
+      for (let i=0;i<4;i++) {
+        const parts=timeParts(guess,zone);
+        const delta=goal-Date.parse(parts.date+"T"+parts.expiryTime+":00Z");
+        if (delta===0) {
+          const offset=(goal-guess)/60000, abs=Math.abs(offset);
+          return value+":00"+(offset<0?"-":"+")+
+            String(Math.floor(abs/60)).padStart(2,"0")+":"+String(abs%60).padStart(2,"0");
+        }
+        guess+=delta;
+      }
+      return null;
+    }
+
     const styles = [
       ".fb-page{--fb-text:var(--dsw-alias-label-primary,#232735);--fb-muted:var(--dsw-alias-label-secondary,#687185);--fb-line:var(--dsw-alias-border-l2,#d7dce5);--fb-accent:var(--dsw-alias-brand-primary,#405dac);color:var(--fb-text);max-width:760px;margin:0 auto;padding:8px 2px 28px;font-size:14px;line-height:1.55}",
       ".fb-head{margin:0 0 22px}.fb-head h2{font-size:23px;line-height:1.2;letter-spacing:-.02em;margin:0 0 8px}.fb-page p{margin:0}.fb-muted{color:var(--fb-muted);font-size:13px}",
@@ -157,23 +206,28 @@ window.__ModuleLoader__.load({
         ...(state.expires ? timeParts(state.expires * 1000, zone) : {...fallback,expiryTime:"23:59"})};
     }
 
-    function Schedule({section,title,hint,state,outcome,busy,submit}) {
+    function Schedule({section,title,hint,state,outcome,busy,legacy,submit}) {
       const [draft,setDraft] = useState(null);
       const [error,setError] = useState("");
       const next = draft || initialSchedule(section,state);
       const change = (key,value) => {setDraft({...next,[key]:value});setError("");};
       const canChooseMode = section==="recommend" || section==="policy";
       const windowed = !canChooseMode || next.mode==="window";
+      const legacyWindow = legacy && canChooseMode && windowed;
+      const missingExpiry = legacy && state?.enabled && !state.expires;
       const today = timeParts(Date.now(),next.zone).date;
       async function save(event) {
         event.preventDefault(); setError("");
+        if (legacyWindow) return;
         const now = timeParts(Date.now(),next.zone);
         if (!next.date || next.date + "T" + next.expiryTime <= now.date + "T" + now.expiryTime) {
           setError("请选择未来的授权到期时间。");return;
         }
         const stop = next.stop || "24:00";
         if (windowed && next.start >= stop) {setError("结束时间须晚于开始时间。");return;}
-        const expiry = next.date + "T" + next.expiryTime;
+        const civil = next.date + "T" + next.expiryTime;
+        const expiry = legacy ? expiresWithOffset(civil,next.zone) : civil;
+        if (!expiry) {setError("此时区在所选日期没有这个时刻，请选择其他时间。");return;}
         const window = [next.zone,next.start,stop,expiry];
         const point = [next.zone,next.start,expiry];
         const targets = next.targets.trim().split(/[\s，,]+/).filter(Boolean);
@@ -192,6 +246,8 @@ window.__ModuleLoader__.load({
       return h(Card,{title,hint,action:h("span",{className:"fb-state","data-on":state?.enabled===true},
         state?.enabled?"已开启":state?.expires?"已到期":"已关闭")},
         outcome?h("p",{className:"fb-note"},outcome):null,
+        legacyWindow?h("p",{className:"fb-note"},"现有时段会保留。若要在此页重新设置，请选择每日定点。"):null,
+        missingExpiry?h("p",{className:"fb-note"},"现有到期日暂无法显示。保存更改时请重新选择。"):null,
         h("form",{onSubmit:save},
           h("fieldset",{disabled:busy,style:{border:0,margin:0,padding:0,minWidth:0}},
             h("div",{className:"fb-fields"},
@@ -215,7 +271,7 @@ window.__ModuleLoader__.load({
                 [zone,zone===localZone?zone+"（本机）":zone]),next.zone,value=>change("zone",value)),true)),
             error?h("p",{className:"fb-note",role:"alert"},error):null,
             h("div",{className:"fb-actions"},
-              h("button",{className:"fb-btn fb-primary",type:"submit"},state?.enabled?"保存更改":"保存并开启"),
+              h("button",{className:"fb-btn fb-primary",type:"submit",disabled:legacyWindow},state?.enabled?"保存更改":"保存并开启"),
               state?.enabled?h("button",{className:"fb-btn",type:"button",onClick:async()=>{
                 if(await submit(section,"off"))setDraft(null);
               }},"关闭"):null,
@@ -284,7 +340,8 @@ window.__ModuleLoader__.load({
         finally {sent.current=false;setPending(false);}
         return false;
       }
-      const values=data?.state?.settings;
+      const values=data?.state?.settings || legacyValues(data?.state?.status);
+      const legacy=!!values && !data.state.settings;
       const readiness=display(data?.state?.status?.owner) || (!values?"正在连接肥鱼助手的设置服务。":"");
       const busy=pending || !!connectionError || !values || !!data?.state?.status?.owner;
       const recommendationOutcome=display(data?.state?.status?.recommend).split("\n")
@@ -306,13 +363,13 @@ window.__ModuleLoader__.load({
           h(Interest,{section:"bot",title:"肥鱼助手想探索的内容",hint:"用于挑选它自己想阅读的内容。",
             state:values?.bot,busy,submit})),
         h("div",{className:"fb-stack",hidden:tab!=="schedules"},...schedules.slice(0,3).map(([section,title,hint])=>
-          h(Schedule,{key:section,section,title,hint,state:values?.[section],busy,submit,
+          h(Schedule,{key:section,section,title,hint,state:values?.[section],busy,legacy,submit,
             outcome:section==="recommend"?recommendationOutcome:undefined}))),
         h("div",{className:"fb-stack",hidden:tab!=="interaction"},
           h(Card,{title:"允许自主互动",hint:"适用于已授权的评论、回复、点赞和收藏。",
             action:toggle("允许自主互动",values?.interaction?.enabled===true,busy,value=>submit("interaction",value?"on":"off"))}),
           h(Schedule,{section:schedules[3][0],title:schedules[3][1],hint:schedules[3][2],
-            state:values?.["reply-watch"],busy,submit}), h(Access,{busy,submit})));
+            state:values?.["reply-watch"],busy,legacy,submit}), h(Access,{busy,submit})));
     }
 
     return {
