@@ -602,10 +602,8 @@ window.__ModuleLoader__.load({
         .find(line=>line.startsWith("最近一次："));
       const queued=data?.settings_pending && !pending ? "肥鱼助手正在处理一条设置，页面会自动刷新。" : "";
       const notice=error || connectionError || receipt || slowSave || queued || readiness
-        ? h("div",null,h("p",{className:"fb-note",role:error||connectionError?"alert":"status"},
-            display(error||connectionError)||(slowSave?"正在保存，请稍候。":receipt||queued||readiness)),
-          connectionError?h("button",{type:"button",className:"fb-btn",disabled:refreshing,onClick:refreshHealth},
-            refreshing?"正在刷新…":"刷新设置状态"):null) : null;
+        ? h("p",{className:"fb-note",role:error||connectionError?"alert":"status"},
+            display(error||connectionError)||(slowSave?"正在保存，请稍候。":receipt||queued||readiness)) : null;
       const biliRows=(biliDeps && Array.isArray(biliDeps.items))
         ? biliDeps.items.filter(item=>typeof item?.name==="string"&&typeof item.ok==="boolean")
             .map(item=>({name:item.name,status:item.ok?"ready":"offline"}))
