@@ -1,5 +1,6 @@
 """Persistent identity bindings and scope grants for authenticated adapters."""
 from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from enum import IntEnum
 import hashlib
 import secrets
@@ -32,6 +33,7 @@ class IdentityDirectory:
         self._ready = False
         self._native_access = {}
         self._native_access_lock = Lock()
+        self._verified_native_scope = ContextVar("verified_native_scope", default=None)
 
     @contextmanager
     def transaction(self, *, write=False):
@@ -129,7 +131,21 @@ class IdentityDirectory:
             if len(rows) > 8192:
                 rows.pop(next(iter(rows)))
 
+    @contextmanager
+    def verified_native_scope(self, account, room, verify):
+        """Apply a provider's live, recipient-scoped grant during one trusted call."""
+        if account.provider != room.provider or room.kind is not ChatKind.PRIVATE or account.subject != room.peer:
+            raise ValueError("Invalid private native access scope")
+        token = self._verified_native_scope.set((account, room, verify))
+        try:
+            yield
+        finally:
+            self._verified_native_scope.reset(token)
+
     def _native_permission(self, account, room):
+        scope = self._verified_native_scope.get()
+        if scope is not None and (account, room) == scope[:2]:
+            return bool(scope[2]())
         with self._native_access_lock:
             rows = self._native_access.get(room.provider)
             if rows is None:

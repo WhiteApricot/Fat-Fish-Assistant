@@ -1,4 +1,5 @@
 // Retrieve one exact subtitle track using the pinned API and traffic helpers.
+import { writeSync } from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -20,19 +21,34 @@ let cred
 try {
   cred = loadCred()
 } catch {
-  process.exit(3)
+  fail('bot_auth')
 }
-if (!cred.sessdata || Object.values(cred).some(value => /[;\r\n]/.test(value))) process.exit(3)
+if (!cred.sessdata || Object.values(cred).some(value => /[;\r\n]/.test(value))) fail('bot_auth')
 const headers = { cookie: `SESSDATA=${cred.sessdata}; bili_jct=${cred.bili_jct}; buvid3=${cred.buvid3}` }
 const base = 'https://api.bilibili.com'
 const nav = await apiGet(base + '/x/web-interface/nav', headers, { noCache: true })
-if (nav.code !== 0 || nav.data?.isLogin !== true || String(nav.data?.mid) !== uid) process.exit(3)
+checkReply(nav)
+if (nav.data?.isLogin === false) fail('bot_auth')
+if (nav.data?.isLogin !== true || nav.data.mid == null) process.exit(3)
+if (String(nav.data.mid) !== uid) fail('bot_mismatch')
 const query = signWbi({ bvid, cid }, nav.data.wbi_img)
 const player = await apiGet(base + '/x/player/wbi/v2?' + query, headers)
+checkReply(player)
 const tracks = player.data?.subtitle?.subtitles
-if (player.code !== 0 || !Array.isArray(tracks) ||
+if (!Array.isArray(tracks) ||
     (player.data.cid != null && String(player.data.cid) !== cid) ||
     (player.data.bvid != null && player.data.bvid !== bvid)) process.exit(3)
+
+function fail(error) {
+  writeSync(1, JSON.stringify({ error }))
+  process.exit(0)
+}
+
+function checkReply(reply) {
+  if (reply?.code === -101) fail('bot_auth')
+  if ([-412, -352, -799, -509, -10403].includes(reply?.code)) fail('rate_limited')
+  if (reply?.code !== 0) process.exit(3)
+}
 function trackUrl(value) {
   if (typeof value !== 'string' || !value.trim()) return null
   try {
@@ -65,7 +81,11 @@ if (language === 'list' || !selected) {
 async function readTrack(url) {
   const response = await guardedFetch(url.href, { redirect: 'error', headers: {
     referer: 'https://www.bilibili.com/video/' + bvid + '/',
-  } })
+  } }).catch(error => {
+    if (error?.code === 'BILI_TRAFFIC_PAUSED') fail('rate_limited')
+    throw error
+  })
+  if ([412, 429].includes(response.status)) fail('rate_limited')
   if (!response.ok || !response.body) process.exit(3)
   const reader = response.body.getReader()
   let size = 0

@@ -1,5 +1,6 @@
 """Verify bounded creator activity coverage and its scoped continuation."""
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -7,6 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from fat_fish.external_platform import bili_creator_activity as creator_activity
 from fat_fish.external_platform.bili_creator_activity import format_creator_activity, read_creator_activity
 
 
@@ -86,3 +88,83 @@ globalThis.fetch = (input, options) => {
             cwd=root, capture_output=True, encoding="utf-8", timeout=10,
         )
         self.assertEqual(invalid.returncode, 2)
+
+    async def test_restricted_activity_does_not_suggest_or_offer_pagination(self):
+        for reason in ("rate_limited", "login_required", "restricted", "paused"):
+            with self.subTest(reason=reason), patch.object(
+                creator_activity, "_read", return_value={"creator": "42", "error": reason},
+            ) as read:
+                result = await creator_activity.read_creator_activity("42")
+                self.assertEqual(result["activity_failure"], reason)
+                self.assertEqual(result["items"], [])
+                self.assertNotIn("creator_continuation", result)
+                self.assertNotIn("/bili creator next", creator_activity.format_creator_activity(result))
+                read.assert_called_once_with("42")
+
+    async def test_video_activity_adds_only_the_matching_canonical_video_reference(self):
+        activity = {"creator": "42", "rows": [
+            {"id": "111", "published_at": 100, "type": "DYNAMIC_TYPE_AV", "bvid": "BV1FAke00000"},
+            {"id": "112", "published_at": 101, "type": "DYNAMIC_TYPE_FORWARD", "bvid": "BV1FAke00000"},
+            {"id": "113", "published_at": 102, "type": "DYNAMIC_TYPE_AV", "bvid": "BV1FAke00000?unknown"},
+        ]}
+        with patch.object(creator_activity, "_read", return_value=activity):
+            result = await creator_activity.read_creator_activity("42")
+        self.assertEqual(result["items"][0]["video_url"], "https://www.bilibili.com/video/BV1FAke00000")
+        self.assertNotIn("video_url", result["items"][1])
+        self.assertNotIn("video_url", result["items"][2])
+        self.assertIn("关联视频：https://www.bilibili.com/video/BV1FAke00000",
+                      creator_activity.format_creator_activity(result))
+
+
+@unittest.skipUnless(shutil.which("node"), "Requires BiliWhale Node runtime")
+class CreatorActivityBridgeTests(unittest.TestCase):
+    def test_rate_limit_html_and_json_error_are_not_projected_as_empty_activity(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        lib = root / "lib"
+        lib.mkdir()
+        (lib / "traffic.mjs").write_text(
+            """export const guardedFetch = (url, options) => {
+  const pauses = {
+    'cooldown': '请求已暂停，2026-12-09T10:00:00.000Z 后再试（HTTP 412 / code unknown）',
+    'budget': '已达到本地读取预算，请等待预算窗口恢复',
+  }
+  const message = pauses[process.env.CREATOR_FIXTURE]
+  if (message) throw Object.assign(new Error(message), { code: 'BILI_TRAFFIC_PAUSED' })
+  return globalThis.fetch(url, options)
+};""",
+            encoding="utf-8",
+        )
+        (lib / "json-exact.mjs").write_text(
+            "export const exactJson = response => response.json();", encoding="utf-8",
+        )
+        hook = root / "fixture.mjs"
+        hook.write_text(
+            """let requests = 0
+globalThis.fetch = (url, options) => {
+  if (++requests !== 1 || String(url) !==
+      'https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space?host_mid=42' ||
+      options.redirect !== 'error' || options.credentials !== 'omit' ||
+      new Headers(options.headers).has('cookie')) throw Error('outside anonymous activity scope')
+  if (process.env.CREATOR_FIXTURE === 'rate') return new Response('<html>blocked</html>', { status: 412 })
+  return Response.json(JSON.parse(process.env.CREATOR_FIXTURE))
+}
+""",
+            encoding="utf-8",
+        )
+        bridge = Path(creator_activity.__file__).with_suffix(".mjs")
+        env = {key: value for key, value in os.environ.items() if key.upper() in {"PATH", "WINDIR", "SYSTEMROOT"}}
+        empty = {"creator": "42", "rows": [], "received": 0, "examined": 0, "has_more": False}
+        for fixture, expected in (
+            ("rate", {"creator": "42", "error": "rate_limited"}),
+            ("cooldown", {"creator": "42", "error": "rate_limited"}),
+            ("budget", {"creator": "42", "error": "paused"}),
+            ('{"code":-101}', {"creator": "42", "error": "login_required"}),
+            ('{"code":0,"data":{"items":[],"has_more":false}}', empty),
+        ):
+            with self.subTest(fixture=fixture):
+                env["CREATOR_FIXTURE"] = fixture
+                result = subprocess.run(
+                    ["node", "--import", hook.as_uri(), str(bridge), str(root), "42"],
+                    capture_output=True, env=env, timeout=10, check=True,
+                )
+                self.assertEqual(json.loads(result.stdout), expected)

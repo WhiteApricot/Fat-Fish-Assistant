@@ -474,6 +474,7 @@ class PlatformGateway:
         account = tasks._platform_account()
         operation = "bili-discovery:" + task_id
         store = tasks.store
+        ingress_wait_until = None
 
         def permission_current():
             slot = runtime.connections.get(target.provider)
@@ -503,8 +504,15 @@ class PlatformGateway:
                         return
                     if status["state"] in {"succeeded", "failed"}:
                         if getattr(target.provider, "platform", None) == "bilibili":
-                            await self._deliver_bili_dm_read(runtime, message, principal, origin, status, allowed)
-                            await asyncio.to_thread(store.finish_discovery_reply, task_id)
+                            settled = await self._deliver_bili_dm_read(runtime, message, principal, origin, status, allowed)
+                            if settled is None:
+                                if ingress_wait_until is None:
+                                    ingress_wait_until = time.monotonic() + 10
+                                if time.monotonic() < ingress_wait_until:
+                                    await asyncio.sleep(1)
+                                    continue
+                            if settled:
+                                await asyncio.to_thread(store.finish_discovery_reply, task_id)
                             return
                         if await asyncio.to_thread(runtime.outbound_state, target, operation) is not None:
                             await asyncio.to_thread(store.finish_discovery_reply, task_id)
@@ -550,35 +558,59 @@ class PlatformGateway:
 
     async def _deliver_bili_dm_read(self, runtime, message, principal, origin, status, allowed):
         service = self._external_dm
+        if service is None or service.task_reply is None:
+            return False
         revision = await asyncio.to_thread(self._bili_read_dm_revision, message, principal)
-        if service is None or service.task_reply is None or revision is None or origin != f"dm:{revision}":
-            return
-        admission = await asyncio.to_thread(runtime.authorize, message)
-        if admission is None or admission.principal_id != principal:
-            return
+        if revision is None or origin != f"dm:{revision}":
+            return True
+        ingress = await asyncio.to_thread(runtime.seen.delivery, "ingress", message.event_id)
+        if ingress == "processing":
+            return None  # The short acknowledgement is still using this conversation.
+        if ingress not in {"completed", "unknown", "uncertain"}:
+            return False
+        room = message.conversation
+        reply_key = (f"reply:{room.storage_key}", f"{message.event_id}:bili-read")
+        terminal = {"submitted", "unknown", "uncertain"}
+        if await asyncio.to_thread(runtime.seen.delivery, *reply_key) in terminal:
+            return True
         result = status.get("result") or {}
         summary = result.get("summary") or {}
         source = (result.get("source") or {}).get("url")
-        from fat_fish.integrations.bilibili_read import resolve
+        from fat_fish.integrations.bilibili_read import BILI_READ_FAILURES, resolve
 
         ref = resolve(source) if isinstance(source, str) else None
         coverage = ("已有完整正文或完整已核验素材" if result.get("status") == "complete"
                     else "证据仅覆盖部分内容")
         text = bili_plain_text(summary.get("text", "")) if summary.get("status") == "generated" else ""
         if text and ref and not contains_secret(text):
-            body = f"【系统】B 站阅读结果（{coverage}）\n{text[:150]}\n{ref.url}"
+            prefix, suffix = f"【系统】B 站阅读结果（{coverage}）\n", f"\n{ref.url}"
+            budget = 600 - len((prefix + suffix).encode("utf-16-le"))
+            text = text[:150].encode("utf-16-le")[:budget].decode("utf-16-le", errors="ignore")
+            body = prefix + text + suffix
         elif ref and result.get("status") in {"partial", "complete"}:
             body = f"【系统】已取得 B 站读取证据，暂未生成摘要。\n{ref.url}"
         else:
             body = "【系统】本次 B 站读取未取得可核验结果。"
+            failure_code = result.get("failure_code")
+            if isinstance(failure_code, str) and failure_code in BILI_READ_FAILURES:
+                body += "\n" + BILI_READ_FAILURES[failure_code]
 
         def same_revision():
-            return allowed() and self._bili_read_dm_revision(message, principal) == revision
+            return self._bili_read_dm_revision(message, principal) == revision
 
-        try:
-            await service.task_reply(runtime, message, admission, body, same_revision)
-        except (NotSubmitted, OSError):
-            logger.info("FFA Bilibili task reply was not independently confirmed")
+        with runtime.identities.verified_native_scope(message.sender, room, same_revision):
+            admission = await asyncio.to_thread(runtime.authorize, message)
+            if admission is None or admission.principal_id != principal or admission.role != Role.OWNER:
+                return True
+            try:
+                result = await service.task_reply(runtime, message, admission, body,
+                                                  lambda: same_revision() and allowed())
+            except NotSubmitted:
+                return False  # The trusted transport rejected the reply before dispatch.
+            except OSError:
+                logger.info("FFA Bilibili task reply was not independently confirmed")
+                return True  # A transport error may follow external dispatch.
+        return result is not None or await asyncio.to_thread(runtime.seen.delivery, *reply_key) in terminal
 
     async def _bili_command(self, runtime, message, admission, words, event):
         if os.getenv("FFA_BILI_RUNTIME_DISABLED") == "1":
@@ -815,7 +847,7 @@ class PlatformGateway:
             except ValueError:
                 if args[1] == "next":
                     return "当前私聊的最新查询没有可继续读取的创作者活动。"
-                return "请提供 B 站视频、动态、创作者主页链接，或当前私聊已核验的读取任务。"
+                return "请提供 B 站创作者 UID、主页、视频或动态链接，或当前私聊已核验的读取任务。"
             auto = self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task,
                                               auto=origin is not None)
             return None if auto else "创作者公开活动读取已入队。可用 /bili results 查看。"
@@ -2874,7 +2906,8 @@ class PlatformGateway:
 
     def _bili_read_dm_revision(self, message, principal):
         service = self._external_dm
-        if service is None or not self.bili_memory_authorized(message.sender, message.conversation, principal):
+        if (service is None or not self.bili_memory_authorized(message.sender, message.conversation, principal)
+                or not service.inbox.source_current(message)):
             return None
         return service.live_dm(self.communication(), message.conversation.peer)
 

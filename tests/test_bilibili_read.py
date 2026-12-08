@@ -712,6 +712,40 @@ class BilibiliChatRoutingTests(unittest.IsolatedAsyncioTestCase):
 
 
 class BilibiliAuthenticationTests(unittest.TestCase):
+    def test_video_auth_failure_distinguishes_missing_expired_wrong_account_and_throttled(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from fat_fish.integrations import bilibili_read
+
+        reference = bilibili_read.resolve("https://www.bilibili.com/video/BV1FAke00000")
+        with TemporaryDirectory() as folder:
+            home = Path(folder)
+            cli = home / "bili.mjs"
+            cli.touch()
+            env = {"FFA_BILI_WHALE_PROFILE_DIR": str(home), "FFA_BILI_BOT_UID": "12"}
+            with patch.dict("os.environ", env), patch.object(bilibili_read, "run_whale") as run:
+                self.assertEqual(bilibili_read.read_whale(reference, "")["failure_code"], "tool_unavailable")
+                self.assertEqual(bilibili_read.read_whale(reference, str(cli))["failure_code"], "bot_auth")
+                run.assert_not_called()
+                (home / ".bili-ai").mkdir()
+                (home / ".bili-ai" / "credentials.json").touch()
+                for status, report, diagnostic, failure in (
+                    (4, "", "登录态无效: code=-101 未登录", "bot_auth"),
+                    (4, "", "登录态无效: code=-412 访问受限", "rate_limited"),
+                    (0, "  mid       : 1234\r\n", "", "bot_mismatch"),
+                    (1, "", "Connection timed out", "read_unavailable"),
+                ):
+                    with self.subTest(failure=failure):
+                        run.return_value = SimpleNamespace(
+                            returncode=status, stdout=report.encode(), stderr=diagnostic.encode(),
+                        )
+                        result = bilibili_read.read_whale(reference, str(cli))
+                        self.assertEqual(result["failure_code"], failure)
+                        self.assertEqual("登录 Bot 账号后重试" in result["reason"], failure == "bot_auth")
+                        run.assert_called_with(cli, "session", None, home)
+
     def test_tool_session_requires_exact_single_bot_uid(self):
         from pathlib import Path
         from types import SimpleNamespace

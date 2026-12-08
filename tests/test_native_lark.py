@@ -409,6 +409,20 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("请求未执行", response.completion_text)
                 self.assertNotIn("不可信", response.completion_text)
 
+    def test_blocked_repeat_read_preserves_current_bilibili_failure_feedback(self):
+        from astrbot.core.provider.entities import LLMResponse
+        from fat_fish.integrations.deepseek_tool_output import enforce_offered_tools
+        from test_communication import NativeEvent
+
+        event = NativeEvent()
+        feedback = "B 站 Bot 登录已失效。请在 DeepSeek Harness 的 Bilibili 设置中重新登录。"
+        event.set_extra("_ffa_bili_read_feedback", feedback)
+        response = LLMResponse(role="tool", completion_text="",
+                               tools_call_name=["ffa_read_url"], tools_call_args=[{}], tools_call_ids=["call_test"])
+        enforce_offered_tools(response, set(), event)
+        self.assertEqual(response.tools_call_name, [])
+        self.assertEqual(response.completion_text, feedback)
+
     async def test_native_link_replays_signed_state_only_in_same_conversation(self):
         from fat_fish.integrations.web_search import forget_web_history, offer_search
         from test_communication import NativeEvent

@@ -172,6 +172,11 @@ async def focused_video_read(target, fields, part_number, *, account_reads, allo
                              "authentication": "verified_bot", **candidate}
                     if collected_at := authenticated.get("collected_at"):
                         track["collected_at"] = collected_at
+                elif (authenticated.get("source", {}).get("url") == reference.url
+                      and authenticated.get("part") == part_number and authenticated.get("cid") == part["cid"]
+                      and authenticated.get("failure_code") in bilibili_read.BILI_READ_FAILURES):
+                    for field in ("failure_code", "reason"):
+                        track[field] = authenticated[field]
             if track["status"] != "sampled":
                 track["public_evidence"] = result.get("subtitle_read") or "unavailable"
         check()

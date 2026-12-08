@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -46,8 +47,10 @@ class BiliDiscoveryDeliveryTests(unittest.IsolatedAsyncioTestCase):
         message = MessageEvent(room, Account(address, "789"), "101", 0, "")
         admission = SimpleNamespace(principal_id="principal", role=Role.OWNER)
         self.runtime.authorize = Mock(return_value=admission)
+        self.runtime.seen = SimpleNamespace(delivery=Mock(side_effect=["completed", None]))
+        self.runtime.identities = SimpleNamespace(verified_native_scope=Mock(return_value=nullcontext()))
         self.gateway._bili_read_dm_revision = Mock(return_value=3)
-        send = AsyncMock()
+        send = AsyncMock(return_value=True)
         self.gateway._external_dm = SimpleNamespace(task_reply=send)
         document = {"result": {"status": "partial", "summary": {"status": "generated", "text": "一段有出处的摘要。"},
                                "source": {"url": "https://www.bilibili.com/video/BV11TCgz8EFb"}}}
@@ -61,6 +64,108 @@ class BiliDiscoveryDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.gateway._bili_read_dm_revision.return_value = 4
         self.assertFalse(fence())
         self.runtime.send.assert_not_called()
+
+    async def test_dm_terminal_reply_waits_for_ingress_and_survives_native_poll_scope(self):
+        import hashlib
+
+        from fat_fish.communication.model import Account, NativeReplyReceipt, NotSubmitted, ProviderId
+        from fat_fish.external_platform.bili_access import BiliAccessStore
+        from fat_fish.external_platform.bili_communication import BiliInboxProvider
+        from fat_fish.external_platform.bili_inbox import BiliInbox
+        from fat_fish.external_platform.bili_poller import BiliDmService
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        root = Path(self.folder)
+        gateway = self.gateway
+        runtime = gateway.communication()
+        address = ProviderId("bilibili", "direct")
+        owner = Account(ProviderId("qq", "fixture"), "456")
+        peer = Account(address, "789")
+        directory = runtime.identities
+        directory.confirm_owner_challenge(owner, directory.issue_owner_challenge(owner))
+        principal = directory.principal_id(owner)
+        token = directory.invite(owner, owner, peer, context="fixture")
+        directory.confirm_scoped_invitation(peer, hashlib.sha256(token.encode()).hexdigest(),
+                                            "fixture", directory.clock(), authorize=lambda: True)
+        runtime.register(BiliInboxProvider(address, "123"))
+        await runtime.enable(address)
+        runtime.seen.open()
+        self.addCleanup(runtime.seen.close)
+        access = BiliAccessStore(root / "dm-policy.db", "123")
+        access.sync_chat_bindings(directory.verified_chat_bindings(address))
+        inbox = BiliInbox(root / "dm-inbox.db")
+        scope = dict(instance="direct", bot="123", peer="789")
+        revision = access.dm_revision(peer.subject)
+        self.assertTrue(inbox.bind_grant(**scope, revision=revision))
+        rows = [dict(sender=peer.subject, type=1, key=str(ident), ts=ident, text="读取测试")
+                for ident in range(1, 5)]
+        self.assertTrue(inbox.stage(**scope, expected_cursor=None, next_cursor="seed", rows=rows,
+                                    grant_revision=revision))
+        messages = inbox.pending(**scope)
+        failure, success, withdrawn, rejected = messages
+        for message in messages:
+            self.assertTrue(runtime.seen.begin_delivery("ingress", message.event_id))
+            directory.set_native_access(message.sender, message.conversation, allowed=False)
+
+        output = []
+
+        async def task_reply(runtime, message, admission, body, allowed):
+            async def submit(authorize):
+                if message == rejected:
+                    raise NotSubmitted("fixture preflight")
+                self.assertTrue(allowed())
+                authorize()
+                output.append((message.message_id, body))
+                return NativeReplyReceipt("999", message != success)
+
+            return await runtime.reply(message, admission, "bili-read", submit, check_on_submit=True,
+                                       commit=allowed, persistent=True)
+
+        gateway._external_dm = BiliDmService(instance="direct", access=access, inbox=inbox,
+                                            fetch_page=AsyncMock(), authorize_scope=AsyncMock(return_value=True),
+                                            handle=AsyncMock(), task_reply=task_reply)
+        tasks = OwnerReadTasks(root / "read.db", lambda: runtime,
+                              lambda: {"global_features": {"webresearch": True}},
+                              dm_revision=gateway._bili_read_dm_revision)
+        target = "https://www.bilibili.com/video/BV11TCgz8EFb"
+        failure_id = tasks.submit(failure, principal, target)
+        self.assertIsNone(runtime.authorize(failure))
+        with patch("fat_fish.integrations.bilibili_read.read_target", AsyncMock(return_value=(
+            '{"status":"unavailable","failure_code":"bot_auth","reason":"fixture"}'
+        ))):
+            await tasks.scheduler.executor.run_once()
+
+        async def finish_ingress(delay):
+            self.assertEqual(delay, 1)
+            self.assertEqual(output, [])
+            self.assertEqual(tasks.store.discovery_reply_origin(failure_id), f"dm:{revision}")
+            for message in messages:
+                runtime.finish_receive(message, "completed")
+                inbox.acknowledge(message)
+
+        with patch("fat_fish.gateway.platform_gateway.asyncio.sleep", AsyncMock(side_effect=finish_ingress)):
+            await gateway._deliver_bili_discovery(tasks, runtime, failure, principal, failure_id)
+        self.assertIn("未取得可核验结果", output[0][1])
+        self.assertIn("DeepSeek Harness", output[0][1])
+        self.assertNotIn("fixture", output[0][1])
+        self.assertIsNone(tasks.store.discovery_reply_origin(failure_id))
+
+        origin = f"dm:{revision}"
+        status = {"result": {"status": "partial", "summary": {"status": "generated", "text": "阅读摘要"},
+                             "source": {"url": target}}}
+        for _ in range(2):
+            self.assertTrue(await gateway._deliver_bili_dm_read(runtime, success, principal, origin,
+                                                               status, lambda: True))
+        self.assertEqual(len(output), 2)
+        self.assertIn("阅读摘要", output[1][1])
+        self.assertIsNone(runtime.authorize(success))
+
+        self.assertTrue(inbox.stage(**scope, expected_cursor="seed", next_cursor="next", rows=[],
+                                    grant_revision=revision, withdrawn=[withdrawn.message_id]))
+        self.assertFalse(tasks.authorized(withdrawn, principal))
+        self.assertTrue(await gateway._deliver_bili_dm_read(runtime, withdrawn, principal, origin, status, lambda: True))
+        self.assertFalse(await gateway._deliver_bili_dm_read(runtime, rejected, principal, origin, status, lambda: True))
+        self.assertEqual(len(output), 2)
 
     async def test_completes_and_replies_to_original_room_once(self):
         with patch("fat_fish.gateway.platform_gateway.asyncio.sleep", AsyncMock()):

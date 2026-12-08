@@ -29,10 +29,14 @@ def card_link(raw):
         return None
     links = set()
     for part in raw["message"][:24]:
-        if not isinstance(part, dict) or part.get("type") not in {"json", "ark"}:
+        if not isinstance(part, dict) or part.get("type") not in {"json", "ark", "share"}:
             continue
         data = part.get("data")
         if not isinstance(data, dict):
+            continue
+        if part["type"] == "share":
+            if found := _public_url(data.get("url")):
+                links.add(found)
             continue
         payload = data.get("data") or data.get("json")
         if isinstance(payload, str) and len(payload) <= 16384:

@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from fat_fish.external_platform.tool_scratch import tool_scratch
 from fat_fish.memory.experience import contains_secret
 from fat_fish.integrations.bilibili_read import (
-    _finish_blocking_read, _run_read_process, resolve, whale_public_tool_environment,
+    BiliTrafficPaused, _finish_blocking_read, _run_read_process, resolve, whale_public_tool_environment,
 )
 
 
@@ -19,6 +19,13 @@ _UID = re.compile(r"[1-9][0-9]{0,23}")
 _ACTIVITY_TYPE = re.compile(r"DYNAMIC_TYPE_[A-Z_]{1,30}")
 _OFFSET = re.compile(r"[A-Za-z0-9_-]{1,128}")
 MAX_CREATOR_PAGES = 3
+_UNAVAILABLE_ACTIVITY = {
+    "rate_limited": "B 站暂时限制了空间动态读取，请稍后重试，也可直接打开作者主页。",
+    "paused": "当前已暂停 B 站空间动态读取，请稍后重试。",
+    "login_required": "B 站要求登录后才能读取这份空间动态。可以在 B 站打开作者主页查看。",
+    "restricted": "B 站限制了当前的空间动态读取。可以在 B 站打开作者主页查看。",
+    "unavailable": "公开活动列表暂不可读。",
+}
 
 
 def valid_creator_offset(value):
@@ -35,6 +42,12 @@ def creator_space_uid(target):
     except ValueError:
         pass
     return None
+
+
+def creator_reference_uid(target):
+    if not isinstance(target, str):
+        return None
+    return target if _UID.fullmatch(target) else creator_space_uid(target)
 
 
 def _creator_name(value):
@@ -73,9 +86,17 @@ async def read_creator_activity(creator, *, source_name=None, offsets=(), previo
     batch = "首批" if page == 1 else f"第 {page} 批"
     pagination = {"mode": "first_batch" if page == 1 else "continuation", "page": page,
                   "continuation": "unverified"}
+
+    def unavailable(reason):
+        return {"status": "partial" if source_name else "unavailable", "creator": profile,
+                "activity_status": "unavailable", "activity_failure": reason, "pagination": pagination,
+                "items": [], "coverage": _UNAVAILABLE_ACTIVITY[reason]}
+
     try:
         value = await (_finish_blocking_read(_read, creator, offsets[-1]) if offsets
                        else _finish_blocking_read(_read, creator))
+        if isinstance(value.get("error"), str) and value["error"] in _UNAVAILABLE_ACTIVITY:
+            return unavailable(value["error"])
         if name := _creator_name(value.get("name")):
             profile["name"] = name
         rows = value.get("rows")
@@ -105,11 +126,15 @@ async def read_creator_activity(creator, *, source_name=None, offsets=(), previo
             valid_kind = type(kind) is int or (isinstance(kind, str) and bool(_ACTIVITY_TYPE.fullmatch(kind)))
             if (reference and reference.url not in previous_urls
                     and type(at) is int and 0 < at < 4102444800 and valid_kind):
-                entries.setdefault(reference.url, {"url": reference.url, "published_at": at, "platform_type": kind})
+                entry = {"url": reference.url, "published_at": at, "platform_type": kind}
+                bvid = item.get("bvid")
+                if kind == "DYNAMIC_TYPE_AV" and isinstance(bvid, str) and re.fullmatch(r"BV[A-Za-z0-9]{10}", bvid):
+                    entry["video_url"] = "https://www.bilibili.com/video/" + bvid
+                entries.setdefault(reference.url, entry)
+    except BiliTrafficPaused:
+        return unavailable("paused")
     except (OSError, ValueError, subprocess.TimeoutExpired):
-        return {"status": "partial" if source_name else "unavailable", "creator": profile,
-                "activity_status": "unavailable", "pagination": pagination,
-                "items": [], "coverage": "公开活动列表暂不可读。"}
+        return unavailable("unavailable")
     if entries:
         status = "sampled"
         coverage = f"只显示{batch}可核验的公开活动链接。未读取正文。"
@@ -119,7 +144,7 @@ async def read_creator_activity(creator, *, source_name=None, offsets=(), previo
         status = "empty_first_batch" if page == 1 else "empty_batch"
         coverage = f"{batch}返回空列表。"
         if pagination["continuation"] == "unverified":
-            coverage += "无法判断该创作者是否还有更早的活动。"
+            coverage += "无法判断该创作者是否还有更早的动态。"
     else:
         status = "no_verified_items"
         coverage = f"{batch}未取得新的可核验公开活动链接。"
@@ -145,6 +170,8 @@ def format_creator_activity(result):
     for item in result["items"]:
         date = datetime.fromtimestamp(item["published_at"], timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
         lines.append(f"{date} · {labels.get(item['platform_type'], '公开动态')}\n" + item["url"])
+        if video := item.get("video_url"):
+            lines[-1] += "\n关联视频：" + video
     lines.append(result["coverage"])
     continuation = result.get("pagination", {}).get("continuation")
     if continuation == "available":

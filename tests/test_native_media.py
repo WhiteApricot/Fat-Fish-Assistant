@@ -1,5 +1,6 @@
 """Offline contract tests against the pinned AstrBot media consumers."""
 import importlib.util
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -91,6 +92,90 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
                 event.bot.call_action = AsyncMock(return_value=response)
                 self.assertEqual(await resolve_quote_thread(event, reply), ("", []))
                 event.bot.call_action.assert_awaited_once_with("get_msg", message_id=-42)
+
+    async def test_qq_quote_reuses_only_authorized_original_bili_card(self):
+        from fat_fish.adapters.onebot_communication import OneBotCommunication
+        from fat_fish.core.identity import Role
+        from fat_fish.integrations import web_search
+
+        url = "https://www.bilibili.com/video/BV11TCgz8EFb"
+        card = {"type": "json", "data": {"data": {"meta": {"detail": {
+            "source": "哔哩哔哩", "pagePath": "/video?bvid=BV11TCgz8EFb",
+        }}}}}
+        text_only = {"type": "text", "data": {"text": "[QQ小程序] https://www.bilibili.com/video/BV19RkDzdERE"}}
+        original = NativeEvent(platform="aiocqhttp", ident="41", text="[QQ小程序]",
+                               raw={"message": [card]})
+        original_message = convert(original)
+        provider = OneBotCommunication(original_message.conversation.provider, original_message.conversation.bot, None)
+        provider.retractions = SimpleNamespace(is_recalled=Mock(return_value=False), track=Mock(return_value=True))
+        cases = {
+            "native": ([card], 32, "42", "", "重新看一下这个视频", True),
+            "display_only": ([text_only], 32, "41", "", "重新看一下这个视频", True),
+            "missing_verified_card": ([text_only], 32, "42", "", "重新看一下这个视频", False),
+            "different_sender": ([card], 33, "42", "", "重新看一下这个视频", False),
+            "group_quote": ([card], 32, "42", "99", "重新看一下这个视频", False),
+            "normal_chat": ([card], 32, "42", "", "谢谢", False),
+            "new_search": ([card], 32, "42", "", "搜一下其他视频", False),
+        }
+        self.assertTrue(provider.track_inbound(original, original_message))
+
+        for name, (chain, author, quoted_id, group, text, expected) in cases.items():
+            with self.subTest(name=name):
+                event = NativeEvent(platform="aiocqhttp", group=group, ident="50", text=text,
+                                    parts=[Reply(id=quoted_id, sender_id="32")])
+                message = convert(event)
+                event.set_extra("_ffa_message_event", message)
+                event.set_extra("_ffa_platform_admission", SimpleNamespace(principal_id="owner", role=Role.OWNER))
+                raw_quote = {"message_id": quoted_id, "sender": {"user_id": author}, "message": chain,
+                             "message_type": "group" if group else "private", "group_id": group}
+                event.bot.call_action = AsyncMock(side_effect=[raw_quote, {"messages": []}])
+                if author != 32:
+                    with self.assertRaises(PermissionError):
+                        await provider.prepare_media(event, message, lambda: True, lambda _: True)
+                    self.assertIsNone(event.get_extra("_ffa_verified_qq_quote_card"))
+                    continue
+                await provider.prepare_media(event, message, lambda: True, lambda user: user == "32")
+                evidence = json.dumps({"status": "partial", "source": {"url": url}, "text": "字幕样本"},
+                                      ensure_ascii=False)
+                request = SimpleNamespace(func_tool=None, system_prompt="")
+                with patch.object(web_search.bilibili_read, "read", AsyncMock(return_value=evidence)) as read:
+                    tool = web_search.offer_search(event, request, {}, resolved_key="", may_search=lambda: True)
+                    self.assertEqual(tool is not None, expected)
+                    await web_search.read_requested_page(event, request, tool)
+                    if expected:
+                        self.assertEqual(read.await_args.args[0].url, url)
+                        self.assertIn("字幕样本", request.system_prompt)
+                    else:
+                        read.assert_not_awaited()
+
+    async def test_qq_quote_read_cancels_after_source_recall(self):
+        from fat_fish.adapters.onebot_communication import OneBotCommunication
+        from fat_fish.core.identity import Role
+        from fat_fish.integrations import web_search
+
+        url = "https://www.bilibili.com/video/BV11TCgz8EFb"
+        event = NativeEvent(platform="aiocqhttp", ident="50", text="重新看一下这个视频",
+                            parts=[Reply(id="41", sender_id="32")])
+        message = convert(event)
+        event.set_extra("_ffa_message_event", message)
+        event.set_extra("_ffa_platform_admission", SimpleNamespace(principal_id="owner", role=Role.OWNER))
+        provider = OneBotCommunication(message.conversation.provider, message.conversation.bot, None)
+        provider.retractions = SimpleNamespace(is_recalled=Mock(return_value=False))
+        event.bot.call_action = AsyncMock(side_effect=[
+            {"message_id": 41, "message_type": "private", "sender": {"user_id": 32},
+             "message": [{"type": "share", "data": {"url": url}}]},
+            {"messages": []},
+        ])
+        await provider.prepare_media(event, message, lambda: True, lambda author: author == "32")
+        request = SimpleNamespace(func_tool=None, system_prompt="")
+        tool = web_search.offer_search(event, request, {}, resolved_key="", may_search=lambda: True)
+        self.assertIsNotNone(tool)
+        provider.retractions.is_recalled.return_value = True
+        with patch.object(web_search.bilibili_read, "read", AsyncMock()) as read:
+            await web_search.read_requested_page(event, request, tool)
+            read.assert_not_awaited()
+        self.assertIn("权限已变化", request.system_prompt)
+        provider.retractions.is_recalled.assert_called_with(message.conversation, "32", "41")
 
     async def test_qq_direct_quote_fingerprint_requires_bot_and_current_authenticated_peer(self):
         from fat_fish.adapters.onebot_communication import OneBotCommunication

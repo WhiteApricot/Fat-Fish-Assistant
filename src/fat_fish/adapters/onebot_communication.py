@@ -2,7 +2,10 @@
 import asyncio
 import base64
 import logging
+import time
+from collections import OrderedDict
 from pathlib import Path
+from threading import Lock
 
 from fat_fish.communication.model import Capability, ChatKind, MessageRetraction, NotSubmitted
 from fat_fish.adapters.astrbot_communication import AstrBotCommunication, ONEBOT_NAME, convert
@@ -22,6 +25,8 @@ class OneBotCommunication(AstrBotCommunication):
         super().__init__(address, bot, context)
         self.retractions = (OneBotRetractions(address, bot, context)
                             if context and context.private_dir and context.retract_native else None)
+        self._private_bili_cards = OrderedDict()
+        self._private_bili_cards_lock = Lock()
 
     async def start(self):
         await super().start()
@@ -35,7 +40,18 @@ class OneBotCommunication(AstrBotCommunication):
         await super().stop()
 
     def track_inbound(self, event, message):
-        return not self.retractions or self.retractions.track(message)
+        if self.retractions and not self.retractions.track(message):
+            return False
+        room = message.conversation
+        card_link = event.get_extra("_ffa_qq_bili_card_link")
+        if card_link and room.kind is ChatKind.PRIVATE:
+            key = (room.storage_key, message.sender.subject, message.message_id)
+            with self._private_bili_cards_lock:
+                self._private_bili_cards[key] = (time.monotonic() + 600, card_link)
+                self._private_bili_cards.move_to_end(key)
+                if len(self._private_bili_cards) > 128:
+                    self._private_bili_cards.popitem(last=False)
+        return True
 
     def is_recalled(self, message):
         return bool(self.retractions and self.retractions.is_recalled(
@@ -284,6 +300,12 @@ class OneBotCommunication(AstrBotCommunication):
                 def message_allowed(ident, author):
                     return not self.retractions or not self.retractions.is_recalled(room, author, ident)
 
+                def known_card(ident, author):
+                    with self._private_bili_cards_lock:
+                        card = self._private_bili_cards.get((room.storage_key, author, ident))
+                    return card[1] if card and time.monotonic() < card[0] else None
+
                 return await resolve_quote_thread(event, part, author_allowed=author_allowed,
-                                                  message_allowed=message_allowed, direct_only=direct_only)
+                                                  message_allowed=message_allowed, direct_only=direct_only,
+                                                  known_card=known_card)
         return "", []

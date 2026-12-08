@@ -160,3 +160,15 @@ class BiliInbox:
                 SELECT 1 FROM bili_dm_event WHERE instance=? AND bot=? AND peer=? AND id=?
                 AND delivered=0
             """, (room.provider.instance, room.bot, room.peer, event.message_id)).fetchone() is not None
+
+    def source_current(self, event):
+        room = event.conversation
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            return db.execute("""
+                SELECT 1 FROM bili_dm_event e
+                WHERE e.instance=? AND e.bot=? AND e.peer=? AND e.id=?
+                AND NOT EXISTS (
+                    SELECT 1 FROM bili_dm_withdrawn w
+                    WHERE w.instance=e.instance AND w.bot=e.bot AND w.peer=e.peer AND w.id=e.id
+                )
+            """, (room.provider.instance, room.bot, room.peer, event.message_id)).fetchone() is not None

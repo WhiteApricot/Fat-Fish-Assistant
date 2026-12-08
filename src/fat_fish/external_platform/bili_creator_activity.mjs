@@ -12,6 +12,8 @@ const endpoint = new URL('https://api.bilibili.com/x/polymer/web-dynamic/v1/feed
 endpoint.searchParams.set('host_mid', uid)
 if (offset) endpoint.searchParams.set('offset', offset)
 const userSpace = 'https://space.bilibili.com/' + uid
+const riskCodes = new Set([-412, -352, -799, -509, -10403])
+const respond = data => process.stdout.write(JSON.stringify({ creator: uid, ...data }))
 
 const realFetch = globalThis.fetch
 let requested = false
@@ -44,9 +46,34 @@ globalThis.fetch = async (address, options = {}) => {
 
 try {
   const response = await guardedFetch(endpoint, { headers: { referer: userSpace }, redirect: 'error' })
-  if (!response.ok || !response.body) process.exit(3)
+  if ([412, 429].includes(response.status)) {
+    respond({ error: 'rate_limited' })
+  } else if (response.status === 401) {
+    respond({ error: 'login_required' })
+  } else if (response.status === 403) {
+    respond({ error: 'restricted' })
+  } else if (!response.ok || !response.body) {
+    respond({ error: 'unavailable' })
+  } else {
+    await projectActivity(response)
+  }
+} catch (error) {
+  respond({ error: requestFailure(error) })
+}
+
+function requestFailure(error) {
+  if (error?.code !== 'BILI_TRAFFIC_PAUSED') return 'unavailable'
+  if (/^(?:请求已暂停，|已有接口风控等待尚未结束)/u.test(error.message)) return 'rate_limited'
+  if (error.message?.startsWith('账号需要人工处理登录或验证码')) return 'restricted'
+  return 'paused'
+}
+
+async function projectActivity(response) {
   const raw = await exactJson(response)
-  if (raw.code !== 0 || !Array.isArray(raw.data?.items)) process.exit(3)
+  if (riskCodes.has(raw.code)) return respond({ error: 'rate_limited' })
+  if (raw.code === -101) return respond({ error: 'login_required' })
+  if ([-105, 12015].includes(raw.code)) return respond({ error: 'restricted' })
+  if (raw.code !== 0 || !Array.isArray(raw.data?.items)) return respond({ error: 'unavailable' })
   const rows = []
   const seen = new Set()
   let examined = 0
@@ -60,17 +87,17 @@ try {
         !/^DYNAMIC_TYPE_[A-Z_]{1,30}$/.test(item.type ?? '')) continue
     if (!name && typeof author.name === 'string') name = author.name.slice(0, 120)
     seen.add(item.id_str)
-    rows.push({ id: item.id_str, published_at: author.pub_ts, type: item.type })
+    const bvid = item.type === 'DYNAMIC_TYPE_AV' ? item.modules?.module_dynamic?.major?.archive?.bvid : undefined
+    rows.push({ id: item.id_str, published_at: author.pub_ts, type: item.type,
+      bvid: /^BV[A-Za-z0-9]{10}$/.test(bvid ?? '') ? bvid : undefined })
     if (rows.length === 6) break
   }
   const next = raw.data.has_more === true && validOffset(raw.data.offset) && raw.data.offset !== offset
     ? raw.data.offset
     : undefined
-  process.stdout.write(JSON.stringify({
-    creator: uid, rows, name, received: raw.data.items.length, examined,
+  respond({
+    rows, name, received: raw.data.items.length, examined,
     has_more: typeof raw.data.has_more === 'boolean' ? raw.data.has_more : undefined,
     next_offset: next,
-  }))
-} catch {
-  process.exit(3)
+  })
 }

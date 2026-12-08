@@ -3,10 +3,11 @@ import asyncio
 from html import escape
 from astrbot.api.message_components import Plain, Image, Reply
 from fat_fish.gateway.quote_context import QUOTE_DEPTH, quote_text_digest, with_neighbors
+from fat_fish.integrations.qq_bili_card import card_link
 from fat_fish.memory.experience import sensitive_information
 
 async def resolve_quote_thread(event, reply, formatter=None, *, author_allowed=None, message_allowed=None,
-                               direct_only=False):
+                               direct_only=False, known_card=None):
     blocked = set(event.get_extra('_ffa_blocked_ids', ()))
     seen, entries, images = set(), [], []
     current = reply
@@ -14,10 +15,13 @@ async def resolve_quote_thread(event, reply, formatter=None, *, author_allowed=N
     incomplete = False
     verified_private_ids = None
     own_quote = None
+    quoted_card = None
     direct_images = 0
+    if not direct_only:
+        event.set_extra("_ffa_verified_qq_quote_card", None)
     # The adapter resolves only the immediate parent; nested Reply has an ID.
     async def walk():
-        nonlocal current, budget, incomplete, verified_private_ids, own_quote, direct_images
+        nonlocal current, budget, incomplete, verified_private_ids, own_quote, quoted_card, direct_images
         for depth in range(QUOTE_DEPTH):
             ident = str(getattr(current, 'id', ''))
             if not ident or ident in seen:
@@ -99,6 +103,16 @@ async def resolve_quote_thread(event, reply, formatter=None, *, author_allowed=N
                 return False  # This probe does not publish quote context or fetch neighboring messages.
             if depth == 0 and event.is_private_chat() and sender == str(event.get_sender_id()):
                 own_quote = raw_text[:2500]
+                if author_allowed is not None and message_allowed is not None:
+                    link = card_link(raw)
+                    if not link and known_card and raw_text and all(
+                        isinstance(part, Plain) or isinstance(part, dict) and part.get('type') == 'text'
+                        for part in chain
+                    ):
+                        # Some OneBot history responses retain only a card's display text.
+                        link = known_card(ident, sender)
+                    if link:
+                        quoted_card = (link, ident, sender)
             body = raw_text[:min(2500, budget)] or '[图片或非文字消息]'
             budget -= len(body)
             role = formatter(sender,name) if formatter else 'Bot' if sender == str(event.get_self_id()) else name
@@ -153,4 +167,11 @@ async def resolve_quote_thread(event, reply, formatter=None, *, author_allowed=N
             pass
     if event.is_private_chat():
         event.set_extra("_ffa_qq_quote_image_counts", (direct_images, len(set(images)) - direct_images))
+    if quoted_card:
+        link, ident, sender = quoted_card
+
+        def verify_card():
+            return bool(author_allowed(sender) and message_allowed(ident, sender))
+
+        event.set_extra("_ffa_verified_qq_quote_card", (link, verify_card))
     return with_neighbors('<quote_thread>'+note+'\n'+body+'</quote_thread>', before, after), images

@@ -126,6 +126,65 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(read_meta.await_count, 2)
             self.assertTrue(all(call.kwargs == {"public_only": True} for call in read_meta.await_args_list))
 
+    async def test_explicit_read_passes_verified_bot_failure_without_discarding_public_metadata(self):
+        class FunctionTool:
+            def __init__(self, name, **options):
+                self.name = name
+
+        module = ModuleType("astrbot.core.agent.tool")
+        module.FunctionTool = FunctionTool
+        module.ToolSet = list
+        text = f"帮我读一下 {TARGET}"
+        source = SimpleNamespace(text=text, conversation=SimpleNamespace(storage_key="qq", kind=ChatKind.PRIVATE))
+        state = {"_ffa_message_event": source, "_ffa_platform_admission": SimpleNamespace(
+            principal_id="owner", role=Role.OWNER,
+        )}
+        event = SimpleNamespace(message_str=text, get_extra=state.get, set_extra=state.__setitem__)
+        request = SimpleNamespace(func_tool=None, system_prompt="")
+        receipt = AsyncMock()
+        failure = {"source": {"url": TARGET}, **bilibili_read._video_failure("bot_auth")}
+        read = AsyncMock(side_effect=(json.dumps(PUBLIC_META), json.dumps(failure)))
+        with patch.dict(sys.modules, {module.__name__: module}), patch.object(
+            web_search, "bind_native_tool"
+        ), patch.object(bilibili_read, "read_target", read), patch.object(web_search, "DeepSeekChatBot") as generic:
+            tool = web_search.offer_search(event, request, {}, may_search=lambda: True, resolved_key="", on_read=receipt)
+            await web_search.read_requested_page(event, request, tool)
+            generic.assert_not_called()
+        self.assertEqual(state["_ffa_bili_read_feedback"], bilibili_read.BILI_READ_FAILURES["bot_auth"])
+        self.assertIn("DeepSeek Harness", request.system_prompt)
+        self.assertIn("metadata", request.system_prompt)
+        receipt.assert_not_awaited()
+
+    @unittest.skipUnless(shutil.which("node"), "Requires BiliWhale Node runtime")
+    def test_exact_subtitle_bridge_classifies_auth_mismatch_and_rate_before_querying_track(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        lib = root / "lib"
+        lib.mkdir()
+        sources = {
+            "cred.mjs": "export const loadCred = () => ({sessdata:'synthetic', bili_jct:'fixture'})",
+            "traffic.mjs": "export const guardedFetch = () => { throw Error('unexpected track request') }",
+            "bili-api.mjs": (
+                "export const signWbi = () => { throw Error('unexpected player request') };"
+                "export const apiGet = () => JSON.parse(process.env.FIXTURE_REPLY);"
+            ),
+        }
+        for name, source in sources.items():
+            (lib / name).write_text(source, encoding="utf-8")
+        bridge = Path(__file__).resolve().parents[1] / "src/fat_fish/external_platform/bili_subtitle_part.mjs"
+        env = {key: value for key, value in os.environ.items() if key.upper() in {"PATH", "WINDIR", "SYSTEMROOT"}}
+        for payload, expected in (
+            ({"code": -101}, "bot_auth"),
+            ({"code": 0, "data": {"isLogin": True, "mid": 13}}, "bot_mismatch"),
+            ({"code": -412}, "rate_limited"),
+        ):
+            with self.subTest(expected=expected):
+                env["FIXTURE_REPLY"] = json.dumps(payload)
+                result = subprocess.run(
+                    ["node", str(bridge), str(root), "BV1FAke00000", "17", "auto", "12"],
+                    capture_output=True, env=env, timeout=10, check=True,
+                )
+                self.assertEqual(json.loads(result.stdout), {"error": expected})
+
     async def test_cover_attachment_lifecycle_never_exposes_a_remote_url(self):
         from PIL import Image
 

@@ -93,9 +93,18 @@ class OwnerReadTasks:
         return expected is not None and expected == self._platform_account()
 
     def authorized(self, message, principal, *, require_web=True):
-        current = self.runtime().authorize(message)
-        return (message.conversation.kind is ChatKind.PRIVATE and current is not None
-                and current.role == Role.OWNER and current.principal_id == principal
+        room = message.conversation
+        if room.kind is not ChatKind.PRIVATE:
+            return False
+        runtime = self.runtime()
+        if room.provider.platform == "bilibili" and self.dm_revision is not None:
+            with runtime.identities.verified_native_scope(
+                message.sender, room, lambda: self.dm_revision(message, principal) is not None
+            ):
+                current = runtime.authorize(message)
+        else:
+            current = runtime.authorize(message)
+        return (current is not None and current.role == Role.OWNER and current.principal_id == principal
                 and (not require_web or feature_enabled(self.settings(), "webresearch", principal)))
 
     def submit(self, message, principal, target):
@@ -286,11 +295,11 @@ class OwnerReadTasks:
         return self._enqueue(message, principal, reference.url, related=True, discovery_origin=discovery_origin)
 
     def submit_creator_activity(self, message, principal, reference, *, discovery_origin=None):
-        from fat_fish.external_platform.bili_creator_activity import creator_space_uid
+        from fat_fish.external_platform.bili_creator_activity import creator_reference_uid
 
         if not self.authorized(message, principal):
             raise PermissionError("Creator reading is disabled")
-        if uid := creator_space_uid(reference):
+        if uid := creator_reference_uid(reference):
             return self._enqueue(message, principal, "https://space.bilibili.com/" + uid, creator=uid,
                                  discovery_origin=discovery_origin)
         source_ref = bilibili_read.resolve(reference)

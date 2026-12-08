@@ -25,6 +25,17 @@ from fat_fish.external_platform.tool_scratch import tool_scratch
 
 
 READ_CAPABILITIES = frozenset({ReadCapability.PUBLIC, ReadCapability.ACCOUNT})
+BILI_READ_FAILURES = {
+    "bot_auth": "肥鱼助手的 B 站账号尚未登录或登录已失效。请在 DeepSeek Harness 的「Bilibili → 账号」登录 Bot 账号后重试。",
+    "bot_mismatch": "肥鱼助手当前登录的 B 站账号与配置的 Bot 账号不一致。请在 DeepSeek Harness 的「Bilibili → 账号」核对。",
+    "rate_limited": "B 站暂时限制了读取，请稍后重试。",
+    "read_unavailable": "这次没能从 B 站拿到可用资料，请稍后重试。",
+    "tool_unavailable": "这个视频暂时无法使用 B 站专用读取功能。",
+}
+
+
+def _video_failure(code):
+    return {"status": "unavailable", "failure_code": code, "reason": BILI_READ_FAILURES[code]}
 
 
 def evidence_collection_time():
@@ -591,14 +602,30 @@ def subtitle_track(cli, reference, home, language):
 
 
 def bot_session_matches(cli, home, expected_uid):
+    return _bot_session_failure(cli, home, expected_uid) is None
+
+
+def _bot_session_failure(cli, home, expected_uid):
     if not expected_uid or not re.fullmatch(r"[1-9][0-9]{0,23}", expected_uid):
-        return False
+        return "tool_unavailable"
     result = run_whale(cli, "session", None, home)
     if result.returncode:
-        return False
+        # The fixed BiliWhale session tool uses exit 4 for every API error.
+        diagnostic = result.stderr.decode("utf-8", "replace")
+        code = re.search(r"(?m)^登录态无效: code=(-[0-9]+)(?=\s|$)", diagnostic)
+        if result.returncode == 4 and code:
+            if code[1] == "-101":
+                return "bot_auth"
+            if code[1] in {"-412", "-352", "-799", "-509", "-10403"}:
+                return "rate_limited"
+        if result.returncode == 3 and diagnostic.startswith(("缺少凭据文件:", "凭据文件里这些项是空的:")):
+            return "bot_auth"
+        return "read_unavailable"
     report = result.stdout.decode("utf-8", "replace")
     accounts = re.findall(r"(?m)^\s*mid[ \t]*:[ \t]*([0-9]+)[ \t]*\r?$", report)
-    return accounts == [expected_uid]
+    if len(accounts) != 1:
+        return "read_unavailable"
+    return None if accounts[0] == expected_uid else "bot_mismatch"
 
 
 def project_comment_page(raw, reference, aid, *, page, sort):
@@ -642,14 +669,24 @@ def read_comment_page(cli, reference, aid, home, *, page=1, sort="hot"):
 
 
 def verified_video_tool(reference, cli):
+    context, _ = _video_tool_context(reference, cli)
+    if context is None:
+        return None
+    tool, home, uid = context
+    return (tool, home) if bot_session_matches(tool, home, uid) else None
+
+
+def _video_tool_context(reference, cli):
     tool = Path(cli or "")
     home = Path(os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "")
+    uid = os.getenv("FFA_BILI_BOT_UID", "")
     if (reference.kind != "video" or not reference.native_id.startswith("BV")
             or tool.name != "bili.mjs" or not tool.is_absolute() or not tool.is_file()
-            or not home.is_absolute() or not (home / ".bili-ai" / "credentials.json").is_file()
-            or not bot_session_matches(tool, home, os.getenv("FFA_BILI_BOT_UID"))):
-        return None
-    return tool, home
+            or not home.is_absolute() or not re.fullmatch(r"[1-9][0-9]{0,23}", uid)):
+        return None, "tool_unavailable"
+    if not (home / ".bili-ai" / "credentials.json").is_file():
+        return None, "bot_auth"
+    return (tool, home, uid), None
 
 
 async def read_public_comments(reference, tool, target):
@@ -759,13 +796,15 @@ def project_thread_page(document, aid, root, page, *, comment_type=1):
 
 
 def read_whale(reference, cli, include_comments=False):
-    context = verified_video_tool(reference, cli)
+    context, error = _video_tool_context(reference, cli)
     if context is None:
-        return {"status": "unavailable", "reason": "视频读取需要 BV 链接、固定工具和经过核验的独立 Bot 登录"}
-    cli, home = context
+        return _video_failure(error)
+    cli, home, uid = context
+    if error := _bot_session_failure(cli, home, uid):
+        return _video_failure(error)
     result = run_whale(cli, "video", reference.native_id, home)
     if result.returncode or not result.stdout.strip():
-        return {"status": "unavailable", "reason": "BiliWhale 未返回可用视频材料"}
+        return _video_failure("read_unavailable")
     if len(result.stdout) > 4_000_000:
         return {"status": "unavailable", "reason": "视频结果超出读取预算"}
     try:
@@ -866,7 +905,6 @@ def _run_read_process(argv, *, cwd, env, timeout=10):
 
 async def read_target_subtitles(target, *, part, cid, language, start_seconds=None, end_seconds=None):
     reference = resolve(target)
-    uid = os.getenv("FFA_BILI_BOT_UID", "")
     if (reference is None or reference.kind != "video" or not reference.native_id.startswith("BV")
             or not re.fullmatch(r"[1-9][0-9]{0,23}", cid)
             or not re.fullmatch(r"[A-Za-z0-9-]{1,24}", language)):
@@ -879,12 +917,10 @@ async def read_target_subtitles(target, *, part, cid, language, start_seconds=No
         window = {"start_seconds": start_seconds, "end_seconds": end_seconds}
 
     def read_track():
-        cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
-        home = Path(os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "")
-        if (cli.name != "bili.mjs" or not cli.is_absolute() or not cli.is_file()
-                or not home.is_absolute() or not (home / ".bili-ai" / "credentials.json").is_file()
-                or not re.fullmatch(r"[1-9][0-9]{0,23}", uid)):
-            return None
+        context, error = _video_tool_context(reference, os.getenv("FFA_BILI_WHALE_CLI"))
+        if context is None:
+            return _video_failure(error)
+        cli, home, uid = context
         bridge = Path(__file__).parent.parent / "external_platform" / "bili_subtitle_part.mjs"
         argv = ["node", str(bridge), str(cli.parent), reference.native_id, cid, language, uid]
         if window is not None:
@@ -893,6 +929,9 @@ async def read_target_subtitles(target, *, part, cid, language, start_seconds=No
         if result.returncode or len(result.stdout) > 2_100_000:
             return None
         data = json.loads(result.stdout)
+        if (isinstance(data, dict) and set(data) == {"error"}
+                and data["error"] in ("bot_auth", "bot_mismatch", "rate_limited")):
+            return _video_failure(data["error"])
         if (not isinstance(data, dict) or data.get("bvid") != reference.native_id or data.get("cid") != cid
                 or data.get("language") != language or data.get("window") != window):
             return None
@@ -926,12 +965,12 @@ async def read_target_subtitles(target, *, part, cid, language, start_seconds=No
     try:
         result = await _finish_blocking_read(read_track)
     except BiliTrafficPaused:
-        result = {"status": "unavailable", "reason": "B 站处于读取冷却期，未请求字幕"}
+        result = _video_failure("rate_limited")
     except (OSError, ValueError, subprocess.TimeoutExpired):
         result = None
     return {"source": asdict(reference), "part": part, "cid": cid, "requested_language": language,
             **({"requested_window": window} if window is not None else {}),
-            **(result or {"status": "unavailable", "reason": "指定分 P 的字幕读取失败或身份未核验"})}
+            **(result or _video_failure("read_unavailable"))}
 
 
 def whale_tool_environment(home, *, writing=False):
@@ -1098,13 +1137,13 @@ async def read_public_video_subtitle_part(reference, part, *, include_incomplete
 def read_public_video(reference, read_subtitles=False):
     cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
     if not reference.native_id.startswith("BV") or not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
-        return {"status": "unavailable", "reason": "公开视频读取需要 BV 链接与固定工具"}
+        return _video_failure("tool_unavailable")
     bridge = Path(__file__).parent.parent / "external_platform" / "bili_public_video_metadata.mjs"
     with tool_scratch("ffa-bili-public-video-") as scratch:
         result = _run_read_process(["node", str(bridge), str(cli.parent), reference.native_id],
                                    cwd=scratch, env=whale_public_tool_environment(scratch))
     if result.returncode or not 0 < len(result.stdout) <= 400_000:
-        return {"status": "unavailable", "reason": "匿名视频元数据不可用"}
+        return _video_failure("read_unavailable")
     document = json.loads(result.stdout)
     metadata = video_metadata(reference, document, None)
     if metadata is None:
@@ -1191,8 +1230,11 @@ async def read(reference, *, include_comments=False, owner_dynamic=False, public
                 result["collected_at"] = evidence_collection_time()
     except HTTPError as error:
         result = {"status": "unavailable", "reason": f"专栏 HTTP {error.code}，未继续访问"}
+    except BiliTrafficPaused:
+        result = _video_failure("rate_limited")
     except (OSError, ValueError, subprocess.TimeoutExpired):
-        result = {"status": "unavailable", "reason": "B 站只读请求失败或超时"}
+        result = (_video_failure("read_unavailable") if reference.kind == "video"
+                  else {"status": "unavailable", "reason": "B 站只读请求失败或超时"})
     return json.dumps({"source": asdict(reference), **result}, ensure_ascii=False)
 
 

@@ -811,6 +811,21 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(restarted.status(message, "owner-id", candidate_task)["result"]["status"], "related")
             with self.assertRaises(ValueError):
                 restarted.submit_related_videos(query_event, "owner-id", "https://www.bilibili.com/opus/1234")
+            creator_by_uid = replace(message, message_id="creator-uid")
+            with self.assertRaises(PermissionError):
+                restarted.submit_creator_activity(creator_by_uid, "someone-else", "42")
+            with self.assertRaises(ValueError):
+                restarted.submit_creator_activity(creator_by_uid, "owner-id", "42/anything")
+            uid_task = restarted.submit_creator_activity(creator_by_uid, "owner-id", "42")
+            creator_lookup = AsyncMock(return_value={
+                "status": "partial", "creator": {"id": "42", "url": "https://space.bilibili.com/42"},
+            })
+            with patch("fat_fish.external_platform.bili_creator_activity.read_creator_activity", creator_lookup):
+                self.assertTrue(await restarted.scheduler.executor.run_once())
+            creator_lookup.assert_awaited_once_with("42", source_name=None)
+            result = restarted.status(message, "owner-id", uid_task)["result"]
+            self.assertEqual(result["creator"]["url"], "https://space.bilibili.com/42")
+
             creator_event = replace(message, message_id="creator")
             creator_task = restarted.submit_creator_activity(creator_event, "owner-id", anchor)
             source = AsyncMock(return_value=json.dumps({"status": "partial", "metadata": {
