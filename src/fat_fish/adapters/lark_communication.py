@@ -268,6 +268,31 @@ class LarkCommunication(AstrBotCommunication):
             return f"{self.address.instance}:GroupMessage:{target.peer}"
         return None
 
+    async def policy_labels(self, groups, accounts):
+        if not await self.healthy():
+            return {}, {}
+
+        from lark_oapi.api.im.v1 import GetChatRequest
+        from lark_oapi.api.contact.v3 import GetUserRequest
+
+        client = self.context.platform_instance().lark_api
+
+        def collect():
+            found_groups, found_accounts = {}, {}
+            for group in groups[:8]:
+                response = client.im.v1.chat.get(GetChatRequest.builder().chat_id(group).build())
+                if response.success() and getattr(response.data, "name", None):
+                    found_groups[group] = response.data.name
+            for account in accounts[:8]:
+                request = GetUserRequest.builder().user_id(account).user_id_type("open_id").build()
+                response = client.contact.v3.user.get(request)
+                user = getattr(response.data, "user", None)
+                if response.success() and getattr(user, "name", None):
+                    found_accounts[account] = user.name
+            return found_groups, found_accounts
+
+        return await asyncio.to_thread(collect)
+
     async def ready_for_push(self, target):
         return await self.healthy()
 

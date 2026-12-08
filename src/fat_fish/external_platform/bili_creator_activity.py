@@ -17,6 +17,12 @@ from fat_fish.integrations.bilibili_read import (
 
 _UID = re.compile(r"[1-9][0-9]{0,23}")
 _ACTIVITY_TYPE = re.compile(r"DYNAMIC_TYPE_[A-Z_]{1,30}")
+_OFFSET = re.compile(r"[A-Za-z0-9_-]{1,128}")
+MAX_CREATOR_PAGES = 3
+
+
+def valid_creator_offset(value):
+    return isinstance(value, str) and _OFFSET.fullmatch(value) is not None
 
 
 def creator_space_uid(target):
@@ -37,14 +43,16 @@ def _creator_name(value):
     return " ".join("".join(char for char in value if char.isprintable()).split())[:64]
 
 
-def _read(creator):
+def _read(creator, offset=None):
     cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
     if not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
         raise ValueError("Fixed BiliWhale tool unavailable")
     bridge = Path(__file__).with_name("bili_creator_activity.mjs")
     with tool_scratch("ffa-bili-creator-") as directory:
-        result = _run_read_process(["node", str(bridge), str(cli.parent), creator],
-                                   cwd=directory, env=whale_public_tool_environment(directory))
+        command = ["node", str(bridge), str(cli.parent), creator]
+        if offset is not None:
+            command.append(offset)
+        result = _run_read_process(command, cwd=directory, env=whale_public_tool_environment(directory))
     if result.returncode or not 0 < len(result.stdout) <= 4096:
         raise OSError("Creator activity unavailable")
     value = json.loads(result.stdout)
@@ -53,15 +61,21 @@ def _read(creator):
     return value
 
 
-async def read_creator_activity(creator, *, source_name=None):
+async def read_creator_activity(creator, *, source_name=None, offsets=(), previous_urls=()):
     if not isinstance(creator, str) or not _UID.fullmatch(creator):
         raise ValueError("Invalid Bilibili creator UID")
     profile = {"id": creator, "url": "https://space.bilibili.com/" + creator}
     if name := _creator_name(source_name):
         profile["name"] = name
-    pagination = {"mode": "first_batch", "continuation": "unverified"}
+    if len(offsets) >= MAX_CREATOR_PAGES or any(not valid_creator_offset(item) for item in offsets):
+        raise ValueError("Invalid creator activity continuation")
+    page = len(offsets) + 1
+    batch = "首批" if page == 1 else f"第 {page} 批"
+    pagination = {"mode": "first_batch" if page == 1 else "continuation", "page": page,
+                  "continuation": "unverified"}
     try:
-        value = await _finish_blocking_read(_read, creator)
+        value = await (_finish_blocking_read(_read, creator, offsets[-1]) if offsets
+                       else _finish_blocking_read(_read, creator))
         if name := _creator_name(value.get("name")):
             profile["name"] = name
         rows = value.get("rows")
@@ -73,6 +87,14 @@ async def read_creator_activity(creator, *, source_name=None):
                     or not len(rows) <= examined <= min(30, received) <= 30 or received > 262_144):
                 raise ValueError("Invalid creator activity coverage")
             pagination.update(received=received, examined=examined, sample_limited=examined < received)
+        offset = value.get("next_offset")
+        if value.get("has_more") is False:
+            pagination["continuation"] = "end"
+        elif value.get("has_more") is True:
+            if page == MAX_CREATOR_PAGES:
+                pagination["continuation"] = "limit"
+            elif valid_creator_offset(offset) and offset not in offsets:
+                pagination["continuation"] = "available"
         entries = {}
         for item in rows:
             if (not isinstance(item, dict) or not isinstance(item.get("id"), str)
@@ -81,7 +103,8 @@ async def read_creator_activity(creator, *, source_name=None):
             reference = resolve("https://www.bilibili.com/opus/" + item["id"])
             at, kind = item.get("published_at"), item.get("type")
             valid_kind = type(kind) is int or (isinstance(kind, str) and bool(_ACTIVITY_TYPE.fullmatch(kind)))
-            if reference and type(at) is int and 0 < at < 4102444800 and valid_kind:
+            if (reference and reference.url not in previous_urls
+                    and type(at) is int and 0 < at < 4102444800 and valid_kind):
                 entries.setdefault(reference.url, {"url": reference.url, "published_at": at, "platform_type": kind})
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return {"status": "partial" if source_name else "unavailable", "creator": profile,
@@ -89,17 +112,25 @@ async def read_creator_activity(creator, *, source_name=None):
                 "items": [], "coverage": "公开活动列表暂不可读。"}
     if entries:
         status = "sampled"
-        coverage = "只显示首批可核验的公开活动链接。未读取正文。"
+        coverage = f"只显示{batch}可核验的公开活动链接。未读取正文。"
         if pagination.get("sample_limited"):
-            coverage += "首批中还有条目未检查。"
+            coverage += f"{batch}中还有条目未检查。"
     elif received == 0:
-        status = "empty_first_batch"
-        coverage = "首批返回空列表，无法判断该创作者是否还有更早的活动。"
+        status = "empty_first_batch" if page == 1 else "empty_batch"
+        coverage = f"{batch}返回空列表。"
+        if pagination["continuation"] == "unverified":
+            coverage += "无法判断该创作者是否还有更早的活动。"
     else:
         status = "no_verified_items"
-        coverage = "首批未取得可核验的公开活动链接。"
-    return {"status": "partial", "creator": profile, "items": list(entries.values()),
-            "activity_status": status, "pagination": pagination, "coverage": coverage}
+        coverage = f"{batch}未取得新的可核验公开活动链接。"
+    result = {"status": "partial", "creator": profile, "items": list(entries.values()),
+              "activity_status": status, "pagination": pagination, "coverage": coverage}
+    if pagination["continuation"] == "available":
+        result["creator_continuation"] = {
+            "offsets": [*offsets, offset],
+            "previous_urls": [*previous_urls, *entries],
+        }
+    return result
 
 
 def format_creator_activity(result):
@@ -115,8 +146,13 @@ def format_creator_activity(result):
         date = datetime.fromtimestamp(item["published_at"], timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
         lines.append(f"{date} · {labels.get(item['platform_type'], '公开动态')}\n" + item["url"])
     lines.append(result["coverage"])
-    if result.get("pagination", {}).get("continuation") == "unverified":
+    continuation = result.get("pagination", {}).get("continuation")
+    if continuation == "available":
+        lines.append("可用 /bili creator next 查询下一批活动。")
+    elif continuation == "unverified":
         lines.append("后续分页暂不可用。")
+    elif continuation == "limit":
+        lines.append("已达到三批查询上限。")
     if result["items"]:
         lines.append("需要阅读某条动态时，请发送链接并说明要阅读。")
     return "\n\n".join(lines)

@@ -73,14 +73,21 @@ class InteractionPolicy:
     enabled: bool = False
     revision: int = 0
 
-    def change(self, actor: Admission, enabled: bool):
+    scope: str = ""
+
+    @property
+    def mode(self):
+        return (self.scope or "restricted") if self.enabled else "off"
+
+    def change(self, actor: Admission, enabled: bool | str):
         if actor.role is not Role.OWNER:
             raise PermissionError("interaction toggle requires owner")
-        if not isinstance(enabled, bool):
-            raise TypeError("enabled must be a boolean")
-        if enabled == self.enabled:
+        mode = ("restricted" if enabled else "off") if isinstance(enabled, bool) else enabled
+        if mode not in ("off", "restricted", "full"):
+            raise ValueError("Unknown interaction mode")
+        if mode == self.mode:
             return self
-        return InteractionPolicy(enabled, self.revision + 1)
+        return InteractionPolicy(mode != "off", self.revision + 1, "full" if mode == "full" else "")
 
     def allows(self, *, revision: int, capability_allowed: bool, privacy_checked: bool,
                rate_allowed: bool) -> bool:

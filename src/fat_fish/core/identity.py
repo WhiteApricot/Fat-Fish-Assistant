@@ -678,28 +678,30 @@ class IdentityDirectory:
             self._audit(db, "room-grant" if grant else "room-revoke", target.storage_key,
                         actor=actor.storage_key, principal=principal)
 
-    def change_room_admission(self, actor, room, *, grant):
-        if room.kind != ChatKind.GROUP or actor.provider != room.provider:
+    def change_room_admission(self, actor, room, *, grant, desktop_owner=False):
+        if room.kind != ChatKind.GROUP or (actor.provider != room.provider and not desktop_owner):
             raise ValueError("Invalid room")
         with self.transaction(write=True) as db:
             _, role, principal = self._lookup_identity(db, actor)
-            if role < Role.ADMIN:
+            if role < (Role.OWNER if desktop_owner else Role.ADMIN):
                 raise PermissionError("Global administrator authorization required")
             if grant:
                 db.execute("INSERT OR IGNORE INTO rooms VALUES (?,'mention')", (room.storage_key,))
-                db.execute("INSERT OR IGNORE INTO account_members(room,address) VALUES (?,?)",
-                           (room.storage_key, actor.storage_key))
+                if actor.provider == room.provider:
+                    db.execute("INSERT OR IGNORE INTO account_members(room,address) VALUES (?,?)",
+                               (room.storage_key, actor.storage_key))
             else:
                 db.execute("DELETE FROM rooms WHERE address=?", (room.storage_key,))
             self._audit(db, "room-open" if grant else "room-close", room.storage_key,
                         actor=actor.storage_key, principal=principal)
 
-    def rooms_for_admin(self, actor):
+    def rooms_for_admin(self, actor, *, provider=None):
         with self.transaction() as db:
-            if self._lookup(db, actor)[1] < Role.ADMIN:
+            if self._lookup(db, actor)[1] < (Role.OWNER if provider else Role.ADMIN):
                 raise PermissionError("Global administrator authorization required")
+            address = provider or actor.provider
             rooms = [json.loads(address) for (address,) in db.execute("SELECT address FROM rooms ORDER BY address")]
-        return [room[4] for room in rooms if room[:2] == [actor.provider.platform, actor.provider.instance]]
+        return [room[4] for room in rooms if room[:2] == [address.platform, address.instance]]
 
     def access(self, account, room):
         return self.access_identity(account, room)[:3]

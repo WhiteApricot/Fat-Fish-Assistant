@@ -11,6 +11,7 @@ from fat_fish.tasks.executor import ReadExecutor
 
 logger = logging.getLogger(__name__)
 
+_READINESS_RETRY_DELAY = 2
 _PRESSURE_SAMPLE_INTERVAL = 3
 _MEMORY_FLOOR_KIB = 384 * 1024
 _DISK_FLOOR_BYTES = 256 * 1024 * 1024
@@ -72,9 +73,12 @@ class ReadScheduler:
             await asyncio.shield(runner)
 
     async def _run(self):
+        startup = None
         if self.executor.prepare_runtime is not None and not self._stop.is_set():
             try:
-                await asyncio.to_thread(self.executor.store.schedule_readiness)
+                startup = await asyncio.to_thread(self.executor.store.schedule_readiness)
+                if startup is not None:
+                    self.executor.startup_readiness = "unknown"
                 if self._stop.is_set():
                     await asyncio.to_thread(self.executor.store.cancel_readiness)
             except Exception as exc:
@@ -108,8 +112,22 @@ class ReadScheduler:
                 logger.exception("External read scheduler could not settle a queue attempt")
             else:
                 if claimed:
+                    if startup is not None:
+                        readiness = self.executor.startup_readiness
+                        if readiness != "unknown":
+                            if readiness == "degraded" and not self._stop.is_set():
+                                await self._retry_readiness(startup)
+                            startup = None
                     continue
             try:
                 await asyncio.wait_for(self._wake.wait(), self.poll_interval)
             except TimeoutError:
                 pass
+
+    async def _retry_readiness(self, startup):
+        try:
+            await asyncio.to_thread(self.executor.store.retry_readiness, startup, delay=_READINESS_RETRY_DELAY)
+            if self._stop.is_set():
+                await asyncio.to_thread(self.executor.store.cancel_readiness)
+        except Exception as exc:
+            logger.warning("DSH readiness retry unavailable (%s)", type(exc).__name__)

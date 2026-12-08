@@ -30,6 +30,16 @@ class AutonomousComments:
         self.operations = operations
         self.settings = settings
 
+    def mode(self):
+        return self.settings.apply(Admission(authenticated=False)).mode
+
+    def target_allowed(self, author):
+        mode = self.mode()
+        return mode == "full" or (mode == "restricted" and CommentIntent._id(author)
+                                  and (author == os.getenv("FFA_BILI_BOT_UID")
+                                       or author in self.settings.replies()["authors"]))
+
+
     def _enabled_revision(self):
         if os.getenv("FFA_BILI_ENABLE_COMMENT_PUBLICATION") != "1":
             return None
@@ -54,8 +64,8 @@ class AutonomousComments:
             return None
         return body
 
-    async def submit(self, message, principal, task_id, evidence, text, revision, authorize):
-        if (evidence.get("origin") != "bot_exploration" or evidence.get("status") != "complete"
+    async def submit(self, message, principal, task_id, evidence, text, revision, authorize, *, verify_evidence=None):
+        if (evidence.get("origin") not in {"bot_exploration", "requested_card"} or evidence.get("status") != "complete"
                 or evidence.get("authentication") != "anonymous" or not isinstance(text, str)):
             return {"state": "insufficient_evidence"}
         body = self._proposal(text)
@@ -67,7 +77,7 @@ class AutonomousComments:
         if reference is None or reference.url != target:
             return {"state": "unsupported_target"}
         metadata = evidence.get("metadata", {})
-        if reference.kind == "video" and public_video_commentable(evidence):
+        if reference.kind == "video" and (public_video_commentable(evidence) or evidence.get("origin") == "requested_card"):
             coords = {"oid": metadata["aid"], "type": 1}
         elif reference.kind == "dynamic" and isinstance(metadata.get("comment_target"), dict):
             coords = metadata["comment_target"]
@@ -78,20 +88,23 @@ class AutonomousComments:
         if not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
             return {"state": "platform_unavailable"}
 
+        author = metadata.get("author_id")
+
         def still_authorized():
-            return (os.getenv("FFA_BILI_BOT_UID") == bot and authorize() and self._enabled_revision() == revision)
+            return (os.getenv("FFA_BILI_BOT_UID") == bot and authorize()
+                    and self._enabled_revision() == revision and self.target_allowed(author))
 
         if not await asyncio.to_thread(still_authorized):
             return {"state": "revoked"}
-        if reference.kind == "video":
-            fresh = json.loads(await read_target(target, public_only=True))
-            current = fresh.get("metadata", {})
-            if (fresh.get("authentication") != "anonymous" or fresh.get("source") != evidence.get("source")
-                    or any(current.get(field) != metadata.get(field)
-                           for field in ("aid", "parts", "part_count", "duration_seconds"))):
-                return {"state": "evidence_changed"}
-            if not await asyncio.to_thread(still_authorized):
-                return {"state": "revoked"}
+        fresh = json.loads(await read_target(target, public_only=True))
+        current = fresh.get("metadata", {})
+        fields = ("aid", "parts", "part_count", "duration_seconds") if reference.kind == "video" else ("comment_target",)
+        if (fresh.get("authentication") != "anonymous" or fresh.get("source", {}).get("url") != reference.url
+                or current.get("author_id") != author
+                or any(current.get(field) != metadata.get(field) for field in fields)):
+            return {"state": "evidence_changed"}
+        if not await asyncio.to_thread(still_authorized):
+            return {"state": "revoked"}
         try:
             intent = CommentIntent(reference.url, coords.get("oid"), coords.get("type"), body)
             publisher = WhaleCommentPublisher(cli.parent, os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "", bot)
@@ -99,10 +112,20 @@ class AutonomousComments:
             return {"state": "unsupported_target"}
         ledger = await asyncio.to_thread(PublicationStore, self.operations)
         service = CommentPublication(ledger, publisher)
-        operation = sha256(key("bot-comment", bot, task_id, reference.url).encode()).hexdigest()
+        if verify_evidence is not None and not await verify_evidence():
+            return {"state": "revoked"}
+        operation = sha256(key("bot-comment", bot, reference.url).encode()).hexdigest()
         origin = key(message.conversation.storage_key, message.sender.subject)
         return await service.dispatch_autonomous(principal, operation, intent, revision=revision,
-                                                 experience_origin=origin, authorize=still_authorized)
+                                                 experience_origin=origin, authorize=still_authorized,
+                                                 card_effect=verify_evidence is not None)
+
+    def reply_recorded(self, principal, target, comment):
+        if not self.operations.is_file():
+            return False
+        bot = os.getenv("FFA_BILI_BOT_UID") or ""
+        operation = sha256(key("bot-reply", bot, target, comment).encode()).hexdigest()
+        return PublicationStore(self.operations).operation_kind(principal, operation) == "bilibili_comment"
 
     async def submit_reply(self, message, principal, target, coords, proof, text, revision, authorize):
         body = self._proposal(text)
@@ -129,12 +152,26 @@ class AutonomousComments:
         except ValueError:
             return {"state": "unsupported_target"}
         original = CommentIntent(target, intent.oid, intent.comment_type, "read-only")
+        if self.mode() != "full":
+            fresh = json.loads(await read_target(target, public_only=True))
+            author = fresh.get("metadata", {}).get("author_id")
+            if fresh.get("authentication") != "anonymous" or not await asyncio.to_thread(self.target_allowed, author):
+                return {"state": "revoked"}
         if not await revalidate_reply_candidate(publisher, original, proof):
             return {"state": "evidence_changed"}
         operation = sha256(key("bot-reply", bot, target, intent.parent).encode()).hexdigest()
         actor = sha256(key("bot-reply-actor", bot, notice["author"]).encode()).hexdigest()
+        from fat_fish.external_platform.bili_poller import WhalePrivateReader
+
+        followed = False
+        try:
+            reader = WhalePrivateReader(tools=cli.parent, profile=os.getenv("FFA_BILI_WHALE_PROFILE_DIR"), bot=bot)
+            followed = await reader.bot_follows(peer=notice["author"])
+        except (OSError, ValueError, TypeError):
+            pass
+        limit = None if followed else (await asyncio.to_thread(self.settings.replies))["quota"]
         origin = key(message.conversation.storage_key, message.sender.subject)
         ledger = await asyncio.to_thread(PublicationStore, self.operations)
         service = CommentPublication(ledger, publisher)
         return await service.dispatch_autonomous(principal, operation, intent, revision=revision,
-                                                 experience_origin=origin, authorize=still_authorized, reply_actor=actor)
+                                                 experience_origin=origin, authorize=still_authorized, reply_actor=actor, stranger_limit=limit)

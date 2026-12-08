@@ -185,18 +185,20 @@ async def read_mention_context(target, proof, authorize, *, coords=None, allow_f
     return {"kind": reference.kind, "text": content}
 
 
-def _notification_coordinates(publisher, intent):
+def _notification_coordinates(publisher, intent=None):
+    oid, business = (intent.oid, intent.comment_type) if intent else ("account", 0)
+    limit = 2 if intent else 8
     bridge = Path(__file__).with_name("bili_reply_notifications.mjs")
     result = _run_read_process(
-        ["node", str(bridge), str(publisher.tools), publisher.account, intent.oid, str(intent.comment_type)],
+        ["node", str(bridge), str(publisher.tools), publisher.account, oid, str(business)],
         cwd=publisher.tools, env=whale_tool_environment(publisher.profile),
     )
-    if result.returncode or not 0 < len(result.stdout) <= 4096:
+    if result.returncode or not 0 < len(result.stdout) <= (4096 if intent else 8192):
         raise OSError("Bilibili notifications unavailable")
     value = json.loads(result.stdout)
-    if (not isinstance(value, dict) or value.get("bot") != publisher.account or value.get("oid") != intent.oid
-            or type(value.get("type")) is not int or value["type"] != intent.comment_type
-            or not isinstance(value.get("rows"), list) or len(value["rows"]) > 2):
+    if (not isinstance(value, dict) or value.get("bot") != publisher.account or value.get("oid") != oid
+            or type(value.get("type")) is not int or value["type"] != business
+            or not isinstance(value.get("rows"), list) or len(value["rows"]) > limit):
         raise ValueError("Bilibili notification scope mismatch")
     return value["rows"]
 
@@ -247,14 +249,45 @@ async def revalidate_reply_candidate(publisher, intent, proof):
     return verified is not None and verified == proof["candidate"]
 
 
+def _reply_publisher():
+    cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
+    if not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
+        raise ValueError("Fixed BiliWhale tool unavailable")
+    return WhaleCommentPublisher(cli.parent, os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "",
+                                 os.getenv("FFA_BILI_BOT_UID") or "")
+
+
+async def account_reply_notices():
+    return await _finish_blocking_read(_notification_coordinates, _reply_publisher())
+
+
+async def verify_account_notice(notice):
+    reference = resolve(notice.get("uri", "")) if isinstance(notice, dict) else None
+    if reference is None or reference.kind not in {"video", "dynamic"}:
+        return None
+    try:
+        intent = CommentIntent(reference.url, notice.get("oid"), notice.get("type"), "read-only")
+        public = json.loads(await read_target(reference.url, public_only=True))
+        metadata = public.get("metadata", {})
+        coordinates = ({"oid": metadata.get("aid"), "type": 1} if reference.kind == "video"
+                       else metadata.get("comment_target", {}))
+        if (public.get("source", {}).get("url") != reference.url or public.get("authentication") != "anonymous"
+                or coordinates != {"oid": intent.oid, "type": intent.comment_type}):
+            return None
+        clean_notice = {name: notice.get(name) for name in ("reply", "root", "author", "time")}
+        candidate = await _verified_candidate(_reply_publisher(), intent, clean_notice, int(time.time()))
+    except (TypeError, OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    if candidate is None:
+        return None
+    return {"target": reference.url, "author": metadata.get("author_id"), "oid": intent.oid,
+            "comment_type": intent.comment_type, "candidate": candidate, "notice": clean_notice}
+
+
 async def read_reply_candidates(target, *, oid, comment_type, include_proof=False):
     try:
         intent = CommentIntent(target, oid, comment_type, "read-only")
-        cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
-        if not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
-            raise ValueError("Fixed BiliWhale tool unavailable")
-        publisher = WhaleCommentPublisher(cli.parent, os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "",
-                                          os.getenv("FFA_BILI_BOT_UID") or "")
+        publisher = _reply_publisher()
         async with asyncio.timeout(34):
             coordinates = await _finish_blocking_read(_notification_coordinates, publisher, intent)
             items = {}

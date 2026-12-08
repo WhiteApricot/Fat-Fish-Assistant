@@ -26,6 +26,8 @@ FFA disable/enable 控制对应 Provider 的业务接入闸门和钩子。AstrBo
 
 人格目录中的 Persona_Master.md 需要通过受管实例初始化流程写入 AstrBot 原生人格数据库，并将默认人格设为 feiyu-v1。只复制人格文件不能完成数据库初始化。诊断时应同时核对文件、数据库 system_prompt 和 PersonaManager 对两个平台会话的实际选择。
 
-## 开发与验收
+## 实现参考
 
-2026-11-18，QQ + 飞书双平台实机验收完成。[当前架构](developer/ARCHITECTURE.md) · [Provider 契约](developer/PROVIDER.md)
+[当前架构](developer/ARCHITECTURE.md) · [Provider 契约](developer/PROVIDER.md)
+
+DeepSeek Harness「聊天」提供 QQ 和飞书的群白名单及全局账号黑名单。平台连接和账号登录仍以各适配器运行证据为准。 [权限指南](PERMISSIONS.md#桌面准入管理)

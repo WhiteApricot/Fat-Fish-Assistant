@@ -77,6 +77,10 @@ class TaskStore:
                 )
             """)
 
+            db.execute("""CREATE TABLE IF NOT EXISTS external_explore_seen (
+                bot TEXT NOT NULL, url TEXT NOT NULL, task TEXT NOT NULL, PRIMARY KEY(bot,url)
+            )""")
+
             db.execute("""
                 CREATE TABLE IF NOT EXISTS external_reply_watch (
                     bot TEXT PRIMARY KEY, revision INTEGER NOT NULL, config TEXT,
@@ -366,7 +370,7 @@ class TaskStore:
                 RETURNING revision
             """, (bot, config is not None, body)).fetchone()[0]
 
-    def admit_exploration_day(self, bot, revision, local_day, namespace, payload, expires):
+    def admit_exploration_day(self, bot, revision, local_day, namespace, payload, expires, *, slot=0, quota=1):
         now = self.clock()
         if expires <= now:
             return False
@@ -376,13 +380,28 @@ class TaskStore:
                 SELECT 1 FROM external_explore_plan WHERE bot=? AND revision=? AND enabled=1
             """, (bot, revision)).fetchone():
                 return False
-            if not db.execute("INSERT OR IGNORE INTO external_explore_day VALUES (?, ?)",
-                              (bot, local_day)).rowcount:
+            day_slot = local_day if slot == 0 else f"{local_day}#{slot}"
+            used = db.execute("SELECT count(*) FROM external_explore_day WHERE bot=? AND (local_day=? OR local_day LIKE ?)",
+                              (bot, local_day, local_day + "#%")).fetchone()[0]
+            if used >= quota or not db.execute("INSERT OR IGNORE INTO external_explore_day VALUES (?, ?)",
+                                               (bot, day_slot)).rowcount:
                 return False
             db.execute("""
                 INSERT INTO external_read_task(id, namespace, dedupe, payload, priority,
                     created, ready, expires, state) VALUES (?, ?, ?, ?, 3, ?, ?, ?, 'queued')
-            """, (uuid4().hex, namespace, f"explore-day:{bot}:{local_day}", body, now, now, expires))
+            """, (uuid4().hex, namespace, f"explore-day:{bot}:{day_slot}", body, now, now, expires))
+            return True
+
+    def reserve_exploration_source(self, bot, url, task):
+        with self.transaction() as db:
+            old = db.execute("SELECT task FROM external_explore_seen WHERE bot=? AND url=?", (bot, url)).fetchone()
+            if old:
+                return old[0] == task
+            if db.execute("""SELECT 1 FROM external_read_task WHERE
+                json_extract(payload,'$.exploration.bot')=? AND state='succeeded'
+                AND json_extract(result,'$.source.url')=? LIMIT 1""", (bot, url)).fetchone():
+                return False
+            db.execute("INSERT INTO external_explore_seen VALUES (?,?,?)", (bot, url, task))
             return True
 
     def reply_watch(self, bot):
@@ -522,20 +541,37 @@ class TaskStore:
                 AND json_extract(result, '$.source.kind')='video'
                 ORDER BY created DESC LIMIT 128
             """, (bot,))
-            return tuple(value for value, in rows if isinstance(value, str) and re.fullmatch(r"BV[0-9A-Za-z]{10}", value))
+            reserved = db.execute("""SELECT substr(url, length('https://www.bilibili.com/video/')+1)
+                FROM external_explore_seen WHERE bot=? AND url LIKE 'https://www.bilibili.com/video/BV%'
+                ORDER BY rowid DESC LIMIT 4096""", (bot,))
+            return tuple(dict.fromkeys(value for value, in (*rows, *reserved)
+                        if isinstance(value, str) and re.fullmatch(r"BV[0-9A-Za-z]{10}", value)))
 
     def schedule_readiness(self):
         now = self.clock()
+        generation = uuid4().hex
+        payload = json.dumps({"startup_generation": generation})
         with self.transaction() as db:
-            db.execute("""
+            scheduled = db.execute("""
                 INSERT INTO external_read_task(id, namespace, dedupe, payload, priority,
                     created, ready, expires, state)
-                VALUES (?, ?, 'startup', '{}', 1, ?, ?, ?, 'queued')
+                VALUES (?, ?, 'startup', ?, 1, ?, ?, ?, 'queued')
                 ON CONFLICT(namespace, dedupe) DO UPDATE SET
                     created=excluded.created, ready=excluded.ready, expires=excluded.expires,
-                    state='queued', checkpoint=NULL, result=NULL
+                    payload=excluded.payload, state='queued', checkpoint=NULL, result=NULL
                 WHERE external_read_task.state NOT IN ('leased', 'cancelling')
-            """, (uuid4().hex, _READINESS_NAMESPACE, now, now, now + 180))
+            """, (generation, _READINESS_NAMESPACE, payload, now, now, now + 180)).rowcount
+        return generation if scheduled else None
+
+    def retry_readiness(self, generation, *, delay):
+        """Consume the retry right of this startup's settled failure."""
+        now = self.clock()
+        with self.transaction() as db:
+            return bool(db.execute("""
+                UPDATE external_read_task SET state='queued', ready=?, expires=?, payload='{}', result=NULL
+                WHERE namespace=? AND dedupe='startup' AND payload=? AND state='failed' AND expires>?
+            """, (now + delay, now + delay + 180, _READINESS_NAMESPACE,
+                  json.dumps({"startup_generation": generation}), now)).rowcount)
 
     def cancel_readiness(self):
         with self.transaction() as db:

@@ -38,6 +38,6 @@ python3.12 -m fat_fish_management.linux_install \
 
 离线安装增加 `--offline`，缓存须包含清单中对应的固定产物。可通过 `--reuse-release` 指定已封存发行物以复用经校验的上游文件。升级时先在独立路径准备候选版本，保留原有发行物作为回退入口。安装命令在已有实例目录处退出，以保护现有配置和数据。
 
-按 [systemd 示例](../examples/config/ffa-n02.service)配置服务。示例中 Core 与 AstrBot 驻留，DSH、Node 及媒体工具按任务启动，使用委托子组限制工具资源。Node、DSH 以及 Mem0/BGE 的独立部署和凭据仍需按对应配置启用。部署 OneBot 适配器或飞书前，应核对本机监听和凭据的权限。Linux 使用受管 FFmpeg 可执行文件 `bin/ffmpeg`。 管理页初始密码在 Linux 实例私有目录以服务账户专用的 0600 文件保存，日志只显示脱敏提示。管理页默认仅监听本机。
+按 [systemd 示例](../examples/config/ffa-n02.service)配置服务。示例中 Core 与 AstrBot 驻留，DeepSeek Harness、Node 及媒体工具按任务启动，使用委托子组限制工具资源。Node、DeepSeek Harness 以及 Mem0/BGE 的独立部署和凭据仍需按对应配置启用。部署 OneBot 适配器或飞书前，应核对本机监听和凭据的权限。Linux 使用受管 FFmpeg 可执行文件 `bin/ffmpeg`。 管理页初始密码在 Linux 实例私有目录以服务账户专用的 0600 文件保存，日志只显示脱敏提示。管理页默认仅监听本机。
 
 [开发与验证流程](developer/DEVELOPMENT.md)。

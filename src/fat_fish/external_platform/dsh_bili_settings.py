@@ -10,16 +10,23 @@ import tempfile
 import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from fat_fish.external_platform.authorization_expiry import PERMANENT_EXPIRY
+
 
 _MAX_BYTES = 8192
 _REQUEST = re.compile(r"[a-f0-9]{32}")
 _SECTIONS = {
-    "interaction": {"status": (0, 0), "on": (0, 0), "off": (0, 0)},
+    "interaction": {"status": (0, 0), "on": (0, 0), "off": (0, 0), "restricted": (0, 0), "full": (0, 0)},
     "mine": {"status": (0, 0), "on": (0, 0), "off": (0, 0), "add": (1, 1), "remove": (1, 1)},
-    "bot": {"status": (0, 0), "on": (0, 0), "off": (0, 0), "add": (1, 1), "remove": (1, 1)},
-    "schedule": {"status": (0, 0), "off": (0, 0), "on": (4, 4)},
+    "bot": {"status": (0, 0), "on": (0, 0), "off": (0, 0), "add": (1, 1), "remove": (1, 1),
+            "learn-on": (0, 0), "learn-off": (0, 0)},
+    "platform-access": {"add": (3, 3), "remove": (3, 3)},
+    "chat": {"web-on": (0, 0), "web-off": (0, 0), "commands-on": (0, 0), "commands-off": (0, 0),
+             "persona": (1, 1), "persona-reset": (0, 0)},
+    "schedule": {"status": (0, 0), "off": (0, 0), "on": (4, 5)},
+    "reply-policy": {"save": (1, 31)},
     "recommend": {"status": (0, 0), "off": (0, 0), "at": (4, 4), "on": (4, 4)},
-    "policy": {"status": (0, 0), "off": (0, 0), "at": (5, 5), "on": (6, 6)},
+    "policy": {"status": (0, 0), "off": (0, 0), "at": (5, 6), "on": (6, 6)},
     "reply-watch": {"status": (0, 0), "off": (0, 0), "on": (4, 8)},
     "access": {"refresh": (1, 1), "grant-read": (1, 1), "grant-dm": (1, 1),
                "grant-recommend": (1, 1), "revoke-dm": (1, 1), "revoke-recommend": (1, 1), "revoke": (1, 1)},
@@ -45,8 +52,9 @@ class SettingsRequest:
         allowed = _SECTIONS.get(section, {}).get(action)
         if (not _REQUEST.fullmatch(ident) or allowed is None or type(values) is not list
                 or not allowed[0] <= len(values) <= allowed[1]
-                or any(not isinstance(value, str) or not 1 <= len(value) <= 150 or not value.strip()
-                       or any(ord(c) < 32 for c in value) for value in values)):
+                or any(not isinstance(value, str) or not 1 <= len(value) <= (300 if section == "chat" and action == "persona" else 150) or not value.strip()
+                       or any(ord(c) < 32 and not (section == "chat" and action == "persona" and c in "\n\r\t")
+                              for c in value) for value in values)):
             raise ValueError("Desktop settings change is outside the supported scope")
         values = [value.strip() for value in values]
         expiry = {("schedule", "on"): 3, ("recommend", "at"): 2, ("recommend", "on"): 3,
@@ -60,7 +68,13 @@ class SettingsRequest:
                 values[expiry] = selected.isoformat()
             except (ValueError, ZoneInfoNotFoundError, OverflowError) as exc:
                 raise ValueError("Invalid local authorization time") from exc
-        if section == "access":
+        if section == "chat":
+            if action.startswith(("web-", "commands-")):
+                feature, enabled = action.split("-")
+                command = ("webresearch" if feature == "web" else "naturalcommand", "global", enabled)
+            else:
+                command = ("globalpersona", "set", values[0]) if action == "persona" else ("globalpersona", "reset")
+        elif section == "access":
             if not re.fullmatch(r"[1-9][0-9]{0,23}", values[0]):
                 raise ValueError("Invalid Bilibili peer")
             command = ("access", values[0], action)
@@ -129,34 +143,40 @@ class BiliSettingsMailbox:
         self._publish("result.json", {"id": request.request_id if request else None, "ok": ok, "message": message})
         self.processing.unlink(missing_ok=True)
 
-    def state(self, status, features, *, settings=None):
+    def state(self, status, features, *, settings=None, health=None):
         result = {"status": status, "features": features}
         if settings is not None:
             result["settings"] = settings
+        if health is not None:
+            result["health"] = health
         self._publish("state.json", result)
 
 def desktop_values(*, interests, interaction, exploration, recommendation, daily, watch, now):
     """Project stored policies without exposing account identifiers, routing or audit metadata."""
-    def window(entry, *, keys=("timezone", "starts", "stops", "expires"), enabled=True):
+    def window(entry, *, keys=("timezone", "starts", "stops", "expires", "quota"), enabled=True):
         values = (entry or {}).get("config") or {}
         return {**{key: values[key] for key in keys if key in values},
-                "enabled": enabled and values.get("expires", 0) > now}
+                "enabled": enabled and values.get("expires", 0) > now,
+                "permanent": values.get("expires") == PERMANENT_EXPIRY}
 
     daily = daily or {}
     schedule = daily.get("schedule") or {}
     daily_values = {key: daily[key] for key in ("timezone", "expires", "quota") if daily.get(key) is not None}
     if schedule:
         daily_values.update(starts=schedule["starts"], stops=schedule["stops"],
-                            mode=schedule.get("mode", "window"))
+                            mode=schedule.get("mode", "window"), interval=schedule.get("interval_days", 1))
     scopes = set(daily.get("scopes") or ())
     daily_values.update(enabled=daily.get("enabled") is True,
+                        permanent=daily.get("expires") == PERMANENT_EXPIRY,
                         scope=next(iter(scopes)) if len(scopes) == 1 else "both")
     watch_values = window(watch)
     watch_values["targets"] = [item["target"] for item in ((watch or {}).get("config") or {}).get("targets", ())]
     return {
-        **{name: {"enabled": state.get("enabled") is True, "topics": list(state.get("topics", ()))}
+        **{name: {"enabled": state.get("enabled") is True, "topics": list(state.get("topics", ())),
+                    **({"learning": state.get("learning") is True} if name == "bot" else {})}
            for name, state in interests.items()},
-        "interaction": {"enabled": interaction},
+        "interaction": ({"enabled": interaction.enabled, "mode": interaction.mode}
+                        if hasattr(interaction, "mode") else {"enabled": interaction}),
         "schedule": window(exploration, enabled=bool(exploration and exploration["enabled"])),
         "recommend": window(recommendation, keys=("timezone", "starts", "stops", "expires", "at", "channel")),
         "policy": daily_values,

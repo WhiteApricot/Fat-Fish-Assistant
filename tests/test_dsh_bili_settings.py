@@ -115,3 +115,119 @@ class DesktopOwnerRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(message.message_id, "request-1")
         runtime.identities.accounts_for = lambda *_: (owner, Account(address, "777"))
         self.assertIsNone(await gateway._settings_owner_source(runtime, "request-2"))
+
+
+class DesktopPlatformSelectionTests(unittest.TestCase):
+    def test_selection_does_not_remove_adapters_or_other_policy(self):
+        from itertools import combinations
+        from fat_fish_management.desktop_controls import runtime_environment
+        from fat_fish_management.desktop_platforms import read_selection, save_selection
+
+        home = Path(self.enterContext(TemporaryDirectory()))
+        (home / "data").mkdir()
+        (home / "private").mkdir()
+        config = {"platform": [
+            {"type": "aiocqhttp", "enable": True, "existing": "kept"},
+            {"type": "lark", "enable": True},
+            {"type": "other", "enable": True},
+        ]}
+        (home / "data/cmd_config.json").write_text(json.dumps(config), encoding="utf-8")
+        (home / "private/ffa-bilibili-runtime.json").write_text(json.dumps({
+            "FFA_BILI_WHALE_CLI": "fixture", "FFA_BILI_ENABLE_PRIVATE_CHAT": "1",
+        }), encoding="utf-8")
+
+        all_platforms = ("qq", "lark", "bilibili")
+        for count in range(4):
+            for desired in combinations(all_platforms, count):
+                with self.subTest(desired=desired):
+                    native, env, status = read_selection(home)
+                    save_selection(home, native, env, desired, status["configured"])
+                    updated, _, selection = read_selection(home)
+                    self.assertEqual(selection["enabled"], list(desired))
+                    self.assertEqual(updated["platform"][0]["existing"], "kept")
+                    self.assertTrue(updated["platform"][2]["enable"])
+                    loaded = {}
+                    runtime_environment(home, loaded)
+                    self.assertEqual(loaded["FFA_BILI_ENABLE_PRIVATE_CHAT"],
+                                     "1" if "bilibili" in desired else "0")
+
+    @unittest.skipUnless(__import__("os").name == "nt", "Windows launcher")
+    def test_background_snowluma_keeps_official_entry_and_no_console(self):
+        import subprocess
+        from unittest.mock import patch
+        from fat_fish_management import windows
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        with patch("subprocess.Popen") as launch:
+            windows.launch_snowluma(root, "launcher.bat", 5099, background_log=root / "launcher.log")
+        args, options = launch.call_args
+        self.assertEqual(args[0][1:], ["/d", "/c", "launcher.bat"])
+        self.assertEqual(options["creationflags"], subprocess.CREATE_NO_WINDOW)
+        self.assertEqual(options["stdin"], subprocess.DEVNULL)
+        self.assertEqual(options["stderr"], subprocess.STDOUT)
+
+
+
+class ExternalActivityPolicyTests(unittest.TestCase):
+    def test_slots_keep_separate_windows_and_accept_full_day(self):
+        from datetime import datetime, timezone
+        from fat_fish.tasks.activity_window import due_slot, validate_window
+
+        validate_window("00:00", "24:00")
+        slots = set()
+        for minute in range(1440):
+            local = datetime(2026, 12, 8, minute // 60, minute % 60, tzinfo=timezone.utc)
+            slot = due_slot("42", local, "00:00", "24:00", 3, local.timestamp())
+            if slot:
+                slots.add(slot[0])
+        self.assertEqual(slots, {0, 1, 2})
+
+    def test_persisted_slot_and_source_deduplication(self):
+        from fat_fish.tasks.store import TaskStore
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        store = TaskStore(root / "tasks.db", clock=lambda: 100)
+        revision = store.save_plan("42", {}, authorize=lambda: True)
+        self.assertTrue(store.admit_exploration_day("42", revision, "2026-12-08", "owner", {}, 200, slot=0, quota=2))
+        self.assertFalse(store.admit_exploration_day("42", revision, "2026-12-08", "owner", {}, 200, slot=0, quota=2))
+        self.assertTrue(store.admit_exploration_day("42", revision, "2026-12-08", "owner", {}, 200, slot=1, quota=2))
+        self.assertFalse(store.admit_exploration_day("42", revision, "2026-12-08", "owner", {}, 200, slot=2, quota=2))
+        url = "https://www.bilibili.com/video/BV11TCgz8EFb"
+        self.assertTrue(store.reserve_exploration_source("42", url, "first"))
+        self.assertTrue(store.reserve_exploration_source("42", url, "first"))
+        self.assertFalse(store.reserve_exploration_source("42", url, "second"))
+        self.assertIn("BV11TCgz8EFb", store.completed_exploration_videos("42"))
+
+    def test_recognizes_only_valid_structured_bilibili_card_link(self):
+        from fat_fish.integrations.qq_bili_card import card_link
+
+        def raw(detail):
+            return {"message": [{"type": "json", "data": {"data": json.dumps({"meta": {"detail_1": detail}})}}]}
+
+        self.assertEqual(card_link(raw({"qqdocurl": "https://b23.tv/Abc12?share=1"})), "https://b23.tv/Abc12")
+        self.assertEqual(card_link(raw({"title": "哔哩哔哩", "pagePath": "pages/video?bvid=BV11TCgz8EFb"})),
+                         "https://www.bilibili.com/video/BV11TCgz8EFb")
+        self.assertIsNone(card_link(raw({"qqdocurl": "https://b23.tv.evil.example/Abc12"})))
+
+
+
+class QQCardMediaGateTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_supported_bili_card_is_replaced_before_media_gate(self):
+        from types import SimpleNamespace
+        from astrbot.api.message_components import Json, Plain
+        from fat_fish.gateway.media_ingress import prepare_media, UnsupportedMedia
+        from fat_fish.integrations.qq_bili_card import normalize_cards
+
+        card = Json(data={"meta": {"detail_1": {"qqdocurl": "https://b23.tv/Abc12"}}})
+        other = Json(data={"meta": {"detail_1": {"qqdocurl": "https://example.com"}}})
+        parts = [card, other]
+        extra = {}
+        event = SimpleNamespace(message_str="", message_obj=SimpleNamespace(raw_message=None),
+            get_messages=lambda: parts, set_extra=extra.__setitem__, get_extra=extra.get)
+        self.assertEqual(normalize_cards(event), "https://b23.tv/Abc12")
+        self.assertIsInstance(parts[0], Plain)
+        self.assertIs(parts[1], other)
+        with self.assertRaises(UnsupportedMedia):
+            await prepare_media(event, lambda: True)
+        parts.pop()
+        await prepare_media(event, lambda: True)

@@ -212,18 +212,22 @@ class ImagePublicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(authorized, [("42", "upload")])
         self.assertIn("upload, HTTP 200, platform code -111", logs.output[0])
 
-    async def test_fixed_bridge_only_classifies_authorized_csrf_rejection(self):
+    async def test_fixed_bridge_classifies_only_authorized_platform_receipts(self):
         from unittest.mock import patch
         from fat_fish.external_platform.bili_dynamic_post import DynamicCsrfRejected, WhaleTextPublisher
+        from fat_fish.external_platform.bili_write_alarms import BiliWriteAlarms
 
         home = self.path.parent
         (home / "commands").mkdir()
         (home / "commands/dynamic.mjs").touch()
         (home / ".bili-ai").mkdir()
         (home / ".bili-ai/credentials.json").touch()
-        client = WhaleTextPublisher(home, home, "42")
-        for code, approved in ((-111, True), (-111, False), (-352, True), (0, True)):
-            with self.subTest(code=code, approved=approved):
+        alarms = BiliWriteAlarms(self.path)
+        client = WhaleTextPublisher(home, home, "42", alarm_scope=(self.path, "owner"))
+        cases = ((200, -111, True, ()), (200, -111, False, ()), (200, -352, False, ()),
+                 (200, 0, True, ()), (200, -352, True, ("风控",)), (429, None, True, ("风控", "限流")))
+        for http, code, approved, expected in cases:
+            with self.subTest(http=http, code=code, approved=approved):
                 def transport(*args, reverse, **kwargs):
                     class Scope:
                         async def __aenter__(self):
@@ -236,7 +240,7 @@ class ImagePublicationTests(unittest.IsolatedAsyncioTestCase):
                             if approved:
                                 await reverse({"id": "authorize", "method": "publication/authorize",
                                                "params": {"uid": "42"}})
-                            return {"status": "unknown", "platform": {"http": 200, "code": code}}
+                            return {"status": "unknown", "platform": {"http": http, "code": code}}
 
                     return Scope()
 
@@ -248,6 +252,12 @@ class ImagePublicationTests(unittest.IsolatedAsyncioTestCase):
                             await client.submit("fixture body", lambda _: None)
                     else:
                         self.assertIsNone(await client.submit("fixture body", lambda _: None))
+                status = alarms.current("owner", "42", authorize=lambda: True)
+                self.assertEqual(len(status), len(expected))
+                for term, notice in zip(expected, status):
+                    self.assertIn(term, notice)
+        self.assertEqual(alarms.current("owner", "43", authorize=lambda: True), ())
+        self.assertEqual(alarms.current("owner", "42", authorize=lambda: False), ())
 
 
 class ImagePublicationCommandTests(unittest.IsolatedAsyncioTestCase):
@@ -305,7 +315,7 @@ class ImagePublicationCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(any(path.exists() for paths, _, _ in delivered for path in paths))
             self.assertNotIn("SHA-256", delivered[2][2])
             dispatch = AsyncMock(return_value="unknown")
-            gateway._bili_image_publication = lambda ledger, for_send: SimpleNamespace(dispatch_manual=dispatch)
+            gateway._bili_image_publication = lambda ledger, for_send, owner: SimpleNamespace(dispatch_manual=dispatch)
             self.assertIn("不会重发", await command("/confirm", "effect"))
             self.assertEqual(dispatch.await_args.kwargs["content"], bundle)
             self.assertEqual(dispatch.await_args.args[2], 2)

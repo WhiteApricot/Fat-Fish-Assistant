@@ -8,7 +8,8 @@ import re
 from fat_fish.agents.codec import encode
 from fat_fish.communication.model import NotSubmitted
 from fat_fish.external_platform.image_publication import (
-    image_description, public_single_image_snapshot, valid_public_image,
+    MAX_PUBLICATION_IMAGES, image_description, image_group_description, pack_images,
+    public_image_snapshot, valid_public_image,
 )
 from fat_fish.integrations.bilibili_read import dynamic_evidence, resolve
 from fat_fish.memory.experience import contains_secret
@@ -28,8 +29,20 @@ def public_text_snapshot(detail, *, dynamic_id, account):
 
 def public_revision_snapshot(detail, *, dynamic_id, account):
     text = public_text_snapshot(detail, dynamic_id=dynamic_id, account=account)
-    return (text[0], text[1], None) if text else public_single_image_snapshot(
+    return (text[0], text[1], []) if text else public_image_snapshot(
         detail, dynamic_id=dynamic_id, account=account)
+
+
+def revision_images(payload):
+    if "original_image" in payload:
+        return [payload["original_image"]]
+    return payload.get("original_images", [])
+
+
+def revision_preview_assets(payload):
+    if "preview_asset" in payload:
+        return [payload["preview_asset"]]
+    return payload.get("preview_assets", [])
 
 
 class DynamicRevision:
@@ -60,12 +73,12 @@ class DynamicRevision:
         if before is None or before[0] == text:
             raise ValueError("No verifiable new text for a Bot-owned dynamic")
         if prior and (before != (prior["payload"]["previous_body"], prior["payload"]["published_at"],
-                                 prior["payload"].get("original_image")) or prior["payload"]["body"] == text):
+                                 revision_images(prior["payload"])) or prior["payload"]["body"] == text):
             raise ValueError("Dynamic edit source or draft did not match")
         payload = {"kind": "bilibili_dynamic_edit", "account": self.account, "target": dynamic_id,
                    "previous_body": before[0], "published_at": before[1], "body": text}
-        image = await self._preview_image(before[2], payload)
-        if prior and prior["payload"].get("preview_asset") != payload.get("preview_asset"):
+        image = await self._preview_images(before[2], payload)
+        if prior and revision_preview_assets(prior["payload"]) != revision_preview_assets(payload):
             raise ValueError("Dynamic image changed after the original preview")
         if not await asyncio.to_thread(authorize):
             raise PermissionError("Dynamic edit authorization changed")
@@ -81,33 +94,40 @@ class DynamicRevision:
             raise ValueError("Deletion requires an independently verified Bot-owned public dynamic")
         payload = {"kind": "bilibili_dynamic_delete", "account": self.account, "target": dynamic_id,
                    "previous_body": before[0], "published_at": before[1], "body": None}
-        image = await self._preview_image(before[2], payload)
+        image = await self._preview_images(before[2], payload)
         if not await asyncio.to_thread(authorize):
             raise PermissionError("Dynamic deletion authorization changed")
         return await asyncio.to_thread(self.ledger.save, owner, operation, payload, previous_version=0, image=image)
 
-    async def _preview_image(self, reference, payload):
-        if reference is None:
+    async def _preview_images(self, references, payload):
+        if not references:
             return None
         if self.read_image is None:
             raise ValueError("Image preview is unavailable")
-        image = await self.read_image(reference["url"])
-        asset = image_description(image)
-        if asset is None:
-            raise ValueError("Missing verifiable dynamic image")
-        payload.update(original_image=reference, preview_asset=asset)
-        return image
+        images, assets = [], []
+        for reference in references:
+            image = await self.read_image(reference["url"])
+            asset = image_description(image)
+            if asset is None:
+                raise ValueError("Missing verifiable dynamic image")
+            images.append(image)
+            assets.append(asset)
+        if len(images) == 1:
+            payload.update(original_image=references[0], preview_asset=assets[0])
+        else:
+            payload.update(original_images=references, preview_assets=assets)
+        return pack_images(images)
 
-    async def _image_unchanged(self, payload):
-        reference = payload.get("original_image")
-        if reference is None:
+    async def _images_unchanged(self, payload):
+        references = revision_images(payload)
+        if not references:
             return True
         actual = {}
         try:
-            await self._preview_image(reference, actual)
+            await self._preview_images(references, actual)
         except (OSError, ValueError, ImportError):
             return False
-        return actual["preview_asset"] == payload["preview_asset"]
+        return revision_preview_assets(actual) == revision_preview_assets(payload)
 
     async def dispatch(self, owner, operation, version, digest, *, authorize):
         if not await asyncio.to_thread(authorize):
@@ -121,7 +141,7 @@ class DynamicRevision:
             return "not_claimed"
         issued = False
         target = payload["target"]
-        if not await self._image_unchanged(payload):
+        if not await self._images_unchanged(payload):
             saved = await asyncio.to_thread(self.ledger.record_not_submitted, owner, operation, version, digest, "preflight")
             return "not_submitted" if saved else "unknown"
 
@@ -130,9 +150,9 @@ class DynamicRevision:
             if (issued or account != self.account or not authorize()
                     or self.ledger.operation_state(owner, operation, version, digest,
                                                    require_live_manual=True) != "unknown"
-                    or ("original_image" in payload
-                        and image_description(self.ledger.image_asset(owner, operation, version, digest))
-                        != payload["preview_asset"])):
+                    or (revision_images(payload)
+                        and image_group_description(self.ledger.image_asset(owner, operation, version, digest))
+                        != revision_preview_assets(payload))):
                 raise PermissionError("Dynamic edit authorization changed")
             issued = self.ledger.remember_submission(owner, operation, version, digest,
                                                      native_id=target, account=account,
@@ -175,8 +195,8 @@ class DynamicRevision:
             matched = detail == {"http_status": 410, "dynamic_id": target, "authentication": "anonymous"}
         else:
             actual = public_revision_snapshot(detail, dynamic_id=target, account=account)
-            matched = (actual == (payload["body"], payload["published_at"], payload.get("original_image"))
-                       and await self._image_unchanged(payload))
+            matched = (actual == (payload["body"], payload["published_at"], revision_images(payload))
+                       and await self._images_unchanged(payload))
         if not matched or not math.isfinite(submitted) or not 0 < submitted <= self.ledger.clock():
             return "unknown"
         if not await asyncio.to_thread(authorize):
@@ -186,6 +206,8 @@ class DynamicRevision:
         evidence = "bili:" + encode({"action": action, "dynamic": target, "account": account,
                                      "body_sha256": hashlib.sha256(recorded_body.encode()).hexdigest(),
                                      "image_sha256": payload.get("preview_asset", {}).get("sha256"),
+                                     **({"image_sha256s": [asset["sha256"] for asset in payload["preview_assets"]]}
+                                        if "preview_assets" in payload else {}),
                                      "checked_at": self.ledger.clock()})
         settled = await asyncio.to_thread(self.ledger.settle, owner, operation, version, digest,
                                           succeeded=True, evidence=evidence)
@@ -199,13 +221,23 @@ class DynamicRevision:
                 or not re.fullmatch(r"[1-9][0-9]{0,23}", payload["target"])
                 or not isinstance(payload.get("previous_body"), str) or type(payload.get("published_at")) is not int):
             return False
-        if "original_image" in payload or "preview_asset" in payload:
-            asset = payload.get("preview_asset")
-            if (not valid_public_image(payload.get("original_image")) or not isinstance(asset, dict)
-                    or set(asset) != {"sha256", "width", "height"}
-                    or not isinstance(asset["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", asset["sha256"])
-                    or any(type(asset[axis]) is not int or not 1 <= asset[axis] <= 1600 for axis in ("width", "height"))):
+        media_fields = payload.keys() & {"original_image", "preview_asset", "original_images", "preview_assets"}
+        if media_fields:
+            references, assets = revision_images(payload), revision_preview_assets(payload)
+            if media_fields == {"original_images", "preview_assets"}:
+                if not isinstance(references, list) or not 2 <= len(references) <= MAX_PUBLICATION_IMAGES:
+                    return False
+            elif media_fields != {"original_image", "preview_asset"}:
                 return False
+            if (not isinstance(assets, list) or len(assets) != len(references)
+                    or not all(valid_public_image(reference) for reference in references)):
+                return False
+            for asset in assets:
+                if (not isinstance(asset, dict) or set(asset) != {"sha256", "width", "height"}
+                        or not isinstance(asset["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", asset["sha256"])
+                        or any(type(asset[axis]) is not int or not 1 <= asset[axis] <= 1600
+                               for axis in ("width", "height"))):
+                    return False
         body = payload.get("body")
         if payload.get("kind") == "bilibili_dynamic_delete":
             return "body" in payload and body is None

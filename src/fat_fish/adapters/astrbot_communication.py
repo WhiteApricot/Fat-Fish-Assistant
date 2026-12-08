@@ -88,6 +88,10 @@ def convert(event):
             reply = parent
     timestamp = float(getattr(event.message_obj, "timestamp", time.time()))
     text = event.message_str
+    if legacy:
+        from fat_fish.integrations.qq_bili_card import normalize_cards
+
+        text = normalize_cards(event)
     if provider.platform == "lark" and mentions:
         parts = event.get_messages()
         if all(type(part).__name__ in {"Plain", "At"} for part in parts):

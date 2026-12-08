@@ -129,15 +129,18 @@ window.__ModuleLoader__.load({
     }
 
     const styles = [
-      ".fb-page{--fb-text:var(--dsw-alias-label-primary,#232735);--fb-muted:var(--dsw-alias-label-secondary,#687185);--fb-line:var(--dsw-alias-border-l2,#d7dce5);--fb-accent:var(--dsw-alias-brand-primary,#405dac);color:var(--fb-text);max-width:760px;margin:0 auto;padding:8px 2px 28px;font-size:14px;line-height:1.55}",
-      ".fb-head{margin:0 0 22px}.fb-head h2{font-size:23px;line-height:1.2;letter-spacing:-.02em;margin:0 0 8px}.fb-page p{margin:0}.fb-muted{color:var(--fb-muted);font-size:13px}",
-      ".fb-tabs{display:flex;flex-wrap:wrap;gap:4px;border-bottom:1px solid var(--fb-line);margin-bottom:18px}.fb-page button{font:inherit}.fb-tab{background:transparent;border:0;border-radius:6px 6px 0 0;color:var(--fb-muted);padding:8px 13px;cursor:pointer}.fb-tab[aria-current=page]{color:var(--fb-accent);font-weight:650;box-shadow:inset 0 -2px var(--fb-accent)}",
-      ".fb-stack{display:grid;gap:14px}.fb-stack[hidden]{display:none}.fb-card{min-width:0;border:1px solid var(--fb-line);border-radius:12px;padding:16px}.fb-card h3{font-size:15px;margin:0 0 3px;font-weight:650}.fb-row,.fb-actions,.fb-fields{display:flex;flex-wrap:wrap;align-items:center;gap:9px}.fb-row{justify-content:space-between;gap:12px}.fb-actions,.fb-fields{margin-top:13px}.fb-fields{align-items:flex-end;gap:12px}.fb-field{display:grid;gap:4px;color:var(--fb-muted);font-size:12px;min-width:0}.fb-field>span{white-space:nowrap}",
-      ".fb-page :where(input,select,textarea){box-sizing:border-box;padding:6px 8px;border:1px solid var(--fb-line);border-radius:7px;background:transparent;color:var(--fb-text);font:inherit;min-height:32px}.fb-page :where(input,textarea){max-width:100%}.fb-page textarea{resize:vertical;min-height:65px;width:100%}.fb-page select{max-width:100%;cursor:pointer}.fb-page select option{color:var(--fb-text);background:var(--dsw-alias-background-primary,Canvas)}.fb-clock{display:flex;align-items:center;gap:4px}.fb-clock select{min-width:53px}.fb-wide{width:100%;margin-top:12px}.fb-grow{max-width:100%;flex:1 1 180px}",
-      ".fb-btn{border:1px solid var(--fb-line);border-radius:7px;background:transparent;color:var(--fb-text);padding:5px 10px;cursor:pointer}.fb-btn:hover,.fb-tab:hover{background:color-mix(in srgb,var(--fb-accent) 9%,transparent)}.fb-primary{background:var(--fb-accent);border-color:var(--fb-accent);color:white}.fb-primary:hover{background:color-mix(in srgb,var(--fb-accent) 88%,black)}.fb-page :disabled{opacity:.55;cursor:default}.fb-page :focus-visible{outline:2px solid var(--fb-accent);outline-offset:2px}",
-      ".fb-switch{border:0;border-radius:99px;width:38px;height:22px;padding:3px;cursor:pointer;background:color-mix(in srgb,var(--fb-muted) 45%,transparent)}.fb-switch[aria-checked=true]{background:var(--fb-accent)}.fb-knob{display:block;background:white;width:16px;height:16px;border-radius:50%;transition:transform .15s}.fb-switch[aria-checked=true] .fb-knob{transform:translateX(16px)}",
-      ".fb-state{font-size:12px;color:var(--fb-muted);white-space:nowrap}.fb-state[data-on=true]{color:var(--fb-accent);font-weight:650}.fb-extra{margin-top:12px;color:var(--fb-muted);font-size:13px}.fb-extra summary{cursor:pointer}.fb-note{padding:9px 11px;border-inline-start:2px solid var(--fb-accent);background:color-mix(in srgb,var(--fb-accent) 7%,transparent);white-space:pre-line}.fb-page> .fb-note{margin:0 0 12px}.fb-card .fb-note{margin-top:12px}.fb-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}.fb-chip{overflow-wrap:anywhere;border:1px solid var(--fb-line);border-radius:99px;padding:2px 8px;font-size:13px}.fb-qr{display:block;margin-top:12px;border-radius:8px}.fb-list{padding-left:20px}",
-      "@media(max-width:430px){.fb-card{padding:12px}.fb-tab{padding:7px 8px}.fb-fields{gap:8px}}",
+      ".fb-page{--fb-text:var(--dsw-alias-label-primary,#232735);--fb-muted:var(--dsw-alias-label-secondary,#687185);--fb-line:var(--dsw-alias-border-l2,#d7dce5);--fb-accent:#3655a3;--fb-on-accent:#fff;color:var(--fb-text);max-width:800px;margin:0 auto;padding:12px 8px 32px;font-size:14px;line-height:1.65;letter-spacing:normal}",
+      ".fb-head{margin:0 0 22px}.fb-head h2{font-size:23px;line-height:1.2;letter-spacing:normal;margin:0 0 9px}.fb-page p{margin:0}.fb-muted{color:var(--fb-muted);font-size:13px}",
+      ".fb-tabs{display:flex;flex-wrap:wrap;gap:4px;border-bottom:1px solid var(--fb-line);margin-bottom:18px}.fb-page button{font:inherit}.fb-tab{background:transparent;border:0;border-radius:6px 6px 0 0;color:var(--fb-muted);padding:8px 13px;cursor:pointer}.fb-tab[aria-current=page]{color:var(--fb-text);font-weight:650;box-shadow:inset 0 -2px var(--fb-accent)}",
+      ".fb-stack{display:grid;gap:18px}.fb-stack[hidden]{display:none}.fb-card{min-width:0;border:1px solid var(--fb-line);border-radius:12px;padding:18px}.fb-card h3{font-size:15px;margin:0 0 3px;font-weight:650}.fb-row,.fb-actions,.fb-fields{display:flex;flex-wrap:wrap;align-items:center;gap:9px}.fb-row{justify-content:space-between;gap:12px}.fb-actions,.fb-fields{margin-top:13px}.fb-fields{align-items:flex-end;gap:12px}.fb-field{display:grid;gap:4px;color:var(--fb-muted);font-size:12px;min-width:0}.fb-field>span{white-space:nowrap}",
+      ".fb-page :where(input,select,textarea){box-sizing:border-box;padding:6px 8px;border:1px solid var(--fb-line);border-radius:7px;background:transparent;color:var(--fb-text);font:inherit;min-height:32px}.fb-page :where(input,textarea){max-width:100%}.fb-page textarea{resize:vertical;min-height:65px;width:100%}.fb-page select{max-width:100%;cursor:pointer}.fb-page select option{color:var(--fb-text);background:var(--dsw-alias-background-primary,Canvas)}.fb-clock{display:inline-grid;grid-template-columns:4.25rem auto 4.25rem;align-items:center;gap:6px;width:max-content;max-width:100%}.fb-clock select{width:100%;min-width:0;font-variant-numeric:tabular-nums}.fb-wide{width:100%;margin-top:12px}.fb-grow{max-width:100%;flex:1 1 180px}",
+      ".fb-btn{border:1px solid var(--fb-line);border-radius:7px;background:transparent;color:var(--fb-text);padding:5px 10px;cursor:pointer}.fb-btn:hover,.fb-tab:hover{background:color-mix(in srgb,var(--fb-accent) 9%,transparent)}.fb-primary{background:var(--fb-accent);border-color:var(--fb-accent);color:var(--fb-on-accent)}.fb-primary:hover{background:color-mix(in srgb,var(--fb-accent) 91%,var(--fb-on-accent))}.fb-page :disabled{opacity:.55;cursor:default}.fb-page :focus-visible{outline:2px solid var(--fb-accent);outline-offset:2px}",
+      ".fb-switch{border:0;border-radius:99px;width:38px;height:22px;padding:3px;cursor:pointer;background:color-mix(in srgb,var(--fb-muted) 45%,transparent)}.fb-switch[aria-checked=true]{background:var(--fb-accent)}.fb-knob{display:block;background:var(--fb-on-accent);width:16px;height:16px;border-radius:50%;transition:transform .15s}.fb-switch[aria-checked=true] .fb-knob{transform:translateX(16px)}",
+      ".fb-state{font-size:12px;color:var(--fb-muted);white-space:nowrap}.fb-state[data-on=true]{color:var(--fb-text);font-weight:650}.fb-extra{margin-top:12px;color:var(--fb-muted);font-size:13px}.fb-extra summary{cursor:pointer}.fb-note{padding:9px 11px;border-inline-start:2px solid var(--fb-accent);background:color-mix(in srgb,var(--fb-accent) 7%,transparent);white-space:pre-line}.fb-page> .fb-note{margin:0 0 12px}.fb-card .fb-note{margin-top:12px}.fb-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}.fb-chip{overflow-wrap:anywhere;border:1px solid var(--fb-line);border-radius:99px;padding:2px 8px;font-size:13px}.fb-qr{display:block;margin-top:12px;border-radius:8px}.fb-list{padding-left:20px}",
+      ".fb-policy-list{list-style:none;margin:16px 0 0;padding:0;border:1px solid var(--fb-line);border-radius:9px;overflow:hidden}.fb-policy-entry{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px}.fb-policy-entry+.fb-policy-entry{border-top:1px solid var(--fb-line)}.fb-policy-entry strong{display:block;font-size:14px;line-height:1.45;overflow-wrap:anywhere}.fb-policy-entry small{display:block;color:var(--fb-muted);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.fb-policy-entry>div{min-width:0}.fb-service-status{margin-top:12px!important;color:var(--fb-muted);font-size:13px}",
+      ".fb-authorization{margin-top:18px;padding-top:16px;border-top:1px solid var(--fb-line)}.fb-authorization>.fb-field{width:min(100%,16rem)}.fb-authorization .fb-fields{margin-top:14px}.fb-clock-note{margin-left:4px;font-weight:400;color:var(--fb-muted)}",
+      ".fb-health{margin-block:18px 24px}.fb-stack>.fb-health{margin-block-start:0}.fb-platform-picker{display:flex;flex-wrap:wrap;gap:10px 18px;border:0;padding:0;margin:16px 0 0}.fb-platform-picker legend{margin-bottom:8px;color:var(--fb-muted)}.fb-platform-picker label{display:inline-flex;align-items:center;gap:6px}.fb-platform-picker input{accent-color:var(--fb-primary)}.fb-health-list{list-style:none;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));gap:8px 16px;margin:12px 0 0;padding:0}.fb-health-entry{min-width:0;border-top:1px solid var(--fb-line);padding:9px 0 3px}.fb-health-heading{display:flex;justify-content:space-between;gap:8px;align-items:baseline}.fb-health-name{font-size:14px;overflow-wrap:anywhere}.fb-health-entry .fb-muted{margin-top:3px;overflow-wrap:anywhere}.fb-health-badge{flex:none;padding:1px 7px;border-radius:6px;font-size:12px;border:1px solid var(--fb-line)}.fb-health-badge[data-state=ready]{background:color-mix(in srgb,#2f9467 15%,transparent)}.fb-health-badge[data-state=offline]{background:color-mix(in srgb,#c35454 17%,transparent)}.fb-health-badge[data-state=degraded]{background:color-mix(in srgb,#bd851d 17%,transparent)}.fb-health-time{margin-top:12px!important}",
+      "@media(max-width:430px){.fb-card{padding:12px}.fb-tab{padding:7px 8px}.fb-fields{gap:10px}.fb-clock{grid-template-columns:3.6rem auto 3.6rem;gap:5px}}",
     ].join("");
 
     function label(text, control, wide=false) {
@@ -154,10 +157,12 @@ window.__ModuleLoader__.load({
 
     function clock(name, time, change, allowEnd=false) {
       const [hour, minute] = time.split(":");
-      return h("div",{className:"fb-field"},h("span",null,name),
+      return h("div",{className:"fb-field"},h("span",null,name,
+          hour==="24"?h("small",{className:"fb-clock-note"},"当天结束"):null),
         h("div",{className:"fb-clock"},
-          pick(allowEnd ? [...hours,["24","24（当天结束）"]] : hours,hour,
-            value=>change(value + ":" + (value==="24"?"00":minute)),{"aria-label":name+"的小时"}),
+          pick(allowEnd ? [...hours,"24"] : hours,hour,
+            value=>change(value + ":" + (value==="24"?"00":minute)),
+            {"aria-label":name+"的小时"+(allowEnd?"，24 表示当天结束":"")}),
           h("span",{"aria-hidden":true},":"),
           pick(minutes,minute,value=>change(hour+":"+value),{"aria-label":name+"的分钟",disabled:hour==="24"})));
     }
@@ -190,20 +195,19 @@ window.__ModuleLoader__.load({
     }
 
     const schedules = [
-      ["schedule","定时探索","每日在选定时段探索，使用自己的兴趣选题。"],
+      ["schedule","定时探索","每条探索随机落在允许时段，每次只读一条。"],
       ["recommend","每日推荐","按你的兴趣，从已经读过的内容中挑选，每天最多一条。"],
-      ["policy","自主日总结","使用当天的公开阅读素材写一条带感想的动态。开启后会按授权自动发布。"],
-      ["reply-watch","评论区自动回复","只关注所选内容，由当前获准用户提及后按授权回复。"],
+      ["policy","自主日总结","从本周期的公开阅读中选一篇谈感想。开启后会按授权自动发布。"],
     ];
 
     function initialSchedule(section, state={}) {
       const zone = state.timezone || localZone;
       const fallback = timeParts(Date.now() + 7 * 86400000, zone);
-      return {zone, mode:section==="recommend"&&state.starts&&!state.at ? "window" : state.mode || "at",
-        start:state.at || state.starts || (section==="schedule"||section==="reply-watch" ? "20:30" : "21:00"),
+      return {zone, permanent:state.permanent===true, mode:section==="recommend"&&state.starts&&!state.at ? "window" : state.mode || "at",
+        start:state.at || state.starts || (section==="schedule" ? "20:30" : "21:00"),
         stop:state.stops ?? "22:00", channel:state.channel || "here", scope:state.scope || "both",
-        quota:String(state.quota || 1), targets:(state.targets || []).join("\n"),
-        ...(state.expires ? timeParts(state.expires * 1000, zone) : {...fallback,expiryTime:"23:59"})};
+        allDay:state.starts==="00:00"&&state.stops==="24:00", quota:String(state.quota || 1), interval:String(state.interval || 1),
+        ...(state.expires && !state.permanent ? timeParts(state.expires * 1000, zone) : {...fallback,expiryTime:"23:59"})};
     }
 
     function Schedule({section,title,hint,state,outcome,busy,legacy,submit}) {
@@ -213,6 +217,7 @@ window.__ModuleLoader__.load({
       const change = (key,value) => {setDraft({...next,[key]:value});setError("");};
       const canChooseMode = section==="recommend" || section==="policy";
       const windowed = !canChooseMode || next.mode==="window";
+      const permitsAllDay=windowed&&(section==="schedule"||section==="recommend");
       const legacyWindow = legacy && canChooseMode && windowed;
       const missingExpiry = legacy && state?.enabled && !state.expires;
       const today = timeParts(Date.now(),next.zone).date;
@@ -220,25 +225,22 @@ window.__ModuleLoader__.load({
         event.preventDefault(); setError("");
         if (legacyWindow) return;
         const now = timeParts(Date.now(),next.zone);
-        if (!next.date || next.date + "T" + next.expiryTime <= now.date + "T" + now.expiryTime) {
+        if (!next.permanent && (!next.date || next.date + "T" + next.expiryTime <= now.date + "T" + now.expiryTime)) {
           setError("请选择未来的授权到期时间。");return;
         }
-        const stop = next.stop || "24:00";
-        if (windowed && next.start >= stop) {setError("结束时间须晚于开始时间。");return;}
+        const start = permitsAllDay && next.allDay ? "00:00" : next.start;
+        const stop = permitsAllDay && next.allDay ? "24:00" : next.stop || "24:00";
+        if (windowed && start >= stop) {setError("结束时间须晚于开始时间。");return;}
         const civil = next.date + "T" + next.expiryTime;
-        const expiry = legacy ? expiresWithOffset(civil,next.zone) : civil;
+        const expiry = next.permanent ? "permanent" : legacy ? expiresWithOffset(civil,next.zone) : civil;
         if (!expiry) {setError("此时区在所选日期没有这个时刻，请选择其他时间。");return;}
-        const window = [next.zone,next.start,stop,expiry];
+        const window = [next.zone,start,stop,expiry];
         const point = [next.zone,next.start,expiry];
-        const targets = next.targets.trim().split(/[\s，,]+/).filter(Boolean);
-        if (section==="reply-watch" && (!targets.length || targets.length>4)) {
-          setError("请填写 1 至 4 个 B 站视频或动态链接。");return;
-        }
         const actions = {
-          schedule:["on",window], "reply-watch":["on",[...window,...targets]],
+          schedule:["on",[...window,next.quota]],
           recommend:windowed?["on",window]:["at",[...point,next.channel]],
           policy:windowed?["on",[next.zone,expiry,next.scope,next.quota,next.start,stop]]
-                          :["at",[...point,next.scope,next.quota]],
+                          :["at",[...point,next.scope,next.interval==="1"?next.quota:"1",...(legacy?[]:[next.interval])]],
         };
         const [action,values] = actions[section];
         if (await submit(section,action,values)) setDraft(null);
@@ -253,19 +255,29 @@ window.__ModuleLoader__.load({
             h("div",{className:"fb-fields"},
               canChooseMode?label("执行方式",pick([["at","每日定点"],["window","每日时段"]],next.mode,
                 value=>{setDraft({...next,mode:value,channel:value==="window"?"here":next.channel});setError("");})):null,
-              clock(windowed?"开始时间":"每日时间",next.start,value=>change("start",value)),
-              windowed?clock("结束时间",next.stop || "24:00",value=>change("stop",value),section==="policy"):null,
+              permitsAllDay?label("允许时段",pick([["custom","指定时段"],["all","全天"]],next.allDay?"all":"custom",
+                value=>change("allDay",value==="all"))):null,
+              permitsAllDay&&next.allDay?null:clock(windowed?"开始时间":"每日时间",next.start,value=>change("start",value)),
+              windowed&&!(permitsAllDay&&next.allDay)?clock("结束时间",next.stop || "24:00",value=>change("stop",value),section==="policy"):null,
+              section==="schedule"?label("每日最多探索",h("input",{type:"number",min:1,max:12,step:1,required:true,
+                value:next.quota,onChange:e=>change("quota",e.target.value),style:{width:"80px"}})):null,
               section==="recommend" ? label("送达方式",pick(Object.entries(channelNames),next.channel,
                 value=>change("channel",value),{disabled:windowed})) : null,
               section==="policy" ? label("内容偏重",pick([["both","按当日内容选择"],["summary","汇总阅读"],
                 ["highlight","重点写一篇"]],next.scope,value=>change("scope",value))) : null,
-              section==="policy" ? label("每天最多几篇",h("input",{type:"number",min:1,step:1,required:true,
+              section==="policy" && !windowed && !legacy ? label("多久发一次",
+                pick(Array.from({length:31},(_,index)=>{
+                  const days=index+1;
+                  return [String(days),({1:"每天",7:"每周",14:"每两周"})[days]||"每 "+days+" 天"];
+                }),next.interval,value=>change("interval",value))) : null,
+              section==="policy" && (windowed || next.interval==="1") ? label("发布日最多几篇",h("input",{type:"number",min:1,step:1,required:true,
                 value:next.quota,onChange:e=>change("quota",e.target.value),style:{width:"80px"}})) : null),
-            section==="reply-watch" ? label("要关注的视频或动态链接",h("textarea",{rows:2,value:next.targets,
-              placeholder:"一行一个 B 站链接，例如 https://www.bilibili.com/video/…",onChange:e=>change("targets",e.target.value)}),true):null,
-            h("div",{className:"fb-fields"},
-              label("授权到期日期",h("input",{type:"date",min:today,required:true,value:next.date,onChange:e=>change("date",e.target.value)})),
-              clock("到期时间",next.expiryTime,value=>change("expiryTime",value))),
+            h("div",{className:"fb-authorization"},
+              label("授权有效期",pick([["date","指定到期时间"],["permanent","永久有效"]],
+                next.permanent?"permanent":"date",value=>change("permanent",value==="permanent"))),
+              next.permanent?null:h("div",{className:"fb-fields"},
+                label("授权到期日期",h("input",{type:"date",min:today,required:true,value:next.date,onChange:e=>change("date",e.target.value)})),
+                clock("到期时间",next.expiryTime,value=>change("expiryTime",value)))),
             h("details",{className:"fb-extra"},h("summary",null,"时区 · "+next.zone),
               label("日程使用的时区",pick((zones.includes(next.zone)?zones:[next.zone,...zones]).map(zone=>
                 [zone,zone===localZone?zone+"（本机）":zone]),next.zone,value=>change("zone",value)),true)),
@@ -276,6 +288,32 @@ window.__ModuleLoader__.load({
                 if(await submit(section,"off"))setDraft(null);
               }},"关闭"):null,
               draft?h("button",{className:"fb-btn",type:"button",onClick:()=>{setDraft(null);setError("");}},"还原"):null))));
+    }
+
+    function ReplyPolicy({state, restricted, busy, submit}) {
+      const [quota,setQuota]=useState(null);
+      const [authors,setAuthors]=useState(null);
+      const [error,setError]=useState("");
+      const saved=state?.authors || [];
+      return h(Card,{title:"自动回复",hint:"全天处理可核验的提及和回复。Bot 已关注的用户不受陌生用户额度限制。"},
+        h("form",{onSubmit:async e=>{
+          e.preventDefault();
+          const ids=restricted?(authors??saved.join("\n")).split(/[\s，,]+/).filter(Boolean):saved;
+          if(ids.length>30||new Set(ids).size!==ids.length||ids.some(id=>!/^[1-9]\d{0,23}$/.test(id))){
+            setError("请输入不重复的 B 站 UID，最多 30 个。");return;
+          }
+          setError("");
+          if(await submit("reply-policy","save",[quota??String(state?.quota??2),...ids])){
+            setQuota(null);setAuthors(null);
+          }
+        }},
+        h("div",{className:"fb-fields"},
+          label("每个陌生用户七天内最多回复",h("input",{type:"number",min:0,max:20,step:1,required:true,disabled:busy,
+            value:quota??String(state?.quota??2),onChange:e=>setQuota(e.target.value)}))),
+        restricted?label("额外允许的作者 UID", h("textarea",{rows:3,disabled:busy,value:authors??saved.join("\n"),
+          onChange:e=>setAuthors(e.target.value),placeholder:"一行一个 UID，覆盖该作者全部公开视频和动态"}),true):null,
+        error?h("p",{role:"alert",className:"fb-note"},error):null,
+        h("div",{className:"fb-actions"},h("button",{type:"submit",className:"fb-btn fb-primary",disabled:busy},"保存"))));
     }
 
     function Access({busy,submit}) {
@@ -290,19 +328,201 @@ window.__ModuleLoader__.load({
           h("button",{className:"fb-btn",disabled:busy||!/^\d+$/.test(uid.trim())},"应用")));
     }
 
-    function Settings() {
+    function PlatformAccess({state,busy,submit}) {
+      const [selected,setSelected] = useState("");
+      const [id,setId] = useState("");
+      const [kind,setKind] = useState("groups");
+      const platforms = state?.platforms ?? [];
+      const platform = platforms.find(item=>item.key===selected) || platforms[0];
+      const entries = platform?.[kind] ?? [];
+      const labelName = kind==="groups" ? "群白名单" : "全局账号黑名单";
+      async function change(action,identifier) {
+        if (!platform || !identifier) return;
+        if(await submit("platform-access",action,[platform.key,kind,identifier])) setId("");
+      }
+      return h(Card,{title:"QQ 与飞书准入",hint:"群白名单管理整个平台的群准入。封禁按统一身份生效，已绑定账号也会受到影响。"},
+        !platform?h("p",{className:"fb-note"},"聊天平台尚未就绪。"):h("div",null,
+          h("div",{className:"fb-fields"},
+            label("平台",pick(platforms.map(item=>[item.key,item.label.split(" · ",1)[0]]),platform.key,setSelected,{disabled:busy})),
+            label("名单",pick([["groups","群白名单"],["blocked","账号黑名单"]],kind,setKind,{disabled:busy}))),
+          entries.length?h("ul",{className:"fb-policy-list","aria-label":labelName},...entries.map(item=>{
+            const entry=typeof item==="string"?{id:item,name:""}:item;
+            return h("li",{key:entry.id,className:"fb-policy-entry"},
+              h("div",null,h("strong",null,entry.name || (kind==="groups"?"群名未提供":"账号名称未提供")),
+                h("small",null,entry.id)),
+              h("button",{type:"button",className:"fb-btn",disabled:busy,
+                "aria-label":"移除 "+(entry.name || entry.id),onClick:()=>change("remove",entry.id)},"移除"));
+          })):h("p",{className:"fb-service-status"},"名单为空。"),
+          h("form",{className:"fb-actions",onSubmit:e=>{e.preventDefault();void change("add",id.trim());}},
+            h("input",{className:"fb-grow",placeholder:kind==="groups"?"群号或群 ID":"账号 ID",
+              value:id,onChange:e=>setId(e.target.value),disabled:busy,maxLength:100}),
+            h("button",{className:"fb-btn",disabled:busy||!id.trim()},"添加"),
+            h("button",{className:"fb-btn",type:"button",disabled:busy||!id.trim(),
+              onClick:()=>change("remove",id.trim())},"移除"))));
+    }
+
+    const launchPlatforms=[["qq","QQ"],["lark","飞书"],["bilibili","Bilibili"]];
+    function ChatPanel({values,busy,submit,host,lifecycle,ownerReady,qqReady,snowOffline,platforms}) {
+      const [selected,setSelected]=useState(null);
+      const configured=platforms?.configured || [];
+      const selection=selected ?? platforms?.enabled ?? [];
+      const operating=lifecycle?.state==="running";
+      const [persona,setPersona] = useState(null);
+      const state=values?.chat;
+      const value=persona ?? state?.persona ?? "";
+      return h("div",{className:"fb-stack"},
+        h(Card,{title:"服务与控制台",hint:"服务启动后，聊天平台需要重新连接。"},
+          h("p",{className:"fb-service-status",role:"status"},
+            lifecycle?.state==="running"?"正在处理服务操作…":
+              lifecycle?.detail==="dashboard_port"?"AstrBot 管理端口不可绑定，请检查本机端口设置。":
+              lifecycle?.state==="failed"?"服务操作未完成，请检查实例日志。":
+              lifecycle?.detail==="snow_login"&&!qqReady?"肥鱼助手已运行，请在 SnowLuma 管理页连接 QQ。":
+              snowOffline?"SnowLuma 不在运行中。可以单独启动 SnowLuma，或勾选 QQ 后启动。":
+              lifecycle?.detail==="snow_unavailable"&&!qqReady?"SnowLuma 管理页暂未就绪。":
+              values?.chat?(ownerReady?"肥鱼助手已运行，主人私聊可用。":"肥鱼助手已运行，正在等待主人私聊。"):
+              "肥鱼助手尚未就绪或已关闭。"),
+          h("fieldset",{className:"fb-platform-picker",disabled:operating||!platforms},
+            h("legend",null,"随肥鱼助手启动的平台"),
+            ...launchPlatforms.map(([key,title])=>h("label",{key},h("input",{type:"checkbox",
+              checked:selection.includes(key),disabled:!configured.includes(key),
+              onChange:e=>setSelected(e.target.checked?[...selection,key]:selection.filter(id=>id!==key))}),title))),
+          h("div",{className:"fb-actions"},
+            ...[["start","启动所选"],["restart","重启所选"],["stop","关闭核心"]].map(([action,title])=>
+              h("button",{key:action,type:"button",className:"fb-btn",disabled:operating||(!platforms&&action!=="stop"),
+                onClick:()=>host(action,action==="stop"?[]:selection)},title))),
+          h("div",{className:"fb-actions"},
+            ...launchPlatforms.filter(([key])=>configured.includes(key)).map(([key,title])=>
+              h("button",{key,type:"button",className:"fb-btn",disabled:operating,onClick:async()=>{
+                if(await host("start",[key]))setSelected([key]);
+              }},"仅启动 "+title))),
+          h("div",{className:"fb-actions"},
+            ...[["snowluma-start","后台启动 SnowLuma"],["astrbot","打开 AstrBot 设置"],["snowluma","打开 SnowLuma 设置"]]
+              .map(([action,title])=>h("button",{key:action,type:"button",className:"fb-btn",disabled:operating,
+                onClick:()=>host(action)},title)))),
+        h(PlatformAccess,{state,busy,submit}),
+        !state?h("p",{className:"fb-note"},"更新肥鱼助手后，可在这里修改全局聊天设置。"):null,
+        h(Card,{title:"聊天时查阅网页",hint:"设置普通聊天能否按需查阅网页。",
+          action:toggle("聊天时查阅网页",state?.features?.webresearch===true,busy||!state,flag=>submit("chat",flag?"web-on":"web-off"))}),
+        h(Card,{title:"自然语言指令",hint:"允许直接用一句话提出操作请求。",
+          action:toggle("自然语言指令",state?.features?.naturalcommand===true,busy||!state,flag=>submit("chat",flag?"commands-on":"commands-off"))}),
+        h(Card,{title:"全局聊天偏好",hint:"适用于所有平台的聊天风格和表达偏好。"},
+          h("form",{onSubmit:async e=>{e.preventDefault();if(await submit("chat","persona",[value.trim()]))setPersona(null);}},
+            label("聊天偏好",h("textarea",{rows:3,maxLength:300,disabled:busy||!state,value,onChange:e=>setPersona(e.target.value)}),true),
+            h("div",{className:"fb-actions"},h("button",{className:"fb-btn fb-primary",disabled:busy||!state||!value.trim()||persona===null},"保存"),
+              h("button",{type:"button",className:"fb-btn",disabled:busy||!state||!state.persona,onClick:async()=>{
+                if(await submit("chat","persona-reset"))setPersona(null);
+              }},"恢复默认")))),
+        h(Interest,{section:"bot",title:"肥鱼助手自主兴趣",hint:"在各个平台探索时使用同一套兴趣。",
+          state:values?.bot,busy,submit}),
+        h(Card,{title:"自主更新兴趣",hint:"从多次成功阅读的公开内容中学习主题。手动移除的主题不会被重新加入。",
+          action:toggle("自主更新兴趣",values?.bot?.learning===true,busy||!state,flag=>submit("bot",flag?"learn-on":"learn-off"))}));
+    }
+
+    const healthLabels = {
+      ready:"正常", degraded:"部分可用", offline:"未连接", unknown:"待确认", disabled:"已停用",
+    };
+
+    function HealthPanel({health, title="健康检查", connectionError, loading, reloadRequired, refreshing, refresh}) {
+      const entries = Array.isArray(health?.components)
+        ? health.components.filter(item=>typeof item?.name==="string" && item.name) : [];
+      const checked = Number.isFinite(health?.checked_at) && health.checked_at > 0
+        ? new Intl.DateTimeFormat("zh-CN",{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit",second:"2-digit",
+            hourCycle:"h23"}).format(new Date(health.checked_at)) : "";
+      const unavailable = loading ? "正在读取运行状态…"
+        : reloadRequired ? "DeepSeek Harness 仍在运行旧版设置服务。请从托盘退出后重新打开。"
+        : "暂时无法读取健康状态，可以刷新重试。";
+      return h("div",{className:"fb-health"},
+        h(Card,{title,action:h("button",{type:"button",className:"fb-btn",disabled:refreshing,onClick:refresh},
+          refreshing?"正在刷新…":"刷新状态")},
+          entries.length ? h("ul",{className:"fb-health-list"},...entries.map((item,index)=>{
+            const status = Object.hasOwn(healthLabels,item.status) ? item.status : "unknown";
+            return h("li",{className:"fb-health-entry",key:item.name+":"+index},
+              h("div",{className:"fb-health-heading"},
+                h("strong",{className:"fb-health-name"},display(item.name)),
+                h("span",{className:"fb-health-badge","data-state":status},healthLabels[status])),
+              display(item.detail)?h("p",{className:"fb-muted"},display(item.detail)):null);
+          })) : h("p",{className:"fb-service-status",role:"status"},unavailable),
+          entries.length && (checked || connectionError) ? h("p",{className:"fb-muted fb-health-time"},
+            connectionError ? (checked?"连接中断，显示 "+checked+" 的结果。":"连接中断，显示上次结果。")
+              : "检查时间 "+checked) : null));
+    }
+
+    function previewSettings(settings, change) {
+      if (!settings || !change) return settings;
+      const {section, action, values:[value, kind, id]} = change;
+      const current = settings[section];
+      if (section==="chat" && current) {
+        const toggles = {"web-on":["webresearch",true],"web-off":["webresearch",false],
+          "commands-on":["naturalcommand",true],"commands-off":["naturalcommand",false]};
+        if (Object.hasOwn(toggles,action)) {
+          const [key, enabled] = toggles[action];
+          return {...settings,chat:{...current,features:{...current.features,[key]:enabled}}};
+        }
+      }
+      if ((section==="mine" || section==="bot") && current) {
+        if (action==="on" || action==="off") {
+          return {...settings,[section]:{...current,enabled:action==="on"}};
+        }
+        if (action==="learn-on" || action==="learn-off") {
+          return {...settings,[section]:{...current,learning:action==="learn-on"}};
+        }
+        if (action==="add" || action==="remove") {
+          const topics = current.topics || [];
+          const updated = action==="add" ? [...new Set([...topics,value])] : topics.filter(topic=>topic!==value);
+          return {...settings,[section]:{...current,topics:updated}};
+        }
+      }
+      if (section==="interaction" && current) {
+        return {...settings,interaction:{...current,mode:action==="on"?"restricted":action}};
+      }
+      if (section==="platform-access" && settings.chat?.platforms && ["groups","blocked"].includes(kind)) {
+        const platforms = settings.chat.platforms.map(platform=>{
+          if (platform.key!==value) return platform;
+          const entries = platform[kind] || [];
+          const key = entry=>typeof entry==="string" ? entry : entry.id;
+          if (action==="add" && !entries.some(entry=>key(entry)===id)) {
+            return {...platform,[kind]:[...entries,{id,name:""}]};
+          }
+          if (action==="remove") return {...platform,[kind]:entries.filter(entry=>key(entry)!==id)};
+          return platform;
+        });
+        return {...settings,chat:{...settings.chat,platforms}};
+      }
+      return settings;
+    }
+
+    function Settings({chat=false}={}) {
       const [tab,setTab] = useState("account");
       const [data,setData] = useState(null);
       const [error,setError] = useState("");
       const [receipt,setReceipt] = useState("");
       const [connectionError,setConnectionError] = useState("");
-      const [pending,setPending] = useState(false);
+      const [pending,setPending] = useState(null);
+      const [slowSave,setSlowSave] = useState(false);
+      const [refreshing,setRefreshing] = useState(false);
+      const [biliDeps,setBiliDeps] = useState(null);
       const sent = useRef(false);
-      const read = async () => {
-        const current=await api(endpoint);
-        setData(current);setConnectionError("");
-        return current;
+      const request = useRef(null);
+      const read = () => {
+        if (!request.current) {
+          request.current=api(endpoint).then(current=>{
+            setData(current);setConnectionError("");
+            return current;
+          }).finally(()=>{request.current=null;});
+        }
+        return request.current;
       };
+      async function readBiliDeps() {
+        if (chat) return;
+        try { setBiliDeps(await api(auth + "/deps")); }
+        catch { setBiliDeps(false); }
+      }
+      async function refreshHealth() {
+        setRefreshing(true);
+        try { await Promise.all([read(), readBiliDeps()]); }
+        catch (err) { setConnectionError(err.message); }
+        finally { setRefreshing(false); }
+      }
       useEffect(() => {
         let mounted=true;
         let timer;
@@ -313,63 +533,97 @@ window.__ModuleLoader__.load({
           if (mounted) timer=setTimeout(poll,2500);
         }
         void poll();
+        void readBiliDeps();
         return ()=>{mounted=false;clearTimeout(timer);};
       },[]);
       async function submit(section, action, values=[]) {
         if (sent.current) return false;
-        sent.current=true;setPending(true);setError("");setReceipt("");
+        sent.current=true;setPending({section,action,values});setError("");setReceipt("");
+        const slowTimer = setTimeout(()=>setSlowSave(true),650);
         try {
           const {id}=await api(endpoint,{section,action,values});
-          for (let tries=0;tries<12;tries++) {
-            await new Promise(resolve=>setTimeout(resolve,2000));
-            const current=await read();
-            if (current.result?.id===id) {
+          const deadline = Date.now()+24000;
+          let delay = 0;
+          while (Date.now()<deadline) {
+            if (delay) await new Promise(resolve=>setTimeout(resolve,delay));
+            const current=await read().catch(()=>null);
+            if (current?.result?.id===id) {
               const message=display(current.result.message);
               if (/^用法[：:]/.test(message)) {
                 setError(section === "reply-watch" ? "保存失败。请检查公开链接、授权日期和互动设置。"
                   : "保存失败。请检查日程时间、授权到期日或送达方式。");return false;
               }
-              if (!current.result.ok || /^当前实例未配置|^此实例未启用|^请提供/.test(message)) {
+              if (!current.result.ok || /^(?:当前实例未配置|此实例未启用|请提供|没有可用|当前会话授权已变化)/.test(message)) {
                 setError(message);return false;
               }
               setReceipt(message);return true;
             }
+            delay=delay?Math.min(delay*2,1200):150;
           }
           setError("暂未收到设置回执，请先核对当前值再操作。");
         } catch(err) {setError(err.message);}
-        finally {sent.current=false;setPending(false);}
+        finally {
+          clearTimeout(slowTimer);sent.current=false;setPending(null);setSlowSave(false);
+        }
         return false;
       }
-      const values=data?.state?.settings || legacyValues(data?.state?.status);
-      const legacy=!!values && !data.state.settings;
-      const readiness=display(data?.state?.status?.owner) || (!values?"正在连接肥鱼助手的设置服务。":"");
-      const busy=pending || !!connectionError || !values || !!data?.state?.status?.owner;
+      const saved=data?.state?.settings || legacyValues(data?.state?.status);
+      const values=previewSettings(saved,pending);
+      const legacy=!!saved && !data.state.settings;
+      const snowOffline=data?.health?.components?.some(item=>item.name==="SnowLuma 控制台"&&item.status==="offline");
+      const qqExpected=data?.platforms?.enabled?.includes("qq");
+      const readiness=(chat&&snowOffline&&qqExpected ? "SnowLuma 不在运行中，QQ 暂未连接。"
+        : display(data?.state?.status?.owner)) || (!values?"正在连接肥鱼助手的设置服务。":"");
+      const busy=!!pending || !!connectionError || !values;
       const recommendationOutcome=display(data?.state?.status?.recommend).split("\n")
         .find(line=>line.startsWith("最近一次："));
+      const notice=error || connectionError || receipt || slowSave || readiness
+        ? h("p",{className:"fb-note",role:error||connectionError?"alert":"status"},
+            display(error||connectionError)||(slowSave?"正在保存，请稍候。":receipt||readiness)) : null;
+      const biliRows=(biliDeps && Array.isArray(biliDeps.items))
+        ? biliDeps.items.filter(item=>typeof item?.name==="string"&&typeof item.ok==="boolean")
+            .map(item=>({name:item.name,status:item.ok?"ready":"offline"}))
+        : [{name:"BiliWhale 依赖检查",status:"unknown",detail:biliDeps===false?"依赖检查暂不可用。":"正在读取依赖状态。"}];
+      const health=chat ? (data?.health ?? data?.state?.health) :
+        {...data?.bili_health,components:[...biliRows,...(data?.bili_health?.components||[])]};
+      const healthPanel=h(HealthPanel,{health,title:chat?"健康检查":"Bilibili 健康检查",connectionError,loading:!data&&!connectionError,
+        reloadRequired:!!data && !data.health && !data.state?.health && !connectionError, refreshing,refresh:refreshHealth});
+      if (chat) return h("div",{className:"fb-page"},h("style",null,styles),
+        h("header",{className:"fb-head"},h("h2",null,"聊天"),h("p",{className:"fb-muted"},"管理肥鱼助手在各平台共用的聊天设置。")),
+        notice,h(ChatPanel,{values,busy,submit,lifecycle:data?.lifecycle,ownerReady:!!data?.state?.status&&!data.state.status.owner,qqReady:data?.health?.components?.some(item=>item.name==="QQ"&&item.status==="ready"),
+          platforms:data?.platforms,snowOffline:snowOffline&&qqExpected,host:async (action,values=[])=>{
+          setError("");setReceipt("");
+          try {
+            const requestAction=["start","restart"].includes(action)?action+"-selected":action;
+            const result=await api(endpoint,{section:"host",action:requestAction,values});
+            setReceipt(result.message); return true;
+          }
+          catch(err) { setError(err.message); return false; }
+        }}),healthPanel);
       const tabs=[["account","账号"],["interests","兴趣"],["schedules","日程"],["interaction","互动"]];
+      const interactionMode=values?.interaction?.mode || (values?.interaction?.enabled?"restricted":"off");
       return h("div",{className:"fb-page"},
         h("style",null,styles),
         h("header",{className:"fb-head"},h("h2",null,"Bilibili"),h("p",{className:"fb-muted"},"管理肥鱼助手的 B 站账号、兴趣与自动活动。")),
         h("nav",{className:"fb-tabs","aria-label":"Bilibili 设置分类"},...tabs.map(([key,title])=>
           h("button",{className:"fb-tab",key,type:"button","aria-current":tab===key?"page":undefined,
-            disabled:pending,onClick:()=>{setTab(key);setReceipt("");}},title))),
-        error || connectionError || receipt || pending || readiness
-          ? h("p",{className:"fb-note",role:error||connectionError?"alert":"status"},
-              display(error||connectionError)||(pending?"正在保存…":receipt||readiness)) : null,
-        h("div",{className:"fb-stack",hidden:tab!=="account"},h(BotLogin)),
+            onClick:()=>{setTab(key);setReceipt("");}},title))),
+        notice,
+        h("div",{className:"fb-stack",hidden:tab!=="account"},h(BotLogin),h(Access,{busy,submit}),tab==="account"?healthPanel:null),
         h("div",{className:"fb-stack",hidden:tab!=="interests"},
           h(Interest,{section:"mine",title:"推荐给我的内容",hint:"你喜欢的主题只用于给你选内容。",
             state:values?.mine,busy,submit}),
-          h(Interest,{section:"bot",title:"肥鱼助手想探索的内容",hint:"用于挑选它自己想阅读的内容。",
-            state:values?.bot,busy,submit})),
-        h("div",{className:"fb-stack",hidden:tab!=="schedules"},...schedules.slice(0,3).map(([section,title,hint])=>
+          h("p",{className:"fb-muted"},"肥鱼助手自己的兴趣可以在「聊天」设置。")),
+        h("div",{className:"fb-stack",hidden:tab!=="schedules"},...schedules.map(([section,title,hint])=>
           h(Schedule,{key:section,section,title,hint,state:values?.[section],busy,legacy,submit,
             outcome:section==="recommend"?recommendationOutcome:undefined}))),
         h("div",{className:"fb-stack",hidden:tab!=="interaction"},
-          h(Card,{title:"允许自主互动",hint:"适用于已授权的评论、回复、点赞和收藏。",
-            action:toggle("允许自主互动",values?.interaction?.enabled===true,busy,value=>submit("interaction",value?"on":"off"))}),
-          h(Schedule,{section:schedules[3][0],title:schedules[3][1],hint:schedules[3][2],
-            state:values?.["reply-watch"],busy,legacy,submit}), h(Access,{busy,submit})));
+          h(Card,{title:"互动模式",hint:"完全模式会对读完并生成内容卡的公开视频或动态发表评论，并处理评论区回复。受限模式只在自己与获准用户发布的内容下互动。禁用后仍可聊天、阅读和执行日程。"},
+            label("互动范围",pick([["off","禁用模式"],["restricted","受限模式"],["full","完全模式"]],
+              interactionMode,
+              value=>submit("interaction",legacy&&value==="restricted"?"on":value),{disabled:busy}))),
+          interactionMode==="off"?null:h(ReplyPolicy,{state:values?.["reply-policy"],
+            restricted:interactionMode==="restricted",busy,submit})));
     }
 
     return {
@@ -378,6 +632,9 @@ window.__ModuleLoader__.load({
         ctx.effect(() => ctx.slots.inject("settings.section", () => ctx.slots.register(
           {name:"settings.section",id:"ffa-bilibili-settings",order:7,label:() => "Bilibili"}, Settings),
         "肥鱼助手 Bilibili 设置"), "肥鱼助手 Bilibili 设置");
+        ctx.effect(() => ctx.slots.inject("settings.section", () => ctx.slots.register(
+          {name:"settings.section",id:"ffa-chat-settings",order:8,label:() => "聊天"}, () => h(Settings,{chat:true})),
+        "肥鱼助手聊天设置"), "肥鱼助手聊天设置");
       },
     };
   },

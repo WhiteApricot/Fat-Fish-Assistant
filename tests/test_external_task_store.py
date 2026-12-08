@@ -442,6 +442,47 @@ asyncio.run(hold())
 
 
 class ReadSchedulerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_startup_readiness_retries_once_and_leaves_the_queue_available_during_backoff(self):
+        import asyncio
+        from unittest.mock import patch
+        from fat_fish.tasks.executor import ReadExecutor, ReadSlice
+        from fat_fish.tasks.scheduler import ReadScheduler
+
+        for outcome in ("recovered", "failed_again", "first_success"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as root:
+                store = TaskStore(Path(root) / "queue.db")
+                reads = []
+                attempted = asyncio.Event()
+
+                async def prepare(_):
+                    reads.append("readiness")
+                    attempts = reads.count("readiness")
+                    if attempts == 2 or outcome == "first_success":
+                        attempted.set()
+                    if outcome == "failed_again" or (outcome == "recovered" and attempts == 1):
+                        raise PermissionError("synthetic startup failure")
+                    return True
+
+                async def handle(_):
+                    reads.append("provider")
+                    return ReadSlice({"status": "complete"})
+
+                task = store.submit("owner", "read", {}, priority=1, expires=store.clock() + 60)
+                executor = ReadExecutor(store, handle, prepare_runtime=prepare)
+                scheduler = ReadScheduler(executor, poll_interval=.01)
+                with patch("fat_fish.tasks.scheduler._READINESS_RETRY_DELAY", .3):
+                    scheduler.start()
+                    try:
+                        await asyncio.wait_for(attempted.wait(), 3)
+                        await asyncio.sleep(.4)
+                    finally:
+                        await asyncio.wait_for(scheduler.close(), 3)
+
+                self.assertEqual(store.status("owner", task)["state"], "succeeded")
+                self.assertEqual(reads, ["readiness", "provider"] +
+                                 ([] if outcome == "first_success" else ["readiness"]))
+                self.assertEqual(executor.startup_readiness, "degraded" if outcome == "failed_again" else "ready")
+
     async def test_close_drains_claimed_slice_without_claiming_next(self):
         import asyncio
         from fat_fish.tasks.executor import ReadExecutor, ReadSlice
@@ -774,18 +815,46 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             creator_task = restarted.submit_creator_activity(creator_event, "owner-id", anchor)
             source = AsyncMock(return_value=json.dumps({"status": "partial", "metadata": {
                 "author_id": "42", "author": "创作者"}}))
-            activity = AsyncMock(return_value={"status": "partial", "creator": {"id": "42"}, "items": []})
+            from fat_fish.external_platform.bili_creator_activity import format_creator_activity
+
+            public_activity = {
+                "creator": "42", "received": 1, "examined": 1, "has_more": True,
+                "next_offset": "first-offset",
+                "rows": [{"id": "150", "published_at": 100, "type": "DYNAMIC_TYPE_WORD"}],
+            }
             with patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", source), patch(
-                "fat_fish.external_platform.bili_creator_activity.read_creator_activity", activity,
-            ):
+                "fat_fish.external_platform.bili_creator_activity._read", return_value=public_activity,
+            ) as activity:
                 self.assertTrue(await restarted.scheduler.executor.run_once())
                 self.assertEqual(restarted.latest_discovery(message, "owner-id")["state"], "queued")
                 reopened = OwnerReadTasks(path, lambda: runtime, settings, summarizer=summarizer)
                 self.assertTrue(await reopened.scheduler.executor.run_once())
             source.assert_awaited_once_with(anchor, public_only=True)
-            activity.assert_awaited_once_with("42", source_name="创作者")
-            self.assertEqual(reopened.status(message, "owner-id", creator_task)["result"]["anchor"], anchor)
-            self.assertEqual(reopened.latest_discovery(message, "owner-id")["result"]["creator"]["id"], "42")
+            activity.assert_called_once_with("42")
+            result = reopened.status(message, "owner-id", creator_task)["result"]
+            self.assertEqual(result["anchor"], anchor)
+            self.assertEqual(result["creator"]["id"], "42")
+            self.assertNotIn("first-offset", format_creator_activity(result))
+            continuation_event = replace(message, message_id="creator-next")
+            with patch.dict("os.environ", {"FFA_BILI_BOT_UID": "43"}):
+                with self.assertRaises(ValueError):
+                    reopened.submit_next_creator_activity(continuation_event, "owner-id")
+            page_two = reopened.submit_next_creator_activity(continuation_event, "owner-id")
+            with self.assertRaises(ValueError):
+                reopened.submit_next_creator_activity(continuation_event, "owner-id")
+            public_activity["rows"].append({"id": "151", "published_at": 98, "type": "DYNAMIC_TYPE_WORD"})
+            public_activity["received"] = public_activity["examined"] = 2
+            with patch("fat_fish.external_platform.bili_creator_activity._read",
+                       return_value=public_activity) as activity:
+                self.assertTrue(await reopened.scheduler.executor.run_once())
+            activity.assert_called_once_with("42", "first-offset")
+            result = reopened.status(message, "owner-id", page_two)["result"]
+            self.assertEqual(result["pagination"]["page"], 2)
+            self.assertEqual(result["pagination"]["continuation"], "unverified")
+            self.assertNotIn("creator_continuation", result)
+            self.assertEqual([item["url"] for item in result["items"]], ["https://www.bilibili.com/opus/151"])
+            with self.assertRaises(ValueError):
+                reopened.submit_next_creator_activity(continuation_event, "owner-id")
             summary.assert_awaited_once()
             status = restarted.status(message, "owner-id", task)
             self.assertEqual(status["state"], "succeeded")
@@ -1047,7 +1116,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(tasks.status(first, "owner", job)["result"], {"state": "succeeded"})
                 self.assertEqual(publish.await_args.args[4:7], (proof, text, 8))
 
-    async def test_reply_watch_rotates_after_restart_and_off_fences_queued_proposals(self):
+    async def test_retired_reply_watch_cannot_fetch_or_send_queued_proposals(self):
         from dataclasses import replace
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch
@@ -1092,28 +1161,13 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             restarted = setup()
             self.assertFalse(enqueue_reply_watch(restarted))
 
-            def sample(stamp):
-                proof = {"candidate": {"comment_id": "701", "truncated": False, "published_at": stamp}}
-                return {"status": "sampled", "proofs": [proof]}
-
-            read = AsyncMock(side_effect=[sample(20), sample(100)])
+            read = AsyncMock()
             with patch("fat_fish.external_platform.bili_reply_candidates.read_reply_candidates", read):
                 now[0] = 300
                 self.assertTrue(await restarted.scheduler.executor.run_once())
-                self.assertEqual(read.await_args.args[0], "https://www.bilibili.com/opus/1234")
-                suggest.assert_not_awaited()
-                self.assertFalse(enqueue_reply_watch(restarted))
-                now[0] = 961
-                self.assertFalse(enqueue_reply_watch(restarted))
-                now[0] = 1200
-                self.assertTrue(enqueue_reply_watch(restarted))
-                self.assertTrue(await restarted.scheduler.executor.run_once())
-                self.assertEqual(read.await_args.args[0], "https://www.bilibili.com/opus/1235")
-                configure_reply_watch(restarted, event, "owner", ("off",))
-                self.assertTrue(await restarted.scheduler.executor.run_once())
+                read.assert_not_awaited()
                 suggest.assert_not_awaited()
                 send.assert_not_awaited()
-                self.assertFalse(enqueue_reply_watch(restarted))
 
     async def test_exploration_proposes_one_current_action_and_cannot_dispatch_after_revocation(self):
         import json
@@ -1265,7 +1319,11 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             first = instance()
             first.configure_schedule(event, "owner", args)
             self.assertFalse(first.enqueue_due_exploration())
-            now[0] = 120
+            from fat_fish.tasks.activity_window import due_slot
+            from datetime import datetime, timezone
+
+            now[0] = next(t for t in range(60, 3600)
+                          if due_slot("42", datetime.fromtimestamp(t, timezone.utc), "00:01", "01:00", 1, t))
             self.assertTrue(first.enqueue_due_exploration())
             restarted = instance()
             self.assertFalse(restarted.enqueue_due_exploration())
@@ -1274,7 +1332,8 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             with patch("fat_fish.tasks.owner_reads.discover_videos", AsyncMock()) as search:
                 self.assertTrue(await restarted.scheduler.executor.run_once())
                 search.assert_not_awaited()
-            now[0] += 86400
+            now[0] = next(t for t in range(86460, 90000)
+                          if due_slot("42", datetime.fromtimestamp(t, timezone.utc), "00:01", "01:00", 1, t))
             self.assertTrue(restarted.enqueue_due_exploration())
             restarted.configure_schedule(event, "owner", ("off",))
             self.assertFalse(restarted.enqueue_due_exploration())

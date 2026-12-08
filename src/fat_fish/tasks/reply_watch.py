@@ -8,6 +8,7 @@ import os
 import re
 from zoneinfo import ZoneInfo
 
+from fat_fish.external_platform.authorization_expiry import parse_expiry
 from fat_fish.external_platform.bili_comment_post import CommentIntent
 from fat_fish.integrations.bilibili_read import read_target, resolve
 
@@ -25,10 +26,9 @@ def _request_window(args, now):
         raise ValueError("Reply watch requires one to four verified targets")
     _, zone, starts, stops, expiration, *targets = args
     zone = ZoneInfo(zone)
-    expires = datetime.fromisoformat(expiration)
+    expires = parse_expiry(expiration, now, max_days=31)
     if (any(not re.fullmatch(r"[0-9]{2}:[0-9]{2}", s) for s in (starts, stops))
-            or time.fromisoformat(starts) >= time.fromisoformat(stops)
-            or expires.tzinfo is None or not now < expires.timestamp() <= now + 31 * 86_400):
+            or time.fromisoformat(starts) >= time.fromisoformat(stops)):
         raise ValueError("Invalid reply watch window or lifetime")
     return zone, starts, stops, expires, targets
 
@@ -125,7 +125,7 @@ def configure_reply_watch(tasks, message, principal, args, *, verified_targets=N
         current = tasks.store.reply_watch(bot)
         return current is not None and current["revision"] == prior
     config = {"room": message.conversation.storage_key, "sender": message.sender.subject, "principal": principal,
-              "timezone": zone.key, "starts": starts, "stops": stops, "expires": expires.timestamp(),
+              "timezone": zone.key, "starts": starts, "stops": stops, "expires": expires,
               "since": int(now), "targets": list(targets.values()), "interaction": interaction}
     tasks.store.save_reply_watch(bot, config, authorize=may_save)
     return tasks.store.reply_watch(bot)

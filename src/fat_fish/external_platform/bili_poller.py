@@ -5,6 +5,7 @@ import logging
 import re
 import sqlite3
 from dataclasses import dataclass
+from time import monotonic
 
 from fat_fish.communication.model import Account, ChatKind, Conversation, ProviderId, key
 
@@ -94,6 +95,9 @@ class BiliDmService:
         self.task_reply = task_reply
         self.binding_enabled = binding_enabled
         self.interval = interval
+        self.idle_interval = max(interval, 180)
+        self.last_verified_poll = 0
+        self._peer_polls = {}
         self._runner = None
 
     def start(self, runtime):
@@ -108,11 +112,12 @@ class BiliDmService:
             runner.cancel()
             await asyncio.gather(runner, return_exceptions=True)
             self._runner = None
+        self._peer_polls.clear()
 
     async def _run(self, runtime):
         while True:
             try:
-                await self.poll_once(runtime)
+                await self.poll_once(runtime, respect_schedule=True)
             except (OSError, ValueError, sqlite3.Error):
                 logger.warning("Bilibili DM cycle unavailable")
             await asyncio.sleep(self.interval)
@@ -122,7 +127,7 @@ class BiliDmService:
         if revision is not None:
             self.inbox.bind_grant(instance=self.instance, bot=self.access.bot, peer=peer, revision=revision)
 
-    async def poll_once(self, runtime):
+    async def poll_once(self, runtime, *, respect_schedule=False):
         if self.native:
             def sync():
                 bindings = runtime.identities.verified_chat_bindings(self.binding_provider)
@@ -134,11 +139,21 @@ class BiliDmService:
             await asyncio.to_thread(self.inbox.bind_grant, instance=self.instance, bot=self.access.bot,
                                     peer=peer, revision=revision)
         grants = await asyncio.to_thread(self.access.dm_grants)
+        if respect_schedule:
+            self._peer_polls = {grant: self._peer_polls[grant] for grant in grants if grant in self._peer_polls}
         for peer, revision in grants:
+            grant = (peer, revision)
+            due, delay = self._peer_polls.get(grant, (0, self.interval))
+            if respect_schedule and monotonic() < due:
+                continue
+            active = False
             try:
-                await self._poll_peer(runtime, peer, revision)
+                active = await self._poll_peer(runtime, peer, revision)
             except (OSError, ValueError, sqlite3.Error):
                 logger.warning("Bilibili DM conversation unavailable")
+            if respect_schedule:
+                delay = self.interval if active else min(self.idle_interval, delay * 2)
+                self._peer_polls[grant] = (monotonic() + delay, delay)
         if self.binding_reader is not None:
             await self.poll_bindings(runtime)
 
@@ -231,6 +246,7 @@ class BiliDmService:
             return
         poller = BiliPrivatePoller(self.inbox, fetch_page=self.fetch_page, authorize=authorize)
         await poller.poll(**scope, grant_revision=revision)
+        self.last_verified_poll = monotonic()
         async def handle(message, admission):
             if admission is None:
                 return
@@ -253,7 +269,7 @@ class BiliDmService:
         await asyncio.to_thread(runtime.identities.observe, account)
         runtime.identities.set_native_access(account, room, allowed=True)
         try:
-            await poller.deliver_ready(**scope, runtime=runtime, handle=handle, native=self.native)
+            return await poller.deliver_ready(**scope, runtime=runtime, handle=handle, native=self.native)
         finally:
             runtime.identities.set_native_access(account, room, allowed=False)
 
@@ -276,6 +292,12 @@ class WhalePrivateReader:
         from fat_fish.integrations.bilibili_read import _finish_blocking_read
 
         return await _finish_blocking_read(self._fetch, peer, cursor)
+
+    async def bot_follows(self, *, peer):
+        from fat_fish.integrations.bilibili_read import _finish_blocking_read
+
+        data = await _finish_blocking_read(self._request, peer, "", "relationship")
+        return data.get("bot_follows") is True
 
     async def refresh_relationship(self, access, *, peer, authorize=None):
         from fat_fish.integrations.bilibili_read import _finish_blocking_read

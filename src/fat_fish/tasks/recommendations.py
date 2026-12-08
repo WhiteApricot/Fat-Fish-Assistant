@@ -5,6 +5,7 @@ import os
 import re
 from zoneinfo import ZoneInfo
 
+from fat_fish.external_platform.authorization_expiry import parse_expiry
 from fat_fish.communication.model import Capability, ChatKind, NotSubmitted, Outgoing, key
 from fat_fish.external_platform.policy import Channel
 from fat_fish.external_platform.share import ShareDispatch
@@ -111,9 +112,8 @@ class ScheduledRecommendations:
         else:
             if len(args) == 5 and args[0] == "on":
                 _, timezone, starts, stops, expiration = args
-                if (not all(re.fullmatch(r"[0-9]{2}:[0-9]{2}", value) for value in (starts, stops))
-                        or time.fromisoformat(starts) >= time.fromisoformat(stops)):
-                    raise ValueError("Invalid recommendation window")
+                from fat_fish.tasks.activity_window import validate_window
+                validate_window(starts, stops)
                 cadence = {"starts": starts, "stops": stops}
                 channel = "here"
             elif len(args) in {4, 5} and args[0] == "at":
@@ -130,14 +130,13 @@ class ScheduledRecommendations:
             if not self.authorized(runtime, message, recipient):
                 raise PermissionError("Recommendation recipient lacks an active grant")
             zone = ZoneInfo(timezone)
-            expires = datetime.fromisoformat(expiration)
-            now = self.store.clock()
+            expires = parse_expiry(expiration, self.store.clock(), max_days=31)
             bot = os.getenv("FFA_BILI_BOT_UID")
-            if expires.tzinfo is None or not now < expires.timestamp() <= now + 31 * 86400 or not bot:
+            if not bot:
                 raise ValueError("Invalid recommendation lifetime or Bot")
             config = {"room": source.storage_key, "sender": message.sender.subject,
                       "timezone": zone.key, "channel": channel, **cadence,
-                      "expires": expires.timestamp(), "bot": bot}
+                      "expires": expires, "bot": bot}
             if channel in {"qq", "lark"} and channel != source.provider.platform:
                 account, destination = ShareDispatch(runtime, self.store).observed_messaging_route(
                     recipient, Channel(channel), source)
@@ -147,6 +146,7 @@ class ScheduledRecommendations:
         return self.store.recommendation_plans(recipient).get(recipient)
 
     def _window(self, config):
+        from fat_fish.tasks.activity_window import window
         now = self.store.clock()
         local = datetime.fromtimestamp(now, ZoneInfo(config["timezone"]))
         day = local.date().isoformat()
@@ -157,8 +157,7 @@ class ScheduledRecommendations:
                 return day, False, now  # DST skipped this local minute.
             end = start + _TIMED_GRACE_SECONDS
         else:
-            start = datetime.combine(local.date(), time.fromisoformat(config["starts"]), local.tzinfo).timestamp()
-            end = datetime.combine(local.date(), time.fromisoformat(config["stops"]), local.tzinfo).timestamp()
+            start, end = window(local, config["starts"], config["stops"])
         stop = min(end, config["expires"])
         return day, start <= now < stop, stop
 

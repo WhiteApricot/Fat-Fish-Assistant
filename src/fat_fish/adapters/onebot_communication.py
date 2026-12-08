@@ -195,6 +195,34 @@ class OneBotCommunication(AstrBotCommunication):
         return (self.bot in getattr(bot, "_wsr_api_clients", {})
                 and bool(getattr(bot, "_wsr_event_clients", ())))
 
+    async def policy_labels(self, groups, accounts):
+        if not await self.healthy():
+            return {}, {}
+        client = self.context.platform_instance().get_client()
+
+        async def names(action, wanted, id_key, *name_keys):
+            if not wanted:
+                return {}
+            rows = await client.call_action(action, self_id=int(self.bot))
+            if not isinstance(rows, list):
+                return {}
+            names = {}
+            for row in rows:
+                if not isinstance(row, dict) or (subject := str(row.get(id_key, ""))) not in wanted:
+                    continue
+                label = next((row[key] for key in name_keys if isinstance(row.get(key), str) and row[key].strip()), "")
+                if label:
+                    names[subject] = label
+            return names
+
+        groups_found, accounts_found = await asyncio.gather(
+            names("get_group_list", set(groups), "group_id", "group_name"),
+            names("get_friend_list", set(accounts), "user_id", "remark", "nickname"),
+            return_exceptions=True,
+        )
+        return (groups_found if isinstance(groups_found, dict) else {},
+                accounts_found if isinstance(accounts_found, dict) else {})
+
     async def group_members(self, event, message):
         from fat_fish.adapters.group_platform import GroupPlatform
 

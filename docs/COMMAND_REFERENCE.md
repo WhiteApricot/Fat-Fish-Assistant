@@ -19,7 +19,7 @@
 | 角色 | `/role`，管理者可在私聊申请 `/role grant 平台 实例 账号 member` |
 | 群准入 | 主人可在群内 @机器人并发送 `/whitelist add` 或 `/whitelist remove`。私聊也支持 `/whitelist list`、`/whitelist add 群号` 和 `/whitelist remove 群号`。 |
 | 群参与 | `/groupmode`，有权管理时可选择 `mention` 或 `smart` |
-| 确认 | 系统回执要求确认时，由同一账号在原会话发送 `/confirm` 或 `/cancel`。新请求替换此前的待确认操作。 |
+| 确认 | 系统回执要求确认时，由同一账号在原会话发送 `/confirm` 或 `/cancel`。预览送达后 90 秒内有效，超时自动取消。新的预览替换此前的待确认操作，无需输入内部编号。 |
 | 查询与更正 | `/memory search 关键词`、`/memory update 编号 新内容` |
 | 删除 | `/memory delete 编号`、`/memory reset`（范围重置需再次确认） |
 | 开关 | `/memory status`、`/memory on`、`/memory off` |
@@ -31,26 +31,26 @@
 
 | 操作 | 用法 |
 | --- | --- |
-| 提交和查看 | 主人可说「帮我在 B 站搜一下 DeepSeek」或使用 `/bili search <公开关键词>`。`/bili results` 显示最近结果，`/bili results next` 继续下一页，`/bili results cancel` 取消当前搜索。阅读时另发链接并说明要读，或用 `/bili read <B 站链接>`。其他读取任务可用 `/bili status <任务 ID>` 和 `/bili cancel <任务 ID>`。用 `/bili related <B 站 BV 链接>` 查询平台返回的相关视频，再用 `/bili results` 查看。用 `/bili creator <B 站链接>` 查看视频或动态作者的主页与公开活动，也可直接提供创作者主页。 |
+| 提交和查看 | 主人可说「帮我在 B 站搜一下 DeepSeek」或使用 `/bili search <公开关键词>`。完成后自动在原会话回复。`/bili results` 可再查看最近结果，`/bili results next` 请求下一页并等待自动回复，`/bili results cancel` 取消当前搜索。阅读时另发链接并说明要读，或用 `/bili read <B 站链接>`。其他读取任务可用 `/bili status <任务 ID>` 和 `/bili cancel <任务 ID>`。用 `/bili related <B 站 BV 链接>` 查询平台返回的相关视频，完成后在原会话自动回复。用 `/bili creator <B 站链接>` 查看视频或动态作者的主页与公开活动，也可直接提供创作者主页。结果提示可继续时，在原私聊用 `/bili creator next` 查看最新创作者查询的下一批，最多三批。 |
 | 按需阅读 | 在允许联网的私聊中发 B 站视频链接，并说明希望读字幕、弹幕、评论、楼中楼或封面。回复会区分原文、样本和不可访问的材料。 |
 | 定点推荐 | `/bili recommend at <IANA 时区> <HH:MM> <带时区到期时间> [here或qq或lark或bilibili_dm或bilibili_mention]`。仅发送给该订阅的当前接收者，B 站渠道需要该接收者的绑定及相应授权。 |
-| 定点日总结 | `/bili policy at <IANA 时区> <HH:MM> <带时区到期时间> <summary或highlight或both> [额度]`。默认关闭，主人启用后默认每日最多一篇，策略允许的发布无需逐条确认。 |
+| 定点日总结 | `/bili policy at <IANA 时区> <HH:MM> <带时区到期时间> <summary或highlight或both> [额度] [间隔天数]`。默认关闭，主人启用后默认每日最多一篇。定点设置可指定 1～31 天，间隔超过一天时每个发布日最多一篇。策略允许的发布无需逐条确认。 |
 | Word 修改稿 | 暂存预览期间发 `/bili publish word`。在原私聊发回同名 Word，或发送改名文件并附 `/bili publish import`。编辑稿确认后重新预览，再用 `/confirm`。 |
 | 视频证据 | `/bili comments <视频任务 ID> <页码> [hot或time]`、`/bili thread <评论样本任务 ID> <根评论 ID> <页码>`、`/bili subtitles <视频任务 ID> <分 P 编号> <list或语言> [开始秒 结束秒]` |
-| 兴趣和推荐 | `/bili interest mine` 管理自己的推荐兴趣，`/bili interest bot` 管理 FFA 探索兴趣。`/bili recommend` 在当前私聊返回一项已读内容。在本人 QQ 或飞书私聊可用 `/bili recommend on <IANA 时区> <开始 HH:MM> <结束 HH:MM> <带时区到期时间>` 开启主动推荐，最长 31 天，每天及滚动 24 小时最多一条。用 `/bili recommend status` 查询，`/bili recommend off` 停用。获准用户还需主人授予推荐能力。 |
+| 兴趣和推荐 | `/bili interest mine` 管理自己的推荐兴趣，`/bili interest bot` 管理肥鱼助手的探索兴趣。`/bili recommend` 在当前私聊返回一项已读内容。在本人 QQ 或飞书私聊可用 `/bili recommend on <IANA 时区> <开始 HH:MM> <结束 HH:MM> <带时区到期时间>` 开启主动推荐，指定日期时最长 31 天，也可填 permanent，每天及滚动 24 小时最多一条。用 `/bili recommend status` 查询，`/bili recommend off` 停用。获准用户还需主人授予推荐能力。 |
 | 接收者分享 | 当前接收者可在已认证私聊使用 `/bili share <qq\|lark\|bilibili_dm\|bilibili_mention>` 分享本人最新有效推荐。已有推送编号的旧命令仍可使用。选择的渠道须有唯一、已绑定且获准的会话或账号。公开 @ 受主人的互动总闸控制。B 站私信结果待对账时，可在原推送有效期内使用 `/bili share reconcile` 只读核验本人最近的待对账 B 站私信分享。 |
-| 探索 | 配置隔离 DSH 后使用 `/bili explore`，也可提供一个已授权探索的公开视频或动态链接。 `/bili schedule on <IANA 时区> <开始 HH:MM> <结束 HH:MM> <带时区的到期时间>` 设置日内窗口，`/bili schedule off` 关闭。 |
+| 探索 | 配置隔离 DeepSeek Harness 后使用 `/bili explore`，也可提供一个已授权探索的公开视频或动态链接。 `/bili schedule on <IANA 时区> <开始 HH:MM> <结束 HH:MM> <带时区的到期时间>` 设置日内窗口，`/bili schedule off` 关闭。 |
 | 自主日总结 | `/bili policy` 查看策略，`/bili policy reconcile` 只读核验待对账的自主日总结，`/bili policy off` 撤销。`/bili policy on <IANA 时区> <有时区的到期时间> <范围> [每日额度] [开始HH:MM 结束HH:MM]` 配置；范围为 summary、highlight 或 both。默认每日一篇，默认时段为授权时区 21:00 至当天结束。日总结会选一条当日公开阅读谈感想并附来源。缺少可用阅读概括时跳过。 |
-| 纯文本或图文动态 | 主人可直接请 FFA 起草日常动态，也可要求依据指定 B 站内容写感想。已有正文可用 `/bili publish draft <正文>`，可在同条私聊附 1–3 张图，也可明确说「用刚刚聊过的两张漫画发个B站动态」引用同一私聊近期由主人发送的图。完整预览会保留顺序。草稿正文统一以纯文本展示，支持普通换行和编号。完整预览送达后，在原私聊 90 秒内发送 `/confirm` 发布，或 `/cancel` 取消。要修订可说「把这条动态改得更简短」，收到新版后再确认。结果未知时用 `/bili publish reconcile` 进行本次运行的最近提交对账。 |
-| 编辑或删除已发布动态 | 主人在认证私聊使用 `/bili revise edit <动态链接> <新正文>` 或 `/bili revise delete <动态链接>`。此次变更单独预览，在送达后 90 秒内用 `/confirm` 执行，或 `/cancel` 取消。单图编辑保留原图。 |
+| 纯文本或图文动态 | 主人可直接请肥鱼助手起草日常动态，也可要求依据指定 B 站内容写感想。已有正文可用 `/bili publish draft <正文>`，可在同条私聊附 1–3 张图，也可明确说「用刚刚聊过的两张漫画发个B站动态」引用同一私聊近期由主人发送的图。完整预览会保留顺序。草稿正文统一以纯文本展示，支持普通换行和编号。完整预览送达后，在原私聊 90 秒内发送 `/confirm` 发布，或 `/cancel` 取消。要修订可说「把这条动态改得更简短」，收到新版后再确认。结果未知时用 `/bili publish reconcile` 进行本次运行的最近提交对账。 |
+| 编辑或删除已发布动态 | 主人在认证私聊使用 `/bili revise edit <动态链接> <新正文>` 或 `/bili revise delete <动态链接>`。此次变更单独预览，在送达后 90 秒内用 `/confirm` 执行，或 `/cancel` 取消。公开动态支持纯文本及 1–3 张原图。编辑正文时保留全部原图和顺序。 |
 | B 站公开视频音频转写 | 主人可使用 `/bili transcribe <已读短单分P视频任务ID> allow-upload`，同意将匿名可播放视频的开头最多 12 秒发送给已配置的 DeepSeek ASR。结果标为带明确覆盖范围的部分证据。 |
 | B 站公开视频画面分析 | 主人可使用 `/bili vision <已读短单分P视频任务ID> allow-upload`，同意将匿名可播放视频的四张抽样图片发送给已配置的视觉模型。结果提供采样点和模型观察。 |
 | B 站视频点赞 | 主人可使用 `/bili like status <已读视频任务ID>` 核验近期状态。实例配置并打开互动总闸后，可用 `/bili like add <已读视频任务ID>` 添加。通过 `/bili like pending` 或原操作的 `like reconcile` 命令处理待对账记录。 |
 | B 站动态点赞 | 对已核验的公开动态使用 `/bili like-dynamic status <已读动态任务ID>`。开启点赞实例能力和互动总闸后，可使用 `/bili like-dynamic add <已读动态任务ID>`。通过同命令的 `pending` 和 `reconcile` 处理待核验操作。 |
 | B 站收藏状态 | 主人可用 `/bili favorite-status <已读视频任务ID>` 检查已配置的 Bot 私有收藏夹是否包含指定视频。该指令只读取远端成员状态。主人开启实例收藏能力和互动总闸后，可用 `/bili favorite add <已读视频任务ID> <理由>` 添加。用 `/bili favorite pending` 找回待对账操作，并用同一操作的 `favorite reconcile` 参数核验。 |
-| B 站评论与回复 | 主人使用 `/bili comment draft <已读任务ID> <正文>` 或 `/bili comment reply <评论样本任务ID> <评论ID> <正文>`。使用 `/bili comment edit <新正文>` 修改当前预览，在原私聊 90 秒内用 `/confirm` 确认并尝试提交，或用 `/cancel` 取消。评论提交开启后，可用 `/bili reply-candidates <已读任务ID>` 查看该目标上已回读的近期直接回复或 @ 候选。候选检查只读。主人可用候选任务 ID 和其中的评论 ID 起草回复，仍走预览与确认。已开启自主互动和 DSH 时，主人可用 `/bili reply-auto <已读任务ID>` 发起一次自主候选检查，符合策略时可自动提交。用 `/bili reply-watch on <IANA时区> <开始HH:MM> <结束HH:MM> <带时区到期时间> <1至4个已读任务ID>` 设置定时检查，最长 31 天。`/bili reply-watch` 查看配置，`/bili reply-watch off` 撤销。回复发送前会重新核对公开父链。目标已不可见或归属不符时不会提交。结果未知时在同一私聊用 `/bili comment reconcile` 核验该会话的评论提交，优先核验尚未知的结果，重启后仍可查询。 |
+| 评论区自动回复 | 在「Bilibili → 互动」设定作者范围和陌生用户七天额度。旧版 `reply-watch` 链接及时间设置已停用。 |
 
-搜索仅返回候选。视频、图文动态及专栏可能只取得部分证据，具体范围以任务回执为准。动态发送和 B 站私信需要独立的 Bot 登录与相应能力配置，真实发布成功以平台回读为准。[Provider 配置与验收边界](developer/PROVIDER.md)
+搜索仅返回候选。视频、图文动态及专栏可能只取得部分证据，具体范围以任务回执为准。动态发送和 B 站私信需要独立的 Bot 登录与相应能力配置，真实发布成功以平台回读为准。主人在认证私聊发送 `/bili policy`，可查看当前 Bot 的动态写入风控或限流告警。[Bilibili 接入与运行限制](developer/PROVIDER.md)
 
 ## 会话与权限设置
 
@@ -68,4 +68,23 @@
 
 联网搜索和链接阅读使用 DeepSeek ChatBot 原生工具，并优先复用当前会话的官方 DeepSeek 聊天凭据。联网与自然语言管理的开关独立设置。[DeepSeek Web Tools](https://api-docs.deepseek.com/guides/web_tools/)
 
-安装本机 DSH 设置插件后，可在「设置 → Bilibili」管理同一套策略。插件的部署方法见 [Bilibili 设置插件](../examples/dsh/ffa-bilibili-settings/README.md)。
+- 互动模式可在「Bilibili → 互动」设置，也可用 `/bili interact full|restricted|off`。完全模式处理全天的公开互动，无需填写内容链接。受限模式覆盖 Bot 与指定作者的公开视频和动态。陌生用户默认滚动七天最多回复两条，Bot 已关注的账号不受此额度限制。禁用模式只显示模式选择。聊天、读取和独立日程仍可用。
+- 已形成有效内容卡的公开阅读才可触发自动评论。评论按账号与内容去重，受平台限流、账本未决状态及滚动额度限制。回复以核验过的公开通知与评论父链为依据，陌生人的 @ 仅能触发同一公开线程内的回应。
+- 日总结的定点周期可选每天、每两天或每周等。命令为 `/bili policy at <时区> <HH:MM> <带时区到期时间> <范围> [当日额度] [周期天数]`。跨日周期以授权当天为起点，每个周期最多一篇。首次配置默认使用本机时区。
+- 深读按问题启用所需证据。例如「看一下第二 P 的弹幕热区」会读取该分 P 的弹幕快照。硬字幕采样由 `/bili vision <已读视频任务 ID> allow-upload subtitle-strip` 单独触发。用 `storyboard` 可改为四格分镜。
+- 「聊天」集中设置全局联网、自然语言指令、聊天偏好与肥鱼助手自主兴趣。可开启自主学习。它从多篇已读公开内容中学习共同主题，不改变个人推荐兴趣。
+
+安装本机 DeepSeek Harness 设置插件后，可在「设置 → Bilibili」管理同一套策略。插件的部署方法见 [Bilibili 设置插件](../examples/dsh/ffa-bilibili-settings/README.md)。
+
+### 持续授权
+
+探索、推荐、评论监听和周期总结的到期参数接受 `permanent` 或「永久有效」。到期字段也可继续使用带时区的 ISO 日期。使用对应命令的 `off` 可随时停止；身份撤权、能力停用、频率限制和执行窗口仍然有效。待确认操作继续在 90 秒后过期。
+
+
+### B 站全天日程及 QQ 分享卡片
+
+定时探索可选择全天或指定时段，并设定每天最多探索 1 至 12 条。在允许时段内分散安排，每次最多读取一条，不补跑错过的时段。命令为 `/bili schedule on <时区> <开始HH:MM> <结束HH:MM或24:00> <到期时间或permanent> [每日条数]`。全天填写 `00:00 24:00`。每日推荐可选全天窗口，仍每天最多一次，也可继续选择每日定点。
+
+用 `/bili reply-policy` 查看回复规则，或用 `/bili reply-policy save <陌生用户七天额度> [作者UID…]` 保存。以 `0` 禁止对陌生用户自动回复。旧的定时链接监听已停用。
+
+从 Bilibili 手机客户端转发到 QQ 的卡片，若含有效公开链接或可识别的视频编号，会按普通 B 站链接处理。要获取完整摘要或指定弹幕、封面等证据，可继续用文字说明。

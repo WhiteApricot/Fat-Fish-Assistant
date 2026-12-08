@@ -1,6 +1,8 @@
 """Read-only Bilibili sources for the chat gateway."""
 import asyncio
+from collections import Counter
 from dataclasses import asdict
+from datetime import datetime, timezone
 from html.parser import HTMLParser
 import json
 from math import isfinite
@@ -10,6 +12,7 @@ import re
 import signal
 import subprocess
 import sys
+from unicodedata import category
 from urllib.error import HTTPError
 from xml.etree import ElementTree
 from urllib.parse import urljoin, urlsplit
@@ -22,6 +25,11 @@ from fat_fish.external_platform.tool_scratch import tool_scratch
 
 
 READ_CAPABILITIES = frozenset({ReadCapability.PUBLIC, ReadCapability.ACCOUNT})
+
+
+def evidence_collection_time():
+    """Record when Core acquires source evidence in UTC."""
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 def read_capability(reference):
@@ -467,7 +475,22 @@ def video_metadata(reference, document, tags):
             "parts": parts, "part_count": len(pages), "tags": labels}
 
 
-def project_danmaku(payload, cid, duration=None):
+def _danmaku_hotspots(rows, duration):
+    projected = [(int(stamp // 15) * 15, "".join(
+        char for char in body.casefold() if not char.isspace() and category(char)[0] not in {"P", "S"}
+    )) for stamp, body in rows]
+    frequencies = Counter(label for _, label in projected)
+    repeated = {label for label, count in frequencies.items() if count >= 20 and count * 10 > len(rows) * 3}
+    ordinary = Counter(bucket for bucket, label in projected if label and label not in repeated)
+    raw = Counter(bucket for bucket, _ in projected)
+    return [
+        {"start_seconds": start, "end_seconds": min(start + 15, duration or start + 15),
+         "count": raw[start], "effective_count": ordinary[start]}
+        for start in sorted(raw, key=lambda bucket: (-ordinary[bucket], bucket))[:5]
+    ]
+
+
+def project_danmaku(payload, cid, duration=None, *, hotspots=False):
     """Consume a bounded XML snapshot tied to the verified first part."""
     unavailable = {"status": "unavailable", "scope": "first_part"}
     if not isinstance(payload, dict) or not cid or payload.get("cid") != cid:
@@ -485,6 +508,7 @@ def project_danmaku(payload, cid, duration=None):
         return unavailable
     items = []
     invalid, limit = 0, 50
+    timed_rows = []
     rows = root.findall("d")
     for row in rows:
         try:
@@ -495,6 +519,8 @@ def project_danmaku(payload, cid, duration=None):
         if not 0 <= timestamp <= (duration if duration is not None else 1_000_000) or not row.text:
             invalid += 1
             continue
+        if hotspots:
+            timed_rows.append((timestamp, row.text[:200]))
         if len(items) < limit:
             items.append({"time_seconds": timestamp,
                           "text": _SENSITIVE_URL.sub("[已隐藏授权链接]", row.text)[:200]})
@@ -502,6 +528,8 @@ def project_danmaku(payload, cid, duration=None):
     return {"status": "sampled" if items else ("unavailable" if rows else "empty_snapshot"),
             "scope": "first_part", "cid": cid, "received": len(rows), "invalid": invalid, "items": items,
             "truncated": len(rows) - invalid > len(items),
+            **({"hotspots": _danmaku_hotspots(timed_rows, duration),
+                "hotspot_scope": "仅按可访问快照计数。排序滤除疑似重复刷屏，保留每段原始数。"} if hotspots else {}),
             "observed_sample": {"start_seconds": min(timestamps, default=None),
                                 "end_seconds": max(timestamps, default=None), "count": len(timestamps)}}
 
@@ -556,7 +584,8 @@ def subtitle_track(cli, reference, home, language):
         if len(data) > 2_000_000:
             return None
         try:
-            return project_subtitle_track(json.loads(data), language)
+            track = project_subtitle_track(json.loads(data), language)
+            return {**track, "collected_at": evidence_collection_time()} if track else None
         except (UnicodeError, ValueError):
             return None
 
@@ -606,7 +635,8 @@ def read_comment_page(cli, reference, aid, home, *, page=1, sort="hot"):
     if result.returncode or len(result.stdout) > 64000:
         return None
     try:
-        return project_comment_page(json.loads(result.stdout), reference, aid, page=page, sort=sort)
+        evidence = project_comment_page(json.loads(result.stdout), reference, aid, page=page, sort=sort)
+        return {**evidence, "collected_at": evidence_collection_time()} if evidence else None
     except (UnicodeError, ValueError):
         return None
 
@@ -638,7 +668,8 @@ async def read_public_comments(reference, tool, target):
         evidence = await _finish_blocking_read(read_page)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         evidence = None
-    return ({**evidence, "comment_target": target, "authentication": "anonymous"} if evidence else
+    return ({**evidence, "comment_target": target, "authentication": "anonymous",
+             "collected_at": evidence_collection_time()} if evidence else
             {"status": "unavailable", "reason": "无法核验当前内容的公开评论页"})
 
 
@@ -689,6 +720,8 @@ async def read_target_thread(target, aid, root, *, page, comment_type=1):
         result = await _finish_blocking_read(read_page)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         result = None
+    if result:
+        result["collected_at"] = evidence_collection_time()
     return {"source": asdict(reference), "comment_target": {"oid": aid, "type": comment_type},
             **(result or {"status": "unavailable", "reason": "无法取得与目标内容和根评论匹配的匿名楼中楼证据"})}
 
@@ -750,6 +783,7 @@ def read_whale(reference, cli, include_comments=False):
                 or metadata["first_cid"] != evidence["metadata"]["first_cid"]):
             return {"status": "unavailable", "reason": "视频工具返回的分 P 标识不一致"}
         evidence["metadata"].update(metadata)
+    evidence["collected_at"] = evidence_collection_time()
     track = evidence.get("subtitles")
     if track and track["language"]:
         try:
@@ -766,6 +800,8 @@ def read_whale(reference, cli, include_comments=False):
     parts = evidence["metadata"].get("parts")
     evidence["danmaku"] = project_danmaku(document.get("danmaku"), evidence["metadata"]["first_cid"],
                                           parts[0]["duration_seconds"] if parts else None)
+    if evidence["danmaku"]["status"] in {"sampled", "empty_snapshot"}:
+        evidence["danmaku"]["collected_at"] = evidence["collected_at"]
     evidence["coverage"] += {
         "sampled": " 弹幕时间窗仅表示首分 P 返回样本的最早与最晚时间，不代表连续覆盖。",
         "empty_snapshot": " 本次首分 P 弹幕快照为空。",
@@ -866,7 +902,8 @@ async def read_target_subtitles(target, *, part, cid, language, start_seconds=No
                 or any(not isinstance(item, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,24}", item) for item in languages)
                 or len(set(languages)) != len(languages)):
             return None
-        result = {"available_languages": languages, "track_list_truncated": truncated}
+        result = {"available_languages": languages, "track_list_truncated": truncated,
+                  "collected_at": evidence_collection_time()}
         status = data.get("status")
         if status == "tracks_listed" and language == "list":
             return {"status": status, **result}
@@ -1041,6 +1078,8 @@ def read_public_video_part(reference, part, *, include_incomplete=False):
             if (sampled and any(cue["text"].strip() for cue in sampled["sample"])
                     and all(cue["end_seconds"] <= part["duration_seconds"] + .5 for cue in sampled["sample"])):
                 projected["subtitles"] = sampled
+        if "subtitles" in projected:
+            projected["subtitles"]["collected_at"] = evidence_collection_time()
         return projected
     except BiliTrafficPaused:
         return {"subtitle_read": "cooldown"}
@@ -1077,6 +1116,7 @@ def read_public_video(reference, read_subtitles=False):
     metadata["part_count"] = part_count
     description = video.get("desc")
     evidence = {"status": "partial", "authentication": "anonymous", "metadata": metadata,
+                "collected_at": evidence_collection_time(),
                 "description": _SENSITIVE_URL.sub("[已隐藏授权链接]", description[:5000])
                 if isinstance(description, str) else "",
                 "coverage": "仅核实公开视频元数据和简介，未读取字幕、视频画面、音频或互动区。"}
@@ -1135,6 +1175,8 @@ async def read(reference, *, include_comments=False, owner_dynamic=False, public
                         result["authenticated_read_status"] = (
                             "body_missing" if authenticated["status"] == "partial" else "unavailable"
                         )
+                if result["status"] in {"partial", "complete"}:
+                    result["collected_at"] = evidence_collection_time()
                 if include_comments and result["status"] in {"partial", "complete"}:
                     result["comments"] = (await read_public_comments(reference, cli, public_comment_target)
                                           if public_comment_target else {"status": "target_unverified"})
@@ -1145,6 +1187,8 @@ async def read(reference, *, include_comments=False, owner_dynamic=False, public
                 result = await _finish_blocking_read(read_whale, reference, os.getenv("FFA_BILI_WHALE_CLI"), include_comments)
         else:
             result = await _finish_blocking_read(read_article, reference)
+            if result["status"] in {"partial", "complete"}:
+                result["collected_at"] = evidence_collection_time()
     except HTTPError as error:
         result = {"status": "unavailable", "reason": f"专栏 HTTP {error.code}，未继续访问"}
     except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -1153,6 +1197,8 @@ async def read(reference, *, include_comments=False, owner_dynamic=False, public
 
 
 async def read_target(target, *, include_comments=False, owner_dynamic=False, public_only=False, read_subtitles=False):
+    if os.getenv("FFA_BILI_RUNTIME_DISABLED") == "1":
+        raise PermissionError("Bilibili 未启动")
     reference = resolve(target)
     if reference is None:
         raise ValueError("Unsupported Bilibili source")

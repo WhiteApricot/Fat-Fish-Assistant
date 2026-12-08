@@ -240,7 +240,8 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
                 route, = routes
                 reference = route.reference
                 if (reference is None and route.platform == "bilibili" and route.available
-                        and (explicit_read or reads_content_question or reads_video_focus)):
+                        and (explicit_read or reads_content_question or reads_video_focus
+                             or event.get_extra("_ffa_qq_bili_card_link") == targets[0])):
                     from fat_fish.integrations.bili_shortlink import expand_bilibili_shortlink
 
                     def shortlink_allowed():
@@ -265,6 +266,14 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
                             target, focus, part_number, account_reads=account_reads, allowed=allowed,
                             cover_attachment=lambda image, check: _attach_cover(event, request, image, check),
                         )
+                elif reference.kind == "video" and explicit_read and on_read is not None:
+                    async def scoped_reader(target):
+                        public = await bilibili_read.read_target(target, public_only=True, read_subtitles=True)
+                        if not allowed():
+                            raise PermissionError("Bilibili read authorization changed")
+                        if json.loads(public).get("status") == "complete" or not account_reads:
+                            return public
+                        return await bilibili_read.read_target(target)
 
                 platform_request = ReadRequest(route.platform, conversation, reference.url, route.capability)
                 try:
@@ -295,6 +304,19 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
                     try:
                         await on_read(reference.url, title, f"已阅读公开文字动态《{title}》。",
                                       (excerpt,) if excerpt else (), allowed)
+                    except Exception as exc:
+                        logger.warning("FFA Bilibili content receipt handoff failed (%s)", type(exc).__name__)
+                if (route.platform == "bilibili" and on_read is not None and explicit_read and allowed()
+                        and reference.kind == "video" and payload.get("status") == "complete"
+                        and payload.get("authentication") == "anonymous"
+                        and payload.get("reading_mode") == "public_subtitles"
+                        and payload.get("source", {}).get("url") == reference.url):
+                    title = payload.get("metadata", {}).get("title")
+                    if not isinstance(title, str) or not title.strip() or contains_secret(title):
+                        title = "B 站公开视频"
+                    title = title[:100]
+                    try:
+                        await on_read(reference.url, title, f"已读完《{title}》的公开字幕。", (), allowed)
                     except Exception as exc:
                         logger.warning("FFA Bilibili content receipt handoff failed (%s)", type(exc).__name__)
                 if not allowed():

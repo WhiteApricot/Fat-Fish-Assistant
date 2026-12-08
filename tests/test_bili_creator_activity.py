@@ -1,4 +1,4 @@
-"""Verify bounded creator activity coverage without claiming pagination support."""
+"""Verify bounded creator activity coverage and its scoped continuation."""
 import json
 from pathlib import Path
 import shutil
@@ -39,7 +39,7 @@ class CreatorActivityTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("需要阅读某条动态", rendered)
 
     @unittest.skipUnless(shutil.which("node"), "Requires BiliWhale Node runtime")
-    async def test_bridge_uses_one_credential_free_request_and_does_not_forward_an_opaque_cursor(self):
+    async def test_bridge_uses_one_credential_free_request_per_page_and_stops_repeated_offsets(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         lib = root / "lib"
         lib.mkdir()
@@ -50,14 +50,17 @@ class CreatorActivityTests(unittest.IsolatedAsyncioTestCase):
             """let calls = 0
 globalThis.fetch = (input, options) => {
   const headers = new Headers(options.headers)
-  if (++calls !== 1 || String(input) !== 'https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space?host_mid=42'
+  const offset = process.argv[4]
+  const expected = 'https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space?host_mid=42'
+    + (offset ? '&offset=fixture-offset' : '')
+  if (++calls !== 1 || String(input) !== expected
       || options.redirect !== 'error' || options.credentials !== 'omit' ||
       headers.has('cookie') || headers.has('authorization') || headers.has('proxy-authorization')) {
     throw Error('unexpected first batch request')
   }
   const item = (id, uid) => ({id_str:id,type:'DYNAMIC_TYPE_WORD',
     modules:{module_author:{mid:uid,name:'Fixture',pub_ts:1760000000}}})
-  return Response.json({code:0,data:{has_more:true,offset:'opaque-cursor-must-not-leak',
+  return Response.json({code:0,data:{has_more:true,offset:'fixture-offset',
     items:[item('11',42),item('11',42),item('12',43),...['13','14','15','16','17','18'].map(id => item(id,42))]}})
 }
 """,
@@ -72,4 +75,14 @@ globalThis.fetch = (input, options) => {
         projected = json.loads(result.stdout)
         self.assertEqual([row["id"] for row in projected["rows"]], ["11", "13", "14", "15", "16", "17"])
         self.assertEqual((projected["received"], projected["examined"]), (9, 8))
-        self.assertNotIn("opaque-cursor", result.stdout)
+        self.assertEqual(projected["next_offset"], "fixture-offset")
+        continuation = subprocess.run(
+            ["node", "--import", hook.as_uri(), str(bridge), str(root), "42", projected["next_offset"]],
+            cwd=root, capture_output=True, encoding="utf-8", timeout=10, check=True,
+        )
+        self.assertNotIn("next_offset", json.loads(continuation.stdout))
+        invalid = subprocess.run(
+            ["node", "--import", hook.as_uri(), str(bridge), str(root), "42", "x&host_mid=43"],
+            cwd=root, capture_output=True, encoding="utf-8", timeout=10,
+        )
+        self.assertEqual(invalid.returncode, 2)

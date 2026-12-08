@@ -866,10 +866,29 @@ class MemoryRuntime:
                         True, scope.namespace, row["revision"], source_ref=row["url"],
                         card_id=row["id"], card_version=row["version"], synopsis=synopsis or None)
 
+    async def indexed_read(self, scope, source_event, url):
+        """Require the active Card and its indexed memory for this exact reading event."""
+        if not self.ready or not self.allow_cards:
+            return False
+
+        def read():
+            rows = self._public_card_snapshot("""
+                SELECT c.*, p.memory, j.event, j.occurred, j.authorization_ref, j.principal, s.revision
+                FROM content_card c JOIN publication p USING(operation,scope)
+                JOIN job j USING(operation) JOIN policy s ON s.scope=c.scope
+                WHERE c.scope=? AND j.event=? AND c.url=? AND j.kind='content_read'
+                  AND p.visible=1 AND s.enabled=1
+            """, (scope.namespace, source_event, url))
+            return any(self._unexpired(row["expires"])
+                       and self._source_allowed(row["authorization_ref"], row["principal"])
+                       and self._public_card_evidence(scope, row) is not None for row in rows)
+
+        return await asyncio.to_thread(read)
+
     async def daily_read_cards(self, scope, start, end):
-        """Read bounded, indexed public experiences within the given local-day interval."""
+        """Read bounded, indexed public experiences within the given calendar interval."""
         if (not self.ready or not self.allow_cards or scope.kind != "public"
-                or not 0 <= start < end or end - start > 26 * 3600):
+                or not 0 <= start < end or end - start > 32 * 86400):
             return ()
 
         def read():

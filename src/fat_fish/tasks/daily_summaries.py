@@ -2,7 +2,7 @@
 
 import asyncio
 import re
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from hashlib import sha256
 from zoneinfo import ZoneInfo
 
@@ -31,10 +31,15 @@ class DailySummaries:
         midnight = datetime.combine(date, time.min, zone).timestamp()
         next_day = datetime.combine(date + timedelta(days=1), time.min, zone).timestamp()
         schedule = policy["schedule"]
-        starts = datetime.combine(date, time.fromisoformat(schedule["starts"]), zone).timestamp()
+        clock = time.fromisoformat(schedule["starts"])
+        starts = datetime.combine(date, clock, zone).timestamp()
+        interval = schedule.get("interval_days", 1)
+        if interval > 1:
+            midnight = datetime.combine(date - timedelta(days=interval), clock, zone).timestamp()
         stops = (datetime.combine(date, time.fromisoformat(schedule["stops"]), zone).timestamp()
                  if schedule["stops"] else next_day)
-        return date, midnight, min(next_day, now), starts, min(stops, policy["expires"])
+        evidence_end = min(starts, now) if interval > 1 else min(next_day, now)
+        return date, midnight, evidence_end, starts, min(stops, policy["expires"])
 
     def _current(self, owner, bot):
         if not owner or not bot or self.owner() != owner or self.bot() != bot:
@@ -44,7 +49,13 @@ class DailySummaries:
             return None
         now = self.ledger.clock()
         day, _, _, starts, stops = self._window(policy, now)
-        if not starts <= now < stops or not self.authorize(owner, policy["schedule"]):
+        schedule = policy["schedule"]
+        interval = schedule.get("interval_days", 1)
+        if interval > 1:
+            offset = (day - date.fromisoformat(schedule["anchor"])).days
+            if offset < 0 or offset % interval:
+                return None
+        if not starts <= now < stops or not self.authorize(owner, schedule):
             return None
         return policy, day, stops
 

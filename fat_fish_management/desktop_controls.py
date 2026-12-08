@@ -1,0 +1,256 @@
+"""Trusted local DSH launch actions. Credentials stay in the OS user session."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import shutil
+import socket
+import sys
+import time
+
+
+def runtime_environment(instance, environment):
+    path = instance / "private/ffa-bilibili-runtime.json"
+    if not path.is_file():
+        return
+    values = json.loads(path.read_text(encoding="utf-8"))
+    if (not isinstance(values, dict) or len(values) > 64 or any(
+        not (key in {"FASTEMBED_CACHE_PATH", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"}
+             or key.startswith(("FFA_BILI_", "FFA_DSH_BILI_")) and
+             not any(word in key for word in ("TOKEN", "PASSWORD", "COOKIE", "SECRET", "_KEY")))
+        or not isinstance(value, str) or not value or len(value) > 1000 or "\x00" in value
+        for key, value in values.items()
+    )):
+        raise ValueError("Invalid local Bilibili runtime settings")
+    for key, value in values.items():
+        environment.setdefault(key, value)
+    if values.get("FFA_BILI_RUNTIME_DISABLED") == "1":
+        environment["FFA_BILI_RUNTIME_DISABLED"] = "1"
+        for key in tuple(environment):
+            if key.startswith("FFA_BILI_ENABLE_"):
+                environment[key] = "0"
+
+
+def open_loopback(url):
+    from urllib.parse import urlsplit
+
+    address = urlsplit(url)
+    if address.scheme != "http" or address.hostname != "127.0.0.1" or address.username is not None:
+        raise ValueError("Local management page required")
+    if os.name == "nt":
+        os.startfile("microsoft-edge:" + url)
+    else:
+        import webbrowser
+
+        if not webbrowser.open(url):
+            raise RuntimeError("No desktop browser available")
+
+
+def ensure_snowluma(requested_port, installation):
+    from fat_fish_management import snowluma
+    from fat_fish_management.errors import Fault
+
+    port = requested_port
+    if installation is not None:
+        installation = installation.resolve(strict=True)
+        record = snowluma.launcher_record(installation)
+        recorded = record.get("port")
+        if type(recorded) is int and 1024 <= recorded <= 65535:
+            port = recorded
+    state = snowluma.webui_state(port)
+    if state == "not_listening" and installation is not None:
+        config = json.loads((installation / "installation.json").read_text(encoding="utf-8"))
+        details = config.get("components", {}).get("snowluma", {})
+
+        def write_record(path, fields):
+            pending = path.with_suffix(".pending")
+            pending.write_text(json.dumps(fields), encoding="utf-8")
+            pending.replace(path)
+
+        try:
+            snowluma.launch(installation, details, port, write_record,
+                            background_log=installation / "snowluma-desktop.log")
+        except Fault:
+            # An official launch may already be starting. Open only after its page responds.
+            pass
+    deadline = time.monotonic() + 12
+    while state in {"not_listening", "unverified"} and time.monotonic() < deadline:
+        time.sleep(.4)
+        state = snowluma.webui_state(port)
+    if state != "reachable":
+        raise RuntimeError("SnowLuma loopback management page not ready")
+    return port
+
+
+def desktop_health(instance, requested_port, installation):
+    """Read process and connection evidence without changing service state."""
+    from fat_fish_management import snowluma
+    from fat_fish_management.connection_health import read_connection
+    from fat_fish_management.desktop_platforms import read_selection
+    from fat_fish_management.manage import process
+
+    writer = process(instance)
+    protocol = read_connection(instance) if writer is not None else {}
+    port = requested_port
+    if installation is not None:
+        recorded = snowluma.launcher_record(installation).get("port")
+        if type(recorded) is int and 1024 <= recorded <= 65535:
+            port = recorded
+    snow = snowluma.webui_state(port)
+    dashboard = False
+    if writer is not None:
+        try:
+            config = json.loads((instance / "data/cmd_config.json").read_text(encoding="utf-8-sig"))
+            port_value = int(config["dashboard"]["port"])
+            with socket.create_connection(("127.0.0.1", port_value), timeout=.3):
+                dashboard = True
+        except (OSError, ValueError, KeyError):
+            pass
+    env = dict(os.environ)
+    runtime_environment(instance, env)
+    profile = Path(env.get("FFA_BILI_WHALE_PROFILE_DIR") or ".")
+    ffmpeg = shutil.which("ffmpeg", path=str(instance / "bin") + os.pathsep + env.get("PATH", ""))
+    return {"pid": writer.pid if writer else None, "dashboard": dashboard,
+            "platforms": read_selection(instance)[2],
+            "bili_data": profile.is_absolute() and profile.is_dir() and os.access(profile, os.W_OK),
+            "bili_media": ffmpeg is not None,
+            "qq": ("ready" if protocol.get("connected") is True else
+                   "offline" if protocol.get("qq_online") is False else "unknown"),
+            "snowluma": {"reachable": "ready", "not_listening": "offline"}.get(snow, "unknown")}
+
+
+def open_snowluma(instance, port):
+    url = f"http://127.0.0.1:{port}/"
+    credential = instance / "private/snowluma-console.dpapi"
+    if os.name != "nt" or not credential.is_file():
+        open_loopback(url)
+        return
+    from fat_fish.core.local_credentials import _crypt
+
+    password = _crypt(credential.read_bytes(), True).decode("utf-8")
+    script = Path(__file__).with_name("snowluma_autofill.ps1")
+    command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-File", str(script), "-Port", str(port)]
+    open_loopback(url)
+    try:
+        subprocess.run(command, input=password, encoding="utf-8", stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=14, creationflags=subprocess.CREATE_NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        return
+
+
+def enroll_snowluma(instance, port):
+    from getpass import getpass
+    from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+    from fat_fish.core.local_credentials import _crypt
+
+    class NoRedirect(HTTPRedirectHandler):
+        def redirect_request(self, *_):
+            raise ValueError("Unexpected SnowLuma login redirect")
+
+    password = getpass("SnowLuma 控制台密码：")
+    if not password or len(password) > 256:
+        raise ValueError("Invalid console password")
+    url = f"http://127.0.0.1:{port}/api/login"
+    request = Request(url, data=json.dumps({"password": password}).encode(),
+                      headers={"Content-Type": "application/json"})
+    with build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=8) as response:
+        if response.geturl() != url or json.load(response).get("success") is not True:
+            raise ValueError("SnowLuma did not accept this password")
+    destination = instance / "private/snowluma-console.dpapi"
+    pending = destination.with_suffix(".pending")
+    pending.write_bytes(_crypt(password.encode("utf-8")))
+    pending.replace(destination)
+    print("SnowLuma 控制台密码已通过 Windows 加密保存。")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=("start", "restart", "stop", "astrbot", "snowluma", "snowluma-credential", "snowluma-start", "health"))
+    parser.add_argument("--instance", required=True, type=Path)
+    parser.add_argument("--snowluma-port", type=int, default=5099)
+    parser.add_argument("--snowluma-root", type=Path)
+    parser.add_argument("--select-platforms", action="store_true")
+    parser.add_argument("--platform", action="append", default=[], choices=("qq", "lark", "bilibili"))
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parents[1]
+    sys.path[:0] = [str(root), str(root / "src")]
+    from fat_fish_management.instance import require_verified_instance
+    from fat_fish_management.manage import process, start, stop
+    from fat_fish_management.dashboard_login import DashboardLoginRequired, DashboardTwoFactorRequired, login_url
+
+    instance = args.instance.resolve(strict=True)
+    require_verified_instance(instance)
+    if args.action == "health":
+        print(json.dumps(desktop_health(instance, args.snowluma_port, args.snowluma_root)))
+        return
+    if args.action in {"start", "restart", "stop"}:
+        from fat_fish_management.connection_health import read_connection
+        from fat_fish_management.desktop_platforms import read_selection, save_selection
+        from fat_fish_management.lifecycle_lock import exclusive
+
+        snow_port = None
+        result = None
+        with exclusive(instance, ".desktop-platform-lock"):
+            native, environment, status = read_selection(instance)
+            desired = args.platform if args.select_platforms else status["enabled"]
+            if len(desired) != len(set(desired)) or not set(desired) <= set(status["configured"]):
+                raise ValueError("Invalid desktop platform selection")
+            changed = set(desired) != set(status["enabled"])
+            if args.action == "stop":
+                if process(instance) is not None:
+                    stop(instance)
+                return
+            if "qq" in desired and args.snowluma_root is not None:
+                try:
+                    snow_port = ensure_snowluma(args.snowluma_port, args.snowluma_root)
+                except (OSError, RuntimeError, ValueError):
+                    result = "snow_unavailable"
+            if process(instance) is not None and (args.action == "restart" or changed):
+                stop(instance)
+            if changed:
+                save_selection(instance, native, environment, desired, status["configured"])
+            if process(instance) is None:
+                start(instance, Path(sys.executable))
+            if snow_port is not None and not read_connection(instance).get("connected"):
+                from fat_fish_management.snowluma import wait_for_connection
+                if not wait_for_connection(lambda: read_connection(instance), 8).get("connected"):
+                    try:
+                        open_snowluma(instance, snow_port)
+                        result = "snow_login"
+                    except (OSError, RuntimeError, ValueError):
+                        result = "snow_unavailable"
+        if result:
+            print("DESKTOP_RESULT:" + result, flush=True)
+        return
+    if args.action == "snowluma-start":
+        ensure_snowluma(args.snowluma_port, args.snowluma_root)
+        return
+    if args.action in {"snowluma", "snowluma-credential"}:
+        if not 1 <= args.snowluma_port <= 65535:
+            raise ValueError("Invalid SnowLuma port")
+        if args.action == "snowluma-credential":
+            enroll_snowluma(instance, args.snowluma_port)
+        else:
+            open_snowluma(instance, ensure_snowluma(args.snowluma_port, args.snowluma_root))
+        return
+    if process(instance) is None:
+        raise RuntimeError("Start AstrBot before opening the dashboard")
+    try:
+        url = login_url(instance)
+    except DashboardTwoFactorRequired as challenge:
+        url = challenge.url
+    except DashboardLoginRequired:
+        port = int(json.loads((instance / "data/cmd_config.json").read_text(encoding="utf-8-sig"))["dashboard"]["port"])
+        url = f"http://127.0.0.1:{port}/"
+    open_loopback(url)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+        if isinstance(error, ValueError) and str(error).startswith("AstrBot 管理端口 "):
+            print("DESKTOP_RESULT:dashboard_port", flush=True)
+        raise SystemExit(1)

@@ -337,6 +337,14 @@ class Mem0GatewayMemory:
         )
         return await runtime.submit(feedback)
 
+    async def card_indexed(self, message, principal, target, event_id, *, exploration):
+        runtime = self.runtime
+        bot = os.getenv("FFA_BILI_BOT_UID")
+        if runtime is None or not bot:
+            return False
+        scope = self.public_scope(self.bot_experience_subject(bot)) if exploration else self.scope(message.conversation, principal)
+        return await runtime.indexed_read(scope, event_id, target)
+
     async def read_completed(self, event, url, title, summary, excerpts, verify):
         runtime = self.runtime
         if runtime is None:
@@ -350,11 +358,15 @@ class Mem0GatewayMemory:
         source = self.source_id(message.conversation, message.event_id)
         receipt = hashlib.sha256(key(source, url).encode()).hexdigest()
         if summary:
-            await runtime.submit(SourceEvent(
+            status = await runtime.submit(SourceEvent(
                 receipt, scope, summary, admission.principal_id, source_kind="content_read",
                 role="confirmed", occurred_at=message.timestamp, source_ref=url, delivery_ref=source,
                 authorization_ref=self.authorization_ref(message), card=ContentCard(title, summary, url, excerpts=excerpts),
             ))
+            if status in {"accepted", "duplicate"} and await asyncio.to_thread(verify):
+                callback = getattr(self, "requested_card", None)
+                if callback is not None:
+                    await callback(message, admission.principal_id, url, receipt)
         # The personal public-experience scope retains its existing grant boundary.
         if scope.kind == "private":
             public = self.public_scope(admission.principal_id)

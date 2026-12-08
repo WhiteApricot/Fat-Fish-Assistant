@@ -175,7 +175,7 @@ def guidance(instance, port):
             ]}
 
 
-def launch(root, info, port, write_json):
+def launch(root, info, port, write_json, *, background_log=None):
     check_port(port)
     if not info.get('installed'):
         raise Fault('needs_input', '请先获取并登记 SnowLuma 官方发行包。')
@@ -191,7 +191,8 @@ def launch(root, info, port, write_json):
         raise Fault('busy', '上次打开的 SnowLuma Launcher 仍在运行。请完成官方界面操作或关闭旧窗口。')
     if webui_state(port) != 'not_listening':
         raise Fault('busy', 'SnowLuma WebUI 端口已被占用或无法确认。请先检查官方窗口和端口。')
-    proc = windows.launch_snowluma(path, lock['launcher'], port)
+    options = {} if background_log is None else {'background_log': background_log}
+    proc = windows.launch_snowluma(path, lock['launcher'], port, **options)
     created = windows.running_process_creation(proc.pid)
     write_json(record_path, {'pid': proc.pid, 'created': created, 'port': port, 'path': str(path)})
     return {'state': 'waiting_for_user', 'webui_url': webui_url(port),

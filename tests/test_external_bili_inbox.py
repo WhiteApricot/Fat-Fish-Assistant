@@ -180,6 +180,42 @@ class BiliIdentityBindingTests(unittest.IsolatedAsyncioTestCase):
 
 
 class BiliPollerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_background_polling_backs_off_per_grant_and_resumes_after_delivery(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.external_platform.bili_poller import BiliDmService
+
+        grants = [("123", 1), ("456", 1)]
+        access = SimpleNamespace(bot="789", closed_dm_grants=lambda: (), dm_grants=lambda: tuple(grants))
+        service = BiliDmService(instance="fixture", access=access, inbox=None, fetch_page=None,
+                                authorize_scope=None, handle=None, interval=15, binding_reader=AsyncMock())
+        runtime = object()
+        service._poll_peer = AsyncMock(side_effect=lambda _, peer, revision: peer == "456" or revision == 2)
+        service.poll_bindings = AsyncMock()
+
+        with patch("fat_fish.external_platform.bili_poller.monotonic", return_value=100) as clock:
+            async def poll_at(now):
+                clock.return_value = now
+                service._poll_peer.reset_mock()
+                await service.poll_once(runtime, respect_schedule=True)
+                return [(call.args[1], call.args[2]) for call in service._poll_peer.await_args_list]
+
+            self.assertEqual(await poll_at(100), [("123", 1), ("456", 1)])
+            self.assertEqual(await poll_at(115), [("456", 1)])
+            self.assertEqual(await poll_at(130), [("123", 1), ("456", 1)])
+            self.assertEqual(await poll_at(190), [("123", 1), ("456", 1)])
+            self.assertEqual(await poll_at(310), [("123", 1), ("456", 1)])
+            self.assertEqual(await poll_at(489), [("456", 1)])
+            self.assertEqual(await poll_at(490), [("123", 1)])
+            service._poll_peer.side_effect = None
+            service._poll_peer.return_value = True
+            self.assertEqual(await poll_at(670), [("123", 1), ("456", 1)])
+            self.assertEqual(await poll_at(685), [("123", 1), ("456", 1)])
+            grants[0] = ("123", 2)
+            self.assertEqual(await poll_at(686), [("123", 2)])
+
+        self.assertEqual(service.poll_bindings.await_count, 10)
+
     async def test_baseline_then_withdrawal_and_late_page(self):
         from unittest.mock import AsyncMock
         from fat_fish.external_platform.bili_poller import BiliPrivatePage, BiliPrivatePoller

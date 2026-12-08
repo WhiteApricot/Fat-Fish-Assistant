@@ -42,3 +42,5 @@
 - 如需让长连接上的飞书撤回同步到 FFA 统一记忆，请在开放平台订阅 `im.message.recalled_v1`，授予读取消息所需的权限并发布新版。撤回按原消息的会话和作者匹配，适用于启用该版本后已由 FFA 接收并登记的消息。旧消息可以通过当前会话的记忆管理功能处理。[飞书消息事件与权限](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1)
 
 如果飞书没有送达撤回事件，请用 [记忆管理命令](MEMORY.md)核对并删除相关记录。
+
+飞书的群准入也可在 DeepSeek Harness「聊天」里选择该飞书实例后管理。群内权限和飞书接口授权仍按上述条件执行。

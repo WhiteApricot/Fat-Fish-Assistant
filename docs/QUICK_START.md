@@ -41,3 +41,5 @@ AstrBot Dashboard 用户名为 `astrbot`。首次启动时，肥鱼助手会用�
 ## 迁移到新主机
 
 **Migrate-Fat-Fish-Assistant.cmd** 处理 FFA 自有数据。SnowLuma 由用户在源端通过官方方式停止，并在目标端通过官方流程重新接入。操作范围和源实例暂停要求见 [迁移指南](MIGRATION.md)。
+
+已安装 DeepSeek Harness 本机设置插件时，也可在「设置 → 聊天」启动肥鱼助手及打开本机控制台。双击脚本的启动方式继续可用。 [运维指南](OPERATIONS.md#deepseek-harness-桌面管理)

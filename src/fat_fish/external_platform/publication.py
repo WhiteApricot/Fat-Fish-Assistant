@@ -104,12 +104,17 @@ class PublicationStore:
 
     def save(self, owner, operation, payload, *, previous_version, image=None):
         if isinstance(payload, dict) and (
-                payload.get("kind") == "bilibili_dynamic_image" or "original_image" in payload):
+                payload.get("kind") == "bilibili_dynamic_image" or "original_image" in payload
+                or "original_images" in payload):
             from fat_fish.external_platform.image_publication import image_description, image_group_description
 
             if payload.get("kind") == "bilibili_dynamic_image":
                 assets = image_group_description(image)
                 expected = bool(assets) and payload.get("media") == assets
+            elif "original_images" in payload:
+                assets = image_group_description(image)
+                expected = (len(assets) >= 2 and payload.get("preview_assets") == assets
+                            and payload.get("kind") in {"bilibili_dynamic_edit", "bilibili_dynamic_delete"})
             else:
                 asset = image_description(image)
                 expected = (asset is not None and payload.get("kind") in {"bilibili_dynamic_edit", "bilibili_dynamic_delete"}
@@ -185,7 +190,8 @@ class PublicationStore:
                 WHERE id=? AND owner=? AND version=? AND digest=?
                   AND (state='draft' OR (? AND state='previewed'))
                   AND ((json_extract(body, '$.kind') IS NOT 'bilibili_dynamic_image'
-                        AND json_type(body, '$.original_image') IS NULL)
+                        AND json_type(body, '$.original_image') IS NULL
+                        AND json_type(body, '$.original_images') IS NULL)
                        OR (? AND EXISTS (SELECT 1 FROM publication_image_asset AS asset
                                          WHERE asset.id=publication.id AND asset.version=publication.version
                                            AND asset.expires>?)))
@@ -204,7 +210,8 @@ class PublicationStore:
                 UPDATE publication SET state='approved', approval=?, expires=?
                 WHERE id=? AND owner=? AND version=? AND digest=? AND state='previewed'
                   AND ((json_extract(body, '$.kind') IS NOT 'bilibili_dynamic_image'
-                        AND json_type(body, '$.original_image') IS NULL)
+                        AND json_type(body, '$.original_image') IS NULL
+                        AND json_type(body, '$.original_images') IS NULL)
                        OR EXISTS (SELECT 1 FROM publication_image_asset AS asset
                                  WHERE asset.id=publication.id AND asset.version=publication.version AND asset.expires>?))
             """, (event, expires, operation, owner, version, digest, self.clock())).rowcount:
@@ -222,7 +229,8 @@ class PublicationStore:
                 UPDATE publication SET state='unknown'
                 WHERE id=? AND owner=? AND version=? AND digest=? AND state='approved' AND expires>?
                 AND ((json_extract(body, '$.kind') IS NOT 'bilibili_dynamic_image'
-                        AND json_type(body, '$.original_image') IS NULL)
+                        AND json_type(body, '$.original_image') IS NULL
+                        AND json_type(body, '$.original_images') IS NULL)
                      OR EXISTS (SELECT 1 FROM publication_image_asset AS asset WHERE asset.id=publication.id
                                AND asset.version=publication.version AND asset.expires>?))
                 AND NOT EXISTS (
@@ -317,7 +325,7 @@ class PublicationStore:
                   AND NOT EXISTS(SELECT 1 FROM publication_submission s WHERE s.id=publication.id)
             """, (owner, operation, version, digest, kind, folder, account, self.clock() - 60)).rowcount == 1
 
-    def claim_autonomous_comment(self, owner, operation, payload, *, revision, authorize, reply_actor=None):
+    def claim_autonomous_comment(self, owner, operation, payload, *, revision, authorize, reply_actor=None, card_effect=False, stranger_limit=2):
         """Reserve one authorized public comment or reply atomically with its rolling quota."""
         root, parent = payload.get("root"), payload.get("parent")
         if (type(revision) is not int or revision < 1 or payload.get("kind") != "bilibili_comment"
@@ -330,14 +338,23 @@ class PublicationStore:
             if not authorize() or self._unknown_comments(db, account):
                 return None
             now = self.clock()
-            if reply_actor is not None:
-                quota = db.execute("""
-                    SELECT count(*), max(c.actor_hash=? OR (c.target=? AND c.root=?))
-                    FROM publication_autonomous_reply c JOIN publication p USING(id)
+            if card_effect and reply_actor is None:
+                count = db.execute("""
+                    SELECT count(*) FROM publication_autonomous_comment c JOIN publication p USING(id)
                     WHERE c.account=? AND c.reserved>? AND p.state!='not_submitted'
-                """, (reply_actor, target, root, account, now - 86_400)).fetchone()
-                if quota[0] >= 3 or quota[1]:
+                """, (account, now - 86_400)).fetchone()[0]
+                if count >= 12:
                     return None
+            elif reply_actor is not None:
+                if stranger_limit is not None:
+                    if type(stranger_limit) is not int or not 0 <= stranger_limit <= 20:
+                        raise ValueError("Invalid stranger reply quota")
+                    count = db.execute("""SELECT count(*) FROM publication_autonomous_reply c
+                        JOIN publication p USING(id) WHERE c.account=? AND c.actor_hash=?
+                        AND c.reserved>? AND p.state!='not_submitted'""",
+                        (account, reply_actor, now - 7 * 86_400)).fetchone()[0]
+                    if count >= stranger_limit:
+                        return None
             elif db.execute("""
                 SELECT 1 FROM publication_autonomous_comment c JOIN publication p USING(id)
                 WHERE c.account=? AND p.state!='not_submitted'

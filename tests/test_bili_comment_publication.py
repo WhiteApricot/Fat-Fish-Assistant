@@ -94,7 +94,8 @@ class AutonomousReplyDispatchTests(unittest.IsolatedAsyncioTestCase):
             cli.touch()
             options = {"FFA_BILI_WHALE_CLI": str(cli), "FFA_BILI_BOT_UID": "42",
                        "FFA_BILI_ENABLE_COMMENT_PUBLICATION": "1"}
-            settings = SimpleNamespace(apply=lambda _: SimpleNamespace(revision=7, enabled=True))
+            settings = SimpleNamespace(apply=lambda _: SimpleNamespace(revision=7, enabled=True, mode="full"),
+                                       replies=lambda: {"quota": 2, "authors": []})
             service = AutonomousComments(directory / "ledger.db", settings)
 
             async def send(intent, authorize):
@@ -433,34 +434,27 @@ class CommentPublicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(proof, "succeeded")
         self.assertEqual(self.ledger.due_experiences()[0][0], "automatic")
 
-    async def test_autonomous_reply_reserves_by_actor_thread_and_operation(self):
+    async def test_autonomous_reply_seven_day_stranger_quota_and_followed_exemption(self):
         from dataclasses import replace
         actor = "a" * 64
-        payload = comment_document(self.intent, "42")
-        claim = self.ledger.claim_autonomous_comment(
-            "owner", "auto-reply", payload, revision=5, authorize=lambda: True, reply_actor=actor,
-        )
-        self.assertIsNotNone(claim)
-        version, digest = claim
-        self.assertTrue(self.ledger.settle("owner", "auto-reply", version, digest, succeeded=True, evidence="fixture"))
-        cases = [
-            ("another-thread", replace(self.intent, root="81", parent="82"), actor),
-            ("same-thread", replace(self.intent, parent="84"), "b" * 64),
-            ("auto-reply", self.intent, "c" * 64),
-        ]
-        for key, intent, author in cases:
-            with self.subTest(key=key):
-                self.assertIsNone(self.ledger.claim_autonomous_comment(
-                    "owner", key, comment_document(intent, "42"), revision=5, authorize=lambda: True, reply_actor=author,
-                ))
-        self.timeline[0] += 86_400
-        self.assertIsNone(self.ledger.claim_autonomous_comment(
-            "owner", "auto-reply", payload, revision=5, authorize=lambda: True, reply_actor=actor,
-        ))
-        self.assertIsNotNone(self.ledger.claim_autonomous_comment(
-            "owner", "next-day", comment_document(replace(self.intent, parent="84"), "42"),
-            revision=5, authorize=lambda: True, reply_actor=actor,
-        ))
+
+        def claim(operation, parent, limit=2):
+            payload = comment_document(replace(self.intent, parent=parent), "42")
+            result = self.ledger.claim_autonomous_comment(
+                "owner", operation, payload, revision=5, authorize=lambda: True, reply_actor=actor,
+                stranger_limit=limit,
+            )
+            if result:
+                self.assertTrue(self.ledger.settle("owner", operation, *result, succeeded=True, evidence="fixture"))
+            return result
+
+        self.assertIsNotNone(claim("one", "81"))
+        self.assertIsNotNone(claim("two", "82"))
+        self.assertIsNone(claim("three", "83"))
+        self.assertIsNotNone(claim("followed", "84", None))
+        self.assertIsNone(claim("followed", "84", None))
+        self.timeline[0] += 7 * 86400
+        self.assertIsNotNone(claim("next-week", "85"))
 
     async def test_missing_tool_credentials_do_not_consume_dispatch_again(self):
         self.approve()

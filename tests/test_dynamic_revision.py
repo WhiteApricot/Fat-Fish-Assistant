@@ -137,9 +137,40 @@ class DynamicRevisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.revision.read_image.await_count, 2)
         self.submit.assert_awaited_once()
 
-    async def test_multiple_images_never_become_single_image_preview(self):
+    async def test_multiple_image_edit_verifies_order_and_all_preview_assets(self):
+        from fat_fish.external_platform.image_publication import unpack_images
+
         self.setup_image()
-        self.reader.return_value = self.image_detail("original", count=2)
+        original = self.image_detail("original", count=2)
+        items = original["data"]["item"]["modules"]["module_dynamic"]["major"]["draw"]["items"]
+        items[1] = {**items[1], "src": "https://i0.hdslb.com/bfs/new_dyn/second.png"}
+        self.reader.return_value = original
+        second = self.png + b"second fixture"
+        self.revision.read_image.side_effect = lambda url: second if url.endswith("/second.png") else self.png
+        args = await self.revision.prepare_edit("owner", "operation", "55", "next", authorize=lambda: True)
+        assets = self.ledger.image_asset("owner", "operation", *args)
+        self.assertEqual(unpack_images(assets), (self.png, second))
+        self.approve_image(*args)
+        self.assertEqual(await self.revision.dispatch("owner", "operation", *args, authorize=lambda: True), "unknown")
+        original["data"]["item"]["modules"]["module_dynamic"]["desc"]["text"] = "next"
+        items.reverse()
+        self.assertEqual(await self.revision.reconcile("owner", "operation", *args, authorize=lambda: True), "unknown")
+        items.reverse()
+        self.assertEqual(await self.revision.reconcile("owner", "operation", *args, authorize=lambda: True), "succeeded")
+
+    async def test_multiple_image_delete_rechecks_entire_group(self):
+        self.setup_image()
+        self.reader.return_value = self.image_detail("original", count=3)
+        args = await self.revision.prepare_delete("owner", "operation", "55", authorize=lambda: True)
+        self.approve_image(*args)
+        self.revision.read_image.side_effect = [self.png, self.png, self.png + b"changed fixture"]
+        self.assertEqual(await self.revision.dispatch("owner", "operation", *args, authorize=lambda: True),
+                         "not_submitted")
+        self.submit.assert_not_awaited()
+
+    async def test_image_groups_above_the_limit_are_rejected(self):
+        self.setup_image()
+        self.reader.return_value = self.image_detail("original", count=4)
         with self.assertRaises(ValueError):
             await self.revision.prepare_delete("owner", "operation", "55", authorize=lambda: True)
         self.revision.read_image.assert_not_awaited()

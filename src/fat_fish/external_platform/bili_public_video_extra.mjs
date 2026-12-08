@@ -4,13 +4,14 @@ import { pathToFileURL } from 'node:url'
 
 const [, , tools, bvid, kind, cid] = process.argv
 if (!path.isAbsolute(tools) || !/^BV[A-Za-z0-9]{10}$/.test(bvid ?? '') ||
-    !(kind === 'cover' ? cid === undefined : kind === 'danmaku' && /^[1-9][0-9]{0,23}$/.test(cid ?? ''))) {
+    !(['cover', 'tags'].includes(kind) ? cid === undefined : kind === 'danmaku' && /^[1-9][0-9]{0,23}$/.test(cid ?? ''))) {
   process.exit(2)
 }
 const moduleUrl = name => pathToFileURL(path.join(tools, 'lib', name)).href
 const api = 'https://api.bilibili.com'
 const navUrl = api + '/x/web-interface/nav'
 let asset = kind === 'danmaku' ? 'https://comment.bilibili.com/' + cid + '.xml' : null
+if (kind === 'tags') asset = api + '/x/tag/archive/tags?bvid=' + bvid
 const transport = globalThis.fetch
 globalThis.fetch = (address, options = {}) => {
   const url = new URL(address)
@@ -65,6 +66,15 @@ async function extra() {
     if (!/^image\/(?:jpeg|png|webp)(?:;|$)/i.test(response.headers.get('content-type') ?? '')) return null
     const data = await bounded(response, 256 * 1024)
     return data ? { base64_image: data.toString('base64') } : null
+  }
+  if (kind === 'tags') {
+    const data = await bounded(response, 32 * 1024)
+    if (!data) return null
+    const value = JSON.parse(data.toString('utf8'))
+    if (value.code !== 0 || !Array.isArray(value.data)) return null
+    const tags = value.data.slice(0, 20).map(tag => tag?.tag_name)
+      .filter(name => typeof name === 'string').map(name => name.slice(0, 80))
+    return { tags }
   }
   const data = await bounded(response, 512 * 1024)
   return data ? { cid, xml: data.toString('utf8') } : null

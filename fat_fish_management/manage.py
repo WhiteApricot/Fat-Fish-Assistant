@@ -84,12 +84,20 @@ def _start_locked(instance,python):
         for key in ['ws_reverse_host','callback_server_host']:
             if key in platform and platform[key] not in ['127.0.0.1','localhost']:raise ValueError('Platform bind must be loopback')
     port=cfg.get('dashboard',{}).get('port',6185)
+    # A failed connection does not prove Windows will allow this address to bind.
     try:
-        with socket.create_connection(('127.0.0.1',port),timeout=.2):
-            raise ValueError('Dashboard port occupied; refusing to treat another service as readiness')
-    except OSError:pass
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            probe.bind(("127.0.0.1", port))
+    except OSError as error:
+        raise ValueError(f"AstrBot 管理端口 {port} 不可绑定。请在本机实例设置中选择可用端口。") from error
     flags=getattr(subprocess,'CREATE_NO_WINDOW',0)
+    from fat_fish_management.desktop_controls import runtime_environment
+    from fat_fish_management.desktop_platforms import read_selection
     environment=dict(os.environ)
+    runtime_environment(instance, environment)
+    environment["FFA_DESKTOP_PLATFORM_SELECTION"] = ",".join(read_selection(instance)[2]["enabled"])
     environment.pop('PYTHONPATH',None);environment.pop('PYTHONHOME',None)
     environment['PYTHONNOUSERSITE']='1'
     environment['PYTHONDONTWRITEBYTECODE']='1'

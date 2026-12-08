@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import datetime, time as daytime
+from hashlib import sha256
 import json
 import os
 import re
@@ -9,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId, key
 from fat_fish.core.identity import Role
+from fat_fish.external_platform.authorization_expiry import parse_expiry
 from fat_fish.external_platform.dsh_evidence import permits_summary_evidence
 from fat_fish.integrations import bilibili_read
 from fat_fish.external_platform.dsh_sessions import SessionScope
@@ -16,8 +18,8 @@ from fat_fish.external_platform.bili_search import (
     MAX_SEARCH_PAGE, discover_videos, public_query, related_videos, search_videos,
 )
 from fat_fish.persona.chat_settings import ChatSettings, feature_enabled
+from fat_fish.tasks.activity_window import due_slot, validate_window
 from fat_fish.tasks.executor import ReadExecutor, ReadSlice
-from fat_fish.tasks.reply_watch import enqueue_reply_watch, reply_watch_current
 from fat_fish.tasks.scheduler import ReadScheduler
 from fat_fish.tasks.store import TaskStore
 
@@ -25,12 +27,16 @@ from fat_fish.tasks.store import TaskStore
 class OwnerReadTasks:
     def __init__(self, path, runtime, settings, *, summarizer=None, memory_handoff=None, maintenance=None,
                  autonomous_comments=None, autonomous_likes=None, autonomous_favorites=None, vision_provider=None,
-                 dm_revision=None):
+                 dm_revision=None, learn_interests=None, card_indexed=None, card_requester=None):
         self.store = TaskStore(path)
         self.runtime = runtime
         self.settings = settings
         self.vision_provider = vision_provider
         self.dm_revision = dm_revision
+        self.learn_interests = learn_interests
+        self.card_indexed = card_indexed
+        self.card_requester = card_requester
+        self.next_account_reply_check = 0
         self.summarizer = summarizer
         self.memory_handoff = memory_handoff
         self.daily_summary = None
@@ -53,6 +59,8 @@ class OwnerReadTasks:
     def _slice_uses_dsh(seed, checkpoint):
         if not checkpoint:
             return False
+        if "account_reply" in seed:
+            return "reply_proof" in checkpoint and "reply_context" in checkpoint and "reply_text" not in checkpoint
         if "reply_auto_revision" in seed:
             if "proof" not in checkpoint or "proposal" in checkpoint:
                 return False
@@ -103,6 +111,46 @@ class OwnerReadTasks:
             return self._enqueue(message, principal, reference.url, priority=1,
                                  discovery_origin=f"dm:{revision}", dm_revision=revision)
         return self._enqueue(message, principal, reference.url)
+
+    def _requested_card_authorized(self, message, principal):
+        if self.card_requester is None:
+            return self.authorized(message, principal)
+        room = message.conversation
+        scope = principal if room.kind is ChatKind.PRIVATE else room.storage_key
+        return (feature_enabled(self.settings(), "webresearch", scope)
+                and self.card_requester(self.runtime(), message, principal))
+
+    async def _learn_from_reading(self, evidence, allowed):
+        from fat_fish.integrations.bili_chat_video import public_interest_tags
+
+        bot = os.getenv("FFA_BILI_BOT_UID")
+        source = evidence.get("source", {}).get("url")
+        if (self.learn_interests is None or not bot or not source or not await asyncio.to_thread(allowed)
+                or not ChatSettings.assistant_learning_enabled(await asyncio.to_thread(self.settings), bot)):
+            return
+        topics = await public_interest_tags(evidence)
+        if topics:
+            await asyncio.to_thread(self.learn_interests, bot, source, topics, authorize=allowed)
+
+    async def requested_card(self, message, principal, target, receipt):
+        service = self.autonomous_comments
+        reference = bilibili_read.resolve(target)
+        if (service is None or reference is None or reference.kind not in {"video", "dynamic"}
+                or not await asyncio.to_thread(self._requested_card_authorized, message, principal)):
+            return
+        revision = await asyncio.to_thread(service.revision)
+        learning = self.learn_interests is not None and ChatSettings.assistant_learning_enabled(
+            await asyncio.to_thread(self.settings), os.getenv("FFA_BILI_BOT_UID"))
+        if revision is None and not learning:
+            return
+        await asyncio.to_thread(self.store.submit, self.namespace(message, principal),
+            key("bili-card-comment", receipt), {
+                "room": message.conversation.storage_key, "sender": message.sender.subject,
+                "message": message.message_id, "principal": principal, "target": reference.url,
+                "platform_account": self._platform_account(), "card_comment": receipt,
+                "comment_revision": revision, "learn_interest": learning,
+            }, priority=3, expires=self.store.clock() + 450)
+        self.scheduler.notify()
 
     def submit_search(self, message, principal, query, *, discovery_origin=None):
         if not self.authorized(message, principal):
@@ -260,6 +308,34 @@ class OwnerReadTasks:
         return self._enqueue(message, principal, source["url"], creator=creator, creator_name=source_name,
                              discovery_origin=discovery_origin)
 
+    def submit_next_creator_activity(self, message, principal, *, discovery_origin=None):
+        from fat_fish.external_platform.bili_creator_activity import (
+            MAX_CREATOR_PAGES, creator_space_uid, valid_creator_offset,
+        )
+
+        previous = self.latest_discovery(message, principal)
+        if not previous or previous["state"] != "succeeded":
+            raise ValueError("No completed creator activity")
+        seed = previous["seed"]
+        result = previous["result"] or {}
+        if not (seed.get("creator") or seed.get("creator_from_source")):
+            raise ValueError("Latest discovery is not a creator activity")
+        profile = result.get("creator") or {}
+        continuation = result.get("creator_continuation") or {}
+        uid = creator_space_uid(profile.get("url", ""))
+        offsets = continuation.get("offsets")
+        page = result.get("pagination", {}).get("page")
+        previous_urls = continuation.get("previous_urls")
+        if (not uid or profile.get("id") != uid or seed.get("creator", uid) != uid
+                or type(page) is not int or not 1 <= page < MAX_CREATOR_PAGES
+                or not isinstance(offsets, list) or len(offsets) != page
+                or any(not valid_creator_offset(offset) for offset in offsets) or len(set(offsets)) != page
+                or not isinstance(previous_urls, list) or len(previous_urls) > page * 6):
+            raise ValueError("No verified creator activity continuation")
+        return self._enqueue(message, principal, seed["target"], creator=uid, creator_name=profile.get("name"),
+                             creator_continuation={"offsets": offsets, "previous_urls": previous_urls},
+                             discovery_origin=discovery_origin)
+
     def _verified_media_part(self, message, principal, parent):
         status = self.status(message, principal, parent)
         result = status["result"] if status and status["state"] == "succeeded" else None
@@ -292,14 +368,18 @@ class OwnerReadTasks:
         target, audio = self._verified_media_part(message, principal, parent)
         return self._enqueue(message, principal, target, audio_transcription=audio)
 
-    def submit_video_vision(self, message, principal, parent):
+    def submit_video_vision(self, message, principal, parent, *, view="frames"):
         from fat_fish.external_platform.bili_video_vision import vision_config
 
         config = vision_config()
         if not config or not callable(self.vision_provider):
             raise ValueError("External vision is not configured")
         target, part = self._verified_media_part(message, principal, parent)
-        return self._enqueue(message, principal, target, vision_analysis={**part, "config": config})
+        if view not in {"frames", "subtitle-strip", "storyboard"}:
+            raise ValueError("Invalid video vision view")
+        return self._enqueue(message, principal, target, vision_analysis={
+            **part, "config": config, **({"view": view} if view != "frames" else {}),
+        })
 
     def submit_exploration(self, message, principal, target=None):
         if not self.authorized(message, principal):
@@ -330,19 +410,23 @@ class OwnerReadTasks:
         if args == ("off",):
             self.store.save_plan(bot, None, authorize=authorize)
             return self.store.plan(bot)
-        if len(args) != 5 or args[0] != "on":
+        if len(args) not in {5, 6} or args[0] != "on":
             raise ValueError("Invalid exploration schedule")
         if not self.exploration_configured:
             raise ValueError("DSH exploration runtime is not configured")
-        _, tz_name, starts, stops, expiration = args
+        _, tz_name, starts, stops, expiration, *limit = args
         zone = ZoneInfo(tz_name)
         if any(not re.fullmatch(r"[0-9]{2}:[0-9]{2}", value) for value in (starts, stops)):
             raise ValueError("Invalid schedule window")
-        start = daytime.fromisoformat(starts)
-        stop = daytime.fromisoformat(stops)
-        expires = datetime.fromisoformat(expiration)
-        if expires.tzinfo is None or expires.timestamp() <= self.store.clock() or start >= stop:
-            raise ValueError("Invalid schedule lifetime")
+        validate_window(starts, stops)
+        quota = int(limit[0]) if limit else 1
+        if not 1 <= quota <= 12:
+            raise ValueError("Invalid exploration quota")
+        window_minutes = (1440 if stops == "24:00" else int(stops[:2])*60+int(stops[3:])) - (
+            int(starts[:2])*60+int(starts[3:]))
+        if window_minutes < quota * 5:
+            raise ValueError("Allow at least five minutes per exploration")
+        expires = parse_expiry(expiration, self.store.clock())
         revision, topics = ChatSettings.external_interest_snapshot(self.settings(), "bot", bot, purpose="exploration")
         if not topics:
             raise ValueError("No active Bot topics")
@@ -350,17 +434,99 @@ class OwnerReadTasks:
             public_query(topic)
         config = {"room": message.conversation.storage_key, "sender": message.sender.subject,
                   "principal": principal, "topics_revision": revision, "timezone": zone.key,
-                  "starts": starts, "stops": stops, "expires": expires.timestamp()}
+                  "starts": starts, "stops": stops, "expires": expires, "quota": quota}
         self.store.save_plan(bot, config, authorize=authorize)
         return self.store.plan(bot)
 
     def enqueue_due(self):
         self.enqueue_due_exploration()
-        enqueue_reply_watch(self)
+        self.enqueue_account_replies()
         if self.daily_summary is not None:
             self.daily_summary.enqueue()
         if self.recommendations is not None:
             self.recommendations.enqueue()
+
+    def enqueue_account_replies(self):
+        now = self.store.clock()
+        if now < self.next_account_reply_check:
+            return
+        self.next_account_reply_check = now + 25
+        service = self.autonomous_comments
+        if service is None or not callable(getattr(self.summarizer, "suggest_reply", None)):
+            return
+        revision = service.revision()
+        origin = service.settings.source(revision) if revision is not None else None
+        if not origin:
+            return
+        seed = {**origin, "message": "account-comment-notifications", "platform_account": self._platform_account(),
+                "target": None, "account_reply": revision}
+        message = self._source_message(seed)
+        if self.authorized(message, origin["principal"], require_web=False):
+            self.store.submit(self.namespace(message, origin["principal"]),
+                              key("bili-account-reply", self._platform_account(), revision, int(now // 300)),
+                              seed, priority=3, expires=now + 480)
+
+    async def _account_reply_slice(self, lease, message, session_scope, authorize):
+        from fat_fish.external_platform.bili_reply_candidates import (
+            account_reply_notices, mention_actor_allowed, mention_requests_context, read_mention_context,
+            verify_account_notice,
+        )
+
+        service = self.autonomous_comments
+        seed = lease.payload
+        revision = seed["account_reply"]
+        checkpoint = lease.checkpoint or {}
+        proof = checkpoint.get("reply_proof")
+
+        def allowed():
+            return (authorize() and self.store.authorizes_effect(lease) and service.revision() == revision
+                    and (proof is None or service.target_allowed(proof["author"])))
+
+        async def may_reply():
+            return await asyncio.to_thread(allowed)
+
+        if not await asyncio.to_thread(
+            lambda: authorize() and self.store.authorizes_effect(lease) and service.revision() == revision
+        ):
+            return ReadSlice({"status": "revoked"})
+        if proof is not None and not await may_reply():
+            remaining = checkpoint["notices"][1:]
+            return ReadSlice({"notices": remaining}, resume_after=0) if remaining else ReadSlice({"status": "done"})
+        if "notices" not in checkpoint:
+            rows = await account_reply_notices()
+            rows = [row for row in rows if isinstance(row, dict) and type(row.get("time")) is int
+                    and row["time"] > seed["since"]]
+            return ReadSlice({"notices": rows}, resume_after=0) if rows else ReadSlice({"status": "empty"})
+        notices = checkpoint["notices"]
+        if proof is None:
+            proof = await verify_account_notice(notices[0])
+            if proof is None or proof["candidate"]["truncated"] or not await may_reply():
+                return ReadSlice({"notices": notices[1:]}, resume_after=0) if len(notices) > 1 else ReadSlice({"status": "done"})
+            return ReadSlice({**checkpoint, "reply_proof": proof}, resume_after=0)
+        candidate = proof["candidate"]
+        if await asyncio.to_thread(service.reply_recorded, seed["principal"], proof["target"], candidate["comment_id"]):
+            remaining = notices[1:]
+            return ReadSlice({"notices": remaining}, resume_after=0) if remaining else ReadSlice({"status": "done"})
+        coords = {name: proof[name] for name in ("oid", "comment_type")}
+        target = proof["target"]
+        if "reply_context" not in checkpoint:
+            context = None
+            if mention_requests_context(candidate) and await asyncio.to_thread(
+                mention_actor_allowed, self.runtime(), self.store.path.with_name("ffa-external-policy.db"),
+                os.getenv("FFA_BILI_BOT_UID"), proof,
+            ):
+                context = await read_mention_context(target, proof, may_reply, coords=coords, allow_fetch=allowed)
+            return ReadSlice({**checkpoint, "reply_context": context}, resume_after=0)
+        if checkpoint.get("reply_text") is None:
+            scope = SessionScope(session_scope.instance, session_scope.principal, session_scope.conversation,
+                                 lease.task_id + ":" + candidate["comment_id"])
+            text = await self.summarizer.suggest_reply(scope, {**candidate, "context": checkpoint["reply_context"]}, may_reply)
+            if text and await may_reply():
+                return ReadSlice({**checkpoint, "reply_text": text}, resume_after=0)
+        else:
+            await service.submit_reply(message, seed["principal"], target, coords, proof,
+                                       checkpoint["reply_text"], revision, allowed)
+        return ReadSlice({"notices": notices[1:]}, resume_after=0) if len(notices) > 1 else ReadSlice({"status": "done"})
 
     def enqueue_due_exploration(self):
         bot = os.getenv("FFA_BILI_BOT_UID")
@@ -372,24 +538,26 @@ class OwnerReadTasks:
         now = self.store.clock()
         config = plan["config"]
         local = datetime.fromtimestamp(now, ZoneInfo(config["timezone"]))
-        if not config["starts"] <= local.strftime("%H:%M") < config["stops"] or now >= config["expires"]:
+        slot = due_slot(bot, local, config["starts"], config["stops"], config.get("quota", 1), now)
+        if slot is None or now >= config["expires"]:
             return False
+        index, window_end = slot
         revision, topics = ChatSettings.external_interest_snapshot(self.settings(), "bot", bot, purpose="exploration")
         if revision != config["topics_revision"] or not topics:
             return False
         date = local.date()
-        topic = public_query(topics[date.toordinal() % len(topics)])
+        topic = public_query(topics[(date.toordinal() + index) % len(topics)])
         seed = {"room": config["room"], "sender": config["sender"], "principal": config["principal"],
-                "message": f"exploration-{bot}-{date}", "target": None,
+                "message": f"exploration-{bot}-{date}-{index}", "target": None,
                 "platform_account": self._platform_account(),
                 "exploration": {"bot": bot, "revision": revision, "topic": topic, "schedule": plan["revision"]}}
         message = self._source_message(seed)
         if not self.authorized(message, config["principal"]):
             return False
-        window_end = datetime.combine(date, daytime.fromisoformat(config["stops"]), local.tzinfo).timestamp()
         return self.store.admit_exploration_day(bot, plan["revision"], date.isoformat(),
                                                 self.namespace(message, config["principal"]), seed,
-                                                min(now + 1800, window_end, config["expires"]))
+                                                min(now + 1800, window_end, config["expires"]),
+                                                slot=index, quota=config.get("quota", 1))
 
     @staticmethod
     def _source_message(seed):
@@ -405,8 +573,7 @@ class OwnerReadTasks:
             current = self.store.plan(plan["bot"])
             if not current or not current["enabled"] or current["revision"] != plan["schedule"]:
                 return False
-        return (plan["bot"] == os.getenv("FFA_BILI_BOT_UID") and revision == plan["revision"]
-                and plan["topic"] in topics)
+        return bool(topics and plan["bot"] == os.getenv("FFA_BILI_BOT_UID") and revision == plan["revision"])
 
     async def _explore_subtitle_parts(self, progress, authorize):
         base = progress["base"]
@@ -427,6 +594,8 @@ class OwnerReadTasks:
                 track = result["subtitles"]
                 evidence.update(language=track["language"], start_seconds=track["coverage_start_seconds"],
                                 end_seconds=track["coverage_end_seconds"], text=result["text"])
+                if collected_at := track.get("collected_at"):
+                    evidence["collected_at"] = collected_at
             collected = [*collected, evidence]
             cooldown = result["subtitle_read"] == "cooldown"
             if not cooldown:
@@ -475,6 +644,10 @@ class OwnerReadTasks:
             reference = bilibili_read.resolve(selection)
             if reference is None or reference.kind not in {"video", "dynamic"}:
                 raise ValueError("Invalid selected candidate")
+            if not plan.get("seed") and not await asyncio.to_thread(
+                self.store.reserve_exploration_source, plan["bot"], reference.url, lease.task_id
+            ):
+                return ReadSlice({"status": "skipped", "reason": "source_already_explored"})
             options = {"read_subtitles": True} if reference.kind == "video" else {}
             evidence = json.loads(await bilibili_read.read_target(reference.url, include_comments=True,
                                                                  public_only=True, **options))
@@ -541,7 +714,7 @@ class OwnerReadTasks:
 
         def allowed():
             return (authorize() and self.store.authorizes_effect(lease)
-                    and (watch is None or reply_watch_current(self, watch))
+                    and watch is None
                     and (active_proof is None or peer_may_read(active_proof)))
 
         async def may_reply():
@@ -596,6 +769,9 @@ class OwnerReadTasks:
         from fat_fish.external_platform.autonomous_comments import public_video_commentable
 
         options = {}
+        if (self.card_indexed is not None and self.autonomous_comments is not None
+                and not self.autonomous_comments.target_allowed(evidence.get("metadata", {}).get("author_id"))):
+            return options
         if self.autonomous_likes is not None:
             revision = self.autonomous_likes.revision(owner, evidence)
             if revision is not None:
@@ -624,6 +800,10 @@ class OwnerReadTasks:
 
         async def current_actions():
             if not await asyncio.to_thread(live):
+                return {}
+            if self.card_indexed is not None and not await self.card_indexed(
+                message, owner, evidence["source"]["url"], checkpoint.get("engagement_card"), exploration=True,
+            ):
                 return {}
             current = await asyncio.to_thread(self._engagement_revisions, owner, evidence)
             return {name: revision for name, revision in allowed.items() if current.get(name) == revision}
@@ -674,8 +854,10 @@ class OwnerReadTasks:
         plan = seed.get("exploration")
 
         def read_granted():
+            if "card_comment" in seed:
+                return self._account_current(seed) and self._requested_card_authorized(message, seed["principal"])
             revision = seed.get("dm_revision")
-            return (self._account_current(seed) and self.authorized(message, seed["principal"])
+            return (self._account_current(seed) and self.authorized(message, seed["principal"], require_web="account_reply" not in seed)
                     and (revision is None or self.dm_revision is not None
                          and self.dm_revision(message, seed["principal"]) == revision)
                     and (not plan or self._exploration_live(plan)))
@@ -687,8 +869,61 @@ class OwnerReadTasks:
             raise PermissionError("Owner external read grant changed")
         session_scope = SessionScope(key(address.platform, address.instance, self._platform_account()), seed["principal"],
                                      room.storage_key, lease.task_id)
+        if "account_reply" in seed:
+            return await self._account_reply_slice(lease, message, session_scope, read_granted)
         if "reply_auto_revision" in seed:
             return await self._autonomous_reply_slice(lease, message, session_scope, read_granted)
+        checkpoint = lease.checkpoint or {}
+        if "card_comment" in seed or "card_comment" in checkpoint:
+            target = seed["target"] if "card_comment" in seed else checkpoint["suggest_comment"]["source"]["url"]
+            card = seed.get("card_comment") or checkpoint["card_comment"]
+            revision = seed.get("comment_revision") or checkpoint.get("revision")
+            service = self.autonomous_comments
+
+            async def comment_enabled():
+                return (revision is not None and service is not None
+                        and await asyncio.to_thread(service.revision) == revision)
+
+            async def card_allows():
+                return (await can_read() and await comment_enabled() and self.card_indexed is not None
+                        and await self.card_indexed(message, seed["principal"], target, card, exploration=bool(plan)))
+
+            learning = checkpoint.get("suggest_comment") is None and seed.get("learn_interest")
+            if self.card_indexed is None or (not learning and not await comment_enabled()):
+                return ReadSlice({"status": "revoked"})
+            if not await self.card_indexed(message, seed["principal"], target, card, exploration=bool(plan)):
+                return ReadSlice(checkpoint, resume_after=5)
+            if "comment_proposal" in checkpoint:
+                evidence = checkpoint["suggest_comment"]
+                result = await service.submit(message, seed["principal"], lease.task_id, evidence,
+                    checkpoint["comment_proposal"], revision,
+                    lambda: read_granted() and self.store.authorizes_effect(lease), verify_evidence=card_allows)
+                if plan and result.get("state") == "succeeded" and callable(getattr(self.summarizer, "suggest_engagement", None)):
+                    revisions = await asyncio.to_thread(self._engagement_revisions, seed["principal"], evidence)
+                    revisions.pop("comment", None)
+                    if revisions:
+                        return ReadSlice({"engagement_evidence": {**evidence, "comment": result},
+                                          "engagement_revisions": revisions, "engagement_card": card}, resume_after=0)
+                return ReadSlice({**evidence, "interaction": result})
+            if "suggest_comment" in checkpoint:
+                evidence = checkpoint["suggest_comment"]
+                run = getattr(self.summarizer, "suggest_comment", None)
+                if not callable(run):
+                    return ReadSlice({"status": "unavailable"})
+                proposal = await run(session_scope, evidence, card_allows)
+                if not proposal or not await card_allows():
+                    return ReadSlice({"status": "skipped"})
+                return ReadSlice({**checkpoint, "comment_proposal": proposal}, resume_after=0)
+            evidence = json.loads(await bilibili_read.read_target(target, public_only=True, read_subtitles=True))
+            metadata = evidence.get("metadata", {})
+            if evidence.get("status") != "complete" or evidence.get("authentication") != "anonymous":
+                return ReadSlice({"status": "insufficient_public_evidence"})
+            if learning:
+                await self._learn_from_reading(evidence, read_granted)
+            if not await comment_enabled() or not await asyncio.to_thread(service.target_allowed, metadata.get("author_id")):
+                return ReadSlice({"status": "done"})
+            return ReadSlice({"card_comment": card, "suggest_comment": {**evidence, "origin": "requested_card"},
+                              "revision": revision}, resume_after=0)
         if plan and lease.checkpoint and "engagement_evidence" in lease.checkpoint:
             engagement_scope = SessionScope(session_scope.instance, session_scope.principal,
                                             session_scope.conversation, lease.task_id + ":engagement")
@@ -725,13 +960,33 @@ class OwnerReadTasks:
             if not await can_read():
                 raise PermissionError("Exploration memory grant changed")
             evidence = {**evidence, "experience": outcome}
+            if outcome in {"accepted", "duplicate"}:
+                await self._learn_from_reading(evidence, read_granted)
             if evidence.get("authentication") == "anonymous":
-                if callable(getattr(self.summarizer, "suggest_engagement", None)):
+                target = evidence.get("source", {}).get("url")
+                if (outcome in {"accepted", "duplicate"} and target and self.card_indexed is not None
+                        and self.autonomous_comments is not None
+                        and await asyncio.to_thread(self.autonomous_comments.target_allowed,
+                                                    evidence.get("metadata", {}).get("author_id"))):
+                    revision = await asyncio.to_thread(self.autonomous_comments.revision)
+                    if revision is not None:
+                        card = sha256(key("bot-exploration", lease.task_id, target).encode()).hexdigest()
+                        return ReadSlice({"card_comment": card, "suggest_comment": evidence,
+                                          "revision": revision}, resume_after=0)
+                if (self.card_indexed is not None and outcome in {"accepted", "duplicate"} and target
+                        and callable(getattr(self.summarizer, "suggest_engagement", None))):
+                    actions = await asyncio.to_thread(self._engagement_revisions, seed["principal"], evidence)
+                    actions.pop("comment", None)
+                    if actions:
+                        card = sha256(key("bot-exploration", lease.task_id, target).encode()).hexdigest()
+                        return ReadSlice({"engagement_evidence": evidence, "engagement_revisions": actions,
+                                          "engagement_card": card}, resume_after=0)
+                if self.card_indexed is None and callable(getattr(self.summarizer, "suggest_engagement", None)):
                     actions = await asyncio.to_thread(self._engagement_revisions, seed["principal"], evidence)
                     if actions:
                         return ReadSlice({"engagement_evidence": evidence, "engagement_revisions": actions},
                                          resume_after=0)
-                elif self.autonomous_comments is not None:
+                elif self.card_indexed is None and self.autonomous_comments is not None:
                     revision = await asyncio.to_thread(self.autonomous_comments.revision)
                     if revision is not None:
                         return ReadSlice({"suggest_comment": evidence, "revision": revision}, resume_after=0)
@@ -789,7 +1044,8 @@ class OwnerReadTasks:
                     return ReadSlice({"creator_anchor": {"id": creator, "name": metadata.get("author")}}, resume_after=0)
             else:
                 anchor = {"id": seed["creator"], "name": seed.get("creator_name")}
-            result = await read_creator_activity(anchor["id"], source_name=anchor["name"])
+            continuation = seed.get("creator_continuation") or {}
+            result = await read_creator_activity(anchor["id"], source_name=anchor["name"], **continuation)
             if seed.get("creator_from_source") or bilibili_read.resolve(seed["target"]):
                 result["anchor"] = seed["target"]
         elif audio := seed.get("audio_transcription"):

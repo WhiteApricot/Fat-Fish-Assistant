@@ -12,6 +12,6 @@
 
 新增平台时，先确定它提供聊天传输、活动来源还是独立工具。原生 SDK、事件转换、地址与权限证明放在适配层。统一身份、会话策略、记忆作用域和投递账本放在 Core。实现 Provider 时核对配置版本、能力声明、重复事件、撤回、重启及最后一次授权校验。
 
-接入现有 Agent 连接器时，使用 `Manifest` 声明工具和风险，通过受信宿主注册连接器、Access 与允许的能力。输入和审批须绑定同一操作与参数。回执记录操作结果，未知的外部写入先对账再重试。当前仓库包含 `BiliWhaleObservations` 等观察和回执转换代码，正式 Bilibili 平台接入仍属 FFA-N02。[Agent 注册](../../src/fat_fish/agents/registry.py) · [Bilibili 观察入口](../../src/fat_fish/agents/bili_whale.py)
+接入现有 Agent 连接器时，使用 `Manifest` 声明工具和风险，通过受信宿主注册连接器、Access 与允许的能力。输入和审批须绑定同一操作与参数。回执记录操作结果，未知的外部写入先对账再重试。Bilibili 已有 Provider、通信和回执链路。扩展其它平台时复用 Core 调度和操作账本，将平台认证和对象差异保留在 Provider。[Agent 注册](../../src/fat_fish/agents/registry.py) · [Bilibili 观察入口](../../src/fat_fish/agents/bili_whale.py)
 
 第三方插件应复用现有可用接口，扩展范围通过能力和权限声明。接入前检查许可证、固定依赖、历史数据与配置兼容、双平台隔离和恢复行为。Worker 扩展在统一协议建立后开展，需先确定身份认证、能力声明、任务状态、取消、日志、文件及失败重试契约。

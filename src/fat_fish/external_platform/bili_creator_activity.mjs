@@ -2,13 +2,15 @@
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-const [, , tools, uid] = process.argv
+const [, , tools, uid, offset] = process.argv
 const canonical = /^[1-9][0-9]{0,23}$/
-if (!path.isAbsolute(tools) || !canonical.test(uid ?? '')) process.exit(2)
+const validOffset = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value)
+if (!path.isAbsolute(tools) || !canonical.test(uid ?? '') || (offset !== undefined && !validOffset(offset))) process.exit(2)
 const { guardedFetch } = await import(pathToFileURL(path.join(tools, 'lib', 'traffic.mjs')).href)
 const { exactJson } = await import(pathToFileURL(path.join(tools, 'lib', 'json-exact.mjs')).href)
 const endpoint = new URL('https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space')
 endpoint.searchParams.set('host_mid', uid)
+if (offset) endpoint.searchParams.set('offset', offset)
 const userSpace = 'https://space.bilibili.com/' + uid
 
 const realFetch = globalThis.fetch
@@ -52,7 +54,7 @@ try {
   for (const item of raw.data.items.slice(0, 30)) {
     examined += 1
     const author = item?.modules?.module_author
-    if (String(author?.mid ?? '') !== uid || typeof item?.id_str !== 'string' ||
+    if (item?.visible === false || String(author?.mid ?? '') !== uid || typeof item?.id_str !== 'string' ||
         !canonical.test(item.id_str) || seen.has(item.id_str) ||
         !Number.isSafeInteger(author.pub_ts) || author.pub_ts <= 0 ||
         !/^DYNAMIC_TYPE_[A-Z_]{1,30}$/.test(item.type ?? '')) continue
@@ -61,7 +63,14 @@ try {
     rows.push({ id: item.id_str, published_at: author.pub_ts, type: item.type })
     if (rows.length === 6) break
   }
-  process.stdout.write(JSON.stringify({ creator: uid, rows, name, received: raw.data.items.length, examined }))
+  const next = raw.data.has_more === true && validOffset(raw.data.offset) && raw.data.offset !== offset
+    ? raw.data.offset
+    : undefined
+  process.stdout.write(JSON.stringify({
+    creator: uid, rows, name, received: raw.data.items.length, examined,
+    has_more: typeof raw.data.has_more === 'boolean' ? raw.data.has_more : undefined,
+    next_offset: next,
+  }))
 } catch {
   process.exit(3)
 }

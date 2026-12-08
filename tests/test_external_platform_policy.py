@@ -211,7 +211,7 @@ class DailyPolicyCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await command("/bili publish draft 最终预览", "draft-2"))
             dispatch = AsyncMock(return_value="unknown")
             receipt = AsyncMock(return_value="succeeded")
-            gateway._bili_text_publication = lambda ledger, for_send: SimpleNamespace(
+            gateway._bili_text_publication = lambda ledger, for_send, owner: SimpleNamespace(
                 dispatch_manual=dispatch, reconcile=receipt)
             self.assertIn("不会重发", await command("/confirm", "confirm-1"))
             self.assertIn("已过期", await command("/confirm", "duplicate"))
@@ -333,6 +333,8 @@ class DailyPolicyCommandTests(unittest.IsolatedAsyncioTestCase):
 
             text = "/bili comment reply sample 77 原文\n第二行"
             self.assertIn("主人", await command(text, "denied", admission=other))
+            self.assertIn("禁用", await command(text, "off"))
+            await command("/bili interact full", "enable")
             self.assertIn("必须来自", await command(text.replace("77", "76"), "unverified"))
             self.assertIn("预览送达未确认", await command(text, "draft"))
             preview = gateway._send_command_receipt.await_args.args[2]
@@ -428,12 +430,13 @@ class FavoriteCommandTests(unittest.IsolatedAsyncioTestCase):
             owner = SimpleNamespace(role=CoreRole.OWNER, principal_id="owner")
             denied = SimpleNamespace(role=None, principal_id="other")
             runtime = SimpleNamespace(authorize=lambda _: owner)
-            room = SimpleNamespace(kind=ChatKind.PRIVATE)
+            room = SimpleNamespace(kind=ChatKind.PRIVATE, storage_key="room")
+            sender = SimpleNamespace(subject="owner")
             target = SimpleNamespace(oid="88", comment_type=1, target=url)
             gateway._start_external_reads = lambda: SimpleNamespace(verified_reply_target=lambda *_: target)
 
             async def command(text, admission=owner):
-                message = SimpleNamespace(text=text, event_id=text, media=(), conversation=room)
+                message = SimpleNamespace(text=text, event_id=text, media=(), conversation=room, sender=sender)
                 return await gateway._bili_command(runtime, message, admission, text.split(), object())
 
             mock = AsyncMock(return_value={"status": "already_present"})
@@ -610,13 +613,13 @@ class ExternalInterestCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(settings.external_interest_topics("bot", "42", purpose="exploration"), ("历史",))
             with self.assertRaises(PermissionError):
                 settings.external_interest_topics("user", "owner", purpose="exploration")
-            self.assertEqual(settings.external_interest_topics("bot", "43", purpose="exploration"), ())
+            self.assertEqual(settings.external_interest_topics("bot", "43", purpose="exploration"), ("历史",))
             await run("/bili interest mine off")
             self.assertEqual(settings.external_interest_topics("user", "owner", purpose="recommendation"), ())
             self.assertEqual(settings.external_interest_topics("bot", "42", purpose="exploration"), ("历史",))
             settings.erase_principal("owner")
             self.assertNotIn("owner", settings.read()["external_interests"]["user"])
-            self.assertIn("42", settings.read()["external_interests"]["bot"])
+            self.assertIn("assistant", settings.read()["external_interests"]["bot"])
 
 
 class RecommendationCommandTests(unittest.IsolatedAsyncioTestCase):

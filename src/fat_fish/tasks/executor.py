@@ -40,6 +40,7 @@ class ReadExecutor:
         if wsl_timing is not None and not callable(needs_dsh):
             raise ValueError("Windows DSH requires a trusted slice selector")
         self.worker = worker_identity()
+        self.startup_readiness = "unknown" if self.prepare_runtime else "disabled"
 
     async def run_once(self, *, defer_background=False) -> bool:
         # The task owns its lease through settlement even if the caller shuts down.
@@ -84,6 +85,7 @@ class ReadExecutor:
         except Exception as error:
             reason = "timeout" if isinstance(error, TimeoutError) else "read_failed"
             if lease.runtime_readiness and not isinstance(error, _ReadCancelled):
+                self.startup_readiness = "degraded"
                 logger.warning("FFA DSH SDK readiness unavailable (%s)", type(error).__name__)
             finished = await asyncio.to_thread(self.store.finish, lease, state="failed",
                                                document={"reason": reason})
@@ -118,6 +120,7 @@ class ReadExecutor:
         started = monotonic()
         ready = await self.prepare_runtime(timeout)
         status = "ready" if ready else "unavailable"
+        self.startup_readiness = "ready" if ready else "degraded"
         logger.info("FFA DSH SDK readiness %s (elapsed=%.3fs)", status, monotonic() - started)
         return ReadSlice({"status": status}, failed=not ready)
 

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
+import { execFile, spawn } from 'node:child_process';
 
 const route = '/ffa-bilibili/api/settings';
 const instanceFile = new URL('./local-instance.json', import.meta.url);
@@ -21,13 +22,20 @@ function localDirectory() {
 
 export function browserRequestAllowed(req, connection) {
   if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket?.remoteAddress)) return false;
-  if (typeof connection?.requestRejection !== 'function' || connection.requestRejection(req)) return false;
   const host = req.headers?.host ?? '';
   if (!/^(localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?$/i.test(host)) return false;
-  if (req.headers['sec-fetch-site'] === 'cross-site') return false;
-  return req.method === 'GET' ||
-    (req.method === 'POST' && req.headers.origin === 'http://' + host
-      && req.headers['content-type']?.split(';')[0] === 'application/json');
+  const site = req.headers['sec-fetch-site'];
+  if (site && !['same-origin', 'none'].includes(site)) return false;
+  const origin = req.headers.origin;
+  const sameOrigin = origin === 'http://' + host || origin === 'https://' + host;
+  if (origin && !sameOrigin) return false;
+  if (req.method === 'GET') return true;
+  if (req.method !== 'POST' || req.headers['content-type']?.split(';')[0] !== 'application/json') return false;
+  if (sameOrigin || (!origin && site === 'same-origin')) return true;
+  // The desktop shell forwards its authenticated requests after stripping Origin and Sec-Fetch-Site.
+  // Verify the forwarded session with the Host rather than trusting any cookie presented on loopback.
+  return !origin && !site && !!req.headers.cookie && typeof connection?.requestRejection === 'function'
+    && connection.requestRejection(req) == null;
 }
 
 function readSafe(directory, name, maxAgeMs = Infinity) {
@@ -62,6 +70,123 @@ function enqueue(dir, request) {
   return id;
 }
 
+let lifecycle = null;
+function hostCommand(directory, action, values = null) {
+  const { python, controls, snowlumaPort = 5099, snowlumaRoot } = JSON.parse(fs.readFileSync(instanceFile, "utf8"));
+  const port = Number(snowlumaPort);
+  if (![python, controls].every(value => typeof value === "string" && path.isAbsolute(value) && fs.statSync(value).isFile()) ||
+      path.basename(controls) !== "desktop_controls.py" || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error("Unconfigured local controls");
+  }
+  const instance = path.dirname(path.dirname(directory));
+  const argv = ["-B", controls, action, "--instance", instance, "--snowluma-port", String(port)];
+  if (["snowluma", "snowluma-start", "health", "start", "restart"].includes(action) && typeof snowlumaRoot === "string" && path.isAbsolute(snowlumaRoot)) {
+    argv.push("--snowluma-root", snowlumaRoot);
+  }
+  if (values !== null) {
+    for (const platform of values) argv.push("--platform", platform);
+    argv.push("--select-platforms");
+  }
+  return { python, argv };
+}
+
+let hostProbe = null;
+function readHostHealth(directory) {
+  const now = Date.now();
+  if (hostProbe?.directory === directory && (hostProbe.running || now - hostProbe.started < 2500)) {
+    return hostProbe.result;
+  }
+  const probe = {directory, started: now, running: true, result: hostProbe?.directory === directory ? hostProbe.result : null};
+  hostProbe = probe;
+  try {
+    const {python, argv} = hostCommand(directory, "health");
+    execFile(python, argv, {windowsHide: true, timeout: 5000, maxBuffer: 4096}, (error, stdout) => {
+      probe.running = false;
+      try {
+        probe.result = {checkedAt: Date.now(), data: error ? null : JSON.parse(stdout)};
+      } catch {
+        probe.result = {checkedAt: Date.now(), data: null};
+      }
+    });
+  } catch {
+    probe.running = false;
+    probe.result = {checkedAt: now, data: null};
+  }
+  return probe.result;
+}
+
+export function biliHealthView(probe, snapshot) {
+  const host = probe?.data;
+  const current = host?.pid && snapshot?.pid === host.pid ? snapshot : null;
+  return {checked_at: probe?.checkedAt ?? null, components: [
+    {name:"B 站数据目录", status:host ? (host.bili_data ? "ready" : "offline") : "unknown",
+      detail:"检查独立 Bot 工具的数据目录是否可写。"},
+    {name:"FFmpeg", status:host ? (host.bili_media ? "ready" : "offline") : "unknown",
+      detail:"检查抽帧和媒体处理程序是否可用。"},
+    {name:"B 站私信读取", status:current?.bilibili ?? "unknown",
+      detail:current?.bilibili === "ready" ? "近期私信读取已验证账号。" : "暂无近期私信读取回执。"},
+    {name:"B 站深度阅读环境", status:current?.runtime ?? "unknown",
+      detail:"检查用于视频深读和自主探索的隔离任务环境。"}
+  ]};
+}
+
+export function healthView(probe, snapshot) {
+  const host = probe?.data;
+  const running = host && Number.isInteger(host.pid) && host.pid > 0;
+  const current = running && snapshot?.pid === host.pid ? snapshot : null;
+  const row = (name, status, detail) => ({name, status, detail});
+  const enabled = host?.platforms?.enabled;
+  const platform = (id, name, status, detail) => Array.isArray(enabled) && !enabled.includes(id)
+    ? row(name, "disabled", "未选择启动。") : row(name, status, detail);
+  return {checked_at: probe?.checkedAt ?? null, components: [
+    row("肥鱼助手核心", current && host.dashboard !== false ? "ready" : running ? "degraded" : host ? "offline" : "unknown",
+        current && host.dashboard !== false ? "核心设置服务和管理端口已就绪。" : running ? "进程已启动，等待核心状态。" : host ? "核心未运行。" : "暂未取得本机状态。"),
+    platform("qq", "QQ", current?.qq_configured === false ? "disabled" : host?.qq ?? "unknown",
+        current?.qq_configured === false ? "未启用。" : host?.qq === "ready" ? "QQ 已连接，机器人账号核验通过。"
+          : host?.qq === "offline" ? "QQ 当前未连接。" : "等待近期连接和账号核验。"),
+    platform("lark", "飞书", current?.feishu ?? "unknown", ({
+      ready: "长连接已建立。", offline: "长连接尚未建立。", disabled: "未启用。"
+    })[current?.feishu] ?? "暂无可核验的长连接状态。"),
+    platform("bilibili", "Bilibili", current?.bilibili ?? "unknown", ({
+      ready: "近期私信读取已验证账号。", disabled: "未配置账号或私信服务。"
+    })[current?.bilibili] ?? "暂无近期账号回执。"),
+    row("DeepSeek Harness 任务环境", current?.runtime ?? "unknown", ({
+      ready: "本次启动的任务环境检查已通过。", degraded: "本次启动的任务环境检查未通过。", disabled: "未启用任务环境。"
+    })[current?.runtime] ?? "等待任务环境启动检查。"),
+    row("SnowLuma 控制台", host?.snowluma ?? "unknown", ({
+      ready: "本机管理页已响应。", offline: "SnowLuma 不在运行中。"
+    })[host?.snowluma] ?? "暂未核验本机管理页。")
+  ]};
+}
+
+async function hostAction(directory, requestAction, values) {
+  const selected = ["start-selected", "restart-selected"].includes(requestAction);
+  const action = selected ? requestAction.slice(0, -"-selected".length) : requestAction;
+  if (!["start", "restart", "stop", "astrbot", "snowluma", "snowluma-start"].includes(action)) throw new Error("Unknown local action");
+  const set = new Set(values);
+  if (set.size !== values.length || values.some(item => !["qq", "lark", "bilibili"].includes(item))
+      || (values.length && !selected)) throw new Error("Invalid platform selection");
+  const {python, argv} = hostCommand(directory, action, selected ? values : null);
+  if (["start", "restart", "stop"].includes(action)) {
+    if (lifecycle?.state === "running") return "正在处理上一项服务操作。";
+    lifecycle = { action, state: "running" };
+    const child = spawn(python, ["-X", "utf8", ...argv], { windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+    let output = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", chunk => { output = (output + chunk).slice(-2048); });
+    child.on("error", () => { lifecycle = { action, state: "failed" }; });
+    child.on("close", code => {
+      const state = code === 0 ? "done" : "failed";
+      const match = output.match(/^DESKTOP_RESULT:(dashboard_port|snow_login|snow_unavailable)\s*$/m);
+      lifecycle = { action, state, detail: match?.[1] };
+    });
+    return "已提交服务操作。页面会显示启动、重启或关闭结果。";
+  }
+  await new Promise((resolve, reject) => execFile(python, argv, { windowsHide: true, timeout: 40000 },
+                                                   error => error ? reject(error) : resolve()));
+  return action === "snowluma-start" ? "SnowLuma 已在后台运行。" : "已在浏览器打开本机管理页。";
+}
+
 export default {
   name: 'ffa-bilibili-settings',
   inject: ['webServer', 'connection'],
@@ -71,16 +196,18 @@ export default {
       path: route,
       handler: async (req, res) => {
         try {
-          if (!browserRequestAllowed(req, ctx.get('connection') || ctx.connection)) {
-            return respond(res, 403, { ok: false, error: '请通过本机 DSH 设置页访问。' });
+          if (!browserRequestAllowed(req, ctx.get?.('connection') || ctx.connection)) {
+            return respond(res, 403, { ok: false, error: '请通过本机 DeepSeek Harness 设置页访问。' });
           }
           const dir = localDirectory();
+          const result = req.method === 'GET' ? readSafe(dir, 'result.json') : null;
           const state = readSafe(dir, 'state.json', 25000);
           if (req.method === 'GET') {
-            return respond(res, 200, { ok: true, state, result: readSafe(dir, 'result.json') });
-          }
-          if (!state?.status || state.status.owner) {
-            return respond(res, 409, { ok: false, error: '未能核验肥鱼助手的主人私聊，请稍后刷新。' });
+            const probe = readHostHealth(dir);
+            const health = healthView(probe, state?.health);
+            const bili_health = biliHealthView(probe, state?.health);
+            const settings = state && {status: state.status, features: state.features, settings: state.settings};
+            return respond(res, 200, { ok: true, state: settings, lifecycle, health, bili_health, platforms: probe?.data?.platforms ?? null, result });
           }
           const chunks = [];
           let total = 0;
@@ -93,6 +220,16 @@ export default {
           if (!body || Object.keys(body).length !== 3 || typeof body.section !== 'string'
               || typeof body.action !== 'string' || !Array.isArray(body.values)) {
             return respond(res, 400, { ok: false, error: '设置请求无效。' });
+          }
+          if (body.section === "host" && body.values.length <= 3) {
+            try {
+              return respond(res, 200, {ok: true, message: await hostAction(dir, body.action, body.values)});
+            } catch {
+              return respond(res, 409, {ok: false, error: "本机操作未完成。请确认服务或桌面启动入口已配置。"});
+            }
+          }
+          if (!state?.status) {
+            return respond(res, 409, { ok: false, error: '肥鱼助手尚未就绪，请稍后刷新。' });
           }
           const id = enqueue(dir, { section: body.section, action: body.action, values: body.values });
           return id ? respond(res, 202, { ok: true, id })

@@ -122,11 +122,10 @@ globalThis.fetch = async (address, options = {}) => {
   await authorize('create')
   platformReceipt = null
   const response = await fetch(url.href, { ...options, body: JSON.stringify({ dyn_req: request }), redirect: 'error' })
+  platformReceipt = { http: response.status, code: null, ...(image ? { stage: 'create' } : {}) }
   const { exactJson } = await import(pathToFileURL(path.join(tools, 'lib', 'json-exact.mjs')).href)
   const result = await exactJson(response.clone())
-  if (Number.isSafeInteger(result?.code)) {
-    platformReceipt = { http: response.status, code: result.code, ...(image ? { stage: 'create' } : {}) }
-  }
+  if (Number.isSafeInteger(result?.code)) platformReceipt.code = result.code
   const ids = [result.data?.dyn_id_str, result.data?.dyn_id]
     .filter(value => value !== undefined && value !== null)
     .map(value => typeof value === 'string' || Number.isSafeInteger(value) ? String(value) : '')

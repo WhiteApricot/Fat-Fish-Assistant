@@ -5,8 +5,10 @@ import hashlib
 import logging
 from pathlib import Path
 import re
+import sqlite3
 
 from fat_fish.communication.model import NotSubmitted
+from fat_fish.external_platform.bili_write_alarms import BiliWriteAlarms, classify_platform_signal
 from fat_fish.external_platform.dsh_stdio import DshProtocolError, DshStdio
 from fat_fish.external_platform.tool_scratch import tool_scratch
 from fat_fish.integrations.bilibili_read import whale_tool_environment
@@ -22,10 +24,11 @@ class DynamicCsrfRejected(Exception):
 
 
 class WhaleTextPublisher:
-    def __init__(self, tools, profile, account):
+    def __init__(self, tools, profile, account, *, alarm_scope=None):
         self.tools = Path(tools)
         self.profile = Path(profile)
         self.account = account
+        self.alarm_scope = alarm_scope
         if (not self.tools.is_absolute() or not self.profile.is_absolute()
                 or not re.fullmatch(r"[1-9][0-9]{0,23}", account or "")
                 or not (self.tools / "commands" / "dynamic.mjs").is_file()):
@@ -80,12 +83,27 @@ class WhaleTextPublisher:
         if not (self.tools / "commands" / script).is_file():
             raise NotSubmitted("preflight")
         bridge = Path(__file__).with_name("bili_dynamic_revision.mjs")
+        from fat_fish.external_platform.dynamic_revision import revision_images
+
         params = {"target": payload["target"], "body": payload["body"],
                   "previous": payload["previous_body"], "published": payload["published_at"],
-                  "original_image": payload.get("original_image")}
+                  "original_images": revision_images(payload)}
         with tool_scratch("ffa-bili-edit-") as directory:
             method = "publication/delete" if deleting else "publication/edit"
             await self._request(bridge, method, params, authorize, directory)
+
+    async def _record_platform_signal(self, http, code):
+        if self.alarm_scope is None or classify_platform_signal(http_status=http, platform_code=code) is None:
+            return
+        path, owner = self.alarm_scope
+
+        def record():
+            BiliWriteAlarms(path).record_platform_signal(owner, self.account, http_status=http, platform_code=code)
+
+        try:
+            await asyncio.to_thread(record)
+        except (OSError, ValueError, sqlite3.Error):
+            logger.warning("Bilibili write advisory could not be stored")
 
     async def _request(self, bridge, method, params, authorize, *args, stages=(None,), timeout=25):
         if not (self.profile / ".bili-ai" / "credentials.json").is_file():
@@ -131,9 +149,10 @@ class WhaleTextPublisher:
             receipt = result.get("platform") if isinstance(result, dict) else None
             if isinstance(receipt, dict) and type(receipt.get("http")) is int and 100 <= receipt["http"] <= 599:
                 code = receipt.get("code")
-                platform_code = code if type(code) is int and abs(code) <= 2**31 else "unavailable"
+                platform_code = code if type(code) is int and abs(code) <= 2**31 else None
+                await self._record_platform_signal(receipt["http"], platform_code)
                 logger.info("Bilibili dynamic %s response (HTTP %d, platform code %s)",
-                            action, receipt["http"], platform_code)
+                            action, receipt["http"], platform_code if platform_code is not None else "unavailable")
             else:
                 logger.info("Bilibili dynamic %s authorized without a platform HTTP receipt", action)
             return result if isinstance(result, dict) else None
@@ -144,6 +163,7 @@ class WhaleTextPublisher:
                 stage = stages[checked - 1] or "create"
                 if (receipt.get("stage", stage) == stage and type(http) is int and 100 <= http <= 599):
                     platform_code = code if type(code) is int and abs(code) <= 2**31 else None
+                    await self._record_platform_signal(http, platform_code)
                     if (stage == "create" and method in {"publication/submit", "publication/submit-image"}
                             and http == 200 and platform_code == -111):
                         raise DynamicCsrfRejected

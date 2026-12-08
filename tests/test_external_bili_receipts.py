@@ -84,8 +84,8 @@ await fetch('https://api.bilibili.com/x/dynamic/feed/create/dyn', {method: 'POST
     {type: 1, raw_text: 'fixture', biz_id: ''},
   ]}}})})
 """
-        for conflict in (False, True):
-            with self.subTest(conflict=conflict), tempfile.TemporaryDirectory() as folder:
+        for outcome in ("accepted", "conflict", "limited"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
                 (root / "lib").mkdir()
                 (root / "commands").mkdir()
@@ -100,7 +100,11 @@ await fetch('https://api.bilibili.com/x/dynamic/feed/create/dyn', {method: 'POST
                     encoding="utf-8",
                 )
                 preflight = root / "preflight.mjs"
-                fields = '"dyn_id":1234567890123456789' + (',"dyn_id_str":"1234567890123456788"' if conflict else "")
+                fields = '"dyn_id":1234567890123456789'
+                if outcome == "conflict":
+                    fields += ',"dyn_id_str":"1234567890123456788"'
+                body = "Rate limited" if outcome == "limited" else '{"code":0,"data":{' + fields + "}}"
+                status = 429 if outcome == "limited" else 200
                 preflight.write_text(
                     "globalThis.fetch = async (url, options) => { const endpoint = new URL(url); "
                     "if (endpoint.pathname.endsWith('/nav')) "
@@ -109,7 +113,7 @@ await fetch('https://api.bilibili.com/x/dynamic/feed/create/dyn', {method: 'POST
                     "|| endpoint.searchParams.get('wts') !== '10' || JSON.parse(options.body).csrf !== undefined "
                     "|| JSON.parse(options.body).dyn_req.content.contents[0].raw_text !== 'fixture') "
                     "throw new Error('CSRF request contract mismatch'); "
-                    "return new Response(" + json.dumps('{"code":0,"data":{' + fields + "}}") + ") }",
+                    "return new Response(" + json.dumps(body) + ", {status:" + str(status) + "}) }",
                     encoding="utf-8",
                 )
                 process = subprocess.run([node, "--import", preflight.as_uri(), str(bridge), str(root), "42"],
@@ -119,13 +123,13 @@ await fetch('https://api.bilibili.com/x/dynamic/feed/create/dyn', {method: 'POST
                          if name.upper() in {"PATH", "SYSTEMROOT", "WINDIR"}})
                 frames = [json.loads(line) for line in process.stdout.splitlines()]
                 self.assertEqual(frames[0]["method"], "publication/authorize")
-                if conflict:
-                    self.assertEqual(process.returncode, 0, process.stderr)
-                    self.assertEqual(frames[1]["result"],
-                                     {"status": "unknown", "platform": {"http": 200, "code": 0}})
-                else:
-                    self.assertEqual(process.returncode, 0, process.stderr)
+                self.assertEqual(process.returncode, 0, process.stderr)
+                if outcome == "accepted":
                     self.assertEqual(frames[1]["result"], {"id": "1234567890123456789"})
+                else:
+                    code = None if outcome == "limited" else 0
+                    self.assertEqual(frames[1]["result"],
+                                     {"status": "unknown", "platform": {"http": status, "code": code}})
 
     def test_code_zero_without_read_back_remains_unconfirmed(self):
         with self.assertRaises(ValueError):

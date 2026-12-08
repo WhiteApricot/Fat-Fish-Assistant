@@ -162,7 +162,7 @@ def running_process_creation(pid):
         kernel.CloseHandle(handle)
 
 
-def launch_snowluma(directory, launcher, port):
+def launch_snowluma(directory, launcher, port, *, background_log=None):
     if os.name != 'nt' or launcher != 'launcher.bat':
         raise Fault('incompatible', '需要 Windows 官方 launcher.bat。')
     executable = Path(os.environ['SystemRoot']) / 'System32' / 'cmd.exe'
@@ -172,8 +172,12 @@ def launch_snowluma(directory, launcher, port):
                        PATHEXT='.EXE;.COM;.BAT;.CMD',
                        SNOWLUMA_WEBUI_HOST='127.0.0.1', SNOWLUMA_WEBUI_PORT=str(port),
                        SNOWLUMA_HOOK_AUTOLOAD='0')
-    return subprocess.Popen([str(executable), '/d', '/c', launcher], cwd=directory,
-                            env=environment, creationflags=subprocess.CREATE_NEW_CONSOLE)
+    args = [str(executable), "/d", "/c", launcher]
+    if background_log is None:
+        return subprocess.Popen(args, cwd=directory, env=environment, creationflags=subprocess.CREATE_NEW_CONSOLE)
+    with background_log.open("ab") as stream:
+        return subprocess.Popen(args, cwd=directory, env=environment, stdin=subprocess.DEVNULL,
+                                stdout=stream, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW)
 
 
 def open_snowluma_webui(url):
