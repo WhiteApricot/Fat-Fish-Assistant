@@ -48,6 +48,19 @@ async def public_default_voice(context):
     return "、".join(public_voice_traits(prompt))
 
 
+async def request_public_text(context, origin, data, *, instructions):
+    """Use the selected Chat Core model with only the explicitly supplied writing context."""
+    provider = await context.get_using_provider_async(origin) if context is not None else None
+    if provider is None:
+        return None
+    result = await provider.text_chat(
+        prompt=json.dumps(data, ensure_ascii=False), contexts=[], func_tool=None,
+        request_max_retries=1, system_prompt=instructions,
+    )
+    reply = getattr(result, "completion_text", None)
+    return reply if isinstance(reply, str) else None
+
+
 def reply_segments(text):
     """Keep each sentence's punctuation and send each nonempty line separately."""
     lines = re.sub(r"([。！？!?]+)[^\S\r\n]*(?=[^\s。！？!?])", r"\1\n", text)
