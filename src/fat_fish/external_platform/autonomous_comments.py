@@ -134,9 +134,18 @@ class AutonomousComments:
             return {"state": "invalid_proposal"}
         candidate = proof["candidate"]
         notice = proof["notice"]
-        if candidate["trigger"] not in {"verified_mention", "direct_reply"}:
+        trigger = candidate["trigger"]
+        if trigger not in {"verified_mention", "direct_reply", "owned_post_comment"}:
             return {"state": "insufficient_evidence"}
         bot = os.getenv("FFA_BILI_BOT_UID") or ""
+        if trigger == "owned_post_comment" and (
+            not bot or proof.get("author") != bot or not CommentIntent._id(notice.get("author"))
+            or notice["author"] == bot or not CommentIntent._id(candidate.get("comment_id"))
+            or candidate.get("thread_root") != candidate["comment_id"]
+            or (proof.get("target"), proof.get("oid"), proof.get("comment_type"))
+            != (target, coords["oid"], coords["comment_type"])
+        ):
+            return {"state": "insufficient_evidence"}
 
         def still_authorized():
             return (os.getenv("FFA_BILI_BOT_UID") == bot and authorize() and self.policy_revision() == revision)

@@ -1574,13 +1574,74 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             send.assert_awaited_once()
             self.assertEqual(send.await_args.args[5], "采用已核验的公开内容。")
 
+    async def test_owned_post_comment_can_be_verified_during_a_write_pause_and_answered_once(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.external_platform.dsh_sessions import SessionScope
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        for target, comment_type in (
+            ("https://www.bilibili.com/video/BV11TCgz8EFb", 1),
+            ("https://www.bilibili.com/opus/1278682442032480294", 17),
+        ):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as directory:
+                notice = {"author": "44", "time": 100}
+                proof = {"target": target, "author": "42", "oid": "123", "comment_type": comment_type,
+                         "public_title": "公开标题", "notice": notice, "candidate": {
+                             "comment_id": "25", "thread_root": "25", "trigger": "owned_post_comment",
+                             "text": "公开留言", "truncated": False,
+                         }}
+                live_revision = None
+                send = AsyncMock(return_value={"state": "succeeded"})
+                suggest = AsyncMock(return_value="谢谢你来留言。")
+                classify = AsyncMock()
+                service = SimpleNamespace(revision=lambda: live_revision, policy_revision=lambda: 7,
+                                          target_allowed=lambda _: True, reply_recorded=lambda *_: False,
+                                          submit_reply=send)
+                tasks = OwnerReadTasks(Path(directory) / "task.db", lambda: None, lambda: {},
+                                       autonomous_comments=service, mention_classifier=classify,
+                                       public_text=lambda _: SimpleNamespace(suggest_reply=suggest))
+                tasks.store.authorizes_effect = lambda _: True
+                lease = SimpleNamespace(task_id="task", payload={"account_reply": 7, "principal": "owner", "since": 90},
+                                        checkpoint=None)
+                scope = SessionScope("qq:fixture", "owner", "room", lease.task_id)
+                module = "fat_fish.external_platform.bili_reply_candidates"
+                with patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}), patch(
+                    f"{module}.account_reply_notices", AsyncMock(return_value=[notice]),
+                ) as poll, patch(f"{module}.verify_account_notice", AsyncMock(return_value=proof)) as verify, patch(
+                    f"{module}.mention_admission_rejection", return_value=None,
+                ):
+                    for _ in range(3):
+                        result = await tasks._account_reply_slice(lease, None, scope, lambda: True)
+                        lease.checkpoint = result.document
+                    poll.assert_awaited_once()
+                    verify.assert_awaited_once_with(notice)
+                    self.assertEqual(result.document["reason"], "reply_waiting_reconciliation")
+                    self.assertEqual(result.document["notices"], [notice])
+                    self.assertEqual(result.document["reply_proof"], proof)
+                    self.assertGreater(result.resume_after, 0)
+                    suggest.assert_not_awaited()
+                    send.assert_not_awaited()
+                    live_revision = 7
+                    for _ in range(3):
+                        result = await tasks._account_reply_slice(lease, None, scope, lambda: True)
+                        lease.checkpoint = result.document
+                    self.assertEqual(result.document, {"status": "done"})
+                    classify.assert_not_awaited()
+                    suggest.assert_awaited_once()
+                    self.assertEqual(suggest.await_args.args[1],
+                                     {**proof["candidate"], "public_title": "公开标题", "context": None})
+                    send.assert_awaited_once()
+                    self.assertEqual(send.await_args.args[2:7],
+                                     (target, {"oid": "123", "comment_type": comment_type}, proof, "谢谢你来留言。", 7))
+
     async def test_account_mention_stops_before_model_when_public_subtitles_unavailable(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch
         from fat_fish.tasks.owner_reads import OwnerReadTasks
 
         service = SimpleNamespace(
-            revision=lambda: 7, target_allowed=lambda _: True, reply_recorded=lambda *_: False,
+            revision=lambda: 7, policy_revision=lambda: 7, target_allowed=lambda _: True, reply_recorded=lambda *_: False,
             submit_reply=AsyncMock(),
         )
         suggest = AsyncMock()
@@ -1624,7 +1685,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
         from fat_fish.tasks.owner_reads import OwnerReadTasks
 
         url = "https://www.bilibili.com/video/BV11TCgz8EFb"
-        service = SimpleNamespace(revision=lambda: 7, target_allowed=lambda _: True,
+        service = SimpleNamespace(revision=lambda: 7, policy_revision=lambda: 7, target_allowed=lambda _: True,
                                   reply_recorded=lambda *_: False, submit_reply=AsyncMock())
         model = AsyncMock()
         classify = AsyncMock(side_effect=[{"action": "ordinary"}, TimeoutError()])

@@ -552,7 +552,7 @@ class OwnerReadTasks:
         service = self.autonomous_comments
         if service is None or (self.public_text is None and not callable(getattr(self.summarizer, "suggest_reply", None))):
             return
-        revision = service.revision()
+        revision = service.policy_revision()
         origin = service.settings.source(revision) if revision is not None else None
         if not origin:
             return
@@ -585,15 +585,20 @@ class OwnerReadTasks:
                 result["skipped"] = skips
             return ReadSlice(result, resume_after=0 if remaining else None)
 
-        def rejection(*, reserving=False):
-            # The ledger atomically checks unresolved comments when it claims the write.
-            # Authorization during that claim or its dispatch must not re-enter the ledger.
-            active_revision = service.policy_revision if reserving else service.revision
-            if not (authorize() and self.store.authorizes_effect(lease) and active_revision() == revision):
+        def rejection():
+            # The write claim checks the ledger atomically and cannot re-enter it.
+            if not (authorize() and self.store.authorizes_effect(lease) and service.policy_revision() == revision):
                 return "reply_not_authorized"
             if proof is not None:
+                bot = os.getenv("FFA_BILI_BOT_UID")
+                candidate = proof["candidate"]
+                if candidate.get("trigger") == "owned_post_comment" and (
+                    not bot or proof.get("author") != bot or not candidate.get("comment_id")
+                    or candidate.get("thread_root") != candidate["comment_id"]
+                ):
+                    return "notification_unverified"
                 reason = mention_admission_rejection(self.runtime(), self.store.path.with_name("ffa-external-policy.db"),
-                                                     os.getenv("FFA_BILI_BOT_UID"), proof)
+                                                     bot, proof)
                 if reason:
                     return reason
                 if not service.target_allowed(proof["author"]):
@@ -607,7 +612,7 @@ class OwnerReadTasks:
             return await asyncio.to_thread(allowed)
 
         if not await asyncio.to_thread(
-            lambda: authorize() and self.store.authorizes_effect(lease) and service.revision() == revision
+            lambda: authorize() and self.store.authorizes_effect(lease) and service.policy_revision() == revision
         ):
             return ReadSlice({"status": "revoked"})
         if proof is not None and (reason := await asyncio.to_thread(rejection)):
@@ -628,6 +633,10 @@ class OwnerReadTasks:
         candidate = proof["candidate"]
         if await asyncio.to_thread(service.reply_recorded, seed["principal"], proof["target"], candidate["comment_id"]):
             return next_notice("reply_already_recorded")
+        if await asyncio.to_thread(service.revision) != revision:
+            return ReadSlice({**checkpoint, "reason": "reply_waiting_reconciliation"}, resume_after=45)
+        if checkpoint.get("reason") == "reply_waiting_reconciliation":
+            checkpoint = {key: value for key, value in checkpoint.items() if key != "reason"}
         if (self.public_text is not None and "reply_text" in checkpoint and not checkpoint.get("chat_core_draft")):
             return next_notice("reply_proposal_superseded")
         coords = {name: proof[name] for name in ("oid", "comment_type")}
@@ -663,9 +672,11 @@ class OwnerReadTasks:
             if not text:
                 return next_notice("reply_proposal_unavailable")
             return ReadSlice(self._draft_checkpoint(checkpoint, reply_text=text), resume_after=0)
-        await service.submit_reply(message, seed["principal"], target, coords, proof,
-                                   checkpoint["reply_text"], revision,
-                                   lambda: rejection(reserving=True) is None)
+        result = await service.submit_reply(message, seed["principal"], target, coords, proof,
+                                            checkpoint["reply_text"], revision, allowed)
+        if (result and result["state"] == "not_claimed" and await may_reply()
+                and await asyncio.to_thread(service.revision) != revision):
+            return ReadSlice({**checkpoint, "reason": "reply_waiting_reconciliation"}, resume_after=45)
         return next_notice()
 
     @staticmethod
