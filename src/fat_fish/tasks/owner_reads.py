@@ -32,7 +32,7 @@ class OwnerReadTasks:
     def __init__(self, path, runtime, settings, *, summarizer=None, memory_handoff=None, maintenance=None,
                  autonomous_comments=None, autonomous_likes=None, autonomous_favorites=None, vision_provider=None,
                  dm_revision=None, learn_interests=None, card_indexed=None, card_requester=None,
-                 mention_classifier=None):
+                 mention_classifier=None, public_text=None):
         from fat_fish.external_platform.bili_media_wsl import read_task_budget
 
         self.store = TaskStore(path)
@@ -44,6 +44,7 @@ class OwnerReadTasks:
         self.card_indexed = card_indexed
         self.card_requester = card_requester
         self.mention_classifier = mention_classifier
+        self.public_text = public_text
         self.next_account_reply_check = 0
         self.summarizer = summarizer
         self.memory_handoff = memory_handoff
@@ -57,7 +58,8 @@ class OwnerReadTasks:
         budgets = {}
         if wsl_timing is not None:
             budgets.update(readiness_timeout=wsl_timing.readiness, wsl_timing=wsl_timing,
-                           needs_dsh=self._slice_uses_dsh)
+                           needs_dsh=lambda seed, checkpoint: self._slice_uses_dsh(
+                               seed, checkpoint, public_text=self.public_text is not None))
         self.scheduler = ReadScheduler(
             ReadExecutor(self.store, self._slice, timeout=45, prepare_runtime=prepare_runtime,
                          media_budget=read_task_budget, **budgets),
@@ -65,9 +67,11 @@ class OwnerReadTasks:
         )
 
     @staticmethod
-    def _slice_uses_dsh(seed, checkpoint):
+    def _slice_uses_dsh(seed, checkpoint, *, public_text=False):
         if not checkpoint:
             return False
+        if public_text:
+            return "summary_evidence" in checkpoint or ("exploration" in seed and "readable_candidates" in checkpoint)
         if "account_reply" in seed:
             if "reply_proof" not in checkpoint or "reply_context" not in checkpoint or "reply_text" in checkpoint:
                 return False
@@ -87,6 +91,14 @@ class OwnerReadTasks:
     @property
     def exploration_configured(self):
         return callable(getattr(self.summarizer, "choose", None))
+
+    def _public_writer(self, message):
+        return self.public_text(message) if self.public_text is not None else self.summarizer
+
+    def _draft_checkpoint(self, checkpoint, **draft):
+        if self.public_text is not None:
+            draft["chat_core_draft"] = True
+        return {**checkpoint, **draft}
 
     @staticmethod
     def namespace(message, principal):
@@ -275,8 +287,8 @@ class OwnerReadTasks:
         if autonomous:
             service = self.autonomous_comments
             revision = service.revision() if service is not None else None
-            if revision is None or not callable(getattr(self.summarizer, "suggest_reply", None)):
-                raise ValueError("Autonomous replies need an enabled interaction grant and DSH")
+            if revision is None or not callable(getattr(self._public_writer(message), "suggest_reply", None)):
+                raise ValueError("Autonomous replies need an enabled interaction grant and a chat model")
             return self._enqueue(message, principal, intent.target, reply_candidates=options,
                                  reply_auto_revision=revision, priority=3)
         return self._enqueue(message, principal, intent.target, reply_candidates=options)
@@ -537,7 +549,7 @@ class OwnerReadTasks:
             return
         self.next_account_reply_check = now + 25
         service = self.autonomous_comments
-        if service is None or not callable(getattr(self.summarizer, "suggest_reply", None)):
+        if service is None or (self.public_text is None and not callable(getattr(self.summarizer, "suggest_reply", None))):
             return
         revision = service.revision()
         origin = service.settings.source(revision) if revision is not None else None
@@ -615,6 +627,8 @@ class OwnerReadTasks:
         candidate = proof["candidate"]
         if await asyncio.to_thread(service.reply_recorded, seed["principal"], proof["target"], candidate["comment_id"]):
             return next_notice("reply_already_recorded")
+        if (self.public_text is not None and "reply_text" in checkpoint and not checkpoint.get("chat_core_draft")):
+            return next_notice("reply_proposal_superseded")
         coords = {name: proof[name] for name in ("oid", "comment_type")}
         target = proof["target"]
         intent = None
@@ -641,12 +655,13 @@ class OwnerReadTasks:
             material = {**candidate, "context": checkpoint["reply_context"]}
             if title := proof.get("public_title"):
                 material["public_title"] = title
-            text = await self.summarizer.suggest_reply(scope, material, may_reply)
+            run = getattr(self._public_writer(message), "suggest_reply", None)
+            text = await run(scope, material, may_reply) if callable(run) else None
             if not await may_reply():
                 return next_notice("reply_not_authorized")
             if not text:
                 return next_notice("reply_proposal_unavailable")
-            return ReadSlice({**checkpoint, "reply_text": text}, resume_after=0)
+            return ReadSlice(self._draft_checkpoint(checkpoint, reply_text=text), resume_after=0)
         await service.submit_reply(message, seed["principal"], target, coords, proof,
                                    checkpoint["reply_text"], revision,
                                    lambda: rejection(reserving=True) is None)
@@ -877,7 +892,7 @@ class OwnerReadTasks:
         revision = seed["reply_auto_revision"]
         watch = seed.get("reply_watch")
         service = self.autonomous_comments
-        run = getattr(self.summarizer, "suggest_reply", None)
+        run = getattr(self._public_writer(message), "suggest_reply", None)
         checkpoint = lease.checkpoint or {}
         active_proof = checkpoint.get("proof")
         policy_db = self.store.path.with_name("ffa-external-policy.db")
@@ -921,6 +936,8 @@ class OwnerReadTasks:
                     return ReadSlice({"status": "skipped", "reason": reason})
                 return ReadSlice({"proof": active_proof, "mention_intent": intent}, resume_after=0)
         if "proposal" in checkpoint:
+            if self.public_text is not None and not checkpoint.get("chat_core_draft"):
+                return ReadSlice({"status": "skipped", "reason": "reply_proposal_superseded"})
             result = await service.submit_reply(message, seed["principal"], seed["target"], coords,
                                                 checkpoint["proof"], checkpoint["proposal"], revision, allowed)
             return ReadSlice(result)
@@ -938,7 +955,7 @@ class OwnerReadTasks:
             proposal = await run(scope, candidate, may_reply)
             if not proposal or not await may_reply():
                 return ReadSlice({"status": "skipped"})
-            return ReadSlice({**checkpoint, "proposal": proposal}, resume_after=0)
+            return ReadSlice(self._draft_checkpoint(checkpoint, proposal=proposal), resume_after=0)
         if watch is not None and not await asyncio.to_thread(
             self.store.start_reply_watch_poll, lease, watch["bot"], watch["revision"],
         ):
@@ -1021,6 +1038,8 @@ class OwnerReadTasks:
         if not (permitted := await current_actions()):
             return ReadSlice({**evidence, "interaction": {"state": "revoked"}})
         if proposal := checkpoint.get("engagement_proposal"):
+            if self.public_text is not None and not checkpoint.get("chat_core_draft"):
+                return ReadSlice({**evidence, "interaction": {"state": "proposal_superseded"}})
             action = proposal["action"]
             if action not in permitted:
                 return ReadSlice({**evidence, "interaction": {"state": "revoked"}})
@@ -1034,7 +1053,7 @@ class OwnerReadTasks:
                 result = await self.autonomous_comments.submit(message, owner, lease.task_id, evidence, proposal["text"],
                                                                revision, live)
             return ReadSlice({**evidence, "interaction": {"action": action, **result}})
-        run = getattr(self.summarizer, "suggest_engagement", None)
+        run = getattr(self._public_writer(message), "suggest_engagement", None)
         if not callable(run):
             return ReadSlice({**evidence, "interaction": {"state": "skipped"}})
 
@@ -1046,7 +1065,7 @@ class OwnerReadTasks:
                 or not isinstance(proposal["action"], str) or proposal["action"] not in permitted
                 or not isinstance(proposal["text"], str) or proposal["action"] not in await current_actions()):
             return ReadSlice({**evidence, "interaction": {"state": "skipped"}})
-        return ReadSlice({**checkpoint, "engagement_proposal": proposal}, resume_after=0)
+        return ReadSlice(self._draft_checkpoint(checkpoint, engagement_proposal=proposal), resume_after=0)
 
     async def _slice(self, lease):
         seed = lease.payload
@@ -1089,6 +1108,10 @@ class OwnerReadTasks:
         if "reply_auto_revision" in seed:
             return await self._autonomous_reply_slice(lease, message, session_scope, read_granted)
         checkpoint = lease.checkpoint or {}
+        if self.public_text is not None and "comment_proposal" in checkpoint and not checkpoint.get("chat_core_draft"):
+            evidence = checkpoint.get("suggest_comment") or checkpoint.get("evidence") or {}
+            return ReadSlice({**evidence, "interaction": {"state": "proposal_superseded"}})
+        public_writer = self._public_writer(message)
         if "card_comment" in seed or "card_comment" in checkpoint:
             target = seed["target"] if "card_comment" in seed else checkpoint["suggest_comment"]["source"]["url"]
             card = seed.get("card_comment") or checkpoint["card_comment"]
@@ -1113,7 +1136,7 @@ class OwnerReadTasks:
                 result = await service.submit(message, seed["principal"], lease.task_id, evidence,
                     checkpoint["comment_proposal"], revision,
                     lambda: read_granted() and self.store.authorizes_effect(lease), verify_evidence=card_allows)
-                if plan and result.get("state") == "succeeded" and callable(getattr(self.summarizer, "suggest_engagement", None)):
+                if plan and result.get("state") == "succeeded" and callable(getattr(public_writer, "suggest_engagement", None)):
                     revisions = await asyncio.to_thread(self._engagement_revisions, seed["principal"], evidence)
                     revisions.pop("comment", None)
                     if revisions:
@@ -1122,13 +1145,13 @@ class OwnerReadTasks:
                 return ReadSlice({**evidence, "interaction": result})
             if "suggest_comment" in checkpoint:
                 evidence = checkpoint["suggest_comment"]
-                run = getattr(self.summarizer, "suggest_comment", None)
+                run = getattr(public_writer, "suggest_comment", None)
                 if not callable(run):
                     return ReadSlice({"status": "unavailable"})
                 proposal = await run(session_scope, evidence, card_allows)
                 if not proposal or not await card_allows():
                     return ReadSlice({"status": "skipped"})
-                return ReadSlice({**checkpoint, "comment_proposal": proposal}, resume_after=0)
+                return ReadSlice(self._draft_checkpoint(checkpoint, comment_proposal=proposal), resume_after=0)
             evidence = json.loads(await bilibili_read.read_target(target, public_only=True, read_subtitles=True))
             metadata = evidence.get("metadata", {})
             if evidence.get("status") != "complete" or evidence.get("authentication") != "anonymous":
@@ -1153,7 +1176,7 @@ class OwnerReadTasks:
         if lease.checkpoint and "suggest_comment" in lease.checkpoint:
             checkpoint = lease.checkpoint
             evidence = checkpoint["suggest_comment"]
-            run = getattr(self.summarizer, "suggest_comment", None)
+            run = getattr(public_writer, "suggest_comment", None)
 
             async def may_comment():
                 return (self.autonomous_comments is not None and await can_read() and
@@ -1166,8 +1189,9 @@ class OwnerReadTasks:
             proposal = await run(scope, evidence, may_comment)
             if not proposal or not await may_comment():
                 return ReadSlice({**evidence, "interaction": {"state": "skipped"}})
-            return ReadSlice({"evidence": evidence, "comment_proposal": proposal,
-                              "revision": checkpoint["revision"]}, resume_after=0)
+            draft = self._draft_checkpoint({"evidence": evidence, "revision": checkpoint["revision"]},
+                                           comment_proposal=proposal)
+            return ReadSlice(draft, resume_after=0)
         if lease.checkpoint and "experience_evidence" in lease.checkpoint:
             evidence = lease.checkpoint["experience_evidence"]
             outcome = (await self.memory_handoff(message, seed["principal"], lease.task_id, evidence, can_read)
@@ -1189,14 +1213,14 @@ class OwnerReadTasks:
                         return ReadSlice({"card_comment": card, "suggest_comment": evidence,
                                           "revision": revision}, resume_after=0)
                 if (self.card_indexed is not None and outcome in {"accepted", "duplicate"} and target
-                        and callable(getattr(self.summarizer, "suggest_engagement", None))):
+                        and callable(getattr(public_writer, "suggest_engagement", None))):
                     actions = await asyncio.to_thread(self._engagement_revisions, seed["principal"], evidence)
                     actions.pop("comment", None)
                     if actions:
                         card = sha256(key("bot-exploration", lease.task_id, target).encode()).hexdigest()
                         return ReadSlice({"engagement_evidence": evidence, "engagement_revisions": actions,
                                           "engagement_card": card}, resume_after=0)
-                if self.card_indexed is None and callable(getattr(self.summarizer, "suggest_engagement", None)):
+                if self.card_indexed is None and callable(getattr(public_writer, "suggest_engagement", None)):
                     actions = await asyncio.to_thread(self._engagement_revisions, seed["principal"], evidence)
                     if actions:
                         return ReadSlice({"engagement_evidence": evidence, "engagement_revisions": actions},

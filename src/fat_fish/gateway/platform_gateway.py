@@ -303,17 +303,16 @@ class PlatformGateway:
             from fat_fish.external_platform.autonomous_comments import AutonomousComments
             from fat_fish.external_platform.autonomous_favorites import AutonomousFavorites
             from fat_fish.external_platform.autonomous_likes import AutonomousLikes
+            from fat_fish.external_platform.bili_public_text import ChatCoreBiliPublicText
             from fat_fish.external_platform.bili_reply_candidates import classify_reply_mention
             from fat_fish.external_platform.dsh_launcher import configured_dsh
             from fat_fish.external_platform.interaction_settings import InteractionSettings
-            from fat_fish.persona.persona_reply import public_default_voice
             from fat_fish.tasks.recommendations import ScheduledRecommendations
 
             summarizer = self._external_summarizer
             if summarizer is None:
                 try:
-                    summarizer = configured_dsh(scratch_root=self.path.parent.resolve(),
-                                                public_voice=lambda: public_default_voice(self.context))
+                    summarizer = configured_dsh(scratch_root=self.path.parent.resolve())
                 except ValueError:
                     logger.warning("FFA DSH launcher configuration is invalid")
 
@@ -332,6 +331,12 @@ class PlatformGateway:
                 origin = f"{room.provider.instance}:FriendMessage:{room.thread}"
                 return await classify_reply_mention(self.context, origin, proof)
 
+            def public_text(message):
+                room = message.conversation
+                kind = "FriendMessage" if room.kind is ChatKind.PRIVATE else "GroupMessage"
+                origin = f"{room.provider.instance}:{kind}:{room.thread}"
+                return ChatCoreBiliPublicText(self.context, origin)
+
             operations = self.path.with_name("ffa-external-operations.db")
             interaction_settings = InteractionSettings(self.path.with_name("ffa-external-policy.db"))
             comments = AutonomousComments(operations, interaction_settings)
@@ -349,6 +354,7 @@ class PlatformGateway:
                                                   learn_interests=self.chat_settings.learn_assistant_interests,
                                                   card_indexed=self.memory_bridge.card_indexed,
                                                   mention_classifier=classify_mention,
+                                                  public_text=public_text,
                                                   card_requester=lambda rt, msg, actor: self._share_actor(rt, msg, actor).role.value
                                                   in {"owner", "admitted"})
             self.memory_bridge.requested_card = self._external_reads.requested_card
@@ -1002,7 +1008,7 @@ class PlatformGateway:
                 task = await asyncio.to_thread(tasks.submit_reply_candidates, message, admission.principal_id,
                                                args[1], autonomous=autonomous)
             except ValueError:
-                return ("需要已核验的目标、开启互动总闸和可用 DSH。"
+                return ("需要已核验的目标、开启互动总闸和可用聊天模型。"
                         if autonomous else "请提供当前私聊中已绑定评论坐标的视频或动态任务 ID。")
             tasks.scheduler.notify()
             action = "自主回复任务" if autonomous else "回复候选检查"

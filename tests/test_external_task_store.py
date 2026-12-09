@@ -1287,8 +1287,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
         config = {"global_features": {"webresearch": True},
                   "external_interests": {"bot": {"42": {"enabled": True, "revision": 1, "topics": {"铁路": {}}}}}}
         proposed = AsyncMock(return_value="这个描述细节很清楚")
-        agent = SimpleNamespace(choose=AsyncMock(), summarize=AsyncMock(return_value={"status": "generated"}),
-                                suggest_comment=proposed)
+        agent = SimpleNamespace(choose=AsyncMock(), summarize=AsyncMock(return_value={"status": "generated"}))
         revision = [7]
         submit = AsyncMock(return_value={"state": "succeeded"})
         operator = SimpleNamespace(revision=lambda: revision[0], submit=submit)
@@ -1296,7 +1295,8 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                              "source": {"kind": "dynamic", "native_id": "1234", "url": url}})
         with tempfile.TemporaryDirectory() as root, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}):
             tasks = OwnerReadTasks(Path(root) / "queue.db", lambda: runtime, lambda: config,
-                                   summarizer=agent, autonomous_comments=operator)
+                                   summarizer=agent, autonomous_comments=operator,
+                                   public_text=lambda _: SimpleNamespace(suggest_comment=proposed))
             job = tasks.submit_exploration(message, "owner-id", url)
             with patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", AsyncMock(return_value=result)):
                 for _ in range(3):
@@ -1445,7 +1445,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}):
             tasks = OwnerReadTasks(Path(directory) / "task.db", lambda: runtime,
                                    lambda: {"global_features": {"webresearch": True}},
-                                   summarizer=SimpleNamespace(suggest_reply=suggest),
+                                   public_text=lambda _: SimpleNamespace(suggest_reply=suggest),
                                    autonomous_comments=SimpleNamespace(revision=lambda: revision[0], submit_reply=publish))
             parent = tasks.submit(first, "owner", url)
             lease = tasks.store.claim(15)
@@ -1472,6 +1472,49 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                 publish.assert_awaited_once()
                 self.assertEqual(tasks.status(first, "owner", job)["result"], {"state": "succeeded"})
                 self.assertEqual(publish.await_args.args[4:7], (proof, text, 8))
+
+    async def test_account_reply_uses_chat_writer_and_does_not_dispatch_old_runtime_draft(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
+        from fat_fish.external_platform.dsh_sessions import SessionScope
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        address = ProviderId("qq", "fixture")
+        room = Conversation(address, "bot", ChatKind.PRIVATE, "owner", "owner")
+        message = MessageEvent(room, Account(address, "owner"), "source", 0, "")
+        target = "https://www.bilibili.com/video/BV11TCgz8EFb"
+        proof = {"target": target, "author": "42", "oid": "123", "comment_type": 1,
+                 "notice": {"author": "44"}, "candidate": {"comment_id": "25", "thread_root": "20",
+                                                            "trigger": "direct_reply", "text": "public context"}}
+        send = AsyncMock(return_value={"state": "succeeded"})
+        suggested = AsyncMock(return_value="采用已核验的公开内容。")
+        service = SimpleNamespace(revision=lambda: 7, policy_revision=lambda: 7, target_allowed=lambda _: True,
+                                  reply_recorded=lambda *_: False, submit_reply=send)
+        with tempfile.TemporaryDirectory() as folder:
+            tasks = OwnerReadTasks(Path(folder) / "task.db", lambda: None, lambda: {}, autonomous_comments=service,
+                                   public_text=lambda source: SimpleNamespace(suggest_reply=suggested))
+            tasks.store.authorizes_effect = lambda _: True
+            lease = SimpleNamespace(task_id="task", payload={"account_reply": 7, "principal": "owner"}, checkpoint={
+                "notices": [proof["notice"]], "reply_proof": proof, "reply_context": None, "reply_text": "old DSH draft",
+            })
+            scope = SessionScope("qq:fixture", "owner", room.storage_key, lease.task_id)
+            previous = await tasks._account_reply_slice(lease, message, scope, lambda: True)
+            self.assertEqual(previous.document["skipped"], {"reply_proposal_superseded": 1})
+            send.assert_not_awaited()
+            suggested.assert_not_awaited()
+            del lease.checkpoint["reply_text"]
+            self.assertFalse(tasks._slice_uses_dsh(lease.payload, lease.checkpoint, public_text=True))
+            self.assertTrue(tasks._slice_uses_dsh({}, {"summary_evidence": {}}, public_text=True))
+            fresh = await tasks._account_reply_slice(lease, message, scope, lambda: True)
+            self.assertTrue(fresh.document["chat_core_draft"])
+            suggested.assert_awaited_once()
+            send.assert_not_awaited()
+            lease.checkpoint = fresh.document
+            done = await tasks._account_reply_slice(lease, message, scope, lambda: True)
+            self.assertEqual(done.document, {"status": "done"})
+            send.assert_awaited_once()
+            self.assertEqual(send.await_args.args[5], "采用已核验的公开内容。")
 
     async def test_account_mention_stops_before_model_when_public_subtitles_unavailable(self):
         from types import SimpleNamespace
@@ -1684,8 +1727,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                     "source": {"kind": "dynamic", "native_id": "5656", "url": url},
                     "metadata": {"author_id": "99", "comment_target": {"oid": "84", "type": 11}}}
         proposal = AsyncMock(return_value={"action": "like", "text": "内容清楚说明铁路服务"})
-        summarizer = SimpleNamespace(choose=AsyncMock(), summarize=AsyncMock(return_value={"status": "generated"}),
-                                     suggest_engagement=proposal)
+        summarizer = SimpleNamespace(choose=AsyncMock(), summarize=AsyncMock(return_value={"status": "generated"}))
         revision = [7]
         like = AsyncMock(return_value={"status": "succeeded"})
         comment = AsyncMock()
@@ -1695,7 +1737,8 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             "fat_fish.tasks.owner_reads.bilibili_read.read_target", AsyncMock(return_value=json.dumps(evidence)),
         ):
             tasks = OwnerReadTasks(Path(root) / "queue.db", lambda: runtime, lambda: settings,
-                                   summarizer=summarizer, autonomous_comments=comments, autonomous_likes=likes)
+                                   summarizer=summarizer, autonomous_comments=comments, autonomous_likes=likes,
+                                   public_text=lambda _: SimpleNamespace(suggest_engagement=proposal))
             first = tasks.submit_exploration(event, "owner", url)
             for _ in range(4):
                 self.assertTrue(await tasks.scheduler.executor.run_once())
