@@ -139,14 +139,14 @@ export function biliHealthView(probe, snapshot) {
   const host = probe?.data;
   const current = host?.pid && snapshot?.pid === host.pid ? snapshot : null;
   return {checked_at: probe?.checkedAt ?? null, components: [
-    {name:"B 站数据目录", status:host ? (host.bili_data ? "ready" : "offline") : "unknown",
-      detail:"检查独立 Bot 工具的数据目录是否可写。"},
-    {name:"FFmpeg", status:host ? (host.bili_media ? "ready" : "offline") : "unknown",
-      detail:"检查抽帧和媒体处理程序是否可用。"},
+    {name:"B 站登录设置", status:host ? (host.bili_data ? "ready" : "offline") : "unknown",
+      detail:"检查肥鱼助手能否保存 B 站登录设置。"},
+    {name:"视频画面与声音", status:host ? (host.bili_media ? "ready" : "offline") : "unknown",
+      detail:"检查能否获取视频画面和声音。"},
     {name:"B 站私信读取", status:current?.bilibili ?? "unknown",
-      detail:current?.bilibili === "ready" ? "近期已通过私信读取核验 Bot 账号。日常私信仅限主人。" : "暂无近期私信读取回执。"},
+      detail:current?.bilibili === "ready" ? "近期已确认肥鱼助手能读取 B 站私信。日常私信仅限主人。" : "近期未确认 B 站私信可读。"},
     {name:"B 站深度阅读环境", status:current?.runtime ?? "unknown",
-      detail:"检查用于视频深读和自主探索的隔离任务环境。"}
+      detail:"检查能否深读视频和自主探索。"}
   ]};
 }
 

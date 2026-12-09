@@ -269,7 +269,7 @@ class PendingPublicationIntentTests(unittest.IsolatedAsyncioTestCase):
             downstream.assert_not_awaited()
             self.assertTrue(event.stopped)
             self.assertEqual(len(event.sent), 1)
-            self.assertIn("结果待对账", event.sent[0])
+            self.assertIn("结果待核对", event.sent[0])
             await self.run_message("/confirm")
         dispatch.assert_awaited_once()
         self.model.assert_awaited_once()

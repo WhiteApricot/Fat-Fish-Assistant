@@ -389,12 +389,12 @@ class IdentityDirectory:
             retired = db.execute("SELECT 1 FROM retired_accounts WHERE address=?", (account.storage_key,)).fetchone()
             return (None, Role.BLOCKED if retired else Role.VISITOR)
 
-    def verified_chat_bindings(self, provider):
+    def verified_chat_bindings(self, provider, *, minimum_role=Role.MEMBER):
         with self.transaction() as db:
             rows = db.execute("""
                 SELECT address, binding_id FROM identity_bindings JOIN people USING(principal_id)
                 WHERE revoked_at IS NULL AND role>=? AND verification_method='adapter-invitation'
-            """, (Role.MEMBER,)).fetchall()
+            """, (minimum_role,)).fetchall()
         return {subject: ident for address, ident in rows
                 for platform, instance, subject in (json.loads(address),)
                 if (platform, instance) == (provider.platform, provider.instance)}

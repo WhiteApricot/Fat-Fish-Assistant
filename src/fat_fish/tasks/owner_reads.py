@@ -973,17 +973,18 @@ class OwnerReadTasks:
             outcome = await bilibili_read.probe_public_video_subtitles(items[len(probes)]["url"])
             if not await authorize():
                 raise PermissionError("Exploration grant changed")
-            if outcome not in {"listed", "empty", "over_budget"}:
-                reason = "subtitle_catalog_blocked" if outcome == "blocked" else "subtitle_catalog_unavailable"
-                return ReadSlice({"status": "unavailable", "reason": reason}, failed=True)
-            probes = [*probes, outcome]
+            if outcome == "blocked":
+                return ReadSlice({"status": "unavailable", "reason": "subtitle_catalog_blocked"}, failed=True)
+            probes = [*probes, outcome if outcome in {"listed", "empty", "over_budget"} else "unavailable"]
             if len(probes) < len(items):
                 return ReadSlice({"candidates": items, "subtitle_probes": probes}, resume_after=0)
             readable = [item if outcome == "listed" else {**item, "subtitle_catalog": "empty"}
                         for item, outcome in zip(items, probes) if outcome in {"listed", "empty"}]
-            if not readable:
-                return ReadSlice({"status": "skipped", "reason": "candidates_exceed_read_budget"})
-            return ReadSlice({"readable_candidates": readable}, resume_after=0)
+            if readable:
+                return ReadSlice({"readable_candidates": readable}, resume_after=0)
+            if "unavailable" in probes:
+                return ReadSlice({"status": "unavailable", "reason": "subtitle_catalog_unavailable"}, failed=True)
+            return ReadSlice({"status": "skipped", "reason": "candidates_exceed_read_budget"})
         if "readable_candidates" in checkpoint:
             items = checkpoint["readable_candidates"]
             maximum = min(len(items), plan.get("videos_per_run", 1))

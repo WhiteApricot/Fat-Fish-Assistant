@@ -10,7 +10,7 @@ from fat_fish.communication.model import Account, ChatKind, Conversation, Messag
 from fat_fish.core.identity import Role
 from fat_fish.external_platform.bili_access import BiliAccessStore
 from fat_fish.external_platform.bili_reply_candidates import (
-    mention_actor_allowed, mention_requests_context, read_mention_context,
+    mention_actor_allowed, mention_intent, read_mention_context,
 )
 from fat_fish.integrations.bilibili_read import resolve
 from fat_fish.tasks.owner_reads import OwnerReadTasks
@@ -21,33 +21,35 @@ BOT = "42"
 AUTHOR = "46"
 CANDIDATE = {"comment_id": "25", "thread_root": "20", "trigger": "verified_mention",
              "text": "@肥鱼 这条动态讲了什么？", "truncated": False}
-PROOF = {"candidate": CANDIDATE, "notice": {"author": AUTHOR}}
+PROOF = {"candidate": CANDIDATE, "notice": {"author": AUTHOR}, "target": TARGET, "oid": "81", "comment_type": 11, "author": BOT}
 
 
 class MentionContextTests(unittest.IsolatedAsyncioTestCase):
-    def test_actor_must_be_owner_explicitly_admitted_or_current_verified_mutual(self):
+    def test_context_read_requires_owner_verified_chat_link_or_outbound_follow(self):
         provider = ProviderId("bilibili", "fixture")
         roles = {}
         slot = SimpleNamespace(enabled=True, provider=SimpleNamespace(bot=BOT))
         runtime = SimpleNamespace(connections={provider: slot}, identities=SimpleNamespace(
-            resolve_principal=lambda account: ("p", roles.get(account.subject, Role.MEMBER))))
+            verified_bilibili_identity=lambda peer, provider: ("p", *roles.get(peer, (Role.VISITOR, False)))))
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "policy.db"
             access = BiliAccessStore(path, BOT)
             self.assertFalse(mention_actor_allowed(runtime, path, BOT, PROOF))
-            roles[AUTHOR] = Role.OWNER
+            roles[AUTHOR] = (Role.OWNER, False)
+            self.assertTrue(mention_actor_allowed(runtime, path, BOT, PROOF))
+            roles[AUTHOR] = (Role.MEMBER, True)
             self.assertTrue(mention_actor_allowed(runtime, path, BOT, PROOF))
             roles.clear()
             revision = access.change(AUTHOR, "grant-dm", authorize_owner=lambda: True)
             self.assertFalse(mention_actor_allowed(runtime, path, BOT, PROOF))
             self.assertTrue(access.observe_relationship(AUTHOR, authenticated_bot=BOT, bot_follows=True,
                                                         peer_follows=False, revision=revision))
-            self.assertFalse(mention_actor_allowed(runtime, path, BOT, PROOF))
+            self.assertTrue(mention_actor_allowed(runtime, path, BOT, PROOF))
             self.assertTrue(access.observe_relationship(AUTHOR, authenticated_bot=BOT, bot_follows=True,
                                                         peer_follows=True, revision=access.revision(AUTHOR)))
             self.assertTrue(mention_actor_allowed(runtime, path, BOT, PROOF))
             access.change(AUTHOR, "grant-read", authorize_owner=lambda: True)
-            self.assertTrue(mention_actor_allowed(runtime, path, BOT, PROOF))
+            self.assertFalse(mention_actor_allowed(runtime, path, BOT, PROOF))
             access.change(AUTHOR, "revoke", authorize_owner=lambda: True)
             self.assertFalse(mention_actor_allowed(runtime, path, BOT, PROOF))
 
@@ -80,21 +82,22 @@ class MentionContextTests(unittest.IsolatedAsyncioTestCase):
                 configure_reply_watch(tasks, native, "owner", args)
 
     async def test_context_is_only_the_watched_complete_public_source(self):
-        self.assertTrue(mention_requests_context({**CANDIDATE, "text": "@肥鱼 帮我总结一下"}))
-        self.assertFalse(mention_requests_context({**CANDIDATE, "text": "@肥鱼 看一下这个视频再帮我点赞"}))
-        self.assertFalse(mention_requests_context({**CANDIDATE, "text": "@肥鱼 这个视频总结得真好"}))
+        intent = {"action": "read", "fields": ["body"], "part": 1}
+        self.assertEqual(mention_intent(intent, "dynamic"), intent)
+        self.assertIsNone(mention_intent({"action": "like"}, "dynamic"))
+        self.assertIsNone(mention_intent({"action": "read", "fields": ["danmaku"], "part": 1}, "dynamic"))
         evidence = {"source": asdict(resolve(TARGET)), "status": "complete", "authentication": "anonymous",
                     "body_available": True, "truncated": False, "text": "公开正文供上下文核验。"}
         provider = AsyncMock(return_value=json.dumps(evidence))
         allowed = AsyncMock(return_value=True)
         with patch("fat_fish.external_platform.bili_reply_candidates.read_target", provider):
-            self.assertEqual(await read_mention_context(TARGET, PROOF, allowed),
+            self.assertEqual(await read_mention_context(TARGET, PROOF, allowed, intent=intent),
                              {"kind": "dynamic", "text": evidence["text"]})
             provider.assert_awaited_once_with(TARGET, public_only=True)
             provider.return_value = json.dumps({**evidence, "status": "partial"})
-            self.assertIsNone(await read_mention_context(TARGET, PROOF, allowed))
+            self.assertIsNone(await read_mention_context(TARGET, PROOF, allowed, intent=intent))
             allowed.side_effect = [True, False]
-            self.assertIsNone(await read_mention_context(TARGET, PROOF, allowed))
+            self.assertIsNone(await read_mention_context(TARGET, PROOF, allowed, intent=intent))
 
     async def test_watch_starts_from_exact_public_link_without_internal_id(self):
         from fat_fish.tasks.reply_watch import configure_reply_watch, verify_reply_watch_links
@@ -138,23 +141,27 @@ class MentionContextTests(unittest.IsolatedAsyncioTestCase):
         tool = AsyncMock(return_value=page)
         with patch("fat_fish.external_platform.bili_reply_candidates.read_target_thread", tool):
             answer = await read_mention_context(TARGET, question, AsyncMock(return_value=True),
+                                                intent={"action": "read", "fields": ["thread"], "part": 1},
                                                 coords={"oid": "81", "comment_type": 11}, allow_fetch=lambda: True)
             tool.assert_awaited_once_with(TARGET, "81", "20", page=1, comment_type=11)
             self.assertEqual(answer, {"kind": "dynamic", "text": "第一个公开样本\n第二个公开样本",
                                       "coverage": "public_thread_sample"})
             tool.return_value = {**page, "root": "23"}
             result = await read_mention_context(TARGET, question, AsyncMock(return_value=True),
+                                                intent={"action": "read", "fields": ["thread"], "part": 1},
                                                 coords={"oid": "81", "comment_type": 11}, allow_fetch=lambda: True)
             self.assertEqual(result, {"reason": "mention_evidence_unavailable", "unavailable": ["thread"]})
 
     async def test_requested_danmaku_is_only_public_focused_part_sample(self):
         target = "https://www.bilibili.com/video/BV1234567890"
-        question = {**PROOF, "candidate": {**CANDIDATE, "text": "@肥鱼 第2P弹幕有什么？"}}
+        question = {**PROOF, "target": target, "comment_type": 1,
+                    "candidate": {**CANDIDATE, "text": "@肥鱼 第2P弹幕有什么？"}}
         sample = {"source": asdict(resolve(target)), "status": "partial", "authentication": "anonymous",
                   "metadata": {"aid": "81"}, "danmaku": {"status": "sampled", "part": 2, "items": [{"text": "弹幕样本"}]}}
         tool = AsyncMock(return_value=json.dumps(sample))
         with patch("fat_fish.external_platform.bili_reply_candidates.focused_video_read", tool):
             answer = await read_mention_context(target, question, AsyncMock(return_value=True),
+                                                intent={"action": "read", "fields": ["danmaku"], "part": 2},
                                                 coords={"oid": "81", "comment_type": 1}, allow_fetch=lambda: True)
             self.assertEqual(tool.await_args.args, (target, {"danmaku"}, 2))
             self.assertIs(tool.await_args.kwargs["account_reads"], False)
@@ -162,7 +169,8 @@ class MentionContextTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_two_public_categories_share_bound_read_and_label_unavailable_evidence(self):
         target = "https://www.bilibili.com/video/BV1234567890"
-        question = {**PROOF, "candidate": {**CANDIDATE, "text": "@肥鱼 评论和弹幕有什么？"}}
+        question = {**PROOF, "target": target, "comment_type": 1,
+                    "candidate": {**CANDIDATE, "text": "@肥鱼 评论和弹幕有什么？"}}
         coords = {"oid": "81", "comment_type": 1}
         rows = [{"text": f"样本 {index}"} for index in range(8)]
         sample = {"source": asdict(resolve(target)), "status": "partial", "authentication": "anonymous",
@@ -173,6 +181,7 @@ class MentionContextTests(unittest.IsolatedAsyncioTestCase):
         tool = AsyncMock(return_value=json.dumps(sample))
         with patch("fat_fish.external_platform.bili_reply_candidates.focused_video_read", tool):
             result = await read_mention_context(target, question, AsyncMock(return_value=True),
+                                                intent={"action": "read", "fields": ["comments", "danmaku"], "part": 1},
                                                 coords=coords, allow_fetch=lambda: True)
             self.assertEqual(tool.await_args.args, (target, {"comments", "danmaku"}, 1))
             self.assertIs(tool.await_args.kwargs["account_reads"], False)
@@ -182,15 +191,16 @@ class MentionContextTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([len(text.splitlines()) for text in json.loads(result["text"]).values()], [3, 3])
             tool.return_value = json.dumps({**sample, "danmaku": {"status": "unavailable"}})
             partial = await read_mention_context(target, question, AsyncMock(return_value=True),
-                                                 coords=coords, allow_fetch=lambda: True)
+                                                 intent={"action": "read", "fields": ["comments", "danmaku"], "part": 1},
+                                                coords=coords, allow_fetch=lambda: True)
             self.assertEqual(partial["observed"], ["comments"])
             self.assertEqual(partial["unavailable"], ["danmaku"])
             tool.reset_mock()
-            overscope = {**PROOF, "candidate": {**CANDIDATE, "text": "@肥鱼 评论、弹幕和字幕有什么？"}}
-            skipped = await read_mention_context(target, overscope, AsyncMock(return_value=True),
+            skipped = await read_mention_context(target, question, AsyncMock(return_value=True),
+                                                 intent={"action": "read", "fields": ["comments", "danmaku", "subtitles"],
+                                                         "part": 1},
                                                  coords=coords, allow_fetch=lambda: True)
-            self.assertEqual(skipped, {"reason": "mention_evidence_budget",
-                                       "unavailable": ["comments", "danmaku", "subtitles"]})
+            self.assertIsNone(skipped)
             tool.assert_not_awaited()
 
     async def test_queued_reply_uses_verified_thread_and_rechecks_revoked_actor(self):
@@ -207,7 +217,9 @@ class MentionContextTests(unittest.IsolatedAsyncioTestCase):
             tasks = OwnerReadTasks(path / "task.db", lambda: runtime,
                                    lambda: {"global_features": {"webresearch": True}},
                                    summarizer=SimpleNamespace(suggest_reply=suggest),
-                                   autonomous_comments=SimpleNamespace(revision=lambda: 7, submit_reply=publish))
+                                   autonomous_comments=SimpleNamespace(revision=lambda: 7, target_allowed=lambda _: True,
+                                                                        submit_reply=publish),
+                                   mention_classifier=AsyncMock(return_value={"action": "read", "fields": ["body"], "part": 1}))
             parent = tasks.submit(first, "owner", TARGET)
             lease = tasks.store.claim(15)
             tasks.store.finish(lease, state="succeeded", document={
@@ -216,11 +228,17 @@ class MentionContextTests(unittest.IsolatedAsyncioTestCase):
             })
             executor = tasks.scheduler.executor
             sample = AsyncMock(return_value={"status": "sampled", "proofs": [PROOF]})
+            verified_source = {key: PROOF[key] for key in ("target", "author", "oid", "comment_type")}
             with patch("fat_fish.external_platform.bili_reply_candidates.read_reply_candidates", sample), patch(
-                    "fat_fish.external_platform.bili_reply_candidates.read_mention_context", AsyncMock(return_value=context)):
+                "fat_fish.external_platform.bili_reply_candidates.verified_public_reply_source",
+                AsyncMock(return_value=verified_source),
+            ), patch("fat_fish.external_platform.bili_reply_candidates.read_mention_context",
+                     AsyncMock(return_value=context)):
                 access.change(AUTHOR, "grant-read", authorize_owner=lambda: True)
+                access.observe_relationship(AUTHOR, authenticated_bot=BOT, bot_follows=True, peer_follows=False,
+                                            revision=access.revision(AUTHOR))
                 denied = tasks.submit_reply_candidates(replace(first, message_id="auto-1"), "owner", parent, autonomous=True)
-                for _ in range(3):
+                for _ in range(4):
                     self.assertTrue(await executor.run_once())
                 self.assertEqual(suggest.await_args.args[1], {**CANDIDATE, "context": context})
                 access.change(AUTHOR, "revoke", authorize_owner=lambda: True)
@@ -228,11 +246,15 @@ class MentionContextTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(tasks.status(first, "owner", denied)["result"], {"status": "revoked"})
                 publish.assert_not_awaited()
                 access.change(AUTHOR, "grant-read", authorize_owner=lambda: True)
+                access.observe_relationship(AUTHOR, authenticated_bot=BOT, bot_follows=True, peer_follows=False,
+                                            revision=access.revision(AUTHOR))
+                second_proof = {**PROOF, "candidate": {**CANDIDATE, "comment_id": "26"}}
+                sample.return_value = {"status": "sampled", "proofs": [second_proof]}
                 accepted = tasks.submit_reply_candidates(replace(first, message_id="auto-2"), "owner", parent, autonomous=True)
-                for _ in range(4):
+                for _ in range(5):
                     self.assertTrue(await executor.run_once())
                 self.assertEqual(tasks.status(first, "owner", accepted)["result"], {"state": "succeeded"})
-                self.assertEqual(publish.await_args.args[2:5], (TARGET, {"oid": "81", "comment_type": 11}, PROOF))
+                self.assertEqual(publish.await_args.args[2:5], (TARGET, {"oid": "81", "comment_type": 11}, second_proof))
                 self.assertEqual(publish.await_count, 1)
 
     async def test_account_notification_rechecks_owner_mention_admission_at_publication(self):
@@ -243,14 +265,16 @@ class MentionContextTests(unittest.IsolatedAsyncioTestCase):
         propose = AsyncMock(return_value="只依据同一条动态的公开正文。")
         publish = AsyncMock()
         service = SimpleNamespace(revision=lambda: 7, target_allowed=lambda _: True,
-                                  reply_recorded=lambda *_: False, submit_reply=publish)
+                                  policy_revision=lambda: 7, reply_recorded=lambda *_: False, submit_reply=publish)
         proof = {**PROOF, "target": TARGET, "author": "42", "oid": "81", "comment_type": 11,
                  "public_title": "公开动态标题"}
         with tempfile.TemporaryDirectory() as folder, patch.dict("os.environ", {"FFA_BILI_BOT_UID": BOT}):
             tasks = OwnerReadTasks(Path(folder) / "reads.db", lambda: runtime, dict,
-                                   summarizer=SimpleNamespace(suggest_reply=propose), autonomous_comments=service)
+                                   summarizer=SimpleNamespace(suggest_reply=propose), autonomous_comments=service,
+                                   mention_classifier=AsyncMock(return_value={"action": "read", "fields": ["body"], "part": 1}))
             access = BiliAccessStore(Path(folder) / "ffa-external-policy.db", BOT)
-            access.change(AUTHOR, "grant-read", authorize_owner=lambda: True)
+            access.observe_relationship(AUTHOR, authenticated_bot=BOT, bot_follows=True, peer_follows=False,
+                                        revision=access.revision(AUTHOR))
             seed = {"room": room.storage_key, "sender": message.sender.subject, "message": message.message_id,
                     "principal": "owner", "platform_account": tasks._platform_account(), "since": 0,
                     "account_reply": 7, "target": None}
@@ -261,7 +285,7 @@ class MentionContextTests(unittest.IsolatedAsyncioTestCase):
                 "fat_fish.external_platform.bili_reply_candidates.verify_account_notice", AsyncMock(return_value=proof)
             ), patch("fat_fish.external_platform.bili_reply_candidates.read_mention_context",
                      AsyncMock(return_value={"kind": "dynamic", "text": "同一动态的公开正文。"})):
-                for _ in range(4):
+                for _ in range(5):
                     self.assertTrue(await tasks.scheduler.executor.run_once())
                 material = propose.await_args.args[1]
                 self.assertEqual(material["public_title"], "公开动态标题")

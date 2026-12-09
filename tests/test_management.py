@@ -110,6 +110,15 @@ class ManagementTest(unittest.TestCase):
         self.assertTrue(policy.apply(owner, True).enabled)
         access = BiliAccessStore(policy.path, "42")
         access.change("99", "grant-dm", authorize_owner=lambda: True)
+        access.sync_chat_bindings({"457": "owner-link"})
+        access.observe_relationship("457", authenticated_bot="42", bot_follows=True, peer_follows=True,
+                                    revision=access.revision("457"))
+        access.change("458", "revoke-dm", authorize_owner=lambda: True)
+        prior_revision = access.dm_revision("457")
+        c.atomic(private / "ffa-bilibili-runtime.json", {
+            "FFA_BILI_WHALE_PROFILE_DIR": str(self.root / "old-profile"),
+            "FFA_BILI_ENABLE_PRIVATE_CHAT": "1",
+        })
         ledger = PublicationStore(private / "ffa-external-operations.db")
         queue = TaskStore(private / "ffa-external-reads.db")
         now = time.time()
@@ -133,6 +142,12 @@ class ManagementTest(unittest.TestCase):
         queue.set_recommendation_plan("owner", {"bot": "42"}, authorize=lambda: True)
         recommendation = queue.submit("room", "recommendation", {"recommendation": {}},
                                       priority=3, expires=now+600)
+        account_reply = queue.submit("room", "account-reply", {"account_reply": 1},
+                                     priority=3, expires=now+600)
+        batch = queue.submit("room", "batch", {"exploration": {"deliver_on_complete": True}},
+                             priority=3, expires=now+600)
+        child = queue.submit("room", "batch-child", {"exploration": {"batch_parent": batch}},
+                             priority=3, expires=now+600)
         self.assertIsNotNone(queue.claim_recommendation("owner", "fixture", "2030-01-01"))
 
         snapshot, target = self.root / "snapshot", self.root / "restored"
@@ -151,6 +166,16 @@ class ManagementTest(unittest.TestCase):
         self.assertFalse(copied.apply(owner).enabled)
         restored_access = BiliAccessStore(copied.path, "42")
         self.assertFalse(restored_access.resolve("99", authenticated=True, reachable=True)["may_reply"])
+        self.assertFalse(restored_access.resolve("457", authenticated=True)["bot_follows"])
+        self.assertEqual(restored_access.closed_dm_revision("457"), prior_revision + 1)
+        restored_access.sync_chat_bindings({"457": "owner-link", "458": "blocked-link"})
+        self.assertIsNotNone(restored_access.dm_revision("457"))
+        self.assertIsNone(restored_access.dm_revision("458"))
+        from fat_fish_management.desktop_controls import runtime_environment
+        runtime = {"FFA_BILI_ENABLE_PRIVATE_CHAT": "1"}
+        runtime_environment(target, runtime)
+        self.assertEqual(runtime["FFA_BILI_ENABLE_PRIVATE_CHAT"], "0")
+        self.assertNotIn("FFA_BILI_WHALE_PROFILE_DIR", runtime)
         copied_queue = TaskStore(restored / queue.path.name)
         copied_identities = IdentityDirectory(restored / "ffa-mem0-identities.sqlite3")
         self.assertFalse(copied_identities.scoped_invitation_peers("fixture-bot"))
@@ -161,6 +186,8 @@ class ManagementTest(unittest.TestCase):
         self.assertEqual(copied_queue.status("room", read)["state"], "queued")
         self.assertEqual(copied_queue.status("room", audio)["state"], "cancelled")
         self.assertEqual(copied_queue.status("room", recommendation)["state"], "cancelled")
+        for task in (account_reply, batch, child):
+            self.assertEqual(copied_queue.status("room", task)["state"], "cancelled")
         self.assertFalse(copied_queue.recommendation_plans("owner"))
         self.assertIsNone(copied_queue.claim_recommendation("owner", "fixture"))
         self.assertTrue(queue.recommendation_plans("owner"))

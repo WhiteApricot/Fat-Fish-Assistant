@@ -79,7 +79,7 @@ OneBot v11 的 `echo` 用于关联 WebSocket 请求与响应，`get_msg` 需要�
 
 切换前应使用 SQLite Online Backup API 备份，然后打开备份执行
 `PRAGMA integrity_check` 并验证恢复。回退时切回 `strict` 后重启，
-保留当前 Ledger 及其 WAL。尚未达到生产切换条件。
+保留当前 Ledger 及其 WAL。
 
 使用生产实例的 Python 执行
 `python diagnostics/backup_claim_ledger.py <当前Ledger> <受控备份目录中的新文件>`。
@@ -87,9 +87,6 @@ OneBot v11 的 `echo` 用于关联 WebSocket 请求与响应，`get_msg` 需要�
 并验证恢复副本包含 Ledger 的 `delivery` 表。备份目录必须预先存在，
 以便在同一文件系统内发布，并避免覆盖已有备份。非 Windows 平台通过硬链接发布。
 
-基线为 `01d42f1`。探针使用生产 `SeenMessages`、真实 SQLite 和独立临时数据库。每轮同时释放 1、2、5 或 10 个已经启动的线程，每个场景分别使用不同 ID 和同一个 ID。每轮验证成功领取数分别为并发数和 1。每波使用新 ID，因此相同 ID 场景仍需要一次持久化写入。
-
-
 ## 诊断
 
-从仓库运行 `python diagnostics/measure_sqlite_claim.py --help` 查看离线基准工具。将诊断库放在独立测试目录。历次测量数据保留在本地开发报告。
+从仓库运行 `python diagnostics/measure_sqlite_claim.py --help` 查看离线基准工具。将诊断库放在独立测试目录。工具分别比较同一消息 ID 和不同消息 ID 的领取行为。基线、实际测量和环境信息保留在本地开发报告。

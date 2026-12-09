@@ -91,7 +91,8 @@ class DesktopSettingsTests(unittest.TestCase):
         self.box.state(status, features)
         self.assertEqual(json.loads((self.root / "state.json").read_bytes()), {"status": status, "features": features})
         data = {"id": "a" * 32, "section": "access", "action": "grant-dm", "values": ["123"], "created_at": time.time()}
-        self.assertEqual(SettingsRequest.parse(data).command, ("access", "123", "grant-dm"))
+        with self.assertRaisesRegex(ValueError, "outside the supported scope"):
+            SettingsRequest.parse(data)
 
 class DesktopOwnerRouteTests(unittest.IsolatedAsyncioTestCase):
     async def test_enabled_all_day_schedule_returns_save_and_status_receipts(self):
@@ -106,7 +107,7 @@ class DesktopOwnerRouteTests(unittest.IsolatedAsyncioTestCase):
         tasks = SimpleNamespace(exploration_configured=True, configure_schedule=Mock(return_value={
             "revision": 1, "enabled": True, "latest": None,
             "config": {"starts": "00:00", "stops": "24:00", "timezone": "Asia/Taipei",
-                       "expires": PERMANENT_EXPIRY, "quota": 2},
+                       "expires": PERMANENT_EXPIRY, "quota": 2, "videos_per_run": 3},
         }))
         gateway = SimpleNamespace(_start_external_reads=lambda: tasks)
         message = SimpleNamespace(conversation=SimpleNamespace(kind=ChatKind.PRIVATE))
@@ -118,7 +119,7 @@ class DesktopOwnerRouteTests(unittest.IsolatedAsyncioTestCase):
                                                             ("/bili", "schedule", *args), None)
                 self.assertIn("00:00–24:00", result)
                 self.assertIn("永久有效", result)
-                self.assertIn("每天最多探索 2 条", result)
+                self.assertIn("每天最多探索 2 次，每次最多探索 3 个不同视频", result)
                 tasks.configure_schedule.assert_called_with(message, "owner", args)
 
     async def test_restore_unique_verified_qq_owner_before_any_message(self):
@@ -224,11 +225,11 @@ class ExternalActivityPolicyTests(unittest.TestCase):
 
         root = Path(self.enterContext(TemporaryDirectory()))
         store = TaskStore(root / "tasks.db", clock=lambda: 100)
-        revision = store.save_plan("42", {}, authorize=lambda: True)
-        self.assertTrue(store.admit_exploration_day("42", revision, "2026-12-08", "owner", {}, 200, slot=0, quota=2))
-        self.assertFalse(store.admit_exploration_day("42", revision, "2026-12-08", "owner", {}, 200, slot=0, quota=2))
-        self.assertTrue(store.admit_exploration_day("42", revision, "2026-12-08", "owner", {}, 200, slot=1, quota=2))
-        self.assertFalse(store.admit_exploration_day("42", revision, "2026-12-08", "owner", {}, 200, slot=2, quota=2))
+        revision = store.save_plan("42", {"quota": 2}, authorize=lambda: True)
+        self.assertTrue(store.admit_exploration_day("42", revision, "2026-12-08", "owner", {}, 200, slot=0))
+        self.assertFalse(store.admit_exploration_day("42", revision, "2026-12-08", "owner", {}, 200, slot=0))
+        self.assertTrue(store.admit_exploration_day("42", revision, "2026-12-08", "owner", {}, 200, slot=1))
+        self.assertFalse(store.admit_exploration_day("42", revision, "2026-12-08", "owner", {}, 200, slot=2))
         url = "https://www.bilibili.com/video/BV11TCgz8EFb"
         self.assertTrue(store.reserve_exploration_source("42", url, "first"))
         self.assertTrue(store.reserve_exploration_source("42", url, "first"))
@@ -250,11 +251,21 @@ class ExternalActivityPolicyTests(unittest.TestCase):
 
 class QQCardMediaGateTests(unittest.IsolatedAsyncioTestCase):
     async def test_only_supported_bili_card_is_replaced_before_media_gate(self):
+        import sys
         from types import SimpleNamespace
-        from astrbot.api.message_components import Json, Plain
+        from unittest.mock import patch
         from fat_fish.gateway.media_ingress import prepare_media, UnsupportedMedia
         from fat_fish.integrations.qq_bili_card import normalize_cards
 
+        class Plain(SimpleNamespace):
+            def __init__(self, text):
+                super().__init__(text=text)
+
+        class Json(SimpleNamespace):
+            pass
+
+        components = SimpleNamespace(Plain=Plain, Json=Json, Image=type("Image", (), {}))
+        self.enterContext(patch.dict(sys.modules, {"astrbot.api.message_components": components}))
         card = Json(data={"meta": {"detail_1": {"qqdocurl": "https://b23.tv/Abc12"}}})
         other = Json(data={"meta": {"detail_1": {"qqdocurl": "https://example.com"}}})
         parts = [card, other]

@@ -1327,14 +1327,23 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
         with patch("fat_fish.tasks.owner_reads.bilibili_read.probe_public_video_subtitles",
                    new_callable=AsyncMock) as probe, \
                 patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", new_callable=AsyncMock) as read:
-            for outcome in ("blocked", "unavailable"):
-                probe.reset_mock()
-                probe.return_value = outcome
-                result = await OwnerReadTasks._explore_slice(handler, lease, None, AsyncMock(return_value=True))
-                self.assertEqual(result.document, {"status": "unavailable", "reason": f"subtitle_catalog_{outcome}"})
-                self.assertTrue(result.failed)
-                self.assertIsNone(result.resume_after)
-                probe.assert_awaited_once_with(candidates[0]["url"])
+            probe.return_value = "blocked"
+            result = await OwnerReadTasks._explore_slice(handler, lease, None, AsyncMock(return_value=True))
+            self.assertEqual(result.document, {"status": "unavailable", "reason": "subtitle_catalog_blocked"})
+            self.assertTrue(result.failed)
+            self.assertIsNone(result.resume_after)
+            probe.assert_awaited_once_with(candidates[0]["url"])
+
+            probe.reset_mock()
+            probe.side_effect = ["unavailable", "empty"]
+            first = await OwnerReadTasks._explore_slice(handler, lease, None, AsyncMock(return_value=True))
+            self.assertEqual(first.resume_after, 0)
+            result = await OwnerReadTasks._explore_slice(
+                handler, SimpleNamespace(payload=lease.payload, checkpoint=first.document),
+                None, AsyncMock(return_value=True))
+            self.assertEqual(result.document, {"readable_candidates": [{**candidates[1], "subtitle_catalog": "empty"}]})
+            self.assertEqual([call.args[0] for call in probe.await_args_list], [row["url"] for row in candidates])
+            probe.side_effect = None
             probe.return_value = "listed"
             with self.assertRaises(PermissionError):
                 await OwnerReadTasks._explore_slice(handler, lease, None, AsyncMock(side_effect=[True, False]))
@@ -1706,7 +1715,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_account_reply_uses_chat_writer_and_does_not_dispatch_old_runtime_draft(self):
         from types import SimpleNamespace
-        from unittest.mock import AsyncMock
+        from unittest.mock import AsyncMock, patch
         from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
         from fat_fish.external_platform.dsh_sessions import SessionScope
         from fat_fish.tasks.owner_reads import OwnerReadTasks
@@ -1722,7 +1731,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
         suggested = AsyncMock(return_value="采用已核验的公开内容。")
         service = SimpleNamespace(revision=lambda: 7, policy_revision=lambda: 7, target_allowed=lambda _: True,
                                   reply_recorded=lambda *_: False, submit_reply=send)
-        with tempfile.TemporaryDirectory() as folder:
+        with tempfile.TemporaryDirectory() as folder, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}):
             tasks = OwnerReadTasks(Path(folder) / "task.db", lambda: None, lambda: {}, autonomous_comments=service,
                                    public_text=lambda source: SimpleNamespace(suggest_reply=suggested))
             tasks.store.authorizes_effect = lambda _: True
@@ -1775,7 +1784,9 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                                        autonomous_comments=service, mention_classifier=classify,
                                        public_text=lambda _: SimpleNamespace(suggest_reply=suggest))
                 tasks.store.authorizes_effect = lambda _: True
-                lease = SimpleNamespace(task_id="task", payload={"account_reply": 7, "principal": "owner", "since": 90},
+                tasks.store.account_reply_poll_delay = lambda *_: 0
+                lease = SimpleNamespace(task_id="task", payload={"account_reply": 7, "principal": "owner", "since": 90,
+                                                                 "platform_account": "42"},
                                         checkpoint=None)
                 scope = SessionScope("qq:fixture", "owner", "room", lease.task_id)
                 module = "fat_fish.external_platform.bili_reply_candidates"
@@ -1824,7 +1835,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                      "comment_id": "25", "trigger": "verified_mention", "truncated": False,
                      "text": "请根据这条视频实际读到的字幕，解释一下结尾为什么好笑。",
                  }}
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}):
             tasks = OwnerReadTasks(Path(directory) / "tasks.db", lambda: None, lambda: {},
                                    summarizer=SimpleNamespace(suggest_reply=suggest), autonomous_comments=service,
                                    mention_classifier=classify)
@@ -1852,7 +1863,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
         suggest.assert_not_awaited()
         service.submit_reply.assert_not_awaited()
 
-    async def test_account_mention_reports_nonread_separately_from_denied_admission(self):
+    async def test_account_mention_keeps_ordinary_reply_separate_from_failed_classification(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch
         from fat_fish.tasks.owner_reads import OwnerReadTasks
@@ -1861,8 +1872,9 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
         service = SimpleNamespace(revision=lambda: 7, policy_revision=lambda: 7, target_allowed=lambda _: True,
                                   reply_recorded=lambda *_: False, submit_reply=AsyncMock())
         model = AsyncMock()
-        classify = AsyncMock(side_effect=[{"action": "ordinary"}, TimeoutError()])
-        with tempfile.TemporaryDirectory() as directory:
+        read_intent = {"action": "read", "fields": ["comments"], "part": 1}
+        classify = AsyncMock(side_effect=[{"action": "ordinary"}, read_intent, TimeoutError()])
+        with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}):
             tasks = OwnerReadTasks(Path(directory) / "tasks.db", lambda: None, lambda: {},
                                    summarizer=SimpleNamespace(suggest_reply=model), autonomous_comments=service,
                                    mention_classifier=classify)
@@ -1871,27 +1883,30 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             proof = {"target": url, "author": "42", "oid": "123", "comment_type": 1, "notice": notice,
                      "candidate": {"comment_id": "25", "trigger": "verified_mention", "truncated": False}}
             lease = SimpleNamespace(payload={"account_reply": 7, "principal": "owner"},
-                                    checkpoint={"notices": [notice, notice, notice]})
+                                    checkpoint={"notices": [notice]})
             read = AsyncMock()
-            proofs = AsyncMock(side_effect=[
-                {**proof, "candidate": {**proof["candidate"], "text": "你好呀"}},
-                {**proof, "candidate": {**proof["candidate"], "comment_id": "26", "text": "它底下那句最戳你的是哪条？"}},
-                {**proof, "candidate": {**proof["candidate"], "comment_id": "27", "text": "评论区反应最意外的是哪一条？"}},
-            ])
-            def allowed(_, __, ___, material):
-                return material["candidate"]["comment_id"] != "26"
-
-            with patch("fat_fish.external_platform.bili_reply_candidates.mention_actor_allowed", side_effect=allowed), patch(
-                "fat_fish.external_platform.bili_reply_candidates.verify_account_notice", proofs,
-            ), patch("fat_fish.external_platform.bili_reply_candidates.read_mention_context", read):
-                for _ in range(4):
-                    checkpoint = await tasks._account_reply_slice(lease, None, None, lambda: True)
-                    lease.checkpoint = checkpoint.document
-                terminal = await tasks._account_reply_slice(lease, None, None, lambda: True)
-        self.assertEqual(terminal.document, {"status": "done", "skipped": {
-            "mention_not_read_request": 1, "reply_not_authorized": 1, "mention_classification_unavailable": 1,
-        }})
-        self.assertEqual([call.args[1]["candidate"]["comment_id"] for call in classify.await_args_list], ["25", "27"])
+            with patch("fat_fish.external_platform.bili_reply_candidates.mention_actor_allowed", return_value=False), patch(
+                "fat_fish.external_platform.bili_reply_candidates.read_mention_context", read,
+            ):
+                for comment_id, text, expected in (
+                    ("25", "你好呀", {"action": "ordinary"}),
+                    ("26", "它底下那句最戳你的是哪条？", {"action": "ordinary"}),
+                    ("27", "评论区反应最意外的是哪一条？", None),
+                ):
+                    lease.checkpoint = {"notices": [notice], "reply_proof": {
+                        **proof, "candidate": {**proof["candidate"], "comment_id": comment_id, "text": text}}}
+                    result = await tasks._account_reply_slice(lease, None, None, lambda: True)
+                    if expected is not None:
+                        self.assertEqual(result.document["mention_intent"], expected)
+                        lease.checkpoint = result.document
+                        context = await tasks._account_reply_slice(lease, None, None, lambda: True)
+                        self.assertIsNone(context.document["reply_context"])
+                    else:
+                        self.assertEqual(result.document, {"status": "done", "skipped": {
+                            "mention_classification_unavailable": 1,
+                        }})
+                        self.assertIsNone(result.resume_after)
+        self.assertEqual([call.args[1]["candidate"]["comment_id"] for call in classify.await_args_list], ["25", "26", "27"])
         read.assert_not_awaited()
         model.assert_not_awaited()
         service.submit_reply.assert_not_awaited()
@@ -1915,8 +1930,9 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             payload={"reply_auto_revision": 7, "principal": "owner", "target": url, "reply_candidates": coords},
             checkpoint={"proof": incoming, "proposal": "旧提案不能直接写入"},
         )
-        with tempfile.TemporaryDirectory() as directory, patch(
-            "fat_fish.external_platform.bili_reply_candidates.mention_actor_allowed", return_value=True,
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            "os.environ", {"FFA_BILI_BOT_UID": "42"},
+        ), patch("fat_fish.external_platform.bili_reply_candidates.mention_actor_allowed", return_value=True,
         ) as admission, patch("fat_fish.external_platform.bili_reply_candidates.read_mention_context", read), patch(
             "fat_fish.external_platform.bili_reply_candidates.verified_public_reply_source", AsyncMock(return_value=source),
         ) as verify:

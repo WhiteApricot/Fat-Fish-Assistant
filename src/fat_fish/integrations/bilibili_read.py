@@ -31,8 +31,8 @@ MAX_PUBLIC_SUBTITLE_PART_SECONDS = 300
 MAX_PUBLIC_SUBTITLE_TOTAL_SECONDS = 900
 MAX_PUBLIC_SUBTITLE_PARTS = 4
 BILI_READ_FAILURES = {
-    "bot_auth": "肥鱼助手的 B 站账号尚未登录或登录已失效。请在 DeepSeek Harness 的「Bilibili → 账号」登录 Bot 账号后重试。",
-    "bot_mismatch": "肥鱼助手当前登录的 B 站账号与配置的 Bot 账号不一致。请在 DeepSeek Harness 的「Bilibili → 账号」核对。",
+    "bot_auth": "肥鱼助手的 B 站账号尚未登录或登录已失效。请在 DeepSeek Harness 的「Bilibili → 账号」登录肥鱼助手账号后重试。",
+    "bot_mismatch": "肥鱼助手当前登录的 B 站账号与设置中的账号不同。请在 DeepSeek Harness 的「Bilibili → 账号」核对。",
     "rate_limited": "B 站暂时限制了读取，请稍后重试。",
     "read_unavailable": "这次没能从 B 站拿到可用资料，请稍后重试。",
     "tool_unavailable": "这个视频暂时无法使用 B 站专用读取功能。",
@@ -1265,7 +1265,7 @@ async def read(reference, *, include_comments=False, owner_dynamic=False, public
 
             cli = Path(os.getenv("FFA_BILI_WHALE_CLI", ""))
             if not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
-                result = {"status": "unavailable", "reason": "未配置固定版 BiliWhale 动态读取工具"}
+                result = {"status": "unavailable", "reason": "B 站动态读取尚未就绪，请检查肥鱼助手的 Bilibili 设置。"}
             else:
                 reader = WhalePublicDynamicReader(cli.parent)
                 detail = await reader.read(reference.native_id)

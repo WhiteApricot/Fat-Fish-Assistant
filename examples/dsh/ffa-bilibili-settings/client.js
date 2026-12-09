@@ -119,14 +119,15 @@ window.__ModuleLoader__.load({
       const recAt = recommend.match(/每日 (\d\d:\d\d)，渠道 ([a-z_]+)/);
       const rec = recAt ? {enabled:true,at:recAt[1],channel:recAt[2],timezone:recZone,expires:expiration(recommend)}
         : readWindow(recommend,recZone);
-      const modes = policy.match(/范围 (summary|highlight)([、,](?:summary|highlight))?/);
+      const modes = policy.match(/范围 (summary|highlight|汇总阅读|重点写一篇)([、,](?:summary|highlight|汇总阅读|重点写一篇))?/);
+      const mode = {summary:"summary", highlight:"highlight", "汇总阅读":"summary", "重点写一篇":"highlight"}[modes?.[1]];
       return {
         mine:titles("mine"), bot:titles("bot"), interaction:{enabled:/[：:]开启/.test(status.interaction || "")},
         schedule:{...readWindow(explore,explore.match(new RegExp("[（(]" + zonePattern + "[），,)]"))?.[1]),
-          quota:Number(explore.match(/每天最多探索\s*(\d+)\s*条/)?.[1])||1},
+          quota:Number(explore.match(/每天最多探索\s*(\d+)\s*(?:次|条)/)?.[1])||1},
         recommend:rec,
         policy:{...readWindow(policy,policy.match(new RegExp("时区 " + zonePattern))?.[1]),mode:/时段 \d\d:\d\d/.test(policy)?"window":"at",
-          scope:modes?.[2]?"both":modes?.[1],quota:Number(policy.match(/每日额度 (\d+)/)?.[1])||1},
+          scope:modes?.[2]?"both":mode,quota:Number(policy.match(/每日额度 (\d+)/)?.[1])||1},
         "reply-watch":{...readWindow(watch,watch.match(new RegExp("[：:]\\s*" + zonePattern))?.[1]),
           targets:watch.split("\n").filter(line=>/^https:\/\/www\.bilibili\.com\//.test(line))},
       };

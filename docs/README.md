@@ -2,7 +2,7 @@
 
 ## 用户文档
 
-- 安装与使用：[快速开始](QUICK_START.md)、[功能总览](FEATURES.md)、[聊天指令](COMMAND_REFERENCE.md)、[账号与权限](PERMISSIONS.md)、[长期记忆](MEMORY.md)。
+- 安装与使用：[快速开始](QUICK_START.md)、[功能总览](FEATURES.md)、[B 站功能](FEATURES.md#b-站)、[聊天指令](COMMAND_REFERENCE.md)、[账号与权限](PERMISSIONS.md)、[长期记忆](MEMORY.md)。
 - 运维与数据：[日常运维](OPERATIONS.md)、[故障排查](TROUBLESHOOTING.md)、[加密换机](MIGRATION.md)、[数据与隐私](DATA_AND_PRIVACY.md)。
 
 ## 平台与外部服务
@@ -19,4 +19,4 @@
 
 ## DeepSeek Harness 桌面设置
 
-安装本机设置插件后，从「聊天」启动、重启或关闭肥鱼助手，打开 AstrBot 或 SnowLuma，管理 QQ 和飞书名单。从「Bilibili」管理账号和自动活动。两处均可查看健康状态。操作见 [运维指南](OPERATIONS.md#deepseek-harness-桌面管理)。
+安装本机设置插件后，从「聊天」启动、重启或关闭肥鱼助手，打开 AstrBot 或 SnowLuma，管理 QQ 和飞书名单。从「Bilibili」管理账号和自动活动。健康检查位于「聊天」设置和「Bilibili → 账号」底部。操作见 [运维指南](OPERATIONS.md#deepseek-harness-桌面管理)。

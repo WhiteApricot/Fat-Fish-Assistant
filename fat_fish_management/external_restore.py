@@ -1,6 +1,7 @@
 """Suspend old external authorizations in a detached restore before it can run."""
 
 from contextlib import closing
+import json
 import sqlite3
 
 
@@ -22,12 +23,11 @@ def _change(path, tables):
                     db.execute(statement)
         if "bili_access" in present:
             fields = {row[1] for row in db.execute("PRAGMA table_info(bili_access)")}
-            recommendation = ", recommend_grant=0" if "recommend_grant" in fields else ""
-            bindings = ", chat_binding='', dm_suspended=1" if "dm_suspended" in fields else ""
-            db.execute("""
-                UPDATE bili_access SET revision=revision+1, explicit_read=0,
-                    dm_grant=0, mutual_until=0
-            """ + recommendation + bindings)
+            reset = ["revision=revision+1", "explicit_read=0", "dm_grant=0", "mutual_until=0"]
+            optional = {"recommend_grant": "0", "chat_binding": "''", "dm_revision": "dm_revision+1",
+                        "bot_follows": "0", "relationship_until": "0"}
+            reset.extend(f"{field}={value}" for field, value in optional.items() if field in fields)
+            db.execute("UPDATE bili_access SET " + ", ".join(reset))
         if "invitations" in present and "context" in {
                 row[1] for row in db.execute("PRAGMA table_info(invitations)")}:
             db.execute("DELETE FROM invitations WHERE context IS NOT NULL")
@@ -35,6 +35,15 @@ def _change(path, tables):
 
 def suspend_external_authority(private):
     """Retain receipts and read tasks while requiring fresh authority for external effects."""
+
+    from fat_fish_management.desktop_platforms import BILI_DISABLED, publish_json
+
+    private.mkdir(exist_ok=True)
+    settings = private / "ffa-bilibili-runtime.json"
+    runtime = json.loads(settings.read_text(encoding="utf-8")) if settings.is_file() else {}
+    runtime.pop("FFA_BILI_WHALE_PROFILE_DIR", None)
+    runtime[BILI_DISABLED] = "1"
+    publish_json(settings, runtime)
 
     _change(private / "ffa-mem0-identities.sqlite3", {
         "identity_binding_outbox": ("DELETE FROM identity_binding_outbox",),
@@ -70,6 +79,12 @@ def suspend_external_authority(private):
             WHERE state IN ('queued','leased','cancelling') AND (
                 json_type(payload, '$.daily_summary') IS NOT NULL
                 OR json_type(payload, '$.reply_auto_revision') IS NOT NULL
+                OR json_type(payload, '$.account_reply') IS NOT NULL
+                OR json_extract(payload, '$.exploration.deliver_on_complete') = 1
+                OR json_extract(payload, '$.exploration.batch_parent') IN (
+                    SELECT id FROM external_read_task
+                    WHERE json_extract(payload, '$.exploration.deliver_on_complete') = 1
+                )
                 OR json_type(payload, '$.audio_transcription') IS NOT NULL
                 OR json_type(payload, '$.vision_analysis') IS NOT NULL
                 OR json_type(payload, '$.recommendation') IS NOT NULL

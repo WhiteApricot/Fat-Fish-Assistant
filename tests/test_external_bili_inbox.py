@@ -206,9 +206,9 @@ class BiliPollerTests(unittest.IsolatedAsyncioTestCase):
             inbox = BiliInbox(path / "inbox.db")
             access.change("999", "grant-dm", authorize_owner=lambda: True)
             identities = SimpleNamespace(
-                verified_chat_bindings=lambda provider: {"123": "owner-link", "456": "member-link"},
-                verified_bilibili_identity=lambda peer, provider: (
-                    (peer, Role.OWNER, True) if peer == "123" else (peer, Role.MEMBER, True)
+                verified_chat_bindings=lambda provider, *, minimum_role: (
+                    {"123": "owner-link"} if minimum_role == Role.OWNER else
+                    {"123": "owner-link", "456": "member-link"}
                 ),
             )
             runtime = SimpleNamespace(identities=identities)

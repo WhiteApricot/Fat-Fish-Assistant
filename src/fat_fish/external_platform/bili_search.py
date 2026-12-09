@@ -20,14 +20,19 @@ MAX_SEARCH_PAGE = 3
 SEARCH_TIMEOUT_SECONDS = 20
 RETRYABLE_SEARCH_ERRORS = frozenset({"tool_unavailable", "tool_timeout"})
 _SEARCH_FAILURES = {
-    "bot_auth": "B 站 Bot 登录缺失或已失效，未执行搜索。",
-    "bot_mismatch": "B 站 Bot 登录账号与配置不一致，未执行搜索。",
-    "action_required": "B 站 Bot 当前需要人工处理登录或验证，已暂停搜索。",
-    "rate_limited": "B 站请求受限或处于读取退避期，已暂停本次搜索。",
+    "bot_auth": "请先在 DeepSeek Harness 的 Bilibili 设置中登录肥鱼助手账号。",
+    "bot_mismatch": "当前登录的 B 站账号与肥鱼助手设置中的账号不同。",
+    "action_required": "B 站需要重新登录或验证账号，搜索已暂停。",
+    "rate_limited": "B 站暂时限制了搜索，请稍后再试。",
     "platform_rejected": "B 站拒绝了本次请求，未返回搜索结果。",
     "tool_unavailable": "B 站搜索工具暂不可用，未取得搜索结果。",
     "tool_timeout": "B 站搜索等待超时，未取得结果。可以让我重试这次搜索。",
 }
+
+
+def search_failure_message(error):
+    default = "暂时没有可展示的 B 站搜索结果。"
+    return _SEARCH_FAILURES.get(error, default) if isinstance(error, str) else default
 
 
 def _search_unavailable(error="tool_unavailable"):
@@ -166,7 +171,7 @@ async def discover_videos(query, seen):
         result = await _finish_blocking_read(discover)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         result = None
-    return result or {"status": "unavailable", "reason": "BiliWhale 选题或 Bot 身份核验不可用"}
+    return result or {"status": "unavailable", "reason": "暂时无法找到合适的内容或确认 B 站登录状态。"}
 
 
 async def search_videos(query, page=1):

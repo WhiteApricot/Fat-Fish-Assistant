@@ -404,13 +404,21 @@ class PlatformGateway:
 
     @staticmethod
     def _format_bili_discovery(snapshot):
-        from fat_fish.external_platform.bili_search import format_search_result, format_video_candidates
+        from fat_fish.external_platform.bili_search import (
+            format_search_result, format_video_candidates, search_failure_message,
+        )
 
         result = snapshot["result"]
         if snapshot.get("purpose") == "exploration":
             return PlatformGateway._format_bili_task_status(snapshot)
         if not result:
-            return f"候选查询状态：{snapshot['state']}。"
+            return {
+                "queued": "查询正在排队。",
+                "leased": "查询正在进行。",
+                "cancelling": "正在取消查询。",
+                "cancelled": "查询已取消。",
+                "expired": "这次查询已过期。",
+            }.get(snapshot["state"], "暂时没有可展示的查询结果。")
         if result.get("purpose") == "chat_media":
             from fat_fish.integrations.web_search import format_bili_chat_media
 
@@ -421,7 +429,7 @@ class PlatformGateway:
             from fat_fish.external_platform.bili_creator_activity import format_creator_activity
 
             return format_creator_activity(result)
-        return format_search_result(result) or result.get("reason") or "B 站候选查询暂不可用。"
+        return format_search_result(result) or search_failure_message(result.get("error"))
 
     @staticmethod
     def _format_bili_task_status(snapshot):
@@ -430,7 +438,7 @@ class PlatformGateway:
         exploration = snapshot.get("purpose") == "exploration"
         subject = "探索" if exploration else "任务"
         if result.get("reason") == "waiting_for_verified_teardown":
-            return f"{subject}正在等待上一段处理清理完成。"
+            return f"{subject}正在等待上一项处理结束。"
         pending = {"queued": "正在排队", "leased": "正在处理", "cancelling": "正在取消",
                    "cancelled": "已取消", "expired": "已过期"}
         if state in pending:
@@ -467,7 +475,12 @@ class PlatformGateway:
                     lines.append(source)
             return "\n".join(lines)
 
+        from fat_fish.integrations.bilibili_read import BILI_READ_FAILURES
+
         reasons = {
+            "B 站暂时限制了读取。": BILI_READ_FAILURES["rate_limited"],
+            "无法核实这个内容的创作者。": "暂时无法确认这条内容的作者。",
+            "exploration_platform_restricted": BILI_READ_FAILURES["rate_limited"],
             "no_public_subtitle_catalog": "候选没有可读取的公开字幕，本次没有记录为已读。",
             "candidates_exceed_read_budget": "候选超出了本次可用的阅读范围。",
             "subtitle_catalog_blocked": "B 站暂时限制了字幕读取。",
@@ -476,7 +489,7 @@ class PlatformGateway:
             "source_already_explored": "这一条已探索过。",
             "no_suitable_candidate": "没有找到合适的公开内容。",
             "invalid_choice": "没有找到可核验的候选。",
-            "runtime_unavailable": "任务环境暂不可用。",
+            "runtime_unavailable": "DeepSeek Harness 的阅读功能暂不可用。",
             "timeout": "本次处理超时。",
             "revoked": "当前授权已变化。",
         }
@@ -872,8 +885,8 @@ class PlatformGateway:
         from fat_fish.integrations.bilibili_read import BILI_READ_FAILURES, resolve
 
         ref = resolve(source) if isinstance(source, str) else None
-        coverage = ("已有完整正文或完整已核验素材" if result.get("status") == "complete"
-                    else "证据仅覆盖部分内容")
+        coverage = ("已读完" if result.get("status") == "complete"
+                    else "只读到部分内容")
         text = bili_plain_text(summary.get("text", "")) if summary.get("status") == "generated" else ""
         if result.get("purpose") == "chat_media":
             from fat_fish.integrations.web_search import format_bili_chat_media
@@ -885,9 +898,9 @@ class PlatformGateway:
             text = text[:150].encode("utf-16-le")[:budget].decode("utf-16-le", errors="ignore")
             body = prefix + text + suffix
         elif ref and result.get("status") in {"partial", "complete"}:
-            body = f"【系统】已取得 B 站读取证据，暂未生成摘要。\n{ref.url}"
+            body = f"【系统】已取得 B 站资料，暂时无法生成摘要。\n{ref.url}"
         else:
-            body = "【系统】本次 B 站读取未取得可核验结果。"
+            body = "【系统】这次没有读到可用的 B 站内容。"
             failure_code = result.get("failure_code")
             if isinstance(failure_code, str) and failure_code in BILI_READ_FAILURES:
                 body += "\n" + BILI_READ_FAILURES[failure_code]
@@ -1017,9 +1030,9 @@ class PlatformGateway:
             ledger = await asyncio.to_thread(PublicationStore, self.path.with_name("ffa-external-operations.db"))
             pending = await asyncio.to_thread(ledger.unresolved_daily, principal, bot) if bot else None
             if not pending:
-                return "当前 Bot 没有待核验的自主日总结。"
+                return "目前没有需要核对发布结果的日总结。"
             if not pending["receipt"]:
-                return "这条日总结缺少平台回执，继续保留待对账。"
+                return "这条日总结缺少平台回执，继续保留待核对。"
             return await self._bili_publication_command(
                 runtime, message, admission, ("reconcile", pending["id"], str(pending["version"]), pending["digest"]), event)
         if args[:1] == ("policy",):
@@ -1047,7 +1060,7 @@ class PlatformGateway:
         if args[:1] == ("schedule",):
             tasks = self._start_external_reads()
             if args[1:2] == ("on",) and not tasks.exploration_configured:
-                return "当前实例未配置隔离 DSH，无法开启 B 站定时探索。"
+                return "DeepSeek Harness 的阅读功能尚未就绪，暂时无法开启 B 站定时探索。"
             try:
                 plan = await asyncio.to_thread(tasks.configure_schedule, message, admission.principal_id, args[1:])
             except (ValueError, ZoneInfoNotFoundError):
@@ -1056,7 +1069,7 @@ class PlatformGateway:
             if not plan or not plan["enabled"]:
                 return "B 站定时探索已关闭。"
             if not tasks.exploration_configured:
-                return "已保留定时探索计划。当前实例未配置隔离 DSH，任务不会入队。"
+                return "定时探索计划已保存。DeepSeek Harness 的阅读功能就绪后才能开始探索。"
             config = plan["config"]
             return (f"B 站定时探索每日 {config['starts']}–{config['stops']} "
                     f"（{config['timezone']}，{format_expiry(config['expires'], ZoneInfo(config['timezone']))}）。"
@@ -1091,7 +1104,7 @@ class PlatformGateway:
                 return "请提供不含链接或敏感内容的公开搜索关键词。"
             auto = self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task,
                                               auto=origin is not None)
-            return None if auto else "B 站搜索已入队。可用 /bili results 查看。"
+            return None if auto else "已安排 B 站搜索。可用 /bili results 查看结果。"
         if args in {("results",), ("results", "next"), ("results", "cancel")}:
             tasks = self._start_external_reads()
             if args[-1] == "next":
@@ -1104,21 +1117,21 @@ class PlatformGateway:
                                                    expected_task=expected, discovery_origin=origin)
                 except ValueError:
                     if retry:
-                        return "这次搜索的状态已变化，无法按原请求重试。"
+                        return "这次搜索已变化，请重新发送要搜的关键词。"
                     return "没有可继续的搜索页。可先用 /bili results 查看最近一次搜索。"
                 auto = self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task,
                                                   auto=origin is not None)
                 if auto:
                     return None
-                return "已重新搜索。可用 /bili results 查看。" if retry else "下一页已入队。可用 /bili results 查看。"
+                return "已重新搜索。可用 /bili results 查看。" if retry else "正在查找下一页。可用 /bili results 查看。"
             cancelling = args[-1] == "cancel"
             snapshot = await asyncio.to_thread(tasks.latest_discovery, message, admission.principal_id,
                                                require_web=not cancelling)
             if snapshot is None:
-                return "当前私聊没有有效的 B 站候选查询。"
+                return "当前私聊没有可查看的 B 站搜索结果。"
             if cancelling:
                 accepted = await asyncio.to_thread(tasks.cancel, message, admission.principal_id, snapshot["id"])
-                return "已接受取消最近的候选查询。" if accepted else "最近的候选查询已结束。"
+                return "已开始取消最近的查询。" if accepted else "最近的候选查询已结束。"
             event.set_extra("_ffa_bili_replayed_page", snapshot)
             return self._format_bili_discovery(snapshot)
         if len(args) == 2 and args[0] == "favorite-status":
@@ -1126,7 +1139,7 @@ class PlatformGateway:
             try:
                 task = await asyncio.to_thread(tasks.submit_favorite_state, message, admission.principal_id, args[1])
             except ValueError:
-                return "请先配置 Bot 私有收藏夹，并提供当前私聊中已核验的视频任务 ID。"
+                return "请先设置肥鱼助手的私有收藏夹，再提供本私聊的视频阅读编号。"
             tasks.scheduler.notify()
             return f"收藏状态核验已入队：{task}。使用 /bili status {task} 查看。"
         if len(args) == 2 and args[0] in {"reply-candidates", "reply-auto"}:
@@ -1136,8 +1149,8 @@ class PlatformGateway:
                 task = await asyncio.to_thread(tasks.submit_reply_candidates, message, admission.principal_id,
                                                args[1], autonomous=autonomous)
             except ValueError:
-                return ("需要已核验的目标、开启互动总闸和可用聊天模型。"
-                        if autonomous else "请提供当前私聊中已绑定评论坐标的视频或动态任务 ID。")
+                return ("请先开启 B 站互动，并确认已成功读取要回复的内容。"
+                        if autonomous else "请提供本私聊的 B 站视频或动态阅读编号。")
             tasks.scheduler.notify()
             action = "自主回复任务" if autonomous else "回复候选检查"
             return f"{action}已入队：{task}。使用 /bili status {task} 查看。"
@@ -1151,7 +1164,7 @@ class PlatformGateway:
                 return "请提供明确的 B 站 BV 视频链接。"
             auto = self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task,
                                               auto=origin is not None)
-            return None if auto else "相关视频查询已入队。可用 /bili results 查看。"
+            return None if auto else "正在查找相关视频。可用 /bili results 查看。"
         if len(args) == 2 and args[0] == "creator":
             tasks = self._start_external_reads()
             origin = self._capture_discovery_origin(runtime, message)
@@ -1168,7 +1181,7 @@ class PlatformGateway:
                 return "请提供 B 站创作者 UID、主页、视频或动态链接，或当前私聊已核验的读取任务。"
             auto = self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task,
                                               auto=origin is not None)
-            return None if auto else "创作者公开活动读取已入队。可用 /bili results 查看。"
+            return None if auto else "正在读取创作者的公开活动。可用 /bili results 查看。"
         if args[:1] == ("vision",):
             if (len(args) not in {3, 4} or args[2] != "allow-upload"
                     or len(args) == 4 and args[3] not in {"subtitle-strip", "storyboard"} or message.media):
@@ -1258,20 +1271,24 @@ class PlatformGateway:
                 is_dm = message.conversation.provider.platform == "bilibili"
                 self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task, auto=is_dm)
                 if is_dm:
-                    return "B 站阅读已入队，完成后会回复到这个私聊。"
+                    return "已安排 B 站阅读，完成后会回复到这个私聊。"
                 return f"读取已入队：{task}。使用 /bili status {task} 查看。"
             if args[0] == "cancel":
                 accepted = await asyncio.to_thread(tasks.cancel, message, admission.principal_id, args[1])
-                return ("已接受取消，运行中的读取会先清理再释放执行槽。"
+                return ("正在停止这次读取。"
                         if accepted else "当前会话没有可取消的该任务。")
             status = await asyncio.to_thread(tasks.status, message, admission.principal_id,
                                            args[1] if len(args) == 2 else None)
             if status is None:
-                return "当前私聊没有可查看的探索。" if len(args) == 1 else "当前会话没有可见的该任务。"
+                return "当前私聊没有可查看的探索记录。" if len(args) == 1 else "当前会话没有可见的该任务。"
             return self._format_bili_task_status(status)
 
         if args not in {(), ("interact",), *(("interact", mode) for mode in ("on", "off", "restricted", "full"))}:
-            return "用法：/bili interact [full|restricted|off]、/bili read <链接>、/bili search <公开关键词>、/bili comments <视频任务 ID> <页码> [hot|time]、/bili thread <样本任务 ID> <根评论 ID> <页码>、/bili subtitles <视频任务 ID> <分 P> <语言>、/bili creator <任务 ID>、/bili <reply-candidates|reply-auto> <任务 ID>、/bili reply-watch、/bili favorite-status <视频任务 ID>、/bili <frames|media> <视频任务 ID>、/bili <transcribe|vision> <视频任务 ID> allow-upload、/bili status <任务 ID>、/bili cancel <任务 ID>、/bili feedback <B 站链接> <评价>、/bili policy"
+            return (
+                "请发送 B 站链接，直接告诉我你想看什么。\n"
+                "常用命令：/bili search <关键词>、/bili explore、/bili status。\n"
+                "探索和互动方式可在 DeepSeek Harness 的「Bilibili」设置中调整。"
+            )
         mode = ("restricted" if args[-1] == "on" else args[-1]) if len(args) == 2 else None
 
         def apply():
@@ -1286,7 +1303,7 @@ class PlatformGateway:
 
         policy = await asyncio.to_thread(apply)
         state = {"full": "完全模式", "restricted": "受限模式", "off": "禁用模式"}[policy.mode]
-        return f"B 站自主互动授权：{state}（修订 {policy.revision}）。外部写入仍受执行器与能力准入控制。"
+        return f"B 站自主互动授权：{state}。"
 
 
 
@@ -1402,7 +1419,7 @@ class PlatformGateway:
             cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
             profile = os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or ""
             if not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
-                return "尚未配置固定版 BiliWhale。"
+                return "B 站连接尚未就绪，请检查肥鱼助手的 Bilibili 设置。"
             access = await asyncio.to_thread(BiliAccessStore, self.path.with_name("ffa-external-policy.db"), bot)
             try:
                 reader = WhalePrivateReader(tools=cli.parent, profile=profile, bot=bot)
@@ -1437,7 +1454,7 @@ class PlatformGateway:
             if scheduled:
                 return result
             if result == "unknown" and not reconcile:
-                return "B 站私信投递结果待对账。可在推送有效期内使用 /bili share reconcile 只读核验。"
+                return "B 站私信投递结果待核对。可在推送有效期内使用 /bili share reconcile 只读核验。"
         else:
             from fat_fish.external_platform.bili_comment_post import CommentIntent, WhaleCommentPublisher
             from fat_fish.external_platform.interaction_settings import InteractionSettings
@@ -1454,7 +1471,7 @@ class PlatformGateway:
                 return "当前推送接收者没有唯一可提及的 B 站绑定账号。"
             cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
             if not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
-                return "尚未配置固定版 BiliWhale。"
+                return "B 站连接尚未就绪，请检查肥鱼助手的 Bilibili 设置。"
 
             target_author = None
             comments = self._start_external_reads().autonomous_comments if not reconcile else None
@@ -1473,7 +1490,7 @@ class PlatformGateway:
                         token, principal, account.subject, authorize=can_mention, publisher=publisher,
                         **({"scheduled": True} if scheduled_channel else {}))
                     return {"submitted": "公开 @ 分享已独立回读核验。",
-                            "unknown": "公开 @ 分享仍待对账，未重新发送。",
+                            "unknown": "公开 @ 分享仍待核对，未重新发送。",
                             "already_chosen": "当前回执没有该接收者的待核验公开 @ 分享。"}.get(
                                 result, "当前回执没有可核验的公开 @ 分享。")
                 name = await publisher.mention_name(account.subject)
@@ -1500,11 +1517,11 @@ class PlatformGateway:
             if scheduled:
                 return result
             if result == "unknown":
-                return "公开 @ 分享待对账。可用 /bili share reconcile bilibili_mention 只读核验。"
+                return "公开 @ 分享待核对。可用 /bili share reconcile bilibili_mention 只读核验。"
         return {
             "submitted": "已通过所选渠道投递给当前推送接收者。",
             "not_submitted": "所选渠道在提交前拒绝了本次投递。",
-            "unknown": "所选渠道的投递结果待对账，已保留原渠道和接收者。",
+            "unknown": "所选渠道的投递结果待核对，已保留原渠道和接收者。",
             "already_chosen": "此推送已有分享操作，已保留原渠道和接收者。",
         }[result]
 
@@ -1561,7 +1578,7 @@ class PlatformGateway:
         enabled = "开启" if state["enabled"] else "关闭"
         label = "本人推荐兴趣" if kind == "user" else "肥鱼助手自主兴趣"
         topics = "、".join(state["topics"])[:850] or "暂无"
-        return f"{label}（{enabled}，修订 {state['revision']}）：{topics}。"
+        return f"{label}（{enabled}）：{topics}。"
 
     @staticmethod
     def _save_bili_reply_policy(settings, args, *, authorize):
@@ -1582,7 +1599,7 @@ class PlatformGateway:
             raise PermissionError("Owner admission changed")
         uid = os.getenv("FFA_BILI_BOT_UID")
         if not uid:
-            return "此实例尚未绑定 B 站 Bot UID。"
+            return "肥鱼助手尚未连接 B 站账号。"
         peer, *options = args
         if not re.fullmatch(r"[1-9][0-9]{0,23}", peer) or peer == uid or options not in ([], ["refresh"]):
             return "B 站用户身份自动判定。可用 /bili access <UID> [refresh] 查询。"
@@ -1590,7 +1607,7 @@ class PlatformGateway:
         if options:
             cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
             if not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
-                return "尚未配置固定版 BiliWhale，无法核验关注关系。"
+                return "B 站连接尚未就绪，暂时无法查看关注关系。"
             try:
                 reader = WhalePrivateReader(tools=cli.parent, profile=os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "", bot=uid)
                 observed = await reader.refresh_relationship(
@@ -1598,7 +1615,7 @@ class PlatformGateway:
             except (OSError, ValueError):
                 observed = False
             if not observed:
-                return "未取得当前 Bot 的关注关系证据。"
+                return "暂时无法确认肥鱼助手的 B 站关注关系。"
         identity = await asyncio.to_thread(resolve_bili_identity, runtime, uid, peer, authenticated=True)
         state = await asyncio.to_thread(access.resolve, peer, authenticated=True, identity=identity)
         if state["revoked"]:
@@ -1632,7 +1649,7 @@ class PlatformGateway:
         if not (add or reconcile or pending or status_only):
             reason = " <理由>" if favorite else ""
             query = "" if favorite else f"、{cmd} status <已读{object_name}任务ID>"
-            return f"用法：{cmd} add <已读{object_name}任务ID>{reason}{query}、{cmd} pending 或 {cmd} reconcile <操作ID> <版本> <指纹>。"
+            return f"用法：{cmd} add <已读{object_name}编号>{reason}{query}，或发送 {cmd} pending 查看核对命令。"
         account = os.getenv("FFA_BILI_BOT_UID") or ""
         folder = (os.getenv("FFA_BILI_FAVORITE_FOLDER_ID") or "") if favorite else None
         principal = admission.principal_id
@@ -1657,22 +1674,22 @@ class PlatformGateway:
             if not await asyncio.to_thread(owner_current):
                 raise PermissionError("Video interaction scope changed")
             if operation is None:
-                return f"当前没有待对账的{label}操作。"
-            return f"待对账。使用 {cmd} reconcile " + " ".join(map(str, operation))
+                return f"当前没有待核对的{label}操作。"
+            return f"待核对。使用 {cmd} reconcile " + " ".join(map(str, operation))
         try:
             publisher = build_publisher(os.getenv("FFA_BILI_WHALE_CLI") or "",
                                         os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "", account)
         except ValueError:
-            return "尚未配置固定版 BiliWhale 和独立 Bot。"
+            return "B 站连接尚未就绪，请检查肥鱼助手的 Bilibili 设置。"
         service = VideoInteractionPublication(ledger, publisher, kind)
         if reconcile:
             try:
                 status = await service.reconcile(principal, args[1], int(args[2]), args[3], folder=folder,
                                                  authorize=owner_current)
             except ValueError:
-                return "请使用原操作的版本和指纹。"
+                return f"请先发送 {cmd} pending，再复制对应的核对命令。"
             return {"succeeded": proof_text,
-                    "not_submitted": "预检未取得发送授权，原操作已结案。"}.get(status, f"当前{label}状态待对账。")
+                    "not_submitted": "预检未取得发送授权，原操作已结案。"}.get(status, f"当前{label}状态待核对。")
 
         settings = InteractionSettings(self.path.with_name("ffa-external-policy.db"))
 
@@ -1707,7 +1724,7 @@ class PlatformGateway:
                 return f"当前无法核验{object_name}点赞状态。"
             if not await asyncio.to_thread(owner_current):
                 raise PermissionError("Interaction scope changed")
-            return {"present": proof_text, "absent": "已核验当前 Bot 未点赞该动态。"}.get(
+            return {"present": proof_text, "absent": "已确认肥鱼助手没有点赞这条动态。"}.get(
                 receipt.get("status"), "未确认近期点赞。",
             )
         operation = sha256(key(f"bili-{action}", account, folder or "", message.event_id).encode()).hexdigest()
@@ -1723,8 +1740,7 @@ class PlatformGateway:
             return f"{label}预检未提交。"
         if status == "not_claimed":
             return f"当前操作未领占。可能已有待核验{label}或达到额度。"
-        return (f"{label}结果待对账。使用 {cmd} reconcile {operation} "
-                f"{result['version']} {result['fingerprint']} 核验。")
+        return f"{label}结果待核对。发送 {cmd} pending 可查看核对命令。"
 
     async def _bili_comment_command(self, runtime, message, admission, args, event, *, confirmed=False):
         from hashlib import sha256
@@ -1783,11 +1799,11 @@ class PlatformGateway:
                 return "当前私聊没有这项可供核验的评论提交。"
             tools = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
             if not tools.is_absolute() or tools.name != "bili.mjs" or not tools.is_file():
-                return "尚未配置固定版 BiliWhale。"
+                return "B 站连接尚未就绪，请检查肥鱼助手的 Bilibili 设置。"
             try:
                 publisher = WhaleCommentPublisher(tools.parent, os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "", uid)
             except ValueError:
-                return "尚未配置独立 Bot 工具环境。"
+                return "B 站连接尚未就绪，请检查登录状态。"
             service = CommentPublication(ledger, publisher)
             version, digest = int(args[2]), args[3]
             if action == "send":
@@ -1820,7 +1836,7 @@ class PlatformGateway:
                 return "尚无与当前评论版本匹配的已核验回执。"
             return {
                 "not_submitted": "预检未提交。原操作不会重发。",
-                "unknown": "评论结果待对账。可在此私聊发送 /bili comment reconcile 核验。",
+                "unknown": "评论结果待核对。可在此私聊发送 /bili comment reconcile 核验。",
             }.get(result, "当前没有可执行的有效确认。")
 
         latest = self.pending.peek(actor, room)
@@ -1835,7 +1851,7 @@ class PlatformGateway:
         preview_pending = self.pending.peek(actor, room)
         if action in {"draft", "reply"}:
             if not CommentIntent._id(uid) or message.media:
-                return "请配置唯一 Bot UID，并提交纯文本。"
+                return "请先连接肥鱼助手的 B 站账号，再发送纯文字。"
             tasks = self._start_external_reads()
             status = await asyncio.to_thread(tasks.status, message, principal, operation)
             result = status["result"] if status and status["state"] == "succeeded" else None
@@ -2419,13 +2435,13 @@ class PlatformGateway:
                     return f"B 站已返回图文动态链接，公开图文仍待核验。{link}"
                 stages = await asyncio.to_thread(ledger.image_dispatch_stages, principal, operation, version, args[3])
                 if stages == ("upload",):
-                    return "素材上传已放行，动态创建尚未放行。原操作待对账。"
+                    return "素材上传已放行，动态创建尚未放行。原操作待核对。"
                 if stages == ("upload", "create"):
                     return "动态创建已放行，尚未取得平台动态编号。原操作不会重发。"
             return {
                 "not_submitted": "预检未提交。原操作不会重发。",
                 "failed": "平台结果已核验为失败。",
-                "unknown": "结果待对账。请使用 /bili publish reconcile 核验，原操作不会重发。",
+                "unknown": "结果待核对。请使用 /bili publish reconcile 核验，原操作不会重发。",
             }.get(status, "当前版本没有可执行的有效确认或待核验记录。")
         if action == "draft" and (len(args) >= 2 or generated is not None):
             operation = message.event_id
@@ -2589,7 +2605,7 @@ class PlatformGateway:
         if not await asyncio.to_thread(authorized):
             raise PermissionError("Dynamic revision owner or account changed")
         if not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
-            return "尚未配置固定版 BiliWhale。"
+            return "B 站连接尚未就绪，请检查肥鱼助手的 Bilibili 设置。"
         ledger = await asyncio.to_thread(PublicationStore, self.path.with_name("ffa-external-operations.db"))
         try:
             reader = WhalePublicDynamicReader(cli.parent)
@@ -2606,7 +2622,7 @@ class PlatformGateway:
             service = DynamicRevision(ledger, reader.read_text_detail, adapter.revise if adapter is not None else None,
                                       account=uid, read_image=reader.read_image)
         except ValueError:
-            return "尚未配置独立 Bot 动态工具。"
+            return "B 站动态功能尚未就绪，请检查登录状态。"
 
         if action in {"send", "reconcile"} and len(args) == 4:
             invoke = service.dispatch if action == "send" else service.reconcile
@@ -2628,7 +2644,7 @@ class PlatformGateway:
                 DynamicRevisionStatus.SUCCEEDED: "已独立回读核验动态变更。",
                 DynamicRevisionStatus.ACCEPTED: "B 站已接受删除请求，公开状态仍待核验。",
                 DynamicRevisionStatus.NOT_SUBMITTED: "预检未提交。原操作不会重新发送。",
-                DynamicRevisionStatus.UNKNOWN: "动态变更结果待对账。可用 /bili revise reconcile 核验。",
+                DynamicRevisionStatus.UNKNOWN: "动态变更结果待核对。可用 /bili revise reconcile 核验。",
                 DynamicRevisionStatus.TARGET_PENDING: "这条动态的上一次变更仍待核验。本次操作未提交。",
             }.get(status, "当前版本没有有效的变更审批。")
 
@@ -2638,7 +2654,7 @@ class PlatformGateway:
         if action == "edit" and len(args) >= 3:
             reference = resolve(operation)
             if reference is None or reference.kind != "dynamic":
-                return "请输入 Bot 自己已发布的纯文本或 1–3 图公开动态链接与新正文。"
+                return "请输入肥鱼助手已发布的公开动态链接（纯文字或 1–3 张配图）与新正文。"
             operation = message.event_id
             body = bili_plain_text(message.text.split(maxsplit=4)[-1])
             try:
@@ -2648,7 +2664,7 @@ class PlatformGateway:
         elif action == "delete" and len(args) == 2 and not message.media:
             reference = resolve(operation)
             if reference is None or reference.kind != "dynamic":
-                return "请输入 Bot 自己已发布的纯文本或 1–3 图公开动态链接。"
+                return "请输入肥鱼助手已发布的公开动态链接（纯文字或 1–3 张配图）。"
             operation = message.event_id
             try:
                 await service.prepare_delete(principal, operation, reference.native_id, authorize=authorized)
@@ -2853,7 +2869,7 @@ class PlatformGateway:
             args = ("on", args[1], args[3], args[4], quota, args[2], stop)
         if args == ("off",):
             revision = ledger.configure_daily(principal, authorize_owner=is_owner)
-            return f"B 站自主日总结授权已关闭（修订 {revision}）。"
+            return f"B 站自主日总结授权已关闭。"
         if len(args) in {4, 5, 6, 7} and args[0] == "on":
             modes = {"summary": ("summary",), "highlight": ("highlight",), "both": ("summary", "highlight")}
             try:
@@ -2884,7 +2900,7 @@ class PlatformGateway:
         state = ledger.daily_policy(principal)
         bot = os.getenv("FFA_BILI_BOT_UID")
         pending = ledger.unresolved_daily(principal, bot) if bot else None
-        waiting = " 有待对账记录，可用 /bili policy reconcile 只读核验。" if pending else ""
+        waiting = " 有待核对记录，可用 /bili policy reconcile 只读核验。" if pending else ""
         if bot and self.path.with_name("ffa-external-operations.db").exists():
             from fat_fish.external_platform.bili_write_alarms import BiliWriteAlarms
 
@@ -2895,12 +2911,13 @@ class PlatformGateway:
         if state is None or not state["enabled"]:
             return "B 站自主日总结授权：关闭或已过期。" + waiting
         expires = format_expiry(state["expires"])
-        scopes = "、".join(state["scopes"])
+        scope_labels = {"summary": "汇总阅读", "highlight": "重点写一篇"}
+        scopes = "、".join(scope_labels[scope] for scope in state["scopes"] if scope in scope_labels)
         schedule = state["schedule"]
         window = f"时段 {schedule['starts']}–{schedule['stops'] or '24:00'}。" if schedule else "尚未绑定可运行的账号时段。"
         if schedule and schedule.get("interval_days", 1) > 1:
             window += f"每 {schedule['interval_days']} 天一次。"
-        return (f"B 站自主日总结授权：已配置（修订 {state['revision']}），范围 {scopes}，"
+        return (f"B 站自主日总结授权：已配置，范围 {scopes}，"
                 f"时区 {state['timezone']}，到期 {expires}，每日额度 {state['quota']}。{window}{waiting}")
 
     async def _settings_command(self, runtime, message, admission, words, event):
@@ -3663,7 +3680,7 @@ class PlatformGateway:
         response, token = await asyncio.to_thread(manage)
         if token is None:
             return response
-        return f"请在 {route.binding_timeout} 秒内用指定账号向 Bot {bot} 私信。绑定验证码：/link {token}"
+        return f"请在 {route.binding_timeout} 秒内用指定账号向肥鱼助手（B 站 UID {bot}）发私信。绑定验证码：/link {token}"
 
     async def _dispatch_bili_chat(self, message, admission, allowed, publisher, reader):
         from fat_fish.adapters.bili_astrbot_native import create_chat_event

@@ -23,7 +23,7 @@
 
 ### FFA-N02 · Bilibili 接入
 
-Bilibili Provider 负责原生认证、对象标识、API 与回执转换。Core 管理统一身份、权限、记忆、持久调度与操作账本。隔离 DeepSeek Harness Runtime 负责已准入的复杂读取、内容选择和草拟。DeepSeek Harness 桌面插件提供 Bilibili 和聊天设置。具体能力和运行边界见 [Provider 说明](developer/PROVIDER.md)。
+Bilibili Provider 负责原生认证、对象标识、API 与回执转换。Core 管理统一身份、权限、记忆、持久调度与操作账本。隔离 DeepSeek Harness Runtime 负责已准入的复杂读取、内容选择与证据摘要。共享 Chat Core 负责对话理解及公开互动草拟。DeepSeek Harness 桌面插件提供 Bilibili 和聊天设置。具体能力和运行边界见 [Provider 说明](developer/PROVIDER.md)。
 
 在明确授予范围和额度后，可主动读取公开内容并记录已观看视频、已读取内容、确认完成的操作及形成的兴趣。账号授权、私有数据访问和任何外部写入需明确许可。主人手动要求发布须预览和确认；符合当前预授权的自主发布与互动可自动执行。发送前复核权限及额度，发送后取得可核对的平台证据。结果未知时保留待对账状态，避免重复写入。
 

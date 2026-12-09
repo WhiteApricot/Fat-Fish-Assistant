@@ -2,6 +2,8 @@
 
 肥鱼助手通过 AstrBot 提供私聊和群聊，可按会话设置人格、使用长期记忆和提醒、处理引用和媒体，以及在授权范围内调用管理和联网搜索工具。
 
+接入 Bilibili 后，主人可以搜索和阅读公开内容、草拟动态和安排探索、推荐及周期总结。已绑定的主人也可以通过 B 站私信聊天。桌面设置见 [使用指南](docs/OPERATIONS.md#deepseek-harness-桌面管理)。
+
 想先用起来，可以从快速开始选择 QQ 或飞书，完成接入后在机器人私聊发送 `/help`。
 
 支持 Windows 10/11 x64。飞书使用 AstrBot 内置 Lark 适配器长连接。Windows QQ 通过 SnowLuma 与 OneBot 接入。QQ 与飞书可在同一实例中并行运行。
@@ -12,5 +14,3 @@
 - [第三方声明](THIRD_PARTY_NOTICES.md) · [项目许可](LICENSE)
 
 [文档索引](docs/README.md) · [开发者入口](docs/developer/ARCHITECTURE.md) · [工程路线图](docs/ROADMAP.md)
-
-[Mem0 记忆启用与回滚](docs/MEM0_OPERATIONS.md)

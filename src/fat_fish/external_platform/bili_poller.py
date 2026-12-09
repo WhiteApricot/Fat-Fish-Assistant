@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from time import monotonic
 
 from fat_fish.communication.model import Account, ChatKind, Conversation, ProviderId, key
-from fat_fish.external_platform.bili_access import BiliRole, resolve_bili_identity
+from fat_fish.core.identity import Role
 
 
 logger = logging.getLogger(__name__)
@@ -125,16 +125,13 @@ class BiliDmService:
             await asyncio.sleep(max(0, interval - (monotonic() - started)))
 
     async def _run(self, runtime):
-        loops = [self._periodic(self._poll_owner_chats, runtime, self.owner_poll_interval)]
-        if self.binding_reader is not None:
-            loops.append(self._periodic(self.poll_bindings, runtime, self.interval))
-        await asyncio.gather(*loops)
+        async with asyncio.TaskGroup() as loops:
+            loops.create_task(self._periodic(self._poll_owner_chats, runtime, self.owner_poll_interval))
+            if self.binding_reader is not None:
+                loops.create_task(self._periodic(self.poll_bindings, runtime, self.interval))
 
     def _owner_bindings(self, runtime):
-        bindings = runtime.identities.verified_chat_bindings(self.binding_provider)
-        return {peer: binding for peer, binding in bindings.items() if resolve_bili_identity(
-            runtime, self.access.bot, peer, authenticated=True, provider=self.binding_provider
-        ).role == BiliRole.OWNER}
+        return runtime.identities.verified_chat_bindings(self.binding_provider, minimum_role=Role.OWNER)
 
     async def _poll_owner_chats(self, runtime):
         def sync():

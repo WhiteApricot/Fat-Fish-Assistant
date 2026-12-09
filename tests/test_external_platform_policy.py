@@ -145,7 +145,7 @@ class DailyPolicyCommandTests(unittest.IsolatedAsyncioTestCase):
             reply = await gateway._bili_command(runtime, message, owner, command, object())
             self.assertIn("每日额度 1", reply)
             status = ["/bili", "policy"]
-            self.assertIn("范围 summary", await gateway._bili_command(runtime, message, owner, status, object()))
+            self.assertIn("范围 汇总阅读", await gateway._bili_command(runtime, message, owner, status, object()))
             runtime.authorize = lambda _: other
             with self.assertRaises(PermissionError):
                 await gateway._bili_command(runtime, message, owner, status + ["off"], object())
@@ -189,7 +189,7 @@ class DailyPolicyCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("draft-1", preview)
             self.assertIn("尚未完成", await command("/confirm", "approval-1"))
 
-            async def owner_revoked_at_delivery(event, command, text, *, management, authorized):
+            async def owner_revoked_at_delivery(event, command, text, *, management, authorized, on_reply):
                 runtime.authorize = lambda _: None
                 self.assertFalse(await authorized())
                 return "not_submitted"
@@ -259,7 +259,7 @@ class DailyPolicyCommandTests(unittest.IsolatedAsyncioTestCase):
                 path.write_bytes(text.encode("utf-8"))
                 return path
 
-            async def deliver(sender, target, outgoing, token, *, recheck):
+            async def deliver(sender, target, outgoing, token, *, recheck, after_submit):
                 self.assertEqual((sender, target), (actor, room))
                 self.assertTrue(recheck())
                 self.assertEqual(token, "bili-preview:" + ("file-preview" if not delivered else "retry-preview"))
@@ -267,16 +267,21 @@ class DailyPolicyCommandTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(outgoing.media[0].kind, "file")
                 self.assertEqual(path.read_text(encoding="utf-8"), document["text"])
                 delivered.append(path)
-                return len(delivered) > 1
+                if len(delivered) > 1:
+                    after_submit(SimpleNamespace(message_id="file-preview-native"))
+                    return True
+                return False
 
             runtime = SimpleNamespace(
                 authorize=lambda _: owner, send=deliver,
                 connections={provider: SimpleNamespace(provider=SimpleNamespace(capabilities={Capability.FILE}))},
             )
 
+            native_receipts = {}
+
             async def command(text, event_id):
                 message = SimpleNamespace(text=text, event_id=event_id, media=(), conversation=room, sender=actor)
-                event = SimpleNamespace(get_extra=lambda *args: None)
+                event = SimpleNamespace(get_extra=native_receipts.get, set_extra=native_receipts.__setitem__)
                 method = gateway._role_command if text == "/confirm" else gateway._bili_command
                 return await method(runtime, message, owner, text.split(), event)
 
@@ -285,6 +290,7 @@ class DailyPolicyCommandTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("/confirm", document["text"])
                 self.assertIn("尚未完成", await command("/confirm", "denied"))
                 self.assertIsNone(await command("/bili publish preview file-preview word", "retry-preview"))
+                self.assertEqual(native_receipts["_ffa_bili_preview_native_id"], "file-preview-native")
                 self.assertIn("中文\n第二行", document["text"])
                 self.assertIn("尚未启用", await command("/confirm", "approved"))
             gateway._send_command_receipt.assert_not_awaited()
@@ -392,7 +398,7 @@ class DailyPolicyCommandTests(unittest.IsolatedAsyncioTestCase):
             ), patch(
                 "fat_fish.external_platform.comment_publication.CommentPublication.reconcile", reconcile
             ):
-                self.assertIn("待对账", await command("/confirm", "confirmed"))
+                self.assertIn("待核对", await command("/confirm", "confirmed"))
                 self.assertIn("已过期", await command("/confirm", "replay"))
                 dispatch.assert_awaited_once()
                 first = dispatch.await_args.args
@@ -405,7 +411,7 @@ class DailyPolicyCommandTests(unittest.IsolatedAsyncioTestCase):
                 legacy_reconcile = "/bili comment reconcile " + " ".join(map(str, first[1:]))
                 self.assertIn("没有这项", await command(legacy_reconcile, "check-other-explicit",
                                                        source=other_account))
-                self.assertIn("待对账", await command("/bili comment reconcile", "check"))
+                self.assertIn("待核对", await command("/bili comment reconcile", "check"))
                 reconcile.assert_awaited_once()
                 self.assertEqual(reconcile.await_args.args, first)
 
@@ -454,7 +460,7 @@ class FavoriteCommandTests(unittest.IsolatedAsyncioTestCase):
                 args = mock.await_args.args
                 self.assertEqual((args[2].target, args[2].aid, args[2].folder, args[2].reason),
                                  (url, "88", "74", "这个视频值得复看"))
-                self.assertIn("没有待对账", await command("/bili favorite pending"))
+                self.assertIn("没有待核对", await command("/bili favorite pending"))
                 self.assertIn("实例能力", await command("/bili like add parent"))
                 with patch.dict(environ, {"FFA_BILI_ENABLE_LIKE_PUBLICATION": "1"}):
                     self.assertIn("近期点赞", await command("/bili like add parent"))
@@ -537,7 +543,7 @@ class BiliAccessTests(unittest.IsolatedAsyncioTestCase):
                 observe.side_effect = revoke_during_read
                 rejected = await gateway._bili_command(
                     runtime, message, owner, ["/bili", "access", "52", "refresh"], object())
-                self.assertIn("未取得", rejected)
+                self.assertIn("暂时无法确认", rejected)
                 access = BiliAccessStore(gateway.path.with_name("ffa-external-policy.db"), "42")
                 self.assertEqual(access.revision("52"), 0)
 
@@ -546,7 +552,7 @@ class BiliAccessTests(unittest.IsolatedAsyncioTestCase):
                 "fat_fish.integrations.bilibili_read._run_read_process", side_effect=TimeoutExpired("fixture", 10)
             ):
                 late = await gateway._bili_command(runtime, message, owner, args, object())
-                self.assertIn("未取得", late)
+                self.assertIn("暂时无法确认", late)
                 self.assertEqual(access.revision("51"), 2)
 
     async def test_persisted_relation_is_separate_from_dm_and_revocation_fences_results(self):
