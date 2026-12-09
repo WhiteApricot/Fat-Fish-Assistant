@@ -73,6 +73,26 @@ class BiliDiscoveryDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.send.assert_awaited_once()
         self.assertFalse(files[0].exists())
 
+    async def test_screenshot_preflight_reports_the_verified_source_limit(self):
+        from fat_fish.communication.model import Capability, ProviderId
+
+        provider = ProviderId("qq", "fixture")
+        self.room.provider = provider
+        self.runtime.connections = {provider: SimpleNamespace(enabled=True, provider=SimpleNamespace(
+            capabilities={Capability.IMAGE},
+        ))}
+        cases = [
+            ({"authentication": "anonymous", "metadata": {"parts": [{}], "duration_seconds": 96}}, "96 秒"),
+            ({"authentication": "anonymous", "metadata": {"parts": [{}, {}], "duration_seconds": 16}}, "多个分 P"),
+            ({"authentication": "bot", "metadata": {}}, "没有核实到此视频的公开播放资料"),
+        ]
+        for evidence, reason in cases:
+            with self.subTest(reason=reason):
+                receipt = await self.gateway._enqueue_bili_chat_media(
+                    self.runtime, self.message, "principal", evidence, "screenshot", lambda: True, timestamp=8,
+                )
+                self.assertIn(reason, receipt)
+
     async def test_bili_read_delivery_requires_original_dm_revision(self):
         from fat_fish.communication.model import Account, Conversation, MessageEvent, ProviderId
 

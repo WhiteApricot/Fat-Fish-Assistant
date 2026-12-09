@@ -546,15 +546,25 @@ class PlatformGateway:
     async def _enqueue_bili_chat_media(self, runtime, message, principal, evidence, mode, allowed, *, timestamp=None):
         platform = message.conversation.provider.platform
         if mode == "screenshot":
-            from fat_fish.external_platform.bili_media import screenshot_time_valid
+            from fat_fish.external_platform.bili_media import media_tools_configured, screenshot_time_valid
 
             slot = runtime.connections.get(message.conversation.provider)
             if (platform not in {"qq", "lark"} or message.conversation.kind is not ChatKind.PRIVATE
                     or slot is None or not slot.enabled or Capability.IMAGE not in getattr(slot.provider, "capabilities", ())):
                 return "当前会话无法接收截图，请在主人已认证的 QQ 或飞书私聊请求。"
-            duration = (evidence.get("metadata") or {}).get("duration_seconds")
+            if evidence.get("authentication") != "anonymous":
+                return "没有核实到此视频的公开播放资料，未安排截图。"
+            metadata = evidence.get("metadata") or {}
+            parts = metadata.get("parts")
+            duration = metadata.get("duration_seconds")
+            if isinstance(parts, list) and len(parts) > 1:
+                return "这条视频有多个分 P，当前截图功能还不能选择分 P。"
+            if type(duration) is int and duration > 90:
+                return f"这条视频时长 {duration} 秒，超过当前截图支持的 90 秒上限。"
             if type(duration) is int and 1 <= duration <= 90 and not screenshot_time_valid(timestamp, duration):
                 return f"这段视频时长 {duration} 秒，请指定播放范围内的时间点，例如「第 5 秒」。"
+            if not await asyncio.to_thread(media_tools_configured):
+                return "这台设备的本地抽帧环境尚未就绪，未安排截图。"
         revision = await asyncio.to_thread(self._bili_read_dm_revision, message, principal) if platform == "bilibili" else None
         origin = f"dm:{revision}" if revision is not None else self._capture_discovery_origin(runtime, message)
         if origin is None or (platform == "bilibili" and revision is None):
@@ -570,7 +580,7 @@ class PlatformGateway:
             return "本轮视频读取权限已变化。"
         except (LookupError, ValueError):
             if mode == "screenshot":
-                return "目前只能从可公开播放、90 秒内的单分 P 视频截取画面，且当前实例须支持本地抽帧。"
+                return "没有核实到可用的公开分 P 和时长，未安排截图。"
             return "当前视频或精读环境不支持所请求的受控采样。"
         self._notify_bili_discovery(tasks, runtime, message, principal, task, auto=True)
         if mode == "screenshot":
