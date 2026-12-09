@@ -57,6 +57,7 @@ _VIDEO_INTENT_PROMPT = (
     "read：明确希望打开该视频，但没要求进一步理解或指定证据。chat：闲聊、链接只是背景、指向其他事务或不明确。"
     "如果有更新的操作或引用指向不同事务，不能把含糊短句当成 B 站读取。"
     "fields 取自 description, subtitles, comments, thread, danmaku, hotspots, cover, frames, storyboard, subtitle_strip, audio。"
+    "只请求音频时仅选 audio，不推断需要抽帧；只请求画面也不添 audio。明确需要两者时各选对应字段。"
     "part 是用户或明确引用指定的分 P 整数。无法确定时返回 null。"
     "details 只有用户明确问看到多少条或覆盖统计时含 counts，明确问编号或 UID 时含 identifiers，"
     "明确要求结构化取证字段时含 diagnostics。只要求列几条、挑一条或谈感想不算询问统计。"
@@ -326,7 +327,9 @@ def _chat_media_mode(question, fields, *, direct_source):
         return "subtitle-strip" if "subtitle_strip" in visual else "storyboard" if "storyboard" in visual else "frames"
     if "audio" in permissions and "audio" in fields:
         return "transcribe"
-    return "local-media" if "audio" in fields else "local-frames"
+    if "audio" in fields:
+        return "local-media" if visual else "local-audio"
+    return "local-frames"
 
 
 def format_bili_chat_media(result, *, max_chars=1100):
@@ -359,6 +362,8 @@ def format_bili_chat_media(result, *, max_chars=1100):
         text = "B 站本地抽帧时间：" + "、".join(f"{second:g} 秒" for second in frames)
         if audio:
             text += "\n" + ("取得本地音频样本。" if audio.get("status") == "sampled" else "本地音频样本不可用。")
+    elif audio.get("status") == "sampled":
+        return "已取得开头的本地音频样本，未转写或上传。"
     else:
         return "B 站精读未取得可核验结果。"
     coverage = result.get("coverage")

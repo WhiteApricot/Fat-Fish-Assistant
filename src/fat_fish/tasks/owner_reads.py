@@ -435,6 +435,8 @@ class OwnerReadTasks:
             options["vision_analysis"] = {**part, "config": config, "view": mode}
         elif mode in {"local-frames", "local-media"}:
             options["frames"] = {**part, "include_audio": mode == "local-media"}
+        elif mode == "local-audio":
+            options["audio_sample"] = part
         elif mode == "screenshot":
             if message.conversation.provider.platform not in {"qq", "lark"}:
                 raise LookupError("This private route cannot deliver screenshots")
@@ -1409,6 +1411,12 @@ class OwnerReadTasks:
             from fat_fish.external_platform.bili_media import read_video_frames
 
             result = await read_video_frames(seed["target"], **frames)
+        elif audio_sample := seed.get("audio_sample"):
+            from fat_fish.external_platform.bili_media import read_video_audio
+
+            result = await read_video_audio(
+                seed["target"], **audio_sample, public_workspace=self.store.path.parent.resolve() / "ffa-public-audio",
+            )
         else:
             reference = bilibili_read.resolve(seed["target"])
             options = {"owner_dynamic": True} if reference and reference.kind == "dynamic" else {}
@@ -1417,7 +1425,7 @@ class OwnerReadTasks:
             raise PermissionError("Owner external read grant changed")
         if (self.summarizer is not None and not any(key in seed for key in (
                 "comments", "thread", "subtitles", "search", "related", "frames", "creator", "creator_from_source", "reply_candidates",
-                "favorite_state", "audio_transcription", "vision_analysis"))
+                "favorite_state", "audio_sample", "audio_transcription", "vision_analysis"))
                 and result.get("status") in {"partial", "complete"}
                 and permits_summary_evidence(result)):
             return ReadSlice({"summary_evidence": result}, resume_after=0)

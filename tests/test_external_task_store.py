@@ -106,7 +106,8 @@ class TaskStoreTests(unittest.TestCase):
             store = TaskStore(Path(root) / "queue.db", clock=lambda: 10)
             runtime = ReadExecutor(store, None, timeout=45, media_budget=bili_media_windows.read_task_budget)
             for kind, slice_seconds, lease_seconds in (
-                ("frames", 55, 60), ("audio_transcription", 70, 75), ("vision_analysis", 70, 75),
+                ("frames", 55, 60), ("audio_sample", 55, 60),
+                ("audio_transcription", 70, 75), ("vision_analysis", 70, 75),
                 ("related", 45, 50),
             ):
                 with self.subTest(kind=kind):
@@ -1400,10 +1401,13 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
         frames = AsyncMock(return_value={"status": "partial", "source": source,
                                          "requested_sample_seconds": [1, 5, 10, 15],
                                          "coverage": "本地采样，未核验画面含义。"})
+        local_audio = AsyncMock(return_value={"status": "partial", "source": source, "audio": {"status": "sampled"}})
         asr = AsyncMock()
         with tempfile.TemporaryDirectory() as directory, patch(
             "fat_fish.external_platform.bili_media.media_tools_configured", return_value=True,
         ), patch("fat_fish.external_platform.bili_media.read_video_frames", frames), patch(
+            "fat_fish.external_platform.bili_media.read_video_audio", local_audio,
+        ), patch(
             "fat_fish.external_platform.bili_audio_transcription.audio_transcription_configured", return_value=True,
         ), patch("fat_fish.external_platform.bili_audio_transcription.transcribe_public_video", asr):
             tasks = OwnerReadTasks(Path(directory) / "tasks.db", lambda: runtime,
@@ -1420,6 +1424,19 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("1 秒、5 秒、10 秒、15 秒", receipt)
             self.assertIn(url, receipt)
             self.assertIn("未核验画面含义", receipt)
+            audio_message = replace(message, message_id="chat-audio")
+            audio_task = tasks.submit_chat_media(audio_message, "principal", evidence, mode="local-audio",
+                                                  origin="", authorize=lambda: True)
+            self.assertEqual(tasks.store.discovery_reply_origin(audio_task), "")
+            self.assertTrue(await tasks.scheduler.executor.run_once())
+            local_audio.assert_awaited_once_with(url, cid="25", duration=16,
+                                               public_workspace=Path(directory).resolve() / "ffa-public-audio")
+            frames.assert_awaited_once()
+            asr.assert_not_awaited()
+            audio_result = tasks.status(audio_message, "principal", audio_task)
+            self.assertEqual(audio_result["state"], "succeeded")
+            self.assertEqual(PlatformGateway._format_bili_discovery(audio_result),
+                             "已取得开头的本地音频样本，未转写或上传。")
             with self.assertRaises(PermissionError):
                 tasks.submit_chat_media(message, "principal", evidence, mode="transcribe", origin="",
                                         authorize=lambda: False)

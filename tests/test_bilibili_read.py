@@ -244,6 +244,49 @@ globalThis.fetch = async (address, options) => {
             with self.assertRaises(ValueError):
                 validate_screenshot(buffer.getvalue())
 
+    def test_audio_only_uses_verified_public_media_and_no_video_commands(self):
+        import asyncio
+        from struct import pack
+        from fat_fish.external_platform import bili_media
+        from fat_fish.external_platform.bili_public_media import PublicMediaUnavailable
+
+        target = "https://www.bilibili.com/video/BV11TCgz8EFb"
+        workspace = Path("workspace")
+        source = workspace / "public.mp4"
+
+        def capture(reference, cid, duration, scratch, consume):
+            self.assertEqual((reference.url, cid, duration, scratch), (target, "25", 16, workspace))
+            return consume(None, source, "scratch", {})
+
+        async def sample(cid="25"):
+            return await bili_media.read_video_audio(target, cid=cid, duration=16, public_workspace=workspace)
+
+        with (patch.object(bili_media, "media_tools_configured", return_value=True),
+              patch("fat_fish.external_platform.bili_public_media.capture_public_media", side_effect=capture) as acquire,
+              patch.object(bili_media, "frame_commands", side_effect=AssertionError("Unexpected video work")),
+              patch.object(bili_media, "decode_media", return_value=[pack("<hhh", 0, 1000, -1000)]) as decode):
+            audio_only = asyncio.run(sample())
+            self.assertEqual(set(audio_only), {"status", "source", "cid", "duration_seconds", "audio", "coverage"})
+            self.assertEqual(audio_only["status"], "partial")
+            self.assertEqual(audio_only["audio"]["status"], "sampled")
+            self.assertAlmostEqual(audio_only["audio"]["covered_seconds"], 3 / 16000)
+            decode.assert_called_once()
+            args = decode.call_args.args
+            self.assertEqual(args[:4], (None, source, "scratch", {}))
+            command, = args[-1]
+            self.assertEqual(command[command.index("-map") + 1], "0:a:0")
+            self.assertIn("-vn", command)
+            self.assertNotIn("-frames:v", command)
+
+            self.assertEqual(asyncio.run(sample(cid="-1"))["status"], "unavailable")
+            acquire.assert_called_once()
+            decode.return_value = [b""]
+            self.assertEqual(asyncio.run(sample())["status"], "unavailable")
+            acquire.side_effect = PublicMediaUnavailable("media_redirect")
+            redirected = asyncio.run(sample())
+            self.assertEqual(redirected["failure_code"], "media_redirect")
+            self.assertIn("音频样本", redirected["reason"])
+
     def test_windows_media_bounds_output_and_releases_process_on_timeout(self):
         import subprocess
         import tempfile
@@ -319,13 +362,14 @@ globalThis.fetch = async (address, options) => {
                 self.assertIsNone(configuration())
 
     def test_windows_native_ffmpeg_samples_synthetic_media_without_network_or_private_files(self):
+        import asyncio
         from contextlib import ExitStack
         import shutil
         import socket
         import subprocess
         import tempfile
         from fat_fish.external_platform.bili_media import (
-            _AUDIO_COMMAND, MediaSandboxUnavailable, decode_media, frame_commands, make_storyboard,
+            _AUDIO_COMMAND, MediaSandboxUnavailable, decode_media, frame_commands, make_storyboard, read_video_audio,
         )
         from fat_fish.external_platform.bili_media_windows import configuration
         from fat_fish.external_platform.windows_appcontainer import AppContainer
@@ -348,6 +392,19 @@ globalThis.fetch = async (address, options) => {
             *jpegs, pcm = decode_media(None, fixture, directory, {}, [*frames, _AUDIO_COMMAND])
             self.assertGreater(len(make_storyboard(jpegs)), 0)
             self.assertTrue(63_000 <= len(pcm) <= 66_000 and len(pcm) % 2 == 0)
+
+            def local_capture(_reference, _cid, _duration, workspace, consume):
+                return consume(None, fixture, workspace, {})
+
+            with (patch("fat_fish.external_platform.bili_public_media.capture_public_media", new=local_capture),
+                  patch("fat_fish.external_platform.bili_media.frame_commands",
+                        side_effect=AssertionError("Unexpected video work"))):
+                audio_only = asyncio.run(read_video_audio("https://www.bilibili.com/video/BV11TCgz8EFb",
+                                                           cid="25", duration=2, public_workspace=root))
+            self.assertEqual(audio_only["audio"]["status"], "sampled")
+            self.assertEqual(audio_only["audio"]["covered_seconds"], len(pcm) / (2 * 16_000))
+            self.assertNotIn("requested_sample_seconds", audio_only)
+
             private = root / "ungranted.mp4"
             shutil.copyfile(fixture, private)
             staged = root / "fixture-ffmpeg.exe"

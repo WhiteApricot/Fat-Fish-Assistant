@@ -79,6 +79,39 @@ async def read_video_frames(target, *, cid, duration, include_audio=False, publi
         return {"status": "unavailable", "reason": "未取得预算内的视频画面样本"}
 
 
+_AUDIO_DOWNLOAD_REASONS = {
+    "tool_unavailable": "公开视频下载工具暂不可用。",
+    "metadata_unavailable": "这次没能读取视频的公开信息。",
+    "source_changed": "视频分 P 或时长与已核验来源不一致。",
+    "platform_restricted": "B 站当前限制了这次公开媒体读取。",
+    "playback_unavailable": "B 站未返回这个视频的匿名播放地址。",
+    "preview_only": "B 站只提供试看片段，无法取得可核验的音频样本。",
+    "progressive_unavailable": "B 站没有提供可直接下载的单个视频文件。",
+    "over_budget": "媒体文件超过本次采样的 12 MiB 下载上限。",
+    "unsafe_source": "B 站返回的媒体地址未通过安全校验。",
+    "media_redirect": "媒体下载被重定向，本次未取得可核验的音频样本。",
+    "download_timeout": "公开视频下载超时。",
+    "invalid_media": "下载的媒体与预期格式或长度不符。",
+}
+
+
+async def read_video_audio(target, *, cid, duration, public_workspace):
+    from fat_fish.external_platform.bili_public_media import PublicMediaUnavailable, public_media_reference
+
+    reference = public_media_reference(target, cid, duration)
+    if reference is None or not media_tools_configured():
+        return {"status": "unavailable", "reason": "当前视频、分 P 或本地音频采样环境不支持采样。"}
+    try:
+        return await _finish_blocking_read(_capture_audio, reference, cid, duration, public_workspace)
+    except PublicMediaUnavailable as error:
+        return {"status": "unavailable", "failure_code": error.code,
+                "reason": _AUDIO_DOWNLOAD_REASONS.get(error.code, "这次没能下载用于采样的公开媒体。")}
+    except MediaSandboxUnavailable:
+        return {"status": "unavailable", "reason": "本机隔离音频采样环境暂不可用。"}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {"status": "unavailable", "reason": "音轨不可用，或未在预算内完成音频采样。"}
+
+
 def screenshot_time_valid(seconds, duration):
     return (type(seconds) in {int, float} and type(duration) is int
             and 0 <= seconds < duration <= 90)
@@ -125,6 +158,18 @@ def _capture_screenshot(reference, cid, duration, seconds, workspace):
                    "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"]
         image, = decode_media(launcher, source, scratch, env, [command])
         return validate_screenshot(image)
+
+    return capture_public_media(reference, cid, duration, workspace, extract)
+
+
+def _capture_audio(reference, cid, duration, workspace):
+    from fat_fish.external_platform.bili_public_media import capture_public_media
+
+    def extract(launcher, source, scratch, env):
+        audio = _audio_signal(extract_audio_pcm(launcher, source, scratch, env))
+        return {"status": "partial", "source": {"kind": "video", "native_id": reference.native_id,
+                                                "url": reference.url}, "cid": cid, "duration_seconds": duration,
+                "audio": audio, "coverage": audio["coverage"]}
 
     return capture_public_media(reference, cid, duration, workspace, extract)
 
@@ -285,7 +330,7 @@ def _audio_signal(pcm):
     }
 
 
-_AUDIO_COMMAND = ["-loglevel", "error", "-i", "@sample", "-map", "0:a:0", "-t", "12",
+_AUDIO_COMMAND = ["-loglevel", "error", "-i", "@sample", "-map", "0:a:0", "-vn", "-t", "12",
                   "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"]
 
 

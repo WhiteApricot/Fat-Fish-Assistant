@@ -232,7 +232,9 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
         url = "https://www.bilibili.com/video/BV11TCgz8EFb"
         cases = (
             (f"看一下视频画面 {url}", None, "local-frames", ("evidence", {"frames"}, False)),
-            (f"请转写原声 {url}", None, "local-media", ("evidence", {"audio"}, False)),
+            (f"请转写原声 {url}", None, "local-audio", ("evidence", {"audio"}, False)),
+            (f"只取开头的原声，别截画面 {url}", None, "local-audio", ("evidence", {"audio"}, False)),
+            (f"本地抽帧并取一点原声 {url}", None, "local-media", ("evidence", {"frames", "audio"}, False)),
             (f"帮我精读这个视频 {url}", None, "local-media", ("content", set(), True)),
             (f"看一下视频画面 {url}。允许把这条公开视频画面样本发送给外部视觉模型", None, "frames",
              ("evidence", {"frames"}, False)),
@@ -241,6 +243,7 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
             (f"看一下视频画面 {url}。不要上传。允许发送画面样本给外部视觉模型", None, "local-frames",
              ("evidence", {"frames"}, False)),
             ("刚才这个视频的画面内容", (url, lambda: True), "local-frames", ("evidence", {"frames"}, False)),
+            ("刚才那条只留原声样本", (url, lambda: True), "local-audio", ("evidence", {"audio"}, False)),
             ("我想看看这个视频的画面内容", None, None, None),
         )
         evidence = json.dumps({"status": "partial", "source": {"kind": "video", "url": url},

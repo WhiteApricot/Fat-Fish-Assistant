@@ -672,8 +672,10 @@ class PlatformGateway:
         self._notify_bili_discovery(tasks, runtime, message, principal, task, auto=True)
         if mode == "screenshot":
             return "已安排截取这个时间点，截到的图片会发回这条私聊。"
-        return ("已安排本地音视频采样，完成后在这里回报。" if mode.startswith("local-")
-                else "已安排已授权的公开样本分析，完成后在这里回报。")
+        local_action = {"local-audio": "本地音频采样", "local-frames": "本地抽帧", "local-media": "本地抽帧和音频采样"}
+        if mode in local_action:
+            return f"已安排{local_action[mode]}，完成后在这里回报。"
+        return "已安排已授权的公开样本分析，完成后在这里回报。"
 
     async def _recover_bili_discovery(self):
         if self._stopping or self._external_reads is None:

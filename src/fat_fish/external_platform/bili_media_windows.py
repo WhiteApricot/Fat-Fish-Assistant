@@ -24,7 +24,7 @@ _DECODE_SECONDS = 24
 _CLEANUP_SECONDS = 8
 _EXTERNAL_CALL_SECONDS = 15
 _EXTERNAL_MEDIA_FIELDS = {"audio_transcription", "vision_analysis"}
-_MEDIA_FIELDS = _EXTERNAL_MEDIA_FIELDS | {"frames", "screenshot"}
+_MEDIA_FIELDS = _EXTERNAL_MEDIA_FIELDS | {"frames", "screenshot", "audio_sample"}
 
 
 def configuration():
