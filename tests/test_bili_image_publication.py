@@ -612,8 +612,10 @@ class ImagePublicationCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(gateway._bili_publication_command.await_args.args[1].media, message.media)
             response = await gateway._natural_bili_publication(
                 None, message, owner, event, ("draft", "说说看到之后的感想"), lambda: True)
-            self.assertIn("没有这组图的描述", response)
-            self.assertEqual(draft.await_count, 1)
+            self.assertEqual(response, "preview")
+            self.assertTrue(draft.await_args.kwargs["missing_visual_evidence"])
+            self.assertIsNone(draft.await_args.kwargs["picture_observation"])
+            self.assertTrue(gateway._bili_publication_command.await_args.kwargs["visual_notice"])
 
     async def test_onebot_preview_requires_native_message_id_and_uses_current_route(self):
         from types import SimpleNamespace

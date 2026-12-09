@@ -2179,19 +2179,21 @@ class PlatformGateway:
         self._editable_bili_word_previews.pop((actor, room), None)
         self.pending.issue(actor, room, "bili-dynamic-preparing", (message.event_id,))
         preparing = self.pending.peek(actor, room)
+        used_observation = False
 
         def current():
             return (allowed() and self.pending.peek(actor, room) == preparing
                     and (quote is None or quote.allowed())
                     and all(verify() for _, verify in nearby)
                     and all(verify() for verify in photo_guards)
-                    and (observation is None or self._recent_publication_images.current(observation))
+                    and (not used_observation or self._recent_publication_images.current(observation))
                     and not (is_recalled and any(is_recalled(item) for item in photo_inputs)))
 
         if not await asyncio.to_thread(current):
             return "本次发布要求已变化或过期。"
         described = re.search(r"(?:画面描述|图片描述|图里内容|图中内容)\s*[：:]\s*\S", instruction)
-        visual = bool(attachments and needs_image_observation(instruction))
+        image_directed = bool(attachments and needs_image_observation(instruction))
+        visual = bool(attachments and (not previous or message.media or recent or image_directed))
         packed = None
         fresh_observation = None
         platform = message.conversation.provider.platform
@@ -2208,13 +2210,11 @@ class PlatformGateway:
                     return "未能读取选中的图片，请重新发送要使用的图片。"
                 if packed is not None:
                     fresh_observation = await observe_publication_images(vision, packed, current)
-                # An available image model must ground a new description in the selected bytes.
-                observation = None
         if not await asyncio.to_thread(current):
             return "本次发布要求已变化或过期。"
-        if visual and fresh_observation is None and observation is None and not described:
-            self.pending.consume_latest(actor, room)
-            return "可以附上这些图片。目前没有这组图的描述。请在发布要求里加一句「画面描述：……」，我再写具体感想。"
+        used_observation = bool(not fresh_observation and observation and self._recent_publication_images.current(observation))
+        observed = observation.text if used_observation else fresh_observation
+        missing_visual_evidence = visual and observed is None and not described
         if content_source != "none":
             if content_source == "explicit":
                 sources = [url for url in URL.findall(instruction) if claims(url)]
@@ -2256,10 +2256,10 @@ class PlatformGateway:
             return "本次发布要求已变化或过期。"
         quoted_prose = referenced_publication_prose(instruction, quote.text if quote else "")
         body = await generate_publication(self.context, event.unified_msg_origin, instruction, evidence=evidence,
-                                          previous=previous["payload"]["body"] if previous and not (message.media or recent) else None,
-                                          chat=() if visual or quoted_prose else chat, attachments=attachments,
-                                          picture_observation=fresh_observation or (observation.text if observation else None),
-                                          picture_verified=fresh_observation is not None, referenced_prose=quoted_prose,
+                                          previous=previous["payload"]["body"] if previous and not (message.media or recent or missing_visual_evidence) else None,
+                                          chat=() if image_directed or quoted_prose else chat, attachments=attachments,
+                                          picture_observation=observed, picture_verified=fresh_observation is not None,
+                                          missing_visual_evidence=missing_visual_evidence, referenced_prose=quoted_prose,
                                           platform="aiocqhttp" if message.conversation.provider.platform == "qq"
                                           else message.conversation.provider.platform, persona_id=persona_id)
         if not await asyncio.to_thread(current):
@@ -2270,7 +2270,7 @@ class PlatformGateway:
         receipt = await self._bili_publication_command(
             runtime, message, admission, args, event, generated=body, preparing=preparing,
             evidence=evidence, recent_images=recent or (refs if message.media else ()),
-            prepared_images=packed, source_allowed=current,
+            prepared_images=packed, source_allowed=current, visual_notice=missing_visual_evidence,
         )
         preview = self.pending.peek(actor, room)
         expected = (message.event_id, 1) if previous is None else (operation, version + 1)
@@ -2309,7 +2309,7 @@ class PlatformGateway:
     async def _bili_publication_command(self, runtime, message, admission, args, event, *, generated=None,
                                         preparing=None, evidence=None, confirmed=False, recent_images=(),
                                         preview_format=None, ignore_word_attachment=False, prepared_images=None,
-                                        source_allowed=None):
+                                        source_allowed=None, visual_notice=False):
         from fat_fish.external_platform.image_publication import MAX_PUBLICATION_IMAGES, image_group_description
         from fat_fish.external_platform.publication import PublicationStore
         from fat_fish.gateway.publication_image import publication_image, publication_images
@@ -2529,7 +2529,8 @@ class PlatformGateway:
         subtitle = "".join(f"素材 {number} · {asset['width']}×{asset['height']}\n"
                            for number, asset in enumerate(assets, 1))
         account = f"发布账号 UID {document['account']}\n" if document.get("account") else ""
-        prefix = f"{title}\n{account}{subtitle}"
+        notice = "这次没能识别所选图片，先给出通用配文预览。\n" if visual_notice and image_operation else ""
+        prefix = f"{title}\n{account}{subtitle}{notice}"
         suffix = ("\n\n请在 90 秒内明确同意发布或发送 /confirm。发送 /cancel 可取消。"
                   "要修改可直接说「把这条动态改得更简短」。")
         if format == "word":

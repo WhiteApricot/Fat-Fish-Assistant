@@ -7,6 +7,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
+import logging
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
@@ -22,6 +23,8 @@ from fat_fish.memory.experience import sensitive_information
 _INPUT_LIMIT = 3 * 1024 * 1024
 _RECENT_INPUT_LIMIT = 16 * 1024 * 1024
 _QQ_CDN_DOMAINS = ("qpic.cn", "gtimg.cn", "multimedia.nt.qq.com.cn")
+_CAPTION_CONTROL = re.compile(r"<\s*/?\s*(?:system|assistant|developer|tool|analysis|think|instruction|script)\b|【系统】|://", re.I)
+logger = logging.getLogger(__name__)
 
 
 def _qq_image_url(value):
@@ -114,7 +117,7 @@ class RecentPublicationImages:
                                  for expires, event, refs, _, _ in self.rooms.get(scope, ())):
             return
         text = " ".join(text.split())
-        if (len(text) < 6 or sensitive_information(text) or re.search(r"<[/!]?\w|【系统】|://", text)
+        if (len(text) < 6 or sensitive_information(text) or _CAPTION_CONTROL.search(text)
                 or re.search(r"没(?:能)?看(?:到|见)(?:这|您|你|图片|图)|无法看图|看不到(?:图片|图)|没有收到(?:图片|图)", text)):
             return
         key = _observation_key(scope, references)
@@ -162,25 +165,38 @@ async def publication_images(references, platform, allowed):
 
 
 async def publication_vision_provider(context, origin):
-    """Use AstrBot's configured caption provider or the current image-capable chat model."""
+    """Select only image routes already configured for this AstrBot chat."""
     config = getattr(context, "get_config", None)
     if not callable(config):
         return None
+
+    def image_capable(provider):
+        modalities = getattr(provider, "provider_config", {}).get("modalities")
+        return callable(getattr(provider, "text_chat", None)) and (
+            modalities == [] or isinstance(modalities, list) and "image" in modalities)
+
     try:
         async with asyncio.timeout(3):
-            settings = config(umo=origin).get("provider_settings", {})
-            caption_id = settings.get("default_image_caption_provider_id")
+            current = config(umo=origin)
+            provider = await context.get_using_provider_async(origin)
+            if image_capable(provider):
+                return provider
+            caption_id = current.get("provider_settings", {}).get("default_image_caption_provider_id")
             if caption_id:
                 provider = context.get_provider_by_id(caption_id)
                 if callable(getattr(provider, "text_chat", None)):
                     return provider
-            provider = await context.get_using_provider_async(origin)
-            modalities = getattr(provider, "provider_config", {}).get("modalities")
-            if callable(getattr(provider, "text_chat", None)) and (
-                    modalities == [] or isinstance(modalities, list) and "image" in modalities):
-                return provider
+            fallback_ids = current.get("agent_runner", {}).get("config", {}).get("model", {}).get("fallback_provider_ids")
+            if isinstance(fallback_ids, list):
+                for ident in fallback_ids:
+                    if isinstance(ident, str) and ident:
+                        provider = context.get_provider_by_id(ident)
+                        if image_capable(provider):
+                            return provider
     except (AttributeError, OSError, TimeoutError, TypeError, ValueError):
-        pass
+        logger.info("Bilibili draft image observation unavailable (model_selection)")
+        return None
+    logger.info("Bilibili draft image observation unavailable (no_image_model)")
     return None
 
 
@@ -200,11 +216,13 @@ def _caption_files(content, directory):
 
 async def observe_publication_images(provider, content, allowed):
     """Describe only this draft's ordered image bytes, without chat history or tools."""
+    phase = "prepare_selected_images"
     try:
         with TemporaryDirectory(prefix="feiyu-draft-images-") as folder:
             paths = await asyncio.to_thread(_caption_files, content, folder)
             if not paths or not await asyncio.to_thread(allowed):
                 return None
+            phase = "request_caption"
             async with asyncio.timeout(12):
                 reply = await provider.text_chat(
                     prompt=f"只描述本轮依次提供的 {len(paths)} 张图片中直接可见的主要对象、文字和细节。"
@@ -213,10 +231,14 @@ async def observe_publication_images(provider, content, allowed):
                     contexts=[], func_tool=None, image_urls=paths, request_max_retries=1,
                 )
     except Exception:
+        logger.info("Bilibili draft image observation unavailable (%s)", phase)
         return None
     text = getattr(reply, "completion_text", None)
-    if (not isinstance(text, str) or not text.strip() or text.strip() == "无图"
-            or sensitive_information(text) or re.search(r"<[/!]?\w|【系统】|://", text)):
+    if not isinstance(text, str) or not text.strip() or text.strip() == "无图":
+        logger.info("Bilibili draft image observation unavailable (empty_caption)")
+        return None
+    if sensitive_information(text) or _CAPTION_CONTROL.search(text):
+        logger.info("Bilibili draft image observation unavailable (caption_validation)")
         return None
     return text.strip()[:900]
 

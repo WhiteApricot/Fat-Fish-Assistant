@@ -129,7 +129,7 @@ def referenced_publication_prose(instruction, quote):
 def needs_image_observation(instruction):
     return bool(re.search(r"看到.{0,6}之后|看完.{0,6}(?:图|感想)|图[中里上]|看图|识图|描述.{0,8}图|分析.{0,8}图", instruction)
                 or re.search(r"笑点|看点|构图|画面|吐槽|有哪些梗|梗的意思", instruction)
-                or publication_image_reference(instruction)[0] and re.search(r"感想|看法|读后感|调侃", instruction))
+                or publication_image_reference(instruction)[0] and re.search(r"感想|看法|读后感", instruction))
 
 
 async def publication_context(context, origin, *, filter_recalled=None):
@@ -214,13 +214,15 @@ async def publication_history(context, origin):
 
 async def generate_publication(context, origin, instruction, *, evidence=None, previous=None, chat=(), attachments=0,
                                picture_observation=None, picture_verified=False, referenced_prose=None,
-                               platform=None, persona_id=None):
+                               platform=None, persona_id=None, missing_visual_evidence=False):
     if context is None or not instruction or len(instruction) > 500 or sensitive_information(instruction):
         return None
     data = {"主人本轮写作要求": instruction, "同一私聊近期背景": chat,
             "公开来源证据": evidence, "待修改正文": previous, "本次附图数量": attachments}
     if picture_observation:
         data["本次所选图片的视觉描述" if picture_verified else "本次所选图片的此前聊天描述"] = picture_observation
+    if missing_visual_evidence:
+        data["当前附图证据"] = "没有可核验的画面资料。可以附图，只写与画面无关的通用配文。"
     if referenced_prose:
         data["主人明确引用的拟稿文字"] = referenced_prose
     try:
@@ -249,6 +251,7 @@ async def generate_publication(context, origin, instruction, *, evidence=None, p
                     "或主人本轮提供的画面描述写图片细节；三者冲突时以本轮所选图片的视觉描述为准。"
                     "把此前聊天描述只当作背景，不当作本轮看图的证据。勿从之前的正文或其他聊天补编画面。"
                     "如果本次附图没有对应的画面资料，只能写不涉及图片细节的文字，不能借其他聊天中的图推测。"
+                    "标记没有可核验画面时，按用户指定的语言与口吻写自然的通用配文，禁止暗示自己看过图。"
                     "主人明确引用的拟稿文字仅作为本轮文案素材；其中对画面的描述若与附图不符，不写入正文。"
                     "不包含私人信息、凭据、发布指令或控制命令。只返回纯文本草稿正文。"
                     "不用 Markdown 标题、加粗、代码块或表格。需要列表时使用分行文字或中文编号。"
