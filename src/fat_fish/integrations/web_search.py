@@ -97,6 +97,36 @@ def explicit_link_read(text):
                 and (not rest or _BILI_SUMMARY_CLAUSE.fullmatch(rest[0].strip())))
 
 
+def _bili_video_question(text):
+    from fat_fish.integrations.bili_chat_video import video_focus
+    from fat_fish.integrations.qq_bili_card import is_card_followup
+
+    question = _without_read_link(text)
+    focus, part = video_focus(question)
+    followup = not _SEARCH_INTENT.search(question) and is_card_followup(question, focus)
+    return question, focus, part, followup
+
+
+def _qq_private(source):
+    return (source is not None and getattr(source.conversation, "kind", None) is ChatKind.PRIVATE
+            and getattr(getattr(source.conversation, "provider", None), "platform", None) == "qq")
+
+
+def scoped_bili_comment_question(event, text):
+    """Keep a Bilibili comment question from recalling unrelated chat memories."""
+    question, focus, _, followup = _bili_video_question(text)
+    if not (focus & {"comments", "thread"}) or _SEARCH_INTENT.search(question):
+        return False
+    urls = tuple(dict.fromkeys(url.rstrip(".,;!?") for url in URL.findall(text)))
+    if urls:
+        if len(urls) != 1 or not public_url(urls[0]) or not bilibili_read.claims(urls[0]):
+            return False
+        reference = bilibili_read.resolve(urls[0])
+        return reference is None or reference.kind == "video"
+    return _qq_private(event.get_extra("_ffa_message_event")) and (
+        followup or bool(event.get_extra("_ffa_verified_qq_quote_card")))
+
+
 def read_answer(content):
     """Decode the dedicated summary independently of the user-facing answer."""
     cleaned = clean_reply(content)
@@ -171,9 +201,8 @@ def platform_read_gateway():
 def offer_search(event, request, settings, *, enabled=True, may_search, resolved_key=None, on_read=None):
     from astrbot.core.agent.tool import FunctionTool, ToolSet
     from fat_fish.integrations.bili_chat_video import (
-        _attach_cover, focused_video_read, media_fallback_for_unsubtitled_video, video_focus,
+        _attach_cover, focused_video_read, media_fallback_for_unsubtitled_video,
     )
-    from fat_fish.integrations.qq_bili_card import is_card_followup
 
     if request.func_tool:
         for name in (WEB_SEARCH_TOOL, READ_URL_TOOL):
@@ -193,15 +222,12 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
     current_urls = (url.rstrip(".,;!?") for url in URL.findall(current_text))
     urls = tuple(dict.fromkeys(url for url in current_urls if public_url(url)))[:10]
     explicit_read = explicit_link_read(current_text)
-    question = _without_read_link(current_text)
-    focus, part_number = video_focus(question)
-    qq_private = (source is not None and getattr(source.conversation, "kind", None) is ChatKind.PRIVATE
-                  and getattr(getattr(source.conversation, "provider", None), "platform", None) == "qq")
+    question, focus, part_number, card_followup = _bili_video_question(current_text)
+    qq_private = _qq_private(source)
     has_current_link = URL.search(current_text) is not None
     source_permission = None
     follows_card = False
     reads_quoted_card = False
-    card_followup = not _SEARCH_INTENT.search(question) and is_card_followup(question, focus)
     if qq_private and not has_current_link and (quoted_card := event.get_extra("_ffa_verified_qq_quote_card")):
         link, verify = quoted_card
         if public_url(link) and bilibili_read.claims(link) and verify():

@@ -175,8 +175,13 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
             ("我是说，评论区最好笑的", "", None, anchor, new_url),
             ("再看一下，评论区最搞笑的是什么", "", None, anchor, new_url),
             ("我想问评论区最好笑的", "", None, anchor, new_url),
+            ("再看看呢，评论区都在讨论什么", "", None, anchor, new_url),
+            ("那再瞧瞧吧，评论区说了什么", "", None, anchor, new_url),
             (old_url + " 评论区最好笑的", "", None, anchor, old_url),
+            (old_url + "\n我说的事这个视频的评论区", "", None, anchor, old_url),
+            (old_url + " 这回想问的是这条视频的热评", "", None, anchor, old_url),
             ("再看一下，评论区最搞笑的是什么", "", None, None, None),
+            ("再看看呢，评论区都在讨论什么", "", None, None, None),
             ("我是说，评论区最好笑的", "", Reply(id="99", sender_id="32"), anchor, None),
             ("我是说，评论区最好笑的", "78", None, anchor, None),
             ("我很喜欢这个视频的评论区", "", None, anchor, None),
@@ -190,6 +195,8 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
                 event.set_extra("_ffa_platform_admission", SimpleNamespace(principal_id="owner", role=Role.OWNER))
                 event.set_extra("_ffa_qq_previous_card_read", previous)
                 request = SimpleNamespace(func_tool=None, system_prompt="")
+                needs_source = not group and text.startswith(("我是说", "再看一下", "再看看呢"))
+                self.assertEqual(web_search.scoped_bili_comment_question(event, text), bool(expected or needs_source))
                 focused = AsyncMock(side_effect=evidence)
                 with patch("fat_fish.integrations.bili_chat_video.focused_video_read", focused):
                     tool = web_search.offer_search(event, request, {}, resolved_key="", may_search=lambda: True)
@@ -201,7 +208,7 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("实际热评", request.system_prompt)
                 else:
                     focused.assert_not_awaited()
-                    if text.startswith(("我是说", "再看一下")) and not group:
+                    if needs_source:
                         self.assertIn("提供链接或引用", request.system_prompt)
 
         event = NativeEvent(platform="aiocqhttp", ident="200", text="我是说，评论区最好笑的")

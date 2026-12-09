@@ -456,9 +456,12 @@ class Mem0GatewayMemory:
                 "不要要求用户再发一遍或主动提出代为写入；本轮是否已经写入可用 /memory search 关键词核对。"
                 "只在用户询问记忆状态时解释此流程。"
             )
-            if self.settings.get("content_cards") is True:
-                from fat_fish.integrations.web_search import explicit_link_read
+            from fat_fish.integrations.web_search import explicit_link_read, scoped_bili_comment_question
 
+            # General recall can return comments from another video. Keep this turn on its scoped source.
+            if scoped_bili_comment_question(event, message.text):
+                return
+            if self.settings.get("content_cards") is True:
                 # The fresh read can replace the same card before reply submission.
                 # A source-bound question uses the current page, without stale memory evidence.
                 if explicit_link_read(message.text):

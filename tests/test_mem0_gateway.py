@@ -147,6 +147,29 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(event.get_extra("_ffa_memory_evidence"))
         self.assertTrue(await self.bridge.reply_valid(event))
 
+    async def test_current_bilibili_comments_exclude_general_memory_recall(self):
+        from unittest.mock import AsyncMock
+
+        self.bridge.runtime.recall = AsyncMock(wraps=self.bridge.runtime.recall)
+        cases = (
+            "https://www.bilibili.com/video/BV1QUW46oEHM\n我说的事这个视频的评论区",
+            "再看看呢，评论区都在讨论什么",
+        )
+        for question in cases:
+            with self.subTest(question=question):
+                event = self.event(question)
+                request = SimpleNamespace(system_prompt="当前人格")
+                await self.bridge.augment(event, request)
+                self.assertIn("当前人格", request.system_prompt)
+                self.assertFalse(event.get_extra("_ffa_memory_evidence"))
+        self.bridge.runtime.recall.assert_not_awaited()
+
+        ordinary = self.event("我喜欢喝什么茶")
+        request = SimpleNamespace(system_prompt="")
+        await self.bridge.augment(ordinary, request)
+        self.bridge.runtime.recall.assert_awaited_once()
+        self.assertIn("桂花茶", request.system_prompt)
+
     async def test_verified_interaction_uses_public_bot_subject_and_current_source(self):
         from unittest.mock import AsyncMock, patch
         from fat_fish.core.identity import Role

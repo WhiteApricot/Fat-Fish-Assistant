@@ -36,17 +36,49 @@ _NEGATED = re.compile(r"不要|不用|无需|不需要|不用看|别|別|不看|
 _PART = re.compile(r"(?:第\s*([1-9][0-9]?)\s*[pP]|(?<![a-zA-Z0-9])[pP]\s*([1-9][0-9]?)(?![0-9]))")
 
 
+_CLAUSE_BREAK = re.compile(r"[，,。；;\n]|(?=但是|但|而是|只要|只看)")
+_CORRECTION = re.compile(
+    r"^(?:(?:我|这次|这回)\s*)?"
+    r"(?:是\s*(?:说|问|指)|(?:说|问|指|想(?:说|看|读|问)|要(?:看|读|问)|关心)\s*的\s*[是事])\s*"
+)
+_EVIDENCE_INTRO = re.compile(
+    r"^(?:(?:那(?:么)?|等下|对了|另外|也|还有|然后|以及|再加上|而是|只要)\s*)?"
+    r"(?:(?:请|再|重新|帮我|继续|我想)\s*)*"
+    r"(?:(?:看|瞧|读|说|查|问)(?:一?[看瞧读说查问下遍句])?|解释(?:一下)?)?\s*"
+)
+_REFERRED_VIDEO = re.compile(
+    r"^(?:(?:这个|这条|这段|刚才那[个条段]|刚才的)(?:\s*(?:B\s*站)?\s*(?:视频|片段))?的?)\s*",
+    re.I,
+)
+
+
+def _evidence_object(clause):
+    phrasing = clause.strip().rstrip("呢吧呀啊嘛吗呗么！？!?").rstrip()
+    for prefix in (_CORRECTION, _EVIDENCE_INTRO, _REFERRED_VIDEO):
+        phrasing = prefix.sub("", phrasing, count=1)
+    return phrasing
+
+
 def video_focus(question):
     fields = set()
-    for clause in re.split(r"[，,。；;\n]|(?=但是|但|而是|只要|只看)", question):
+    for clause in _CLAUSE_BREAK.split(question):
+        evidence = _evidence_object(clause)
         for name, pattern in _FIELDS.items():
             if (match := pattern.search(clause)) and not _NEGATED.search(clause[:match.start()]):
                 if (_ACTION.search(clause) or "?" in clause or "？" in clause
-                        or pattern.fullmatch(clause.strip().rstrip("呢吧呀啊"))
+                        or pattern.fullmatch(evidence)
                         or _ELLIPTICAL_FOCUS.search(clause[match.end():].strip())):
                     fields.add(name)
     part = _PART.search(question)
     return frozenset(fields), int(part[1] or part[2]) if part else 1
+
+
+def video_evidence_followup(question, fields):
+    """Match a scoped evidence request with no independent subject of its own."""
+    if not fields or len(question) > 100:
+        return False
+    clauses = [subject for clause in _CLAUSE_BREAK.split(question) if (subject := _evidence_object(clause))]
+    return bool(clauses and all(any(_FIELDS[field].match(clause) for field in fields) for clause in clauses))
 
 
 def media_fallback_for_unsubtitled_video(document, *, part_number):

@@ -20,34 +20,11 @@ _FOLLOWUP = re.compile(
 )
 
 
-_EVIDENCE_INTRO = re.compile(
-    r"(?:(?:我(?:是说|想问?|说的是|指的是)|说的是|那(?:么)?|等下|对了|另外)\s*)?"
-    r"(?:(?:请|再|重新|帮我|继续)\s*)*(?:(?:看看|读读|说说|查查|看|读|说|查|解释)(?:一?(?:下|遍|句)|一看|一读|一说)?"
-    r"(?:(?:这个|这条|这段|刚才那个)(?:视频)?)?)?"
-)
-_EVIDENCE_TOPIC = re.compile(
-    r"^(?:也|还有|然后|以及|再加上)?\s*"
-    r"(?:(?:(?:这个|这条|这段|刚才那条|刚才那个)(?:视频|片段)?的?|刚才的)\s*)?"
-    r"(?:评[论論]|热评|熱評|弹幕|彈幕|楼中楼|樓中樓|字幕|封面|[画畫]面|分镜|分鏡|音频|音頻|原声|原聲|音轨|音軌)"
-)
-
-
 def is_card_followup(question, focus=()):
-    if len(question) <= 48 and _FOLLOWUP.fullmatch(question):
-        return True
-    if not focus or len(question) > 100:
-        return False
-    clauses = [clause.strip() for clause in re.split(r"[，,。；;]", question) if clause.strip()]
-    if len(clauses) > 1 and _EVIDENCE_INTRO.fullmatch(clauses[0]):
-        clauses = clauses[1:]
-    if not clauses:
-        return False
-    for clause in clauses:
-        lead = _EVIDENCE_INTRO.match(clause)
-        request = clause[lead.end():].lstrip() if lead else clause
-        if not _EVIDENCE_TOPIC.match(request):
-            return False
-    return True
+    from fat_fish.integrations.bili_chat_video import video_evidence_followup
+
+    return ((len(question) <= 48 and _FOLLOWUP.fullmatch(question) is not None)
+            or video_evidence_followup(question, focus))
 
 
 @dataclass(frozen=True)
