@@ -24,3 +24,5 @@
 「聊天」的启停和重启、AstrBot 与 SnowLuma 按钮需要在本机实例绑定文件加入 python（受管 Python 的绝对路径）、controls（本版本 fat_fish_management/desktop_controls.py 的绝对路径），并可选填写 snowlumaPort（默认为 5099）和 snowlumaRoot（登记了 SnowLuma 的肥鱼助手安装目录）。保存了启动记录时优先用其中的端口；配置安装目录后，按钮可以在打开前启动 SnowLuma。Core 离线时仍可提交启动请求。配置 QQ 和 SnowLuma 后，启动会先确保 SnowLuma 管理页可用。核心就绪后若 QQ 尚未连接，会打开 SnowLuma 管理页。Windows 若保留了配置的 AstrBot 管理端口，启动前会明确提示端口不可绑定。AstrBot 凭据由现有系统凭据管理器读取。
 
 在其它 Windows 安装中，可用受管 Python 执行 `fat_fish_management/desktop_controls.py snowluma-credential --instance <实例目录>` 并在本机提示中输入一次官方管理页密码。Windows 加密保存后，DeepSeek Harness 可尝试自动填写。额外验证由官方登录页处理。
+
+后台启动若遇 Windows 绑定拒绝，只在系统只读端口列表确认原端口已被保留且不存在上次仍运行的 Launcher 时，使用操作系统分配的空闲回环端口。实际端口写入 Launcher 记录供健康检查和打开管理页复用。普通端口占用、未登记安装和启动失败通过设置页分别报告。

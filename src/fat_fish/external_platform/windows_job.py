@@ -39,6 +39,13 @@ WAIT_AND_LAUNCH = (
     "import os, subprocess, sys; "
     "sys.exit(subprocess.call(sys.argv[1:]) if os.read(0, 1) == b'R' else 1)"
 )
+WAIT_AND_LAUNCH_WITH_FILE = (
+    "import os, subprocess, sys\n"
+    "if os.read(0, 1) != b'R':\n"
+    "    sys.exit(1)\n"
+    "with open(sys.argv[1], 'rb') as source:\n"
+    "    sys.exit(subprocess.call(sys.argv[2:], stdin=source))\n"
+)
 
 
 class WindowsJob:

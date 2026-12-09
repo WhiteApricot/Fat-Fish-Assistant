@@ -8,6 +8,70 @@ from fat_fish.integrations.bilibili_read import article_evidence, claims, dynami
 
 
 class BilibiliReadTests(unittest.TestCase):
+    def test_windows_media_uses_bounded_pipe_and_recovers_guest_after_failure(self):
+        from pathlib import Path
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+        from fat_fish.external_platform import bili_media_wsl
+
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "video.mp4"
+            source.write_bytes(b"media-test")
+            response = subprocess.CompletedProcess([], 0, b"\x00\x00\x00\x02OK", b"")
+            with patch.object(bili_media_wsl, "configuration",
+                              return_value=("TestDistro", "1000", "/opt/ffmpeg", "a" * 64,
+                                            "/usr/bin/bwrap", "")), \
+                    patch.object(bili_media_wsl, "_wsl", return_value=["wsl.exe"]), \
+                    patch.object(bili_media_wsl, "_run_read_process", return_value=response) as launch, \
+                    patch.object(bili_media_wsl, "stop_guest") as stop, \
+                    patch.object(bili_media_wsl, "record_guard") as guard:
+                command = [["-i", "@sample", "pipe:1"]]
+                self.assertEqual(bili_media_wsl.decode(source, directory, command), [b"OK"])
+                args = launch.call_args.args[0]
+                self.assertIn("PrivateNetwork=yes", args)
+                self.assertIn("MemoryMax=384M", args)
+                self.assertNotIn(str(source), " ".join(args))
+                self.assertEqual(launch.call_args.kwargs["input_bytes"], b"media-test")
+                stop.assert_called_once_with(guard.call_args.args[1])
+                launch.side_effect = subprocess.TimeoutExpired("wsl.exe", 26)
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    bili_media_wsl.decode(source, directory, command)
+                self.assertEqual(stop.call_count, 2)
+
+    def test_windows_media_configuration_requires_explicit_pins(self):
+        import os
+        from unittest.mock import patch
+        from fat_fish.external_platform.bili_media_wsl import configuration
+
+        config = {"FFA_BILI_MEDIA_WSL_DISTRO": "Ubuntu", "FFA_BILI_MEDIA_WSL_UID": "1000",
+                  "FFA_BILI_MEDIA_FFMPEG": "/opt/ffmpeg", "FFA_BILI_MEDIA_FFMPEG_SHA256": "a" * 64}
+        with patch.dict(os.environ, config, clear=True):
+            self.assertIsNotNone(configuration())
+            os.environ["FFA_BILI_MEDIA_WSL_BWRAP"] = "/opt/bin/bwrap"
+            self.assertIsNone(configuration())
+            os.environ["FFA_BILI_MEDIA_WSL_BWRAP_SHA256"] = "b" * 64
+            self.assertIsNotNone(configuration())
+            for invalid in ("/opt/../mnt/c/ffmpeg", "C:\\ffmpeg.exe", "bin/ffmpeg"):
+                os.environ["FFA_BILI_MEDIA_FFMPEG"] = invalid
+                self.assertIsNone(configuration())
+
+    def test_windows_file_input_crosses_job_launch_gate(self):
+        import os
+        import sys
+        import tempfile
+        from fat_fish.integrations.bilibili_read import _run_read_process
+
+        if os.name != "nt":
+            self.skipTest("Windows Job input gate")
+        sample = b"a" * 131_072
+        code = "import sys; print(len(sys.stdin.buffer.read()))"
+        with tempfile.TemporaryDirectory() as scratch:
+            outcome = _run_read_process([sys.executable, "-I", "-c", code], cwd=scratch,
+                                        env=os.environ.copy(), timeout=5, input_bytes=sample)
+        self.assertEqual(outcome.returncode, 0)
+        self.assertEqual(outcome.stdout.strip(), b"131072")
+
     def test_whale_subprocess_only_inherits_platform_runtime_environment(self):
         from fat_fish.integrations.bilibili_read import whale_tool_environment
 

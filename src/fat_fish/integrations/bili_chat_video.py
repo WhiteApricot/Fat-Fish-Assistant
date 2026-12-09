@@ -21,13 +21,13 @@ _FIELDS = {
     "danmaku": re.compile(r"弹幕|彈幕|\bdanmaku\b", re.I),
     "hotspots": re.compile(r"(?:弹幕|彈幕).{0,8}(?:热区|熱區|高峰|密集|密度)|danmaku hotspots", re.I),
     "cover": re.compile(r"封面|\b(?:cover|thumbnail)\b", re.I),
-    "frames": re.compile(r"视频画面|抽帧|画面内容|\b(?:video frames|visual scenes)\b", re.I),
+    "frames": re.compile(r"视频画面|抽帧|截帧|画面内容|\b(?:video frames|visual scenes)\b", re.I),
     "storyboard": re.compile(r"视频分镜|分镜图|画面拼图|分鏡|storyboard", re.I),
     "subtitle_strip": re.compile(r"硬字幕|烧录字幕|內嵌字幕|内嵌字幕|hardcoded subtitles", re.I),
     "audio": re.compile(r"音轨|音频|原声|口播|配乐|视频声音|\b(?:audio|soundtrack)\b", re.I),
 }
 _ACTION = re.compile(
-    r"请|只要|看|读|查|发|找|取|分开说|分别说|列出|说说|说了|有什|了什|什么|啥|哪些|有哪些|有没有|总结|概括|讲|翻译|分析|怎么样|內容|内容|"
+    r"请|只要|看|读|听|查|发|找|取|转写|辨认|分开说|分别说|列出|挑选|挑出|选出|[挑选][一两三几\d]|说说|说了|有什|了什|什么|啥|哪些|有哪些|有没有|总结|概括|讲|翻译|分析|怎么样|內容|内容|"
     r"哪(?:一|几)?(?:条|个|句|段|位|次|部分)|"
     r"\b(?:read|show|analyze|summari[sz]e|what|which|how)\b", re.I,
 )
@@ -44,10 +44,10 @@ _CORRECTION = re.compile(
 _EVIDENCE_INTRO = re.compile(
     r"^(?:(?:那(?:么)?|等下|对了|另外|也|还有|然后|以及|再加上|而是|只要)\s*)?"
     r"(?:(?:请|再|重新|帮我|继续|我想)\s*)*"
-    r"(?:(?:看|瞧|读|说|查|问)(?:一?[看瞧读说查问下遍句])?|解释(?:一下)?)?\s*"
+    r"(?:(?:看|瞧|读|听|说|查|问)(?:一?[看瞧读听说查问下遍句])?|解释(?:一下)?)?\s*"
 )
 _REFERRED_VIDEO = re.compile(
-    r"^(?:(?:这个|这条|这段|刚才那[个条段]|刚才的)(?:\s*(?:B\s*站)?\s*(?:视频|片段))?的?)\s*",
+    r"^(?:(?:这个|这条|这段|刚才(?:这|那)[个条段]|刚才的)(?:\s*(?:B\s*站)?\s*(?:视频|片段))?的?)\s*",
     re.I,
 )
 

@@ -4,8 +4,10 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
+import sys
 
-from fat_fish.external_platform.bili_media import _pinned_path
+from fat_fish.external_platform.bili_media import _pinned_path, media_tools_configured, private_media_directory
 from fat_fish.external_platform.tool_scratch import tool_scratch
 from fat_fish.integrations.bilibili_read import _run_read_process, resolve, whale_public_tool_environment
 
@@ -23,12 +25,13 @@ def capture_public_media(reference, cid, duration, workspace, consume):
     cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
     if not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
         raise ValueError("Fixed BiliWhale tool unavailable")
-    launcher, ffmpeg = (_pinned_path(key) for key in ("FFA_BILI_MEDIA_LAUNCHER", "FFA_BILI_MEDIA_FFMPEG"))
-    workspace.mkdir(mode=0o700, exist_ok=True)
-    if (workspace.is_symlink() or workspace.stat().st_uid != os.geteuid()
-            or workspace.stat().st_mode & 0o077
-            or workspace.is_relative_to("/tmp") or workspace.is_relative_to("/var/tmp")):
-        raise PermissionError("Private media workspace required")
+    if sys.platform == "win32":
+        if not media_tools_configured():
+            raise ValueError("Bounded Windows media runtime unavailable")
+        launcher, ffmpeg = None, None
+    else:
+        launcher, ffmpeg = (_pinned_path(key) for key in ("FFA_BILI_MEDIA_LAUNCHER", "FFA_BILI_MEDIA_FFMPEG"))
+    private_media_directory(workspace)
     bridge = Path(__file__).with_name("bili_public_video.mjs")
     with tool_scratch("ffa-bili-media-", parent=workspace) as scratch:
         env = whale_public_tool_environment(scratch)
@@ -40,10 +43,14 @@ def capture_public_media(reference, cid, duration, workspace, consume):
             raise OSError("Public media source unavailable")
         proof = json.loads(result.stdout)
         source = Path(scratch) / "public.mp4"
+        attributes = source.lstat()
         if (not isinstance(proof, dict) or proof.get("bvid") != reference.native_id or proof.get("cid") != cid
                 or type(proof.get("duration")) is not int or proof["duration"] != duration
                 or type(proof.get("bytes")) is not int or not 8 <= proof["bytes"] <= 12 * 1024 * 1024
-                or source.is_symlink() or source.stat().st_size != proof["bytes"]):
+                or not stat.S_ISREG(attributes.st_mode) or source.is_symlink()
+                or getattr(attributes, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or attributes.st_size != proof["bytes"]):
             raise ValueError("Public media source changed")
-        env.update(FFA_BILI_MEDIA_SCRATCH=scratch, FFA_BILI_MEDIA_FFMPEG=str(ffmpeg))
+        if ffmpeg is not None:
+            env.update(FFA_BILI_MEDIA_SCRATCH=scratch, FFA_BILI_MEDIA_FFMPEG=str(ffmpeg))
         return consume(launcher, source, scratch, env)

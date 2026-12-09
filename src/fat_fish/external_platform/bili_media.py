@@ -2,11 +2,13 @@
 
 import hashlib
 import hmac
+from io import BytesIO
 import json
 from math import log10, sqrt
 import os
 from pathlib import Path
 import re
+import stat
 from struct import iter_unpack
 import subprocess
 import sys
@@ -18,6 +20,10 @@ from fat_fish.integrations.bilibili_read import (
 
 
 def media_tools_configured():
+    if sys.platform == "win32":
+        from fat_fish.external_platform.bili_media_wsl import configuration
+
+        return configuration() is not None
     return sys.platform.startswith("linux") and all(os.getenv(name) for name in (
         "FFA_EXTERNAL_CGROUP", "FFA_BILI_MEDIA_LAUNCHER", "FFA_BILI_MEDIA_LAUNCHER_SHA256",
         "FFA_BILI_MEDIA_FFMPEG", "FFA_BILI_MEDIA_FFMPEG_SHA256",
@@ -38,6 +44,19 @@ def _pinned_path(name):
     return executable
 
 
+def private_media_directory(workspace):
+    if not workspace.is_absolute():
+        raise PermissionError("Absolute media workspace required")
+    workspace.mkdir(mode=0o700, exist_ok=True)
+    attributes = workspace.lstat()
+    if (not stat.S_ISDIR(attributes.st_mode) or workspace.is_symlink()
+            or getattr(attributes, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise PermissionError("Private media workspace required")
+    if os.name != "nt" and (attributes.st_uid != os.geteuid() or attributes.st_mode & 0o077
+                            or workspace.is_relative_to("/tmp") or workspace.is_relative_to("/var/tmp")):
+        raise PermissionError("Private media workspace required")
+
+
 async def read_video_frames(target, *, cid, duration, include_audio=False):
     reference = resolve(target)
     if (not media_tools_configured() or reference is None or reference.kind != "video"
@@ -54,17 +73,17 @@ def _capture(reference, cid, duration, include_audio):
     cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
     profile = Path(os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "")
     uid = os.getenv("FFA_BILI_BOT_UID") or ""
+    if sys.platform == "win32":
+        if not profile.is_absolute():
+            raise ValueError("Absolute private media runtime path required")
+        return _capture_windows(reference, cid, duration, include_audio, profile.resolve(strict=True) / "ffa-media")
     if (not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file()
             or not profile.is_absolute() or not (profile / ".bili-ai" / "credentials.json").is_file()
             or not re.fullmatch(r"[1-9][0-9]{0,23}", uid)):
         raise ValueError("Independent Bot profile required for video media")
     launcher, ffmpeg = (_pinned_path(key) for key in ("FFA_BILI_MEDIA_LAUNCHER", "FFA_BILI_MEDIA_FFMPEG"))
     scratch_root = profile.resolve(strict=True) / "ffa-media"
-    scratch_root.mkdir(mode=0o700, exist_ok=True)
-    if (scratch_root.is_symlink() or scratch_root.stat().st_uid != os.geteuid()
-            or scratch_root.stat().st_mode & 0o077
-            or scratch_root.is_relative_to("/tmp") or scratch_root.is_relative_to("/var/tmp")):
-        raise PermissionError("Private media working directory required")
+    private_media_directory(scratch_root)
     env = whale_tool_environment(profile)
     env.update(FFMPEG=str(launcher), FFA_BILI_MEDIA_FFMPEG=str(ffmpeg), FFA_BILI_MEDIA_BOT=uid)
     bridge = Path(__file__).with_name("bili_video_frames.mjs")
@@ -81,10 +100,83 @@ def _capture(reference, cid, duration, include_audio):
     return evidence
 
 
+def frame_commands(duration, *, view="frames"):
+    scale = ("crop=iw:trunc(ih*0.32/2)*2:0:trunc(ih*0.57/2)*2,scale=640:-2"
+             if view == "subtitle-strip" else "scale=320:-2")
+    times = [round(duration * (index + .5) / 4, 2) for index in range(4)]
+    commands = [["-loglevel", "error", "-ss", str(timestamp), "-i", "@sample",
+                 "-map", "0:v:0", "-an", "-frames:v", "1", "-vf", scale,
+                 "-q:v", "5", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"]
+                for timestamp in times]
+    return times, commands
+
+
+def decode_media(launcher, source, scratch, env, commands, *, timeout=6):
+    if launcher is None and sys.platform == "win32":
+        from fat_fish.external_platform.bili_media_wsl import decode
+
+        return decode(source, scratch, commands)
+    output = []
+    for command in commands:
+        args = [str(source) if value == "@sample" else value for value in command]
+        process = _run_read_process([str(launcher), *args], cwd=scratch, env=env, timeout=timeout)
+        output.append(process.stdout if process.returncode == 0 else b"")
+    return output
+
+
+def require_jpegs(images):
+    if len(images) != 4 or any(not 5 <= len(jpeg) <= 128 * 1024 or not jpeg.startswith(b"\xff\xd8\xff")
+                               or not jpeg.endswith(b"\xff\xd9") for jpeg in images):
+        raise ValueError("Unusable sampled JPEG")
+
+
+def make_storyboard(images, *, quality=75):
+    from PIL import Image
+
+    require_jpegs(images)
+    with Image.open(BytesIO(images[0]), formats=("JPEG",)) as first:
+        width, height = first.size
+    if not 0 < width <= 640 or not 0 < height <= 1920:
+        raise ValueError("Storyboard dimensions outside sample budget")
+    sheet = Image.new("RGB", (width * 2, height * 2))
+    for index, image in enumerate(images):
+        with Image.open(BytesIO(image), formats=("JPEG",)) as frame:
+            if frame.size != (width, height):
+                raise ValueError("Mismatched storyboard frame")
+            sheet.paste(frame, ((index % 2) * width, (index // 2) * height))
+    result = BytesIO()
+    sheet.save(result, format="JPEG", quality=quality)
+    return result.getvalue()
+
+
+def _capture_windows(reference, cid, duration, include_audio, workspace):
+    from fat_fish.external_platform.bili_public_media import capture_public_media
+
+    def extract(launcher, source, scratch, env):
+        times, commands = frame_commands(duration)
+        if include_audio:
+            commands.append(_AUDIO_COMMAND)
+        samples = decode_media(launcher, source, scratch, env, commands)
+        sheet = make_storyboard(samples[:4])
+        evidence = _frame_evidence({
+            "bvid": reference.native_id, "cid": cid, "duration": duration, "bytes": source.stat().st_size,
+            "sheet_bytes": len(sheet), "frame_seconds": times,
+        }, reference, cid, duration)
+        if include_audio:
+            evidence["audio"] = _audio_signal(samples[-1])
+            evidence["coverage"] = "受限画面与音频样本。未理解画面内容、转写音频或验证完整阅读。"
+        return evidence
+
+    return capture_public_media(reference, cid, duration, workspace, extract)
+
+
 def _project_frames(result, reference, cid, duration):
     if result.returncode or not 0 < len(result.stdout) < 8192:
         raise OSError("Media tool did not return verified sample metadata")
-    data = json.loads(result.stdout)
+    return _frame_evidence(json.loads(result.stdout), reference, cid, duration)
+
+
+def _frame_evidence(data, reference, cid, duration):
     if (not isinstance(data, dict) or data.get("bvid") != reference.native_id or data.get("cid") != cid
             or data.get("duration") != duration or type(data.get("bytes")) is not int
             or not 8 <= data["bytes"] <= 12 * 1024 * 1024 or type(data.get("sheet_bytes")) is not int
@@ -115,6 +207,12 @@ def _sample_audio(launcher, scratch, env):
         pcm = extract_audio_pcm(launcher, files[0], scratch, env)
     except (OSError, subprocess.TimeoutExpired):
         return {"status": "unavailable", "reason": "音轨不可用，或未在预算内完成音频采样"}
+    return _audio_signal(pcm)
+
+
+def _audio_signal(pcm):
+    if not 0 < len(pcm) <= 384_000 or len(pcm) % 2:
+        return {"status": "unavailable", "reason": "音轨不可用，或未在预算内完成音频采样"}
     count = len(pcm) // 2
     rms = sqrt(sum(value * value for (value,) in iter_unpack("<h", pcm)) / count)
     return {
@@ -127,12 +225,12 @@ def _sample_audio(launcher, scratch, env):
     }
 
 
+_AUDIO_COMMAND = ["-loglevel", "error", "-i", "@sample", "-map", "0:a:0", "-t", "12",
+                  "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"]
+
+
 def extract_audio_pcm(launcher, source, scratch, env):
-    sample = _run_read_process(
-        [str(launcher), "-loglevel", "error", "-i", str(source), "-map", "0:a:0",
-         "-t", "12", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"],
-        cwd=scratch, env=env, timeout=6,
-    )
-    if sample.returncode or not 0 < len(sample.stdout) <= 384_000 or len(sample.stdout) % 2:
+    sample, = decode_media(launcher, source, scratch, env, [_AUDIO_COMMAND])
+    if not 0 < len(sample) <= 384_000 or len(sample) % 2:
         raise OSError("Audio track unavailable")
-    return sample.stdout
+    return sample

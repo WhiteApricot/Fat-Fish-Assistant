@@ -1211,6 +1211,61 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             submit.assert_awaited_once()
             self.assertEqual(tasks.status(message, "owner-id", fresh)["result"]["interaction"]["state"], "succeeded")
 
+    async def test_chat_media_uses_existing_worker_and_durable_original_conversation(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
+        from fat_fish.core.identity import Role
+        from fat_fish.gateway.platform_gateway import PlatformGateway
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        address = ProviderId("qq", "fixture")
+        message = MessageEvent(Conversation(address, "bot", ChatKind.PRIVATE, "owner", "owner"),
+                               Account(address, "owner"), "chat-1", 0, "")
+        url = "https://www.bilibili.com/video/BV11TCgz8EFb"
+        source = {"kind": "video", "url": url}
+        evidence = {"source": source, "authentication": "anonymous", "status": "partial",
+                    "metadata": {"duration_seconds": 16, "parts": [{"number": 1, "cid": "25"}]}}
+        recalled = False
+        admission = SimpleNamespace(role=Role.OWNER, principal_id="principal")
+        runtime = SimpleNamespace(authorize=lambda _: admission, connections={
+            address: SimpleNamespace(enabled=True, provider=SimpleNamespace(is_recalled=lambda _: recalled)),
+        })
+        frames = AsyncMock(return_value={"status": "partial", "source": source,
+                                         "requested_sample_seconds": [1, 5, 10, 15],
+                                         "coverage": "本地采样，未核验画面含义。"})
+        asr = AsyncMock()
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "fat_fish.external_platform.bili_media.media_tools_configured", return_value=True,
+        ), patch("fat_fish.external_platform.bili_media.read_video_frames", frames), patch(
+            "fat_fish.external_platform.bili_audio_transcription.audio_transcription_configured", return_value=True,
+        ), patch("fat_fish.external_platform.bili_audio_transcription.transcribe_public_video", asr):
+            tasks = OwnerReadTasks(Path(directory) / "tasks.db", lambda: runtime,
+                                   lambda: {"global_features": {"webresearch": True}})
+            task = tasks.submit_chat_media(message, "principal", evidence, mode="local-frames", origin="",
+                                           authorize=lambda: True)
+            self.assertEqual(tasks.store.discovery_reply_origin(task), "")
+            self.assertTrue(await tasks.scheduler.executor.run_once())
+            frames.assert_awaited_once_with(url, cid="25", duration=16, include_audio=False)
+            result = tasks.status(message, "principal", task)
+            self.assertEqual(result["state"], "succeeded")
+            self.assertEqual(result["result"]["purpose"], "chat_media")
+            receipt = PlatformGateway._format_bili_discovery(result)
+            self.assertIn("1 秒、5 秒、10 秒、15 秒", receipt)
+            self.assertIn(url, receipt)
+            self.assertIn("未核验画面含义", receipt)
+            with self.assertRaises(PermissionError):
+                tasks.submit_chat_media(message, "principal", evidence, mode="transcribe", origin="",
+                                        authorize=lambda: False)
+
+            source_message = replace(message, message_id="chat-2")
+            tasks.submit_chat_media(source_message, "principal", evidence, mode="transcribe", origin="",
+                                    authorize=lambda: True)
+            recalled = True
+            self.assertTrue(await tasks.scheduler.executor.run_once())
+            asr.assert_not_awaited()
+
     async def test_autonomous_reply_waits_for_separate_slices_and_current_revision(self):
         from dataclasses import replace
         from types import SimpleNamespace
@@ -1296,6 +1351,45 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result.resume_after)
         read.assert_awaited_once()
         suggest.assert_not_awaited()
+        service.submit_reply.assert_not_awaited()
+
+    async def test_account_mention_reports_nonread_separately_from_denied_admission(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        url = "https://www.bilibili.com/video/BV11TCgz8EFb"
+        service = SimpleNamespace(revision=lambda: 7, target_allowed=lambda _: True,
+                                  reply_recorded=lambda *_: False, submit_reply=AsyncMock())
+        model = AsyncMock()
+        with tempfile.TemporaryDirectory() as directory:
+            tasks = OwnerReadTasks(Path(directory) / "tasks.db", lambda: None, lambda: {},
+                                   summarizer=SimpleNamespace(suggest_reply=model), autonomous_comments=service)
+            tasks.store.authorizes_effect = lambda _: True
+            notice = {"author": "44"}
+            proof = {"target": url, "author": "42", "oid": "123", "comment_type": 1, "notice": notice,
+                     "candidate": {"comment_id": "25", "trigger": "verified_mention", "truncated": False}}
+            lease = SimpleNamespace(payload={"account_reply": 7, "principal": "owner"},
+                                    checkpoint={"notices": [notice, notice]})
+            read = AsyncMock()
+            proofs = AsyncMock(side_effect=[
+                {**proof, "candidate": {**proof["candidate"], "text": "你好呀"}},
+                {**proof, "candidate": {**proof["candidate"], "text": "请挑一条你读到的热评，说说为什么好笑"}},
+            ])
+            with patch("fat_fish.external_platform.bili_reply_candidates.mention_actor_allowed", return_value=False) as admission, patch(
+                "fat_fish.external_platform.bili_reply_candidates.verify_account_notice", proofs,
+            ), patch("fat_fish.external_platform.bili_reply_candidates.read_mention_context", read):
+                first = await tasks._account_reply_slice(lease, None, None, lambda: True)
+                self.assertEqual(first.document["skipped"], {"mention_not_read_request": 1})
+                admission.assert_not_called()
+                lease.checkpoint = first.document
+                terminal = await tasks._account_reply_slice(lease, None, None, lambda: True)
+                admission.assert_called_once()
+        self.assertEqual(terminal.document, {"status": "done", "skipped": {
+            "mention_not_read_request": 1, "reply_not_authorized": 1,
+        }})
+        read.assert_not_awaited()
+        model.assert_not_awaited()
         service.submit_reply.assert_not_awaited()
 
     async def test_retired_reply_watch_cannot_fetch_or_send_queued_proposals(self):

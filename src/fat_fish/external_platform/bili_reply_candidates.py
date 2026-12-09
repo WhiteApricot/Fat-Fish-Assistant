@@ -13,7 +13,7 @@ from fat_fish.communication.model import Account
 from fat_fish.core.identity import Role
 from fat_fish.external_platform.bili_access import BiliAccessStore
 from fat_fish.external_platform.bili_comment_post import CommentIntent, WhaleCommentPublisher, public_comment_point
-from fat_fish.integrations.bili_chat_video import focused_video_read, video_focus
+from fat_fish.integrations.bili_chat_video import focused_video_read, video_evidence_followup, video_focus
 from fat_fish.integrations.bilibili_read import (
     _finish_blocking_read, _run_read_process, read_public_comments, read_target, read_target_thread,
     resolve, whale_tool_environment,
@@ -23,10 +23,20 @@ from fat_fish.memory.experience import sensitive_information
 
 _QUESTION = re.compile(r"(?:讲|说)(?:的是|了|的)?(?:什么|啥)|主要是什么|有什么|有哪些|怎么样")
 _READ_VERB = re.compile(r"总结|概括|梳理|介绍|解释|读(?:一)?下|看(?:一)?下|查(?:一)?下")
-_READ_SUBJECT = re.compile(r"视频|动态|这一条|这条|这个|这篇|正文|原文|字幕|内容|评[论論]|弹幕|彈幕|楼中楼|樓中樓")
+_READ_SUBJECT = re.compile(r"视频|动态|这一条|这条|这个|这篇|正文|原文|字幕|内容|评[论論]|热评|熱評|弹幕|彈幕|楼中楼|樓中樓")
 _POLITE_REQUEST = re.compile(r"帮我|请|能不能|能否|可以")
+_READ_SELECTION = re.compile(
+    r"^(?:(?:请|麻烦|帮我|能不能|能否|可以|想请你|你)\s*)*"
+    r"(?:挑(?:选)?|选(?:出)?|找(?:出)?|列出|摘录|引用|说说|讲讲|告诉我|分析|对照|解释|看看|读读|查查)"
+)
+_FOCUSED_QUESTION = re.compile(r"什么|哪些|哪[一几]?[条句段]|为何|为什么|怎么|何处|哪里|呢[。！？!?]?$|[？?]")
 _LEADING_MENTION = re.compile(r"^[＠@][^\s，,：:]+[\s，,：:]+")
-_INTERACTION_REQUEST = re.compile(r"点赞|收藏|转发|私信|关注|举报|拉黑|删除|发布|改权限")
+_INTERACTION_REQUEST = re.compile(
+    r"点赞|收藏|转发|私信|关注|举报|拉黑|删除|发布|发表|置顶|改权限|发(?:送|一?条)\s*(?:评论|弹幕|动态)"
+    r"|(?:不要|别|无需|不用|不必)\s*(?:回[复覆]|互动)"
+)
+_DECLINED_READING = re.compile(r"(?:不要|别|不用|无需|不必)\s*(?:帮我\s*)?(?:读|看|查|总结|概括|解释|分析)")
+_MENTION_CLAUSES = re.compile(r"[，,。；;\n]")
 _MAX_CONTEXT_BYTES = 4800
 
 
@@ -51,6 +61,11 @@ def mention_actor_allowed(runtime, policy_db, bot, proof):
     return BiliAccessStore(policy_db, bot).resolve(actor, authenticated=True, owner=owner)["may_read"]
 
 
+def _mention_question(text):
+    text = _LEADING_MENTION.sub("", text.strip())
+    return "，".join(clause for clause in _MENTION_CLAUSES.split(text) if not _DECLINED_READING.search(clause))
+
+
 def mention_requests_context(candidate):
     if not isinstance(candidate, dict) or candidate.get("trigger") != "verified_mention" or candidate.get("truncated"):
         return False
@@ -58,10 +73,29 @@ def mention_requests_context(candidate):
     if (not isinstance(text, str) or _INTERACTION_REQUEST.search(text)
             or sensitive_information(text) or "://" in text):
         return False
-    command = _LEADING_MENTION.sub("", text.strip())
+    command = _mention_question(text)
+    if not _READ_SUBJECT.search(command):
+        return False
+    fields, _ = video_focus(command)
+    if fields & _COVERAGE.keys():
+        clauses = _MENTION_CLAUSES.split(command)
+        if any(_READ_SELECTION.match(clause.strip()) for clause in clauses):
+            return True
+        if _FOCUSED_QUESTION.search(command) and video_evidence_followup(command, fields):
+            return True
     return bool(_QUESTION.search(command) or (
-        _READ_VERB.search(command) and (_READ_VERB.match(command) or _POLITE_REQUEST.search(command))
-        and (_READ_SUBJECT.search(command) or "一下" in command)))
+        _READ_VERB.search(command) and (_READ_VERB.match(command) or _POLITE_REQUEST.search(command))))
+
+
+def mention_read_rejection(runtime, policy_db, bot, proof):
+    """Separate public-read intent rejection from reader admission rejection."""
+    if proof.get("candidate", {}).get("trigger") != "verified_mention":
+        return None
+    if not mention_requests_context(proof["candidate"]):
+        return "mention_not_read_request"
+    if not mention_actor_allowed(runtime, policy_db, bot, proof):
+        return "reply_not_authorized"
+    return None
 
 
 _COVERAGE = {
@@ -155,7 +189,7 @@ async def read_mention_context(target, proof, authorize, *, coords=None, allow_f
     if (not mention_requests_context(candidate) or reference is None or reference.url != target
             or reference.kind not in {"dynamic", "video"} or not await authorize()):
         return None
-    fields, part = video_focus(candidate["text"])
+    fields, part = video_focus(_mention_question(candidate["text"]))
     if fields:
         if "thread" in fields and not _SEPARATE_COMMENTS.search(candidate["text"]):
             fields -= {"comments"}

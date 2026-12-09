@@ -3,15 +3,16 @@
 import asyncio
 import base64
 from dataclasses import asdict
-from io import BytesIO
 import json
 import os
 import subprocess
 from urllib.parse import urlsplit
 
-from fat_fish.external_platform.bili_media import media_tools_configured
+from fat_fish.external_platform.bili_media import (
+    decode_media, frame_commands, make_storyboard, media_tools_configured, require_jpegs,
+)
 from fat_fish.external_platform.bili_public_media import capture_public_media, public_media_reference
-from fat_fish.integrations.bilibili_read import _finish_blocking_read, _run_read_process
+from fat_fish.integrations.bilibili_read import _finish_blocking_read
 from fat_fish.memory.experience import sensitive_information
 
 
@@ -33,38 +34,13 @@ def vision_config():
 def _capture_frames(reference, cid, duration, workspace, view="frames"):
     if view not in {"frames", "subtitle-strip", "storyboard"}:
         raise ValueError("Unknown vision crop")
-    filters = ("crop=iw:trunc(ih*0.32/2)*2:0:trunc(ih*0.57/2)*2,scale=640:-2"
-               if view == "subtitle-strip" else "scale=320:-2")
-    times = [round(duration * (index + .5) / 4, 2) for index in range(4)]
+    times, commands = frame_commands(duration, view=view)
 
     def extract(launcher, source, scratch, env):
-        images = []
-        for timestamp in times:
-            result = _run_read_process(
-                [str(launcher), "-loglevel", "error", "-ss", str(timestamp), "-i", str(source),
-                 "-map", "0:v:0", "-an", "-frames:v", "1", "-vf", filters,
-                 "-q:v", "5", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"],
-                cwd=scratch, env=env, timeout=2,
-            )
-            jpeg = result.stdout
-            if (result.returncode or not 5 <= len(jpeg) <= 128 * 1024
-                    or not jpeg.startswith(b"\xff\xd8\xff") or not jpeg.endswith(b"\xff\xd9")):
-                raise ValueError("Unusable sampled JPEG")
-            images.append(jpeg)
+        images = decode_media(launcher, source, scratch, env, commands, timeout=2)
+        require_jpegs(images)
         if view == "storyboard":
-            from PIL import Image
-
-            with Image.open(BytesIO(images[0])) as first:
-                width, height = first.size
-            sheet = Image.new("RGB", (width * 2, height * 2))
-            for index, image in enumerate(images):
-                with Image.open(BytesIO(image)) as frame:
-                    if frame.size != (width, height):
-                        raise ValueError("Mismatched storyboard frame")
-                    sheet.paste(frame, ((index % 2) * width, (index // 2) * height))
-            result = BytesIO()
-            sheet.save(result, format="JPEG", quality=75)
-            return times, [result.getvalue()]
+            return times, [make_storyboard(images)]
         return times, images
 
     return capture_public_media(reference, cid, duration, workspace, extract)

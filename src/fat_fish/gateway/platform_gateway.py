@@ -367,6 +367,10 @@ class PlatformGateway:
         result = snapshot["result"]
         if not result:
             return f"候选查询状态：{snapshot['state']}。"
+        if result.get("purpose") == "chat_media":
+            from fat_fish.integrations.web_search import format_bili_chat_media
+
+            return format_bili_chat_media(result)
         if result.get("status") == "related":
             return format_video_candidates(result["items"], "B 站相关视频候选\n来源：" + result["anchor"])
         if result.get("creator"):
@@ -452,6 +456,26 @@ class PlatformGateway:
         origin = outbound(room)
         expected = f"{room.provider.instance}:FriendMessage:{room.thread}"
         return origin if origin == expected else None
+
+    async def _enqueue_bili_chat_media(self, runtime, message, principal, evidence, mode, allowed):
+        platform = message.conversation.provider.platform
+        revision = await asyncio.to_thread(self._bili_read_dm_revision, message, principal) if platform == "bilibili" else None
+        origin = f"dm:{revision}" if revision is not None else self._capture_discovery_origin(runtime, message)
+        if origin is None or (platform == "bilibili" and revision is None):
+            return "原会话暂时无法接收异步精读结果。"
+        if not await asyncio.to_thread(allowed):
+            return "本轮视频读取权限已变化。"
+        tasks = self._start_external_reads()
+        try:
+            task = await asyncio.to_thread(tasks.submit_chat_media, message, principal, evidence,
+                                           mode=mode, origin=origin, dm_revision=revision, authorize=allowed)
+        except PermissionError:
+            return "本轮视频读取权限已变化。"
+        except (LookupError, ValueError):
+            return "当前视频或精读环境不支持所请求的受控采样。"
+        self._notify_bili_discovery(tasks, runtime, message, principal, task, auto=True)
+        return ("已安排本地音视频采样，完成后在这里回报。" if mode.startswith("local-")
+                else "已安排已授权的公开样本分析，完成后在这里回报。")
 
     async def _recover_bili_discovery(self):
         if self._stopping or self._external_reads is None:
@@ -592,7 +616,11 @@ class PlatformGateway:
         coverage = ("已有完整正文或完整已核验素材" if result.get("status") == "complete"
                     else "证据仅覆盖部分内容")
         text = bili_plain_text(summary.get("text", "")) if summary.get("status") == "generated" else ""
-        if text and ref and not contains_secret(text):
+        if result.get("purpose") == "chat_media":
+            from fat_fish.integrations.web_search import format_bili_chat_media
+
+            body = "【系统】" + format_bili_chat_media(result, max_chars=280)
+        elif text and ref and not contains_secret(text):
             prefix, suffix = f"【系统】B 站阅读结果（{coverage}）\n", f"\n{ref.url}"
             budget = 600 - len((prefix + suffix).encode("utf-16-le"))
             text = text[:150].encode("utf-16-le")[:budget].decode("utf-16-le", errors="ignore")
@@ -4779,6 +4807,8 @@ class PlatformGateway:
             if private and admission.role == Role.OWNER:
                 event.set_extra("_ffa_remember_bili_source", lambda url: self._remember_bili_source(
                     message, admission.principal_id, url))
+                event.set_extra("_ffa_enqueue_bili_chat_media", lambda evidence, mode, verify: self._enqueue_bili_chat_media(
+                    runtime, message, admission.principal_id, evidence, mode, verify))
             try:
                 await upload_attachments(event, self.context, allowed)
             except UnsupportedMedia as exc:

@@ -22,6 +22,8 @@ SnowLuma 是 Windows x64 的 QQ 兼容方案。肥鱼助手固定使用 2.4.2 Fu
 
 默认 WebUI 端口为 5099。若端口已占用，可在 `launch` 指定 `--webui-port`，后续查询复用该 Launcher 端口。独立手动启动的既有安装可用同一选项指定端口。只有经过 ZIP 校验并留有安装记录的程序由肥鱼助手打开 Launcher，现有独立目录可由用户双击官方入口。
 
+从 DeepSeek Harness 的「聊天」启动已登记的 SnowLuma 时，如果 Windows 在重启后保留了原管理端口，肥鱼助手会改用空闲的本机端口。继续通过「打开 SnowLuma 设置」即可访问，无需手动输入新地址。SnowLuma 管理页启动后，QQ 登录和账号加载仍在官方界面完成。
+
 ## 登录和设置
 
 1. 在官方 Launcher 按提示阅读并确认协议。初次打开官方 WebUI 时，使用官方窗口提示的登录信息。

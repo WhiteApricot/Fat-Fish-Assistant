@@ -78,6 +78,19 @@ function enqueue(dir, request) {
 }
 
 let lifecycle = null;
+const hostErrors = Object.freeze({
+  snow_port_blocked: "Windows 无法绑定 SnowLuma 管理端口，请检查本机端口限制。",
+  snow_port_conflict: "SnowLuma 管理端口正由其他服务使用，请检查端口设置。",
+  snow_unconfigured: "SnowLuma 不在运行中，且当前实例未登记可后台启动的 SnowLuma 安装。",
+  snow_launch_failed: "SnowLuma 启动失败，请检查官方发行包和本机启动日志。",
+  snow_unavailable: "SnowLuma 管理页暂未就绪，请检查本机启动日志。",
+});
+
+function hostResult(output) {
+  const marker = typeof output === "string" ? output.match(/^DESKTOP_RESULT:([a-z_]+)\s*$/m)?.[1] : undefined;
+  return marker === "dashboard_port" || marker === "snow_login" || Object.hasOwn(hostErrors, marker) ? marker : undefined;
+}
+
 async function hostCommand(directory, action, values = null) {
   const { python, controls, snowlumaPort = 5099, snowlumaRoot } = JSON.parse(await fs.promises.readFile(instanceFile, "utf8"));
   const port = Number(snowlumaPort);
@@ -161,7 +174,7 @@ export function healthView(probe, snapshot) {
       ready: "本次启动的任务环境检查已通过。", degraded: "本次启动的任务环境检查未通过。", disabled: "未启用任务环境。"
     })[current?.runtime] ?? "等待任务环境启动检查。"),
     row("SnowLuma 控制台", host?.snowluma ?? "unknown", ({
-      ready: "本机管理页已响应。", offline: "SnowLuma 不在运行中。"
+      ready: "本机管理页已响应。", offline: "SnowLuma 不在运行中。", degraded: "本机管理端口不可用。"
     })[host?.snowluma] ?? "暂未核验本机管理页。")
   ]};
 }
@@ -181,18 +194,26 @@ async function hostAction(directory, requestAction, values) {
     let output = "";
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", chunk => { output = (output + chunk).slice(-2048); });
-    child.on("error", () => { lifecycle = { action, state: "failed" }; });
+    child.on("error", () => { lifecycle = { action, state: "failed" }; hostProbe = null; });
     child.on("close", code => {
       const state = code === 0 ? "done" : "failed";
-      const match = output.match(/^DESKTOP_RESULT:(dashboard_port|snow_login|snow_unavailable)\s*$/m);
-      lifecycle = { action, state, detail: match?.[1] };
+      const detail = hostResult(output);
+      lifecycle = { action, state, detail, detailMessage: hostErrors[detail] };
+      hostProbe = null;
     });
     return "已提交服务操作。页面会显示启动、重启或关闭结果。";
   }
-  await new Promise((resolve, reject) => execFile(python, argv, { windowsHide: true, timeout: 40000 },
-                                                   error => error ? reject(error) : resolve()));
+  await new Promise((resolve, reject) => execFile(python, argv, { windowsHide: true, timeout: 40000 }, (error, stdout) => {
+    hostProbe = null;
+    const hint = hostErrors[hostResult(stdout)];
+    if (error && hint) reject(new SnowLumaHostError(hint));
+    else if (error) reject(error);
+    else resolve();
+  }));
   return action === "snowluma-start" ? "SnowLuma 已在后台运行。" : "已在浏览器打开本机管理页。";
 }
+
+class SnowLumaHostError extends Error {}
 
 export default {
   name: 'ffa-bilibili-settings',
@@ -236,8 +257,9 @@ export default {
           if (body.section === "host" && body.values.length <= 3) {
             try {
               return respond(res, 200, {ok: true, message: await hostAction(dir, body.action, body.values)});
-            } catch {
-              return respond(res, 409, {ok: false, error: "本机操作未完成。请确认服务或桌面启动入口已配置。"});
+            } catch (error) {
+              return respond(res, 409, {ok: false, error: error instanceof SnowLumaHostError ? error.message
+                : "本机操作未完成。请确认服务或桌面启动入口已配置。"});
             }
           }
           if (!state?.status) {

@@ -1,6 +1,7 @@
 """Read-only Bilibili sources for the chat gateway."""
 import asyncio
 from collections import Counter
+from contextlib import ExitStack
 from dataclasses import asdict
 from datetime import datetime, timezone
 from html.parser import HTMLParser
@@ -12,6 +13,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 from unicodedata import category
 from urllib.error import HTTPError
 from xml.etree import ElementTree
@@ -880,12 +882,14 @@ def read_whale(reference, cli, include_comments=False):
     return {**evidence, "authentication": "verified_bot"}
 
 
-def _run_read_process(argv, *, cwd, env, timeout=10):
+def _run_read_process(argv, *, cwd, env, timeout=10, input_bytes=None):
     """Keep a tool and its descendants inside the lifetime of one read step."""
+    if input_bytes is not None and os.name != "nt":
+        raise ValueError("File-backed tool input requires the Windows launch gate")
     options = ({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt"
                else {"start_new_session": True})
     if os.name == "nt":
-        from fat_fish.external_platform.windows_job import WAIT_AND_LAUNCH, WindowsJob
+        from fat_fish.external_platform.windows_job import WAIT_AND_LAUNCH, WAIT_AND_LAUNCH_WITH_FILE, WindowsJob
 
         launch = [sys.executable, "-I", "-c", WAIT_AND_LAUNCH, *argv]
     else:
@@ -894,8 +898,17 @@ def _run_read_process(argv, *, cwd, env, timeout=10):
     if group is not None:
         launch = group.command(launch)
     try:
-        with subprocess.Popen(launch, cwd=cwd, env=env, stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options) as process:
+        with ExitStack() as resources:
+            if input_bytes is not None:
+                # Block the shim until Job assignment, then use a regular file to avoid a pipe
+                # write blocking before Windows communicate() can apply the timeout.
+                directory = resources.enter_context(tempfile.TemporaryDirectory(prefix="ffa-stdin-", dir=cwd))
+                source = Path(directory) / "input"
+                source.write_bytes(input_bytes)
+                launch = [sys.executable, "-I", "-c", WAIT_AND_LAUNCH_WITH_FILE, str(source), *argv]
+            process = resources.enter_context(subprocess.Popen(
+                launch, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options,
+            ))
             job = None
             try:
                 if os.name == "nt":

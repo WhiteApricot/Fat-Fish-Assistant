@@ -348,16 +348,59 @@ class OwnerReadTasks:
     def _verified_media_part(self, message, principal, parent):
         status = self.status(message, principal, parent)
         result = status["result"] if status and status["state"] == "succeeded" else None
-        source = result.get("source", {}) if result else {}
-        metadata = result.get("metadata", {}) if result else {}
+        return self._media_source_part(result or {})
+
+    @staticmethod
+    def _media_source_part(result):
+        source = result.get("source", {})
+        metadata = result.get("metadata", {})
         pages = metadata.get("parts")
         duration = metadata.get("duration_seconds")
-        if (source.get("kind") != "video"
+        target = source.get("url")
+        reference = bilibili_read.resolve(target) if isinstance(target, str) else None
+        if (source.get("kind") != "video" or reference is None or reference.kind != "video" or reference.url != target
                 or not isinstance(pages, list) or len(pages) != 1 or type(duration) is not int
                 or not 1 <= duration <= 90 or not isinstance(pages[0], dict)
-                or pages[0].get("number") != 1 or not pages[0].get("cid")):
+                or pages[0].get("number") != 1 or not isinstance(pages[0].get("cid"), str)
+                or not re.fullmatch(r"[1-9][0-9]{0,23}", pages[0]["cid"])):
             raise ValueError("Media needs a verified short, single-part video")
-        return source["url"], {"cid": pages[0]["cid"], "duration": duration}
+        return target, {"cid": pages[0]["cid"], "duration": duration}
+
+    def submit_chat_media(self, message, principal, evidence, *, mode, origin, authorize, dm_revision=None):
+        from fat_fish.external_platform.bili_media import media_tools_configured
+
+        if not self.authorized(message, principal):
+            raise PermissionError("Owner external reading is disabled")
+        if not isinstance(origin, str):
+            raise LookupError("No verified delivery route")
+        if not media_tools_configured():
+            raise ValueError("Admitted sandbox media tools required")
+        if evidence.get("authentication") != "anonymous" or evidence.get("status") != "partial":
+            raise ValueError("Missing public video metadata")
+        target, part = self._media_source_part(evidence)
+        options = {"chat_media": True}
+        if dm_revision is not None:
+            options["dm_revision"] = dm_revision
+        if mode == "transcribe":
+            from fat_fish.external_platform.bili_audio_transcription import audio_transcription_configured
+
+            if not audio_transcription_configured():
+                raise ValueError("External speech transcription disabled")
+            options["audio_transcription"] = part
+        elif mode in {"frames", "subtitle-strip", "storyboard"}:
+            from fat_fish.external_platform.bili_video_vision import vision_config
+
+            config = vision_config()
+            if not config or not callable(self.vision_provider):
+                raise ValueError("External vision is not configured")
+            options["vision_analysis"] = {**part, "config": config, "view": mode}
+        elif mode in {"local-frames", "local-media"}:
+            options["frames"] = {**part, "include_audio": mode == "local-media"}
+        else:
+            raise ValueError("Unknown chat media mode")
+        if not authorize():
+            raise PermissionError("Chat media authorization changed")
+        return self._enqueue(message, principal, target, priority=1, discovery_origin=origin, **options)
 
     def submit_frames(self, message, principal, parent, *, include_audio=False):
         from fat_fish.external_platform.bili_media import media_tools_configured
@@ -477,8 +520,7 @@ class OwnerReadTasks:
 
     async def _account_reply_slice(self, lease, message, session_scope, authorize):
         from fat_fish.external_platform.bili_reply_candidates import (
-            account_reply_notices, mention_actor_allowed, mention_requests_context, read_mention_context,
-            verify_account_notice,
+            account_reply_notices, mention_read_rejection, read_mention_context, verify_account_notice,
         )
 
         service = self.autonomous_comments
@@ -497,19 +539,20 @@ class OwnerReadTasks:
                 result["skipped"] = skips
             return ReadSlice(result, resume_after=0 if remaining else None)
 
-        def allowed():
+        def rejection():
             if not (authorize() and self.store.authorizes_effect(lease) and service.revision() == revision):
-                return False
-            if proof is None:
-                return True
-            candidate = proof["candidate"]
-            return (service.target_allowed(proof["author"])
-                    and (candidate.get("trigger") != "verified_mention" or (
-                        mention_requests_context(candidate) and mention_actor_allowed(
-                            self.runtime(), self.store.path.with_name("ffa-external-policy.db"),
-                            os.getenv("FFA_BILI_BOT_UID"), proof,
-                        )
-                    )))
+                return "reply_not_authorized"
+            if proof is not None:
+                reason = mention_read_rejection(self.runtime(), self.store.path.with_name("ffa-external-policy.db"),
+                                                os.getenv("FFA_BILI_BOT_UID"), proof)
+                if reason:
+                    return reason
+                if not service.target_allowed(proof["author"]):
+                    return "reply_not_authorized"
+            return None
+
+        def allowed():
+            return rejection() is None
 
         async def may_reply():
             return await asyncio.to_thread(allowed)
@@ -518,8 +561,8 @@ class OwnerReadTasks:
             lambda: authorize() and self.store.authorizes_effect(lease) and service.revision() == revision
         ):
             return ReadSlice({"status": "revoked"})
-        if proof is not None and not await may_reply():
-            return next_notice("reply_not_authorized")
+        if proof is not None and (reason := await asyncio.to_thread(rejection)):
+            return next_notice(reason)
         if "notices" not in checkpoint:
             rows = await account_reply_notices()
             rows = [row for row in rows if isinstance(row, dict) and type(row.get("time")) is int
@@ -530,8 +573,8 @@ class OwnerReadTasks:
             proof = await verify_account_notice(notices[0])
             if proof is None or proof["candidate"]["truncated"]:
                 return next_notice("notification_unverified")
-            if not await may_reply():
-                return next_notice("reply_not_authorized")
+            if reason := await asyncio.to_thread(rejection):
+                return next_notice(reason)
             return ReadSlice({**checkpoint, "reply_proof": proof}, resume_after=0)
         candidate = proof["candidate"]
         if await asyncio.to_thread(service.reply_recorded, seed["principal"], proof["target"], candidate["comment_id"]):
@@ -738,7 +781,7 @@ class OwnerReadTasks:
 
     async def _autonomous_reply_slice(self, lease, message, scope, authorize):
         from fat_fish.external_platform.bili_reply_candidates import (
-            mention_actor_allowed, mention_requests_context, read_mention_context, read_reply_candidates,
+            mention_read_rejection, read_mention_context, read_reply_candidates,
         )
 
         seed = lease.payload
@@ -750,16 +793,13 @@ class OwnerReadTasks:
         active_proof = checkpoint.get("proof")
         policy_db = self.store.path.with_name("ffa-external-policy.db")
 
-        def peer_may_read(proof):
-            candidate = proof.get("candidate", {})
-            return (candidate.get("trigger") != "verified_mention" or (
-                mention_requests_context(candidate)
-                and mention_actor_allowed(self.runtime(), policy_db, os.getenv("FFA_BILI_BOT_UID"), proof)))
+        def peer_rejection(proof):
+            return mention_read_rejection(self.runtime(), policy_db, os.getenv("FFA_BILI_BOT_UID"), proof)
 
         def allowed():
             return (authorize() and self.store.authorizes_effect(lease)
                     and watch is None
-                    and (active_proof is None or peer_may_read(active_proof)))
+                    and (active_proof is None or peer_rejection(active_proof) is None))
 
         async def may_reply():
             return (service is not None and await asyncio.to_thread(allowed) and
@@ -797,9 +837,13 @@ class OwnerReadTasks:
         observed = await read_reply_candidates(seed["target"], **coords, include_proof=True)
         if not await may_reply():
             return ReadSlice({"status": "revoked"})
+        skipped = {}
         for proof in observed.get("proofs", ()):
             candidate = proof["candidate"]
-            if candidate["truncated"] or not await asyncio.to_thread(peer_may_read, proof):
+            if candidate["truncated"]:
+                continue
+            if reason := await asyncio.to_thread(peer_rejection, proof):
+                skipped[reason] = skipped.get(reason, 0) + 1
                 continue
             if watch is not None and (candidate["published_at"] <= watch["since"] or
                     not await asyncio.to_thread(self.store.remember_watch_candidate, lease, watch["bot"],
@@ -807,7 +851,7 @@ class OwnerReadTasks:
                 continue
             return ReadSlice({"proof": proof}, resume_after=0)
         status = "skipped" if observed["status"] == "sampled" else observed["status"]
-        return ReadSlice({"status": status}, failed=status == "unavailable")
+        return ReadSlice({"status": status, **({"skipped": skipped} if skipped else {})}, failed=status == "unavailable")
 
     def _engagement_revisions(self, owner, evidence):
         from fat_fish.external_platform.autonomous_comments import public_video_commentable
@@ -898,6 +942,11 @@ class OwnerReadTasks:
         plan = seed.get("exploration")
 
         def read_granted():
+            if seed.get("chat_media"):
+                slot = self.runtime().connections.get(address)
+                recalled = getattr(slot.provider, "is_recalled", None) if slot else None
+                if slot is None or not slot.enabled or (recalled is not None and recalled(message)):
+                    return False
             if "card_comment" in seed:
                 return self._account_current(seed) and self._requested_card_authorized(message, seed["principal"])
             revision = seed.get("dm_revision")
@@ -1130,6 +1179,8 @@ class OwnerReadTasks:
                 and result.get("status") in {"partial", "complete"}
                 and permits_summary_evidence(result)):
             return ReadSlice({"summary_evidence": result}, resume_after=0)
+        if seed.get("chat_media"):
+            result = {**result, "purpose": "chat_media"}
         return ReadSlice(result, failed=result.get("status") == "unavailable")
 
     def status(self, message, principal, task_id):

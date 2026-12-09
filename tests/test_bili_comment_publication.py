@@ -101,6 +101,33 @@ class ReplyCandidateEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hit["thread_root"], "29")
 
 
+    async def test_mention_picks_one_verified_question_without_opening_generic_mentions(self):
+        from dataclasses import asdict
+        from fat_fish.external_platform.bili_reply_candidates import mention_requests_context, read_mention_context
+        from fat_fish.integrations.bilibili_read import resolve
+
+        reference = resolve("https://www.bilibili.com/video/BV11TCgz8EFb")
+        coords = {"oid": "123", "comment_type": 1}
+        shape = {"trigger": "verified_mention", "truncated": False}
+        target = {"oid": "123", "type": 1}
+        document = {"source": asdict(reference), "authentication": "anonymous", "metadata": {"aid": "123"},
+                    "comments": {"status": "sampled", "comment_target": target, "authentication": "anonymous",
+                                 "items": [{"text": "经过核验的公开热评"}]}}
+        focused = AsyncMock(return_value=json.dumps(document, ensure_ascii=False))
+        with patch("fat_fish.external_platform.bili_reply_candidates.focused_video_read", focused):
+            for text in ("@肥鱼助手 请挑一条你实际读到的公开热评，说说为什么好笑",
+                         "帮我选两句弹幕里最典型的话", "评论区都在讨论什么"):
+                self.assertTrue(mention_requests_context({**shape, "text": text}), text)
+            for text in ("@肥鱼助手 你好", "你最近怎么样", "热评都好有意思啊", "请关掉评论区",
+                         "请挑一条热评然后帮我点赞", "请不要总结这些热评", "列出热评，但不要回复", "评论区 http://example.com"):
+                self.assertFalse(mention_requests_context({**shape, "text": text}), text)
+            proof = {"candidate": {**shape, "text": "请挑一条你实际读到的公开热评，说说为什么好笑"}}
+            context = await read_mention_context(reference.url, proof, AsyncMock(return_value=True),
+                                                 coords=coords, allow_fetch=lambda: True)
+        self.assertEqual(context, {"kind": "video", "text": "经过核验的公开热评", "coverage": "public_comment_sample"})
+        self.assertEqual(focused.await_args.args[1], {"comments"})
+        self.assertIs(focused.await_args.kwargs["account_reads"], False)
+
     async def test_mention_uses_bounded_anonymous_subtitles_with_end_cues(self):
         from dataclasses import asdict
         from fat_fish.external_platform.bili_reply_candidates import read_mention_context

@@ -678,6 +678,42 @@ class SnowLumaReleaseTest(unittest.TestCase):
         with patch('http.client.HTTPConnection.request', side_effect=TimeoutError()):
             self.assertEqual(snowluma.webui_state(port), 'not_listening')
 
+    def test_desktop_selects_alternate_only_for_a_windows_excluded_port(self):
+        from fat_fish_management import desktop_controls, snowluma
+
+        details = {"installed": True, "path": str(self.destination)}
+        (self.root / "installation.json").write_text(json.dumps({"components": {"snowluma": details}}))
+        existing = {"port": 5099, "pid": 912, "created": 10}
+        with patch.object(snowluma, "launcher_record", return_value=existing), \
+                patch.object(snowluma, "webui_state", side_effect=["bind_denied", "not_listening", "reachable"]), \
+                patch.object(snowluma, "tracked_launcher", return_value=False), \
+                patch.object(snowluma, "excluded_windows_port", return_value=True), \
+                patch.object(snowluma, "available_loopback_port", return_value=6099), \
+                patch.object(snowluma, "launch") as launch, patch.object(desktop_controls.time, "sleep"):
+            self.assertEqual(desktop_controls.ensure_snowluma(5099, self.root), 6099)
+        self.assertEqual(launch.call_args.args[:3], (self.root.resolve(), details, 6099))
+
+        for excluded, running in [(False, False), (True, True)]:
+            with self.subTest(excluded=excluded, running=running), \
+                    patch.object(snowluma, "launcher_record", return_value=existing), \
+                    patch.object(snowluma, "webui_state", return_value="bind_denied"), \
+                    patch.object(snowluma, "tracked_launcher", return_value=running), \
+                    patch.object(snowluma, "excluded_windows_port", return_value=excluded), \
+                    patch.object(snowluma, "launch") as launch:
+                with self.assertRaisesRegex(desktop_controls.SnowLumaStartupError, "snow_port_blocked"):
+                    desktop_controls.ensure_snowluma(5099, self.root)
+                launch.assert_not_called()
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows exclusion probe')
+    def test_windows_exclusion_probe_accepts_unlocalized_numeric_ranges(self):
+        from fat_fish_management import snowluma
+
+        output = b'header\r\n5041 5140\r\n 50000 50059 *\r\nnotes'
+        with patch.object(snowluma.subprocess, 'run', return_value=SimpleNamespace(stdout=output, returncode=0)):
+            self.assertTrue(snowluma.excluded_windows_port(5099))
+            self.assertTrue(snowluma.excluded_windows_port(50059))
+            self.assertFalse(snowluma.excluded_windows_port(6099))
+
     @unittest.skipUnless(os.name == 'nt', 'Windows adapter')
     def test_windows_launch_is_foreground_official_and_does_not_inherit_license_flags(self):
         with patch.dict(os.environ, {'SNOWLUMA_ACCEPT_EULA': '1', 'SNOWLUMA_DEV_MODE': '1',
@@ -693,6 +729,56 @@ class SnowLumaReleaseTest(unittest.TestCase):
             for name in ('SNOWLUMA_ACCEPT_EULA', 'SNOWLUMA_DEV_MODE', 'NODE_OPTIONS'):
                 self.assertNotIn(name, kwargs['env'])
         self.assertIsInstance(windows.running_process_creation(os.getpid()), int)
+
+
+class RuntimeHealthHeartbeatTests(unittest.IsolatedAsyncioTestCase):
+    async def test_slow_disk_write_keeps_core_loop_responsive_and_joins_on_stop(self):
+        import asyncio
+        import importlib.util
+        import threading
+        from unittest.mock import Mock
+
+        path = Path(__file__).resolve().parents[1] / 'plugins/fat_fish_health/main.py'
+        spec = importlib.util.spec_from_file_location('health_heartbeat_fixture', path)
+        health = importlib.util.module_from_spec(spec)
+        api = SimpleNamespace(logger=Mock())
+        star = SimpleNamespace(Star=type('Star', (), {'__init__': lambda self, context: None}))
+        with patch.dict(sys.modules, {'astrbot.api': api, 'astrbot.api.star': star}):
+            spec.loader.exec_module(health)
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'FFA_RUNTIME_ROOT': folder}):
+            root = Path(folder)
+            (root / 'private').mkdir()
+            (root / 'instance.json').write_text('{"deployment_id":"test"}')
+            plugin = health.FatFishHealth(SimpleNamespace(get_registered_star=lambda _: None))
+            started = asyncio.Event()
+            release = threading.Event()
+            loop = asyncio.get_running_loop()
+            original_write = plugin.write_status
+
+            def stalled_write(record):
+                loop.call_soon_threadsafe(started.set)
+                if release.wait(2):
+                    original_write(record)
+                else:
+                    raise OSError('simulated slow disk timed out')
+
+            with patch.object(health, 'probe', new=AsyncMock(return_value={})), \
+                    patch.object(plugin, 'write_status', side_effect=stalled_write):
+                await plugin.initialize()
+                stopping = None
+                try:
+                    await asyncio.wait_for(started.wait(), 1)
+                    stopping = asyncio.create_task(plugin.terminate())
+                    await asyncio.sleep(0)
+                    self.assertFalse(stopping.done())
+                finally:
+                    release.set()
+                    if stopping is None:
+                        await plugin.terminate()
+                    else:
+                        await stopping
+            self.assertFalse(plugin.path.exists())
 
 
 if __name__ == '__main__':

@@ -47,11 +47,15 @@ def open_loopback(url):
             raise RuntimeError("No desktop browser available")
 
 
+class SnowLumaStartupError(RuntimeError):
+    pass
+
+
 def ensure_snowluma(requested_port, installation):
     from fat_fish_management import snowluma
     from fat_fish_management.errors import Fault
 
-    port = requested_port
+    port, record = requested_port, {}
     if installation is not None:
         installation = installation.resolve(strict=True)
         record = snowluma.launcher_record(installation)
@@ -59,6 +63,13 @@ def ensure_snowluma(requested_port, installation):
         if type(recorded) is int and 1024 <= recorded <= 65535:
             port = recorded
     state = snowluma.webui_state(port)
+    if state == "bind_denied":
+        if installation is None or not snowluma.excluded_windows_port(port) or snowluma.tracked_launcher(record):
+            raise SnowLumaStartupError("snow_port_blocked")
+        port = snowluma.available_loopback_port()
+        state = snowluma.webui_state(port)
+    if state == "unexpected_http_service":
+        raise SnowLumaStartupError("snow_port_conflict")
     if state == "not_listening" and installation is not None:
         config = json.loads((installation / "installation.json").read_text(encoding="utf-8"))
         details = config.get("components", {}).get("snowluma", {})
@@ -71,15 +82,19 @@ def ensure_snowluma(requested_port, installation):
         try:
             snowluma.launch(installation, details, port, write_record,
                             background_log=installation / "snowluma-desktop.log")
-        except Fault:
-            # An official launch may already be starting. Open only after its page responds.
-            pass
+        except Fault as error:
+            if error.kind != "busy":
+                raise SnowLumaStartupError("snow_launch_failed") from error
+            # Another official launch may already be starting.
+    elif state == "not_listening":
+        raise SnowLumaStartupError("snow_unconfigured")
     deadline = time.monotonic() + 12
     while state in {"not_listening", "unverified"} and time.monotonic() < deadline:
         time.sleep(.4)
         state = snowluma.webui_state(port)
     if state != "reachable":
-        raise RuntimeError("SnowLuma loopback management page not ready")
+        reason = {"unexpected_http_service": "snow_port_conflict", "bind_denied": "snow_port_blocked"}
+        raise SnowLumaStartupError(reason.get(state, "snow_unavailable"))
     return port
 
 
@@ -117,7 +132,8 @@ def desktop_health(instance, requested_port, installation):
             "bili_media": ffmpeg is not None,
             "qq": ("ready" if protocol.get("connected") is True else
                    "offline" if protocol.get("qq_online") is False else "unknown"),
-            "snowluma": {"reachable": "ready", "not_listening": "offline"}.get(snow, "unknown")}
+            "snowluma": {"reachable": "ready", "not_listening": "offline", "bind_denied": "degraded",
+                         "unexpected_http_service": "degraded"}.get(snow, "unknown")}
 
 
 def open_snowluma(instance, port):
@@ -202,11 +218,13 @@ def main():
                 if process(instance) is not None:
                     stop(instance)
                 return
-            if "qq" in desired and args.snowluma_root is not None:
+            if "qq" in desired:
                 try:
                     snow_port = ensure_snowluma(args.snowluma_port, args.snowluma_root)
+                except SnowLumaStartupError as error:
+                    result = str(error)
                 except (OSError, RuntimeError, ValueError):
-                    result = "snow_unavailable"
+                    result = "snow_launch_failed"
             if process(instance) is not None and (args.action == "restart" or changed):
                 stop(instance)
             if changed:
@@ -250,6 +268,9 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except SnowLumaStartupError as error:
+        print("DESKTOP_RESULT:" + str(error), flush=True)
+        raise SystemExit(1)
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
         if isinstance(error, ValueError) and str(error).startswith("AstrBot 管理端口 "):
             print("DESKTOP_RESULT:dashboard_port", flush=True)

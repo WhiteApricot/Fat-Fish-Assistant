@@ -224,6 +224,48 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
         focused.assert_not_awaited()
         self.assertIn("权限已变化", request.system_prompt)
 
+    async def test_chat_media_enqueues_only_verified_video_and_never_implies_upload(self):
+        from fat_fish.core.identity import Role
+        from fat_fish.integrations import web_search
+
+        url = "https://www.bilibili.com/video/BV11TCgz8EFb"
+        cases = (
+            (f"看一下视频画面 {url}", None, "local-frames"),
+            (f"请转写原声 {url}", None, "local-media"),
+            (f"帮我精读这个视频 {url}", None, "local-media"),
+            (f"看一下视频画面 {url}。允许把这条公开视频画面样本发送给外部视觉模型", None, "frames"),
+            (f"请转写原声 {url}。允许发送开头音频样本给外部语音转写", None, "transcribe"),
+            (f"看一下视频画面 {url}。不要上传。允许发送画面样本给外部视觉模型", None, "local-frames"),
+            ("刚才这个视频的画面内容", (url, lambda: True), "local-frames"),
+            ("我想看看这个视频的画面内容", None, None),
+        )
+        evidence = json.dumps({"status": "partial", "source": {"kind": "video", "url": url},
+                               "authentication": "anonymous", "metadata": {"duration_seconds": 16,
+                               "parts": [{"number": 1, "cid": "25"}]}})
+        for index, (message, previous, expected) in enumerate(cases):
+            with self.subTest(message=message):
+                event = NativeEvent(platform="aiocqhttp", ident=str(index + 200), text=message)
+                event.set_extra("_ffa_message_event", convert(event))
+                event.set_extra("_ffa_platform_admission", SimpleNamespace(principal_id="owner", role=Role.OWNER))
+                event.set_extra("_ffa_qq_previous_card_read", previous)
+                queue = AsyncMock(return_value="已安排，完成后在这里回报。")
+                event.set_extra("_ffa_enqueue_bili_chat_media", queue)
+                request = SimpleNamespace(func_tool=None, system_prompt="")
+                with patch("fat_fish.integrations.bili_chat_video.focused_video_read",
+                           AsyncMock(return_value=evidence)):
+                    tool = web_search.offer_search(event, request, {}, resolved_key="", may_search=lambda: True)
+                    await web_search.read_requested_page(event, request, tool)
+                    await web_search.read_requested_page(event, request, tool)
+                if expected:
+                    queue.assert_awaited_once()
+                    document, mode, authorized = queue.await_args.args
+                    self.assertEqual(document["source"]["url"], url)
+                    self.assertEqual(mode, expected)
+                    self.assertTrue(authorized())
+                    self.assertIn("已安排，完成后在这里回报", request.system_prompt)
+                else:
+                    queue.assert_not_awaited()
+
     async def test_qq_quote_read_cancels_after_source_recall(self):
         from fat_fish.adapters.onebot_communication import OneBotCommunication
         from fat_fish.core.identity import Role

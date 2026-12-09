@@ -395,7 +395,7 @@ window.__ModuleLoader__.load({
     }
 
     const launchPlatforms=[["qq","QQ"],["lark","飞书"],["bilibili","Bilibili"]];
-    function ChatPanel({values,busy,submit,host,lifecycle,ownerReady,qqReady,snowOffline,platforms}) {
+    function ChatPanel({values,busy,submit,host,lifecycle,ownerReady,qqReady,snowOffline,snowReady,platforms}) {
       const [selected,setSelected]=useState(null);
       const configured=platforms?.configured || [];
       const selection=selected ?? platforms?.enabled ?? [];
@@ -410,8 +410,8 @@ window.__ModuleLoader__.load({
               lifecycle?.detail==="dashboard_port"?"AstrBot 管理端口不可绑定，请检查本机端口设置。":
               lifecycle?.state==="failed"?"服务操作未完成，请检查实例日志。":
               lifecycle?.detail==="snow_login"&&!qqReady?"肥鱼助手已运行，请在 SnowLuma 管理页连接 QQ。":
+              lifecycle?.detailMessage&&!snowReady?lifecycle.detailMessage:
               snowOffline?"SnowLuma 不在运行中。可以单独启动 SnowLuma，或勾选 QQ 后启动。":
-              lifecycle?.detail==="snow_unavailable"&&!qqReady?"SnowLuma 管理页暂未就绪。":
               values?.chat?(ownerReady?"肥鱼助手已运行，主人私聊可用。":"肥鱼助手已运行，正在等待主人私聊。"):
               "肥鱼助手尚未就绪或已关闭。"),
           h("fieldset",{className:"fb-platform-picker",disabled:operating||!platforms},
@@ -626,7 +626,8 @@ window.__ModuleLoader__.load({
       const saved=data?.state?.settings || legacyValues(data?.state?.status);
       const values=previewSettings(saved,pending);
       const legacy=!!saved && !data.state.settings;
-      const snowOffline=data?.health?.components?.some(item=>item.name==="SnowLuma 控制台"&&item.status==="offline");
+      const snowStatus=data?.health?.components?.find(item=>item.name==="SnowLuma 控制台")?.status;
+      const snowOffline=snowStatus==="offline";
       const qqExpected=data?.platforms?.enabled?.includes("qq");
       const readiness=(chat&&snowOffline&&qqExpected ? "SnowLuma 不在运行中，QQ 暂未连接。"
         : display(data?.state?.status?.owner)) || (!values?"正在连接肥鱼助手的设置服务。":"");
@@ -648,7 +649,7 @@ window.__ModuleLoader__.load({
       if (chat) return h("div",{className:"fb-page"},h("style",null,styles),
         h("header",{className:"fb-head"},h("h2",null,"聊天"),h("p",{className:"fb-muted"},"管理肥鱼助手在各平台共用的聊天设置。")),
         notice,h(ChatPanel,{values,busy,submit,lifecycle:data?.lifecycle,ownerReady:!!data?.state?.status&&!data.state.status.owner,qqReady:data?.health?.components?.some(item=>item.name==="QQ"&&item.status==="ready"),
-          platforms:data?.platforms,snowOffline:snowOffline&&qqExpected,host:async (action,values=[])=>{
+          platforms:data?.platforms,snowOffline:snowOffline&&qqExpected,snowReady:snowStatus==="ready",host:async (action,values=[])=>{
           setError("");setReceipt("");
           try {
             const requestAction=["start","restart"].includes(action)?action+"-selected":action;

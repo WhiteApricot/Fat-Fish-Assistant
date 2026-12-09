@@ -3,8 +3,10 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
+import subprocess
 import tempfile
 import time
 import zipfile
@@ -133,11 +135,33 @@ def webui_state(port):
                 if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
                     probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
                 probe.bind(('127.0.0.1', port))
-        except OSError:
-            return 'unverified'
+        except OSError as error:
+            return 'bind_denied' if getattr(error, 'winerror', None) == 10013 else 'unverified'
         return 'not_listening'
     finally:
         connection.close()
+
+
+def excluded_windows_port(port):
+    """Check the OS exclusion list before selecting another official launch port."""
+    if os.name != 'nt':
+        return False
+    try:
+        executable = Path(os.environ['SystemRoot']) / 'System32' / 'netsh.exe'
+        result = subprocess.run([str(executable), 'interface', 'ipv4', 'show', 'excludedportrange', 'protocol=tcp'],
+                                capture_output=True, timeout=4, creationflags=subprocess.CREATE_NO_WINDOW)
+    except (KeyError, OSError, TimeoutError, subprocess.TimeoutExpired):
+        return False
+    if result.returncode:
+        return False
+    ranges = re.findall(rb'^\s*(\d+)\s+(\d+)\s*\*?\s*$', result.stdout, re.MULTILINE)
+    return any(int(first) <= port <= int(last) for first, last in ranges)
+
+
+def available_loopback_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(('127.0.0.1', 0))
+        return check_port(probe.getsockname()[1])
 
 
 def webui_url(port):
@@ -216,6 +240,7 @@ def status(root, port, protocol):
     hints = {
         'not_listening': '查看官方 Launcher 的协议确认和启动信息，或核对 WebUI 端口。',
         'unexpected_http_service': '此端口响应与 SnowLuma WebUI 不符，请检查端口占用。',
+        'bind_denied': '无法绑定 SnowLuma 管理端口，请检查 Windows 的端口保留或占用。',
         'unverified': '暂时无法验证 WebUI，请检查官方窗口及回环设置。',
     }
     return {'webui': webui, 'webui_url': webui_url(port),
