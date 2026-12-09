@@ -83,13 +83,15 @@ def screenshot_time_valid(seconds, duration):
 
 
 async def read_video_screenshot(target, *, cid, duration, seconds, workspace):
-    from fat_fish.external_platform.bili_public_media import public_media_reference
+    from fat_fish.external_platform.bili_public_media import PublicMediaUnavailable, public_media_reference
 
     reference = public_media_reference(target, cid, duration)
     if reference is None or not screenshot_time_valid(seconds, duration) or not media_tools_configured():
         return {"status": "unavailable", "reason": "当前视频、时间点或本地抽帧环境不支持截图。"}, None
     try:
         image = await _finish_blocking_read(_capture_screenshot, reference, cid, duration, seconds, workspace)
+    except PublicMediaUnavailable as error:
+        return {"status": "unavailable", "failure_code": error.code, "reason": str(error)}, None
     except MediaSandboxUnavailable:
         return {"status": "unavailable", "reason": "本机隔离抽帧环境暂不可用，截图未生成。"}, None
     except (OSError, ValueError, subprocess.TimeoutExpired):

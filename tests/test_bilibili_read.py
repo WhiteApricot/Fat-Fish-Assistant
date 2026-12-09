@@ -8,6 +8,104 @@ from fat_fish.integrations.bilibili_read import article_evidence, claims, dynami
 
 
 class BilibiliReadTests(unittest.TestCase):
+    def test_public_screenshot_download_reports_bounded_causes_without_following_redirects(self):
+        import shutil
+        import subprocess
+        from tempfile import TemporaryDirectory
+
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("Node unavailable")
+        bridge = Path(__file__).resolve().parents[1] / "src/fat_fish/external_platform/bili_public_video.mjs"
+        with TemporaryDirectory() as directory:
+            tools = Path(directory)
+            (tools / "lib").mkdir()
+            requests_log = tools / "fixture-requests"
+            (tools / "lib/traffic.mjs").write_text("""
+import { appendFileSync } from 'node:fs'
+export function createTrafficGuard({transport}) {
+  let attempts = 0
+  return {fetch: async (address, options) => {
+    if (address !== 'https://www.bilibili.com/video/BV11TCgz8EFb') throw new Error('Unmetered request')
+    appendFileSync(process.env.FIXTURE_LOG, 'guard\\n')
+    if (++attempts === 2 && process.env.FIXTURE_CASE === 'cooldown')
+      throw Object.assign(new Error('test cooldown'), {code: 'BILI_TRAFFIC_PAUSED'})
+    const response = await transport(address, options)
+    return options.signal ? response : response.clone()
+  }}
+}
+""", encoding="utf-8")
+            (tools / "lib/bili-api.mjs").write_text("""
+export async function apiGet(address) {
+  if (new URL(address).pathname === '/x/web-interface/view')
+    return process.env.FIXTURE_CASE === 'limited' ? {code: -412} : {
+      code: 0, data: {bvid: 'BV11TCgz8EFb', cid: 25, duration: 16, pages: [{cid: 25}]},
+    }
+  return process.env.FIXTURE_CASE === 'segmented' ? {code: 0, data: {dash: {}}} : {
+    code: 0, data: {durl: [{url: 'https://sample.bilivideo.com/exact',
+      backup_url: ['https://backup.bilivideo.cn/exact'],
+      size: process.env.FIXTURE_CASE === 'over_budget' ? 15000000 : 12}]},
+  }
+}
+""", encoding="utf-8")
+            preflight = tools / "transport.mjs"
+            preflight.write_text("""
+import { appendFileSync } from 'node:fs'
+globalThis.fetch = async (address, options) => {
+  const primary = address === 'https://sample.bilivideo.com/exact'
+  if ((!primary && address !== 'https://backup.bilivideo.cn/exact') || options.redirect !== 'manual' ||
+      new Headers(options.headers).get('range') !== 'bytes=0-' || new Headers(options.headers).has('cookie'))
+    throw new Error('Incorrect request scope')
+  appendFileSync(process.env.FIXTURE_LOG, primary ? 'primary\\n' : 'backup\\n')
+  const mode = process.env.FIXTURE_CASE
+  if (mode === 'redirect') {
+    return new Response('discard this response', {status: 302, headers: {location: 'https://example.test/should-not-appear'}})
+  }
+  if (mode === 'wrong_signed_url') {
+    return new Response('discard this response', {status: 302, headers: {location: 'https://backup.bilivideo.cn/exact?different=1'}})
+  }
+  if (primary && mode === 'rejected')
+    return new Response(null, {status: 403, headers: {location: 'https://backup.bilivideo.cn/exact'}})
+  if ((primary && ['backup','cooldown'].includes(mode)) || mode === 'chain')
+    return new Response('discard this response', {status: 302, headers: {location: 'https://backup.bilivideo.cn/exact'}})
+  return new Response(Buffer.from('0000ftyp----'), {status: 206, headers: {
+    'content-type': 'video/mp4', 'content-length': '12', 'content-range': 'bytes 0-11/12',
+  }})
+}
+""", encoding="utf-8")
+            samples = {
+                "redirect": ("media_redirect", ["guard", "primary"]),
+                "wrong_signed_url": ("media_redirect", ["guard", "primary"]),
+                "chain": ("media_redirect", ["guard", "primary", "guard", "backup"]),
+                "cooldown": ("platform_restricted", ["guard", "primary", "guard"]),
+                "rejected": ("platform_restricted", ["guard", "primary"]),
+                "limited": ("platform_restricted", []),
+                "segmented": ("progressive_unavailable", []),
+                "over_budget": ("over_budget", []),
+                "valid": (None, ["guard", "primary"]),
+                "backup": (None, ["guard", "primary", "guard", "backup"]),
+            }
+            for mode, (error, expected_requests) in samples.items():
+                with self.subTest(mode=mode):
+                    requests_log.write_text("", encoding="utf-8")
+                    result = subprocess.run(
+                        [node, "--import", preflight.as_uri(), str(bridge), str(tools), "BV11TCgz8EFb", "25", "16", directory],
+                        env={**os.environ, "FIXTURE_CASE": mode, "FIXTURE_LOG": str(requests_log)},
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=12,
+                    )
+                    self.assertNotIn(b"should-not-appear", result.stdout + result.stderr)
+                    self.assertEqual(requests_log.read_text(encoding="utf-8").splitlines(), expected_requests)
+                    file = tools / "public.mp4"
+                    if error:
+                        self.assertEqual(result.returncode, 3)
+                        self.assertEqual(json.loads(result.stdout), {"error": error})
+                        self.assertFalse(file.exists())
+                    else:
+                        self.assertEqual(result.returncode, 0)
+                        self.assertEqual(json.loads(result.stdout)["bytes"], 12)
+                        self.assertEqual(file.read_bytes(), b"0000ftyp----")
+                        file.unlink()
+
     def test_screenshot_decodes_one_time_point_and_verifies_image_bounds(self):
         from io import BytesIO
         from pathlib import Path
@@ -82,19 +180,26 @@ class BilibiliReadTests(unittest.TestCase):
     def test_screenshot_distinguishes_local_isolation_from_missing_image(self):
         import asyncio
         from fat_fish.external_platform.bili_media import MediaSandboxUnavailable, read_video_screenshot
+        from fat_fish.external_platform.bili_public_media import PublicMediaUnavailable
 
         url = "https://www.bilibili.com/video/BV11TCgz8EFb"
         with patch("fat_fish.external_platform.bili_media.media_tools_configured", return_value=True), \
                 patch("fat_fish.external_platform.bili_media._capture_screenshot",
-                      side_effect=[MediaSandboxUnavailable("guest refused"), ValueError("invalid JPEG")]):
+                      side_effect=[MediaSandboxUnavailable("guest refused"), ValueError("invalid JPEG"),
+                                   PublicMediaUnavailable("media_redirect")]):
             local, local_image = asyncio.run(read_video_screenshot(url, cid="25", duration=16, seconds=6,
                                                                   workspace=Path(".")))
             sample, sample_image = asyncio.run(read_video_screenshot(url, cid="25", duration=16, seconds=6,
                                                                     workspace=Path(".")))
+            redirected, redirected_image = asyncio.run(read_video_screenshot(url, cid="25", duration=16, seconds=6,
+                                                                             workspace=Path(".")))
         self.assertIn("本机隔离抽帧环境", local["reason"])
         self.assertIn("没能从该视频取得", sample["reason"])
         self.assertIsNone(local_image)
         self.assertIsNone(sample_image)
+        self.assertEqual(redirected["failure_code"], "media_redirect")
+        self.assertIn("重定向", redirected["reason"])
+        self.assertIsNone(redirected_image)
 
     def test_windows_media_configuration_requires_explicit_pins(self):
         import os

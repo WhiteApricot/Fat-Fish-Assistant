@@ -10,52 +10,99 @@ const [, , tools, bvid, cid, seconds, directory] = process.argv
 const duration = Number(seconds)
 const maxBytes = 12 * 1024 * 1024
 const ref = 'https://www.bilibili.com/video/' + bvid
-if (!path.isAbsolute(tools) || !path.isAbsolute(directory) || !/^BV[A-Za-z0-9]{10}$/.test(bvid ?? '') ||
+if (!path.isAbsolute(tools ?? '') || !path.isAbsolute(directory ?? '') || !/^BV[A-Za-z0-9]{10}$/.test(bvid ?? '') ||
     !/^[1-9][0-9]{0,23}$/.test(cid ?? '') || !Number.isSafeInteger(duration) || duration < 1 || duration > 90)
   process.exit(2)
 
+class PublicMediaError extends Error {}
+const stop = reason => { throw new PublicMediaError(reason) }
+const restricted = code => [-412, -352, -799, -509, -10403, -101, -403, 401, 403, 412, 429].includes(code)
+const redirected = status => [301, 302, 303, 307, 308].includes(status)
+const safeBackup = value => {
+  try { return safeMediaURL(value) } catch { return null }
+}
+let phase = 'tool_unavailable'
+
 try {
   const load = relative => import(pathToFileURL(path.join(tools, relative)).href)
-  const [{ apiGet }, { guardedFetch }] = await Promise.all([load('lib/bili-api.mjs'), load('lib/traffic.mjs')])
+  const [{ apiGet }, { createTrafficGuard }] = await Promise.all([load('lib/bili-api.mjs'), load('lib/traffic.mjs')])
   const fetch = globalThis.fetch
-  globalThis.fetch = (address, options = {}) => {
+  let platformBlocked = false
+  globalThis.fetch = async (address, options = {}) => {
     const url = new URL(address)
     const headers = new Headers(options.headers)
     if (url.origin !== 'https://api.bilibili.com' ||
         (options.method ?? 'GET').toUpperCase() !== 'GET' || headers.has('cookie') || headers.has('authorization'))
-      throw new Error('Public media request scope changed')
-    return fetch(address, { ...options, redirect: 'error' })
+      stop('unsafe_source')
+    const response = await fetch(address, { ...options, redirect: 'error' })
+    if (restricted(response.status)) platformBlocked = true
+    return response
   }
   const api = 'https://api.bilibili.com'
   const headers = { referer: ref, 'user-agent': 'Mozilla/5.0 FFA media' }
+  phase = 'metadata_unavailable'
   const view = await apiGet(api + '/x/web-interface/view?bvid=' + bvid, headers, { noCache: true })
+  if (platformBlocked || restricted(view.code)) stop('platform_restricted')
+  if (view.code !== 0) stop(phase)
   const source = view.data
-  if (view.code !== 0 || source?.bvid !== bvid || String(source.cid) !== cid ||
+  if (source?.bvid !== bvid || String(source.cid) !== cid ||
       source.duration !== duration || !Array.isArray(source.pages) || source.pages.length !== 1 ||
-      String(source.pages[0]?.cid) !== cid) throw new Error('Public media target changed')
+      String(source.pages[0]?.cid) !== cid) stop('source_changed')
 
+  phase = 'playback_unavailable'
   const query = new URLSearchParams({ bvid, cid, qn: '32', fnval: '1', platform: 'html5' })
   const play = await apiGet(api + '/x/player/playurl?' + query, headers, { noCache: true })
+  if (platformBlocked || restricted(play.code)) stop('platform_restricted')
+  if (play.code !== 0) stop(phase)
+  if (play.data?.is_preview) stop('preview_only')
   const entries = play.data?.durl
   const item = Array.isArray(entries) && entries.length === 1 ? entries[0] : null
-  const endpoint = item && safeMediaURL(item.url)
-  if (play.code !== 0 || play.data?.is_preview || !item || !endpoint ||
-      !Number.isSafeInteger(item.size) || item.size < 8 || item.size > maxBytes)
-    throw new Error('Exact progressive public media unavailable')
+  if (!item || !Number.isSafeInteger(item.size) || item.size < 8) stop('progressive_unavailable')
+  if (item.size > maxBytes) stop('over_budget')
+  phase = 'unsafe_source'
+  const endpoint = safeMediaURL(item.url)
+  if (!endpoint) stop(phase)
 
-  globalThis.fetch = (address, options = {}) => {
-    const candidate = new URL(address)
-    const supplied = new Headers(options.headers)
-    if (candidate.href !== endpoint || (options.method ?? 'GET').toUpperCase() !== 'GET' ||
-        supplied.has('cookie') || supplied.has('authorization')) throw new Error('Public CDN scope changed')
-    return fetch(address, { ...options, redirect: 'error' })
+  const backups = new Set((Array.isArray(item.backup_url) ? item.backup_url.slice(0, 8) : [])
+    .map(safeBackup).filter(url => url && url !== endpoint))
+  let requestedCDN = endpoint
+  // BiliWhale only charges bilibili.com routes. The canonical video route is
+  // the ledger key; the transport can contact only the exact selected CDN.
+  const guard = createTrafficGuard({
+    directory: path.join(process.env.USERPROFILE || process.env.HOME || '', '.bili-ai'),
+    transport: (address, options = {}) => {
+      const supplied = new Headers(options.headers)
+      if (address !== ref || (options.method ?? 'GET').toUpperCase() !== 'GET' ||
+          supplied.has('cookie') || supplied.has('authorization')) stop('unsafe_source')
+      return fetch(requestedCDN, { ...options, redirect: 'manual' })
+    },
+  })
+  // A download owns its response body. The signal also keeps the shared guard
+  // from cloning streaming GETs, so cancelling a redirect body cannot wait on a tee.
+  const signal = AbortSignal.timeout(20_000)
+  const download = () => guard.fetch(ref, { headers: { ...headers, range: 'bytes=0-' }, signal })
+  phase = 'download_unavailable'
+  let response = await download()
+  if (redirected(response.status)) {
+    const backup = safeBackup(response.headers.get('location'))
+    await response.body?.cancel()
+    if (!backups.has(backup)) stop('media_redirect')
+    requestedCDN = backup
+    response = await download()
   }
-  const response = await guardedFetch(endpoint, { headers: { ...headers, range: 'bytes=0-' } })
+  if (restricted(response.status)) stop('platform_restricted')
+  if (response.status >= 300 && response.status < 400) stop('media_redirect')
+  if (response.status !== 200 && response.status !== 206) stop(phase)
+  phase = 'invalid_media'
   const bounded = mediaStream(response, item.size, maxBytes)
   await pipeline(Readable.fromWeb(bounded.body), createWriteStream(path.join(directory, 'public.mp4'), {
     flags: 'wx', mode: 0o600,
   }))
   console.log(JSON.stringify({ bvid, cid, duration, bytes: item.size }))
-} catch {
+} catch (error) {
+  const reason = error instanceof PublicMediaError ? error.message
+    : error?.code === 'BILI_TRAFFIC_PAUSED' ? 'platform_restricted'
+      : error?.name === 'TimeoutError' ? 'download_timeout' : phase
+  console.log(JSON.stringify({ error: reason }))
   process.exitCode = 3
 }
