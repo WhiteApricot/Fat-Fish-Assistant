@@ -33,6 +33,11 @@ _BILI_DIRECT_READ = re.compile(
     r"(?:(?:请|麻烦)\s*)?(?:帮我\s*)?(?:(?:重新|再)\s*)?(?:读(?:一下|一读)|看(?:一看|一下|看)|打开)"
     r"(?:\s*(?:这个|这条|这段|这篇|该)(?:B\s*站)?(?:视频|动态|专栏|链接)?)?", re.I,
 )
+_BILI_SUMMARY_CLAUSE = re.compile(
+    r"(?:说(?:说|一下|[一两二三四五1-5]+句)?|讲(?:讲|一下)?|总结(?:一下)?|概括(?:一下)?)"
+    r"\s*(?:(?:它|这个视频)(?:讲|说)(?:了)?(?:些什么|什么|啥)|(?:主要)?内容|大意)?(?:吧|呢)?",
+    re.I,
+)
 _BILI_CONTENT_QUESTION = re.compile(
     r"(?:(?:这|这个|这条|这段|这篇)(?:B\s*站)?(?:视频|动态|专栏|链接)?)"
     r"\s*(?:是(?:个)?(?:什么|啥)|(?:讲|说|介绍)(?:了|的|的是)?(?:些什么|什么|些啥|啥))(?:啊|呀|呢|吗)?",
@@ -62,7 +67,11 @@ def explicit_link_read(text):
         return False
     if _READ_INTENT.search(text):
         return True
-    return bool(len(urls) == 1 and bilibili_read.claims(urls[0]) and _BILI_DIRECT_READ.fullmatch(question))
+    if len(urls) != 1 or not bilibili_read.claims(urls[0]):
+        return False
+    first, *rest = re.split(r"[，,。；;]", question, maxsplit=1)
+    return bool(_BILI_DIRECT_READ.fullmatch(first.strip())
+                and (not rest or _BILI_SUMMARY_CLAUSE.fullmatch(rest[0].strip())))
 
 
 def read_answer(content):
@@ -168,6 +177,11 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
     has_current_link = URL.search(current_text) is not None
     source_permission = None
     follows_card = False
+    reads_quoted_card = False
+    first_clause = re.split(r"[，,。；;]", question, maxsplit=1)[0].strip()
+    refreshes_card_evidence = (bool(focus) and not _SEARCH_INTENT.search(question)
+                               and first_clause.startswith(("重新", "再"))
+                               and _BILI_DIRECT_READ.fullmatch(first_clause) is not None)
     if qq_private and not has_current_link and (quoted_card := event.get_extra("_ffa_verified_qq_quote_card")):
         link, verify = quoted_card
         if public_url(link) and bilibili_read.claims(link) and verify():
@@ -175,8 +189,10 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
             if (quote_read or _BILI_CONTENT_QUESTION.fullmatch(question)
                     or focus and not _SEARCH_INTENT.search(question)):
                 urls, explicit_read, source_permission = (link,), quote_read, verify
+                reads_quoted_card = True
+                event.set_extra("_ffa_qq_card_followup_authorized", verify)
     if (qq_private and not has_current_link and not getattr(source, "reply_to", None)
-            and not getattr(source, "media", ()) and is_card_followup(question)
+            and not getattr(source, "media", ()) and (is_card_followup(question) or refreshes_card_evidence)
             and (previous_card := event.get_extra("_ffa_qq_previous_card_read"))):
         link, verify = previous_card
         if (reference := bilibili_read.resolve(link)) is not None and reference.kind == "video" and verify():
@@ -340,7 +356,7 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
                 wants_subtitles = "subtitles" in focus
                 if verified_video:
                     event.set_extra("_ffa_bili_read_video", wants_subtitles)
-                    if ((reads_native_card or follows_card) and allowed()
+                    if ((reads_native_card or reads_quoted_card or follows_card) and allowed()
                             and payload.get("status") in {"partial", "complete"}):
                         event.set_extra("_ffa_qq_card_read_receipt", (reference.url, follows_card))
                     if (account_reads and (follows_card or not focus and (

@@ -4,6 +4,7 @@ import re
 from collections import OrderedDict
 from dataclasses import dataclass
 from time import monotonic
+from typing import Callable
 from urllib.parse import parse_qs, urlsplit
 
 from fat_fish.integrations.bilibili_read import resolve
@@ -28,6 +29,7 @@ class CardRead:
     url: str
     inputs: tuple
     expires: float
+    source_allowed: Callable[[], bool] | None = None
 
 
 class RecentCardReads:
@@ -46,9 +48,9 @@ class RecentCardReads:
         return turn, previous if previous and self.current(previous) else None
 
     def current(self, read):
-        return self.clock() < read.expires
+        return self.clock() < read.expires and (read.source_allowed is None or read.source_allowed())
 
-    def remember(self, scope, turn, url, inputs, previous=None):
+    def remember(self, scope, turn, url, inputs, previous=None, *, source_allowed=None):
         reference = resolve(url)
         if (self.entries.get(scope, (None,))[0] is not turn or reference is None
                 or reference.kind != "video" or not inputs):
@@ -58,7 +60,7 @@ class RecentCardReads:
                 return
             read = previous
         else:
-            read = CardRead(reference.url, tuple(inputs), self.clock() + 120)
+            read = CardRead(reference.url, tuple(inputs), self.clock() + 120, source_allowed)
         self.entries[scope] = (turn, read)
 
 

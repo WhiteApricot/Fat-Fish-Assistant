@@ -165,6 +165,14 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
         history.remember(scope, followed, url, ("late-finish",), previous)
         self.assertIsNone(history.begin(scope)[1])
 
+        permit = [True]
+        turn, _ = history.begin(scope)
+        history.remember(scope, turn, url, ("quote",), source_allowed=lambda: permit[0])
+        quoted = history.entries[scope][1]
+        self.assertTrue(history.current(quoted))
+        permit[0] = False
+        self.assertIsNone(history.begin(scope)[1])
+
     async def test_qq_card_then_short_followup_reads_the_same_bv_with_recall_checks(self):
         from fat_fish.communication.model import ChatKind
         from fat_fish.core.identity import Role
@@ -209,7 +217,15 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
             expand.assert_awaited_once()
 
             linked = (url, lambda: unrevoked[0])
-            for question in ("求笑点解析", "帮我解释一下这段视频的笑点", "这个梗是什么"):
+            quote, quote_request, quote_state = entry(
+                "重新看一下这个视频，说一两句它讲了什么", _ffa_verified_qq_quote_card=linked,
+            )
+            tool = web_search.offer_search(quote, quote_request, {}, may_search=lambda: True, resolved_key="")
+            self.assertIsNotNone(tool)
+            await web_search.read_requested_page(quote, quote_request, tool)
+            self.assertEqual(quote_state["_ffa_qq_card_read_receipt"], (url, False))
+            self.assertIs(quote_state["_ffa_qq_card_followup_authorized"], linked[1])
+            for question in ("求笑点解析", "帮我解释一下这段视频的笑点", "这个梗是什么", "这个笑点在哪？"):
                 with self.subTest(question=question):
                     event, request, state = entry(question, _ffa_qq_previous_card_read=linked)
                     tool = web_search.offer_search(event, request, {}, may_search=lambda: True, resolved_key="")
@@ -220,7 +236,17 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("只回答这条视频", request.system_prompt)
                     self.assertNotIn("上次留存的字幕", request.system_prompt)
             expand.assert_awaited_once()
-            for question in ("晚安", "请再搜一下这个梗"):
+            event, request, state = entry("重新看一下，看看评论区最好笑的评论是啥",
+                                          _ffa_qq_previous_card_read=linked)
+            with patch("fat_fish.integrations.bili_chat_video.focused_video_read",
+                       new=AsyncMock(return_value=evidence)) as focused:
+                tool = web_search.offer_search(event, request, {}, may_search=lambda: True, resolved_key="")
+                self.assertIsNotNone(tool)
+                await web_search.read_requested_page(event, request, tool)
+                focused.assert_awaited_once()
+                self.assertEqual(focused.await_args.args, (url, frozenset({"comments"}), 1))
+                self.assertEqual(state["_ffa_qq_card_read_receipt"], (url, True))
+            for question in ("晚安", "请再搜一下这个梗", "其他视频的评论区最好笑的评论是啥"):
                 event, request, _ = entry(question, _ffa_qq_previous_card_read=linked)
                 self.assertIsNone(web_search.offer_search(event, request, {}, may_search=lambda: True, resolved_key=""))
             event, request, state = entry("求笑点解析", _ffa_qq_previous_card_read=linked)

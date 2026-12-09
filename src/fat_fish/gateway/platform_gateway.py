@@ -4043,7 +4043,9 @@ class PlatformGateway:
             inputs = tuple(item.message for item in turn.items) if turn else (source_message,)
             previous = previous_qq_read if followed_previous else None
             if not followed_previous or previous is not None and previous_qq_read_allowed():
-                self._qq_card_reads.remember(qq_card_scope, qq_card_turn, url, inputs, previous)
+                verifier = event.get_extra("_ffa_qq_card_followup_authorized") if not followed_previous else None
+                self._qq_card_reads.remember(qq_card_scope, qq_card_turn, url, inputs, previous,
+                                             source_allowed=verifier)
 
         publication_photo_candidate = None
 
