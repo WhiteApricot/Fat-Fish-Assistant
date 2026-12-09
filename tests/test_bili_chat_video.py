@@ -46,8 +46,19 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
     def test_video_model_part_must_be_a_supported_integer(self):
         value = {"intent": "evidence", "fields": ["subtitles"], "local_fallback": False, "part": 2}
         self.assertEqual(web_search._parse_bili_video_intent(value),
-                         ("evidence", frozenset({"subtitles"}), False, 2))
+                         ("evidence", frozenset({"subtitles"}), False, 2, frozenset()))
         self.assertIsNone(web_search._parse_bili_video_intent({**value, "part": True}))
+
+    def test_comment_chat_evidence_preserves_text_and_projects_requested_details(self):
+        row = {"id": "123", "text": "难道是我派的活吗", "reply_count": 4}
+        evidence = {"comments": {"status": "sampled", "items": [row], "reported_total": 6}}
+        ordinary = web_search._bili_chat_video_evidence(evidence, frozenset())
+        self.assertEqual(ordinary["comments"]["items"], [{"text": row["text"]}])
+        self.assertNotIn("reported_total", ordinary["comments"])
+        breakdown = web_search._bili_chat_video_evidence(evidence, frozenset({"counts"}))
+        self.assertEqual(breakdown["comments"]["reported_total"], 6)
+        self.assertNotIn("id", breakdown["comments"]["items"][0])
+        self.assertEqual(evidence["comments"]["items"], [row])
 
     def test_missing_subtitles_proposes_only_configured_samples_without_claiming_media(self):
         document = {**PUBLIC_META, "metadata": {"parts": [{"number": 1, "duration_seconds": 86}]}}

@@ -61,6 +61,82 @@ class BiliWhaleReceiptTests(unittest.TestCase):
                                  {"status": "not_submitted", "reason": "profile_of_tool"})
                 self.assertFalse(marker.exists())
 
+    def test_delegated_reply_uses_core_policy_without_modifying_native_settings(self):
+        import json
+        from pathlib import Path
+        import shutil
+        import subprocess
+        import tempfile
+
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("Node is unavailable")
+        bridge = Path(__file__).resolve().parents[1] / "src/fat_fish/external_platform/bili_comment_post.mjs"
+        with tempfile.TemporaryDirectory() as folder:
+            tools = Path(folder)
+            (tools / "lib").mkdir()
+            (tools / "commands").mkdir()
+            original = '{"listen":{"oncePerPerson":true,"dm":true},"risk":{"writeDaily":9}}'
+            config = tools / "tool-config.json"
+            config.write_text(original, encoding="utf-8")
+            history = tools / "replied.json"
+            history.write_text('{"byUid":{"44":[{"previous":true}]}}', encoding="utf-8")
+            (tools / "lib/config.mjs").write_text("""
+import { readFileSync } from 'node:fs'
+const settings = JSON.parse(readFileSync(new URL('../tool-config.json', import.meta.url)))
+export const config = () => settings
+""", encoding="utf-8")
+            (tools / "lib/json-exact.mjs").write_text("export const exactJson = r => r.json()\n", encoding="utf-8")
+            command = tools / "commands/comment.mjs"
+            command.write_text("""
+import { readFileSync } from 'node:fs'
+import { config } from '../lib/config.mjs'
+const history = JSON.parse(readFileSync(new URL('../replied.json', import.meta.url)))
+const opts = config()
+if (opts.listen.oncePerPerson && history.byUid['44'].length) process.exit(2)
+if (opts.listen.dm !== true || opts.risk.writeDaily !== 9) process.exit(2)
+const arg = name => process.argv[process.argv.indexOf('--' + name) + 1]
+const csrf = '1234567890abcdef1234567890abcdef'
+const headers = {cookie: 'bili_jct=' + csrf}
+await fetch('https://api.bilibili.com/x/web-interface/nav', {headers})
+const body = new URLSearchParams({type: arg('type'), oid: arg('oid'), message: arg('message'), plat: '1',
+    csrf, root: arg('root'), parent: arg('parent')}).toString()
+await fetch('https://api.bilibili.com/x/v2/reply/add', {method: 'POST', headers, body})
+""", encoding="utf-8")
+            bare = subprocess.run([node, str(command)], capture_output=True, timeout=10)
+            self.assertEqual(bare.returncode, 2)
+            preflight = tools / "transport.mjs"
+            preflight.write_text("""
+globalThis.fetch = async (url, options) => {
+  const endpoint = new URL(url)
+  if (endpoint.pathname === '/x/web-interface/nav')
+    return Response.json({code: 0, data: {isLogin: true, mid: 42}})
+  const body = new URLSearchParams(options.body)
+  if (endpoint.pathname !== '/x/v2/reply/add' || body.get('root') !== '28' || body.get('parent') !== '28')
+    throw new Error('Incorrect top-level reply coordinates')
+  console.warn('mock POST')
+  return Response.json({code: 0, data: {rpid_str: '60'}})
+}
+""", encoding="utf-8")
+            request = {"jsonrpc": "2.0", "id": 1, "method": "comment/submit", "params": {
+                "target": "https://www.bilibili.com/video/BV11TCgz8EFb", "oid": "5678", "type": 1,
+                "body": "fixture reply", "root": "28", "parent": "28",
+            }}
+            for allowed in (False, True):
+                with self.subTest(allowed=allowed):
+                    decision = {"jsonrpc": "2.0", "id": "authorize", "result": allowed}
+                    process = subprocess.run([node, "--import", preflight.as_uri(), str(bridge), str(tools), "42"],
+                                             input=json.dumps(request) + "\n" + json.dumps(decision) + "\n",
+                                             text=True, capture_output=True, timeout=12)
+                    self.assertEqual(process.returncode, 0, process.stderr)
+                    authorize, receipt = [json.loads(line) for line in process.stdout.splitlines()]
+                    self.assertEqual((authorize["method"], authorize["params"]), ("comment/authorize", {"uid": "42"}))
+                    expected = {"id": "60"} if allowed else {"status": "not_submitted", "reason": "preflight"}
+                    self.assertEqual(receipt["result"], expected)
+                    self.assertEqual("mock POST" in process.stderr, allowed)
+            self.assertEqual(config.read_text(encoding="utf-8"), original)
+            self.assertEqual(json.loads(history.read_text(encoding="utf-8")), {"byUid": {"44": [{"previous": True}]}})
+
     def test_dynamic_submission_accepts_exact_native_id_and_rejects_conflicting_alias(self):
         import json
         import os

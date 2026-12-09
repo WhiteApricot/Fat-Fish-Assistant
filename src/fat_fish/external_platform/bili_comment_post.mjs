@@ -22,6 +22,12 @@ if (!(video && intent.type === 1) && !(dynamic && [11, 17].includes(intent.type)
 
 const script = path.join(tools, 'commands', 'comment.mjs')
 const { exactJson } = await import(pathToFileURL(path.join(tools, 'lib', 'json-exact.mjs')).href)
+if (intent.parent !== null) {
+  // Core has already reserved and rate-checked this reply. Use its reply policy
+  // in this worker while keeping the pinned tool's traffic and quota checks.
+  const { config } = await import(pathToFileURL(path.join(tools, 'lib', 'config.mjs')).href)
+  config().listen.oncePerPerson = false
+}
 const realFetch = globalThis.fetch
 let loginCookie
 let attempted = false
