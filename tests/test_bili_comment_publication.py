@@ -195,8 +195,8 @@ class ReplyCandidateEvidenceTests(unittest.IsolatedAsyncioTestCase):
                     "metadata": {"aid": "123"}, "description": prose, "text": "无关字幕"}
         read = AsyncMock(return_value=json.dumps(document))
         unavailable = {"reason": "mention_evidence_unavailable", "unavailable": ["description"]}
-        with patch("fat_fish.external_platform.bili_reply_candidates.read_target", read), patch(
-            "fat_fish.external_platform.bili_reply_candidates.focused_video_read", AsyncMock(),
+        with patch("fat_fish.integrations.bilibili_read.read_target", read), patch(
+            "fat_fish.integrations.bilibili_read.read_public_video_subtitle_part", AsyncMock(),
         ) as other_reader:
             async def fetch(fetch_allowed=True):
                 return await read_mention_context(reference.url, proof, AsyncMock(return_value=True),
@@ -216,6 +216,27 @@ class ReplyCandidateEvidenceTests(unittest.IsolatedAsyncioTestCase):
                 read.return_value = json.dumps({**document, **invalid})
                 self.assertEqual(await fetch(), unavailable)
             other_reader.assert_not_awaited()
+
+    async def test_native_mention_classification_logs_only_typed_failure_reason(self):
+        from fat_fish.external_platform.bili_reply_candidates import classify_reply_mention
+
+        proof = {"target": "https://www.bilibili.com/video/BV11TCgz8EFb",
+                 "candidate": {"trigger": "verified_mention", "text": "可以说说简介里的题目吗"}}
+        provider = SimpleNamespace(text_chat=AsyncMock())
+        core = SimpleNamespace(get_using_provider_async=AsyncMock(return_value=provider))
+        outcomes = (("provider_error", OSError("异常正文不入日志")),
+                    ("model_timeout", TimeoutError("异常正文不入日志")),
+                    ("invalid_schema", SimpleNamespace(completion_text="模型原文不入日志")))
+        for reason, value in outcomes:
+            with self.subTest(reason=reason), self.assertLogs("fat_fish.external_platform.bili_reply_candidates") as log:
+                provider.text_chat.side_effect = (value,)
+                self.assertIsNone(await classify_reply_mention(core, "verified-origin", proof))
+                self.assertIn(reason, log.output[0])
+                self.assertNotIn("不入日志", log.output[0])
+        core.get_using_provider_async.return_value = None
+        with self.assertLogs("fat_fish.external_platform.bili_reply_candidates") as log:
+            self.assertIsNone(await classify_reply_mention(core, "verified-origin", proof))
+        self.assertIn("model_unavailable", log.output[0])
 
     async def test_mention_uses_bounded_anonymous_subtitles_with_end_cues(self):
         from dataclasses import asdict

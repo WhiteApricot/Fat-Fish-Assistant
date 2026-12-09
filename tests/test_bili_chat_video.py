@@ -67,6 +67,52 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requested["comments"]["page"], 1)
         self.assertEqual(evidence["comments"]["items"], [row])
 
+    async def test_linked_private_description_uses_same_public_evidence_without_automatic_subtitles(self):
+        class FunctionTool:
+            def __init__(self, name, **options):
+                self.name = name
+
+        module = ModuleType("astrbot.core.agent.tool")
+        module.FunctionTool = FunctionTool
+        module.ToolSet = list
+        for fields in (["description"], ["description", "subtitles"]):
+            with self.subTest(fields=fields):
+                question = "你能看到简介里的任务不？能的话做一下试试。"
+                if "subtitles" in fields:
+                    question += "另外告诉我字幕最后一句是什么。"
+                text = f"{TARGET} {question}"
+                source = SimpleNamespace(text=text, conversation=SimpleNamespace(
+                    storage_key="qq", kind=ChatKind.PRIVATE, provider=SimpleNamespace(platform="qq"),
+                ))
+                state = {"_ffa_message_event": source,
+                         "_ffa_platform_admission": SimpleNamespace(principal_id="owner", role=Role.OWNER)}
+                event = SimpleNamespace(message_str=text, unified_msg_origin="qq:private", get_extra=state.get,
+                                        set_extra=state.__setitem__)
+                request = SimpleNamespace(func_tool=None, system_prompt="", contexts=[])
+                model = AsyncMock(return_value=SimpleNamespace(completion_text=json.dumps({
+                    "intent": "evidence", "fields": fields, "local_fallback": False,
+                })))
+                core = SimpleNamespace(get_using_provider_async=AsyncMock(return_value=SimpleNamespace(text_chat=model)))
+                metadata = AsyncMock(return_value=json.dumps({
+                    **PUBLIC_META, "authentication": "anonymous", "description": "简介里的题目：猜一种海洋动物。",
+                }))
+                subtitles = AsyncMock(return_value={
+                    "subtitles": {"sample_lines": 1, "sample": [{"text": "这是另外请求的字幕。"}]},
+                })
+                with patch.dict(sys.modules, {module.__name__: module}), patch.object(
+                    web_search, "bind_native_tool",
+                ), patch.object(bilibili_read, "read_target", metadata), patch.object(
+                    bilibili_read, "read_public_video_subtitle_part", subtitles,
+                ):
+                    await web_search.prepare_bili_video_intent(core, event, request)
+                    tool = web_search.offer_search(event, request, {}, may_search=lambda: True, resolved_key="")
+                    await web_search.read_requested_page(event, request, tool)
+                metadata.assert_awaited_once_with(TARGET, public_only=True)
+                self.assertEqual(subtitles.await_count, int("subtitles" in fields))
+                self.assertIn("简介里的题目：猜一种海洋动物。", request.system_prompt)
+                self.assertIn("不能用字幕、标题或旧记忆冒充简介", request.system_prompt)
+                self.assertEqual("这是另外请求的字幕。" in request.system_prompt, "subtitles" in fields)
+
     def test_missing_subtitles_proposes_only_configured_samples_without_claiming_media(self):
         document = {**PUBLIC_META, "metadata": {"parts": [{"number": 1, "duration_seconds": 86}]}}
         fallback = bili_chat_video.media_fallback_for_unsubtitled_video
