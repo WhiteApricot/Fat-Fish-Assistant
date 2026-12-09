@@ -75,13 +75,15 @@ class DshLauncher:
 
 
 def configured_dsh(*, scratch_root, public_voice=None):
-    """Load an audited Linux launcher, optionally hosted by WSL on Windows."""
+    """Load an audited platform-specific isolated SDK."""
     environment_override = (os.getenv("FFA_DSH_READONLY_LAUNCHER")
                             or os.getenv("FFA_DSH_READONLY_LAUNCHER_SHA256")
-                            or (sys.platform == "win32" and os.getenv("FFA_DSH_WSL_DISTRO")))
+                            or (sys.platform == "win32" and (os.getenv("FFA_DSH_WSL_DISTRO")
+                                                            or os.getenv("FFA_DSH_WINDOWS_ASAR_SHA256"))))
     get = os.getenv if environment_override else profile_settings(scratch_root, sys.platform).get
     distro = get("FFA_DSH_WSL_DISTRO") if sys.platform == "win32" else None
-    if not sys.platform.startswith("linux") and not distro:
+    windows_digest = get("FFA_DSH_WINDOWS_ASAR_SHA256") if sys.platform == "win32" else None
+    if not sys.platform.startswith("linux") and not distro and not windows_digest:
         return None
     launcher = get("FFA_DSH_READONLY_LAUNCHER")
     digest = get("FFA_DSH_READONLY_LAUNCHER_SHA256")
@@ -101,7 +103,14 @@ def configured_dsh(*, scratch_root, public_voice=None):
     if scoped not in {"0", "1"}:
         raise ValueError("Invalid DSH scoped evidence setting")
     wsl_timing = None
-    if distro:
+    if windows_digest:
+        from fat_fish.external_platform.dsh_model_broker import MODELS
+        from fat_fish.external_platform.dsh_windows import DshWindowsLauncher
+
+        if distro or scoped == "1" or model not in MODELS:
+            raise ValueError("Native Windows DSH requires only the official text model")
+        runtime = DshWindowsLauncher(launcher, digest, windows_digest, model_key=key, rpc_timeout=timeout)
+    elif distro:
         from fat_fish.external_platform.dsh_wsl import DshWslLauncher
 
         if scoped == "1":
@@ -116,4 +125,4 @@ def configured_dsh(*, scratch_root, public_voice=None):
         runtime = DshLauncher(launcher, digest, model_key=key, scratch_root=scratch_root, rpc_timeout=timeout)
     return DshEvidenceSummarizer(runtime.open, model=model, scoped_evidence=scoped == "1", timeout=timeout,
                                  prepare_runtime=partial(runtime.prepare, model=model), wsl_timing=wsl_timing,
-                                 public_voice=public_voice)
+                                 public_voice=public_voice, relay_model=windows_digest is not None)

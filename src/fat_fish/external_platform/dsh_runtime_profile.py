@@ -10,6 +10,7 @@ PROFILE_NAME = "ffa-dsh-runtime.json"
 _FIELDS = {
     "launcher": ("FFA_DSH_READONLY_LAUNCHER", str),
     "sha256": ("FFA_DSH_READONLY_LAUNCHER_SHA256", str),
+    "asar_sha256": ("FFA_DSH_WINDOWS_ASAR_SHA256", str),
     "model": ("FFA_DSH_MODEL", str),
     "slice_seconds": ("FFA_DSH_SLICE_SECONDS", int),
     "wsl_distro": ("FFA_DSH_WSL_DISTRO", str),
@@ -49,11 +50,14 @@ def profile_settings(scratch_root, platform):
         return {}
     mode = data.get("runtime")
     if mode == "wsl":
-        if platform != "win32" or not {"wsl_distro", "wsl_uid"} <= data.keys():
+        if platform != "win32" or not {"wsl_distro", "wsl_uid"} <= data.keys() or "asar_sha256" in data:
             raise ValueError("WSL DSH profile is incompatible with this host")
     elif mode == "linux":
-        if not platform.startswith("linux") or data.keys() & _WSL_FIELDS:
+        if not platform.startswith("linux") or data.keys() & (_WSL_FIELDS | {"asar_sha256"}):
             raise ValueError("Linux DSH profile is incompatible with this host")
+    elif mode == "windows":
+        if platform != "win32" or data.keys() & _WSL_FIELDS or "asar_sha256" not in data:
+            raise ValueError("Native Windows DSH profile is incompatible with this host")
     else:
         raise ValueError("Invalid DSH runtime mode")
     if not all(isinstance(data.get(name), str) and data[name] for name in ("launcher", "sha256")):

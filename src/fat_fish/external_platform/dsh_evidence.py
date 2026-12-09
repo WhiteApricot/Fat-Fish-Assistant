@@ -37,7 +37,7 @@ class DshEvidenceSummarizer(BiliPublicText):
     public_logger = logger
 
     def __init__(self, open_runtime, *, model, provider="deepseek-official", scoped_evidence=False, timeout=18,
-                 prepare_runtime=None, wsl_timing=None, public_voice=None):
+                 prepare_runtime=None, wsl_timing=None, public_voice=None, relay_model=False):
         # The trusted host supplies an async context manager yielding an OS-isolated
         # transport and cwd. No Agent or task payload can choose the launcher.
         self.open_runtime = open_runtime
@@ -47,6 +47,7 @@ class DshEvidenceSummarizer(BiliPublicText):
         self.timeout = timeout
         self.prepare_runtime = prepare_runtime
         self.wsl_timing = wsl_timing
+        self.relay_model = relay_model
         super().__init__(public_voice)
 
     async def _complete_public(self, scope, guidance, material, authorize):
@@ -109,6 +110,8 @@ class DshEvidenceSummarizer(BiliPublicText):
         async def run():
             nonlocal phase
             options = {"evidence": evidence} if evidence is not None else {}
+            if self.relay_model:
+                options["authorize"] = authorize
             async with self.open_runtime(scope, **options) as (transport, cwd):
                 phase = "initialize"
                 sessions = DshReadSessions(transport, authorize=lambda _: authorize())
