@@ -101,25 +101,28 @@ class FollowupSettingsTests(unittest.TestCase):
     def test_desktop_exploration_forwards_both_limits_and_accepts_older_forms(self):
         window = ["Asia/Taipei", "00:00", "24:00", "2026-12-31T20:30"]
         request = {"id": "1" * 32, "section": "schedule", "action": "on", "created_at": time.time()}
-        for limits in ([], ["2"], ["3", "5"]):
+        for limits in ([], ["2"], ["2", "3"], ["5", "1"]):
             with self.subTest(limits=limits):
                 result = SettingsRequest.parse({**request, "values": [*window, *limits]})
                 self.assertEqual(result.command, ("schedule", "on", *window[:3], "2026-12-31T20:30:00+08:00", *limits))
         with self.assertRaises(ValueError):
-            SettingsRequest.parse({**request, "values": [*window, "3", "5", "bilibili_dm"]})
+            SettingsRequest.parse({**request, "values": [*window, "2", "3", "bilibili_dm"]})
 
     def test_desktop_exploration_limits_default_and_read_back_without_account_metadata(self):
         def schedule(entry):
             return desktop_values(interests={}, interaction=False, exploration=entry,
                                   recommendation=None, daily=None, watch=None, now=1)["schedule"]
 
-        self.assertEqual(schedule(None), {"enabled": False, "permanent": False, "quota": 3, "attempt_quota": 5})
-        config = {"quota": 2, "expires": 100, "bot": "private-fixture", "timezone": "Asia/Taipei"}
+        self.assertEqual(schedule(None), {"enabled": False, "permanent": False, "quota": 2, "videos_per_run": 3})
+        config = {"quota": 7, "expires": 100, "bot": "private-fixture", "timezone": "Asia/Taipei"}
         self.assertEqual(schedule({"enabled": True, "config": config}),
-                         {"enabled": True, "permanent": False, "quota": 2, "attempt_quota": 2,
+                         {"enabled": True, "permanent": False, "quota": 7, "videos_per_run": 3,
                           "expires": 100, "timezone": "Asia/Taipei"})
-        current = schedule({"enabled": True, "config": {**config, "quota": 3, "attempt_quota": 7}})
-        self.assertEqual((current["quota"], current["attempt_quota"]), (3, 7))
+        interim = schedule({"enabled": True, "config": {**config, "quota": 3, "attempt_quota": 5}})
+        self.assertEqual((interim["quota"], interim["videos_per_run"]), (5, 3))
+        self.assertNotIn("attempt_quota", interim)
+        current = schedule({"enabled": True, "config": {**config, "videos_per_run": 1}})
+        self.assertEqual((current["quota"], current["videos_per_run"]), (7, 1))
 
     def test_danmaku_hotspots_count_full_accessible_snapshot_only_when_requested(self):
         ordinary = {"cid": "5", "xml": "<i>" + "<d p='16,1'>你好</d>" * 52 + "<d p='31,1'>弹幕</d></i>"}

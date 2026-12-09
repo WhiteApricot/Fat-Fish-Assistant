@@ -15,6 +15,18 @@ class ShareQuotaExceeded(PermissionError):
 
 
 _READINESS_NAMESPACE = "ffa.system.dsh-readiness"
+DEFAULT_EXPLORATION_ROUNDS = 2
+DEFAULT_EXPLORATION_VIDEOS = 3
+MAX_EXPLORATION_VIDEOS = 6  # The pinned BiliWhale feed returns up to six ranked candidates.
+
+
+def _exploration_schedule_config(config):
+    historical_attempts = config.pop("attempt_quota", None)
+    if "videos_per_run" not in config and historical_attempts is not None:
+        config["quota"] = historical_attempts
+    config.setdefault("quota", 1)  # Earliest plans had a fixed single daily round.
+    config.setdefault("videos_per_run", DEFAULT_EXPLORATION_VIDEOS)
+    return config
 
 
 @dataclass(frozen=True)
@@ -82,13 +94,6 @@ class TaskStore:
                     bot TEXT NOT NULL, local_day TEXT NOT NULL, PRIMARY KEY(bot, local_day)
                 )
             """)
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS external_explore_complete (
-                    task TEXT PRIMARY KEY
-                )
-            """)
-            db.execute("CREATE INDEX IF NOT EXISTS external_read_task_explore_slot ON external_read_task(dedupe)")
-
             db.execute("""CREATE TABLE IF NOT EXISTS external_explore_seen (
                 bot TEXT NOT NULL, url TEXT NOT NULL, task TEXT NOT NULL, PRIMARY KEY(bot,url)
             )""")
@@ -383,9 +388,8 @@ class TaskStore:
         if row is None:
             return None
         config = json.loads(row[2])
-        if row[1] and "attempt_quota" not in config:
-            config.setdefault("quota", 1)
-            config["attempt_quota"] = config["quota"]
+        if row[1]:
+            config = _exploration_schedule_config(config)
         return {"revision": row[0], "enabled": bool(row[1]), "config": config, "latest": latest}
 
     def save_plan(self, bot, config, *, authorize):
@@ -410,27 +414,15 @@ class TaskStore:
             """, (bot, revision)).fetchone()
             if plan is None:
                 return False
-            config = json.loads(plan[0])
-            quota = config.get("quota", 1)
-            attempt_quota = config.get("attempt_quota", quota)
-            if not 0 <= slot < attempt_quota:
+            quota = _exploration_schedule_config(json.loads(plan[0]))["quota"]
+            if not 0 <= slot < quota:
                 return False
             day_slot = local_day if slot == 0 else f"{local_day}#{slot}"
-            used, reserved = db.execute("""
-                SELECT count(*), count(CASE WHEN c.task IS NOT NULL
-                    OR (t.state IN ('queued','leased','cancelling') AND t.expires>?)
-                    OR (t.state='succeeded' AND json_extract(t.result,'$.status')='complete'
-                        AND json_extract(t.result,'$.authentication')='anonymous'
-                        AND (json_extract(t.result,'$.reading_mode') IS NOT 'public_subtitles'
-                             OR json_extract(t.result,'$.summary.status')='generated'))
-                    THEN 1 END)
-                FROM external_explore_day AS d
-                LEFT JOIN external_read_task AS t ON t.dedupe=?||d.local_day
-                LEFT JOIN external_explore_complete AS c ON c.task=t.id
-                WHERE d.bot=? AND (d.local_day=? OR d.local_day LIKE ?)
-            """, (now, f"explore-day:{bot}:", bot, local_day, local_day + "#%")).fetchone()
-            if used >= attempt_quota or reserved >= quota or not db.execute(
-                    "INSERT OR IGNORE INTO external_explore_day VALUES (?, ?)",
+            used = db.execute("""
+                SELECT count(*) FROM external_explore_day
+                WHERE bot=? AND (local_day=? OR local_day LIKE ?)
+            """, (bot, local_day, local_day + "#%")).fetchone()[0]
+            if used >= quota or not db.execute("INSERT OR IGNORE INTO external_explore_day VALUES (?, ?)",
                                                (bot, day_slot)).rowcount:
                 return False
             db.execute("""
@@ -556,6 +548,37 @@ class TaskStore:
                 WHERE t.id=? AND t.expires>? AND t.state IN ('queued','leased','succeeded','failed')
             """, (task_id, self.clock())).fetchone()
         return row[0] if row else None
+
+    def submit_exploration_items(self, lease, items):
+        """Fan out one admitted exploration round without taking another daily slot."""
+        now = self.clock()
+        with self.transaction() as db:
+            parent = db.execute("""
+                SELECT namespace, priority, expires FROM external_read_task
+                WHERE id=? AND token=? AND state='leased' AND lease_until>? AND expires>?
+            """, (lease.task_id, lease.token, now, now)).fetchone()
+            if parent is None:
+                return False
+            for index, (target, empty_catalog) in enumerate(items):
+                plan = {**lease.payload["exploration"], "videos_per_run": 1,
+                        "batch_parent": lease.task_id, "batch_target": target, "no_public_track": empty_catalog}
+                seed = {**lease.payload, "target": target, "exploration": plan}
+                body = json.dumps(seed, sort_keys=True, allow_nan=False)
+                db.execute("""
+                    INSERT INTO external_read_task(id, namespace, dedupe, payload, priority,
+                        created, ready, expires, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued')
+                    ON CONFLICT(namespace, dedupe) DO NOTHING
+                """, (uuid4().hex, parent["namespace"], f"explore-item:{lease.task_id}:{index}", body,
+                      parent["priority"], now, now, parent["expires"]))
+        return True
+
+    def exploration_item_results(self, parent):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            rows = db.execute("""
+                SELECT t.state, t.result FROM external_read_task t JOIN external_read_task p
+                    ON t.namespace=p.namespace WHERE p.id=? AND t.dedupe LIKE ? ORDER BY t.dedupe
+            """, (parent, f"explore-item:{parent}:%")).fetchall()
+        return tuple((state, json.loads(result) if result else {}) for state, result in rows)
 
     def pending_discovery_replies(self):
         now = self.clock()
@@ -735,13 +758,6 @@ class TaskStore:
                 WHERE id=? AND token=? AND state='leased' AND lease_until>?
             """, (state, now + delay, state, body, state, body, lease.task_id, lease.token, now)).rowcount == 1
             if changed:
-                exploration = lease.payload.get("exploration") or {}
-                evidence = document.get("experience_evidence", document)
-                if ("schedule" in exploration and state != "failed" and evidence.get("status") == "complete"
-                        and evidence.get("authentication") == "anonymous"
-                        and (evidence.get("reading_mode") != "public_subtitles"
-                             or evidence.get("summary", {}).get("status") == "generated")):
-                    db.execute("INSERT OR IGNORE INTO external_explore_complete VALUES (?)", (lease.task_id,))
                 if screenshot is not None:
                     db.execute("""
                         INSERT INTO external_discovery_screenshot (task,sha256,jpeg)
@@ -787,7 +803,14 @@ class TaskStore:
                     checkpoint=NULL, result=NULL
                 WHERE id=? AND namespace=? AND state IN ('queued','leased','cancelling')
             """, (task_id, namespace)).rowcount
-            return bool(dropped or stopped)
+            batch_stopped = db.execute("""
+                UPDATE external_read_task
+                SET state=CASE WHEN state='queued' THEN 'cancelled' ELSE 'cancelling' END,
+                    checkpoint=NULL, result=NULL
+                WHERE namespace=? AND json_extract(payload,'$.exploration.batch_parent')=?
+                    AND state IN ('queued','leased','cancelling')
+            """, (namespace, task_id)).rowcount
+            return bool(dropped or stopped or batch_stopped)
 
     def claim_media_dispatch(self, lease, purpose):
         if purpose not in {"audio_transcription", "vision_analysis"}:
@@ -837,7 +860,8 @@ class TaskStore:
             row = db.execute("""
                 SELECT state,result,lease_until,payload FROM external_read_task WHERE namespace=?
                 AND (id=? OR (? IS NULL AND json_type(payload,'$.exploration')='object'
-                             AND json_type(payload,'$.exploration.schedule') IS NULL))
+                             AND json_type(payload,'$.exploration.schedule') IS NULL
+                             AND json_type(payload,'$.exploration.batch_parent') IS NULL))
                 AND (expires>? OR state IN ('leased','cancelling'))
                 ORDER BY created DESC,rowid DESC LIMIT 1
             """, (namespace, task_id, task_id, now)).fetchone()

@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId, key
 from fat_fish.core.identity import Role
 from fat_fish.external_platform.authorization_expiry import parse_expiry
-from fat_fish.external_platform.dsh_evidence import CandidateChoice, permits_summary_evidence
+from fat_fish.external_platform.dsh_evidence import CandidateBatchChoice, CandidateChoice, permits_summary_evidence
 from fat_fish.integrations import bilibili_read
 from fat_fish.external_platform.dsh_sessions import SessionScope
 from fat_fish.external_platform.bili_search import (
@@ -22,10 +22,7 @@ from fat_fish.persona.chat_settings import ChatSettings, feature_enabled
 from fat_fish.tasks.activity_window import due_slot, validate_window
 from fat_fish.tasks.executor import ReadExecutor, ReadSlice
 from fat_fish.tasks.scheduler import ReadScheduler
-from fat_fish.tasks.store import TaskStore
-
-
-_EXPLORATION_SUBTITLE_SHORTLIST = 3
+from fat_fish.tasks.store import DEFAULT_EXPLORATION_ROUNDS, DEFAULT_EXPLORATION_VIDEOS, MAX_EXPLORATION_VIDEOS, TaskStore
 
 
 class OwnerReadTasks:
@@ -497,6 +494,13 @@ class OwnerReadTasks:
             if ref is None or ref.kind not in {"dynamic", "video"}:
                 raise ValueError("Unsupported public exploration seed")
             exploration["seed"] = ref.url
+            exploration["videos_per_run"] = 1
+        else:
+            plan = self.store.plan(bot)
+            exploration["videos_per_run"] = (
+                plan["config"].get("videos_per_run", DEFAULT_EXPLORATION_VIDEOS) if plan is not None
+                else DEFAULT_EXPLORATION_VIDEOS
+            )
         return self._enqueue(message, principal, None, priority=3, exploration=exploration,
                              discovery_origin=discovery_origin)
 
@@ -522,13 +526,13 @@ class OwnerReadTasks:
         if any(not re.fullmatch(r"[0-9]{2}:[0-9]{2}", value) for value in (starts, stops)):
             raise ValueError("Invalid schedule window")
         validate_window(starts, stops)
-        quota = int(limit[0]) if limit else 3
-        attempt_quota = int(limit[1]) if len(limit) == 2 else max(quota, 5)
-        if not 1 <= quota <= attempt_quota <= 12:
-            raise ValueError("Invalid completion or attempt quota")
+        quota = int(limit[0]) if limit else DEFAULT_EXPLORATION_ROUNDS
+        videos_per_run = int(limit[1]) if len(limit) == 2 else DEFAULT_EXPLORATION_VIDEOS
+        if not (1 <= quota <= 12 and 1 <= videos_per_run <= MAX_EXPLORATION_VIDEOS):
+            raise ValueError("Invalid exploration rounds or videos per round")
         window_minutes = (1440 if stops == "24:00" else int(stops[:2])*60+int(stops[3:])) - (
             int(starts[:2])*60+int(starts[3:]))
-        if window_minutes < attempt_quota * 5:
+        if window_minutes < quota * 5:
             raise ValueError("Allow at least five minutes per exploration")
         expires = parse_expiry(expiration, self.store.clock())
         revision, topics = ChatSettings.external_interest_snapshot(self.settings(), "bot", bot, purpose="exploration")
@@ -539,7 +543,7 @@ class OwnerReadTasks:
         config = {"room": message.conversation.storage_key, "sender": message.sender.subject,
                   "principal": principal, "topics_revision": revision, "timezone": zone.key,
                   "starts": starts, "stops": stops, "expires": expires, "quota": quota,
-                  "attempt_quota": attempt_quota}
+                  "videos_per_run": videos_per_run}
         self.store.save_plan(bot, config, authorize=authorize)
         return self.store.plan(bot)
 
@@ -721,7 +725,7 @@ class OwnerReadTasks:
         now = self.store.clock()
         config = plan["config"]
         local = datetime.fromtimestamp(now, ZoneInfo(config["timezone"]))
-        slot = due_slot(bot, local, config["starts"], config["stops"], config["attempt_quota"], now)
+        slot = due_slot(bot, local, config["starts"], config["stops"], config["quota"], now)
         if slot is None or now >= config["expires"]:
             return False
         index, window_end = slot
@@ -734,7 +738,7 @@ class OwnerReadTasks:
                 "message": f"exploration-{bot}-{date}-{index}", "target": None,
                 "platform_account": self._platform_account(),
                 "exploration": {"bot": bot, "revision": revision, "topic": topic, "schedule": plan["revision"],
-                                "deliver_on_complete": True}}
+                                "videos_per_run": config["videos_per_run"], "deliver_on_complete": True}}
         message = self._source_message(seed)
         if not self.authorized(message, config["principal"]):
             return False
@@ -889,20 +893,37 @@ class OwnerReadTasks:
         checkpoint = lease.checkpoint or {}
         if not await authorize():
             raise PermissionError("Exploration grant changed")
+        if "batch_selection" in checkpoint:
+            if not await asyncio.to_thread(self.store.submit_exploration_items, lease, checkpoint["batch_selection"]):
+                raise PermissionError("Exploration lease changed")
+            return ReadSlice({"batch_wait": True}, resume_after=5)
+        if checkpoint.get("batch_wait"):
+            outcomes = await asyncio.to_thread(self.store.exploration_item_results, lease.task_id)
+            if any(state in {"queued", "leased", "cancelling"} for state, _ in outcomes):
+                return ReadSlice(checkpoint, resume_after=5)
+            return ReadSlice({"status": "batch_complete", "attempted": len(outcomes),
+                              "items": [item for state, item in outcomes
+                                        if state == "succeeded" and item.get("status") in {"complete", "partial"}]})
         if "subtitle_parts_pending" in checkpoint:
             return await self._explore_subtitle_parts(checkpoint["subtitle_parts_pending"], authorize)
         if "context_evidence" in checkpoint:
             return await self._explore_public_context(checkpoint, authorize)
-        selection = checkpoint.get("selection") or plan.get("seed")
+        selection = checkpoint.get("selection") or plan.get("seed") or plan.get("batch_target")
         if selection:
             reference = bilibili_read.resolve(selection)
             if reference is None or reference.kind not in {"video", "dynamic"}:
                 raise ValueError("Invalid selected candidate")
+            if plan.get("batch_parent"):
+                try:
+                    await asyncio.to_thread(bilibili_read._check_bili_cooldown)
+                except bilibili_read.BiliTrafficPaused:
+                    return ReadSlice({"status": "paused", "reason": "B 站暂时限制了读取。"})
             if not plan.get("seed") and not await asyncio.to_thread(
                 self.store.reserve_exploration_source, plan["bot"], reference.url, lease.task_id
             ):
                 return ReadSlice({"status": "skipped", "reason": "source_already_explored"})
-            options = {"read_subtitles": True} if reference.kind == "video" and not checkpoint.get("no_public_track") else {}
+            no_public_track = checkpoint.get("no_public_track") or plan.get("no_public_track")
+            options = {"read_subtitles": True} if reference.kind == "video" and not no_public_track else {}
             evidence = json.loads(await bilibili_read.read_target(reference.url, include_comments=True,
                                                                  public_only=True, **options))
             if not await authorize():
@@ -916,8 +937,9 @@ class OwnerReadTasks:
                 return ReadSlice({"summary_evidence": {**evidence, "origin": "bot_exploration"}}, resume_after=0)
             return ReadSlice(evidence, failed=True)
         if "candidates" in checkpoint:
+            shortlist = min(plan.get("videos_per_run", DEFAULT_EXPLORATION_VIDEOS), MAX_EXPLORATION_VIDEOS)
             items = [item for item in checkpoint["candidates"] if within_exploration_read_budget(item)][
-                :_EXPLORATION_SUBTITLE_SHORTLIST]
+                :shortlist]
             if not items:
                 return ReadSlice({"status": "skipped", "reason": "candidates_exceed_read_budget"})
             probes = checkpoint.get("subtitle_probes", [])
@@ -937,6 +959,26 @@ class OwnerReadTasks:
             return ReadSlice({"readable_candidates": readable}, resume_after=0)
         if "readable_candidates" in checkpoint:
             items = checkpoint["readable_candidates"]
+            maximum = min(len(items), plan.get("videos_per_run", 1))
+            choose_many = getattr(self.summarizer, "choose_many", None)
+            if maximum > 1 and callable(choose_many):
+                choice = await choose_many(scope, plan["topic"], items, maximum, authorize)
+                if not await authorize():
+                    raise PermissionError("Exploration grant changed")
+                if not isinstance(choice, CandidateBatchChoice):
+                    return ReadSlice({"status": "unavailable", "reason": "runtime_unavailable"}, failed=True)
+                if choice.reason:
+                    failed = choice.reason in {"runtime_unavailable", "invalid_candidates"}
+                    return ReadSlice({"status": "unavailable" if failed else "skipped", "reason": choice.reason},
+                                     failed=failed)
+                catalog = {row["url"]: row.get("subtitle_catalog") == "empty" for row in items}
+                if (not 1 <= len(choice.urls) <= maximum or len(set(choice.urls)) != len(choice.urls)
+                        or any(url not in catalog for url in choice.urls)):
+                    return ReadSlice({"status": "skipped", "reason": "invalid_choice"})
+                if len(choice.urls) == 1:
+                    target = choice.urls[0]
+                    return ReadSlice({"selection": target, "no_public_track": catalog[target]}, resume_after=0)
+                return ReadSlice({"batch_selection": [[url, catalog[url]] for url in choice.urls]}, resume_after=0)
             if not callable(getattr(self.summarizer, "choose", None)):
                 return ReadSlice({"status": "unavailable", "reason": "runtime_unavailable"}, failed=True)
             choice = await self.summarizer.choose(scope, plan["topic"], items, authorize)

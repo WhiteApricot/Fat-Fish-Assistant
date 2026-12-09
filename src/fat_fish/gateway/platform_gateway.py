@@ -450,6 +450,23 @@ class PlatformGateway:
                 return ""
             return bili_plain_text(value).strip()[:limit]
 
+        if kind == "batch_complete":
+            items = result.get("items", [])[:6]
+            complete = sum(item.get("status") == "complete" for item in items)
+            partial = sum(item.get("status") == "partial" for item in items)
+            attempted = result.get("attempted", 0)
+            lines = [f"本轮安排了 {attempted} 个视频，完整读到 {complete} 个，取得部分资料 {partial} 个。"]
+            for item in items:
+                title = safe_text((item.get("metadata") or {}).get("title"), 80)
+                summary = safe_text((item.get("summary") or {}).get("text"), 120)
+                source = (item.get("source") or {}).get("url")
+                label = "完整读到" if item.get("status") == "complete" else "只读到部分资料"
+                if title:
+                    lines.append(f"{label} · {title}" + (f"\n{summary}" if summary else ""))
+                if isinstance(source, str) and re.fullmatch(r"https://www\.bilibili\.com/video/BV[0-9A-Za-z]{10}", source):
+                    lines.append(source)
+            return "\n".join(lines)
+
         reasons = {
             "no_public_subtitle_catalog": "候选没有可读取的公开字幕，本次没有记录为已读。",
             "candidates_exceed_read_budget": "候选超出了本次可用的阅读范围。",
@@ -1035,7 +1052,7 @@ class PlatformGateway:
                 plan = await asyncio.to_thread(tasks.configure_schedule, message, admission.principal_id, args[1:])
             except (ValueError, ZoneInfoNotFoundError):
                 return ("用法：/bili schedule [off|on <IANA 时区> <开始 HH:MM> <结束 HH:MM 或 24:00> "
-                        "<有时区的到期时间或 permanent> [每日完整条数] [每日尝试次数]]")
+                        "<有时区的到期时间或 permanent> [每天探索次数] [每次最多视频数]]")
             if not plan or not plan["enabled"]:
                 return "B 站定时探索已关闭。"
             if not tasks.exploration_configured:
@@ -1043,7 +1060,7 @@ class PlatformGateway:
             config = plan["config"]
             return (f"B 站定时探索每日 {config['starts']}–{config['stops']} "
                     f"（{config['timezone']}，{format_expiry(config['expires'], ZoneInfo(config['timezone']))}）。"
-                    f"每日最多完整读 {config['quota']} 条，最多尝试 {config['attempt_quota']} 次。"
+                    f"每天最多探索 {config['quota']} 次，每次最多探索 {config['videos_per_run']} 个不同视频。"
                     + ("今天已有探索安排。" if plan["latest"] else ""))
         if args[:1] == ("explore",) and (len(args) <= 2 or len(args) == 3 and args[1] == "push"):
             tasks = self._start_external_reads()

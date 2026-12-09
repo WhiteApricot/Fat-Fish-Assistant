@@ -174,15 +174,15 @@ def desktop_values(*, interests, interaction, exploration, recommendation, daily
     recommendation_values = {"channel": "here", "quota": 1, **window(
         recommendation, keys=("timezone", "starts", "stops", "expires", "at", "channel", "quota"),
     )}
+    exploration_config = (exploration or {}).get("config") or {}
     exploration_values = window(
-        exploration, keys=("timezone", "starts", "stops", "expires", "quota", "attempt_quota"),
+        exploration, keys=("timezone", "starts", "stops", "expires"),
         enabled=bool(exploration and exploration["enabled"]),
     )
-    if (exploration or {}).get("config"):
-        exploration_values.setdefault("quota", 1)
-        exploration_values.setdefault("attempt_quota", exploration_values["quota"])
-    else:
-        exploration_values.update(quota=3, attempt_quota=5)
+    rounds = exploration_config.get("quota", 2)
+    if "videos_per_run" not in exploration_config:
+        rounds = exploration_config.get("attempt_quota", rounds)
+    exploration_values.update(quota=rounds, videos_per_run=exploration_config.get("videos_per_run", 3))
     return {
         **{name: {"enabled": state.get("enabled") is True, "topics": list(state.get("topics", ())),
                     **({"learning": state.get("learning") is True} if name == "bot" else {})}

@@ -282,6 +282,20 @@ class DshSessionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DshEvidenceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_batch_candidate_choice_validates_indices_and_can_select_fewer_videos(self):
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.external_platform.dsh_evidence import DshEvidenceSummarizer
+
+        summarizer = DshEvidenceSummarizer(None, model="deepseek-v4-flash")
+        candidates = [{"url": url} for url in ("first", "second", "third")]
+        replies = ["[3,1]", "[]", "[2,2]", "[true]", "[7]", "[1,2,3]"]
+        with patch.object(summarizer, "_complete", new=AsyncMock(side_effect=replies)) as complete:
+            choices = [await summarizer.choose_many(None, "主题", candidates, 2, None) for _ in replies]
+        self.assertEqual(choices[0].urls, ("third", "first"))
+        self.assertEqual(choices[1].reason, "no_suitable_candidate")
+        self.assertTrue(all(choice.reason == "invalid_choice" for choice in choices[2:]))
+        self.assertEqual(complete.await_count, len(replies))
+
     async def test_candidate_choice_separates_model_skip_invalid_response_and_runtime_unavailable(self):
         from unittest.mock import AsyncMock
         from fat_fish.external_platform.dsh_evidence import CandidateChoice, DshEvidenceSummarizer

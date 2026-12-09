@@ -6,12 +6,29 @@ from fat_fish.tasks.store import TaskStore
 
 
 class TaskStoreTests(unittest.TestCase):
-    def test_exploration_attempts_and_completed_reading_are_counted_separately(self):
+    def test_exploration_batch_reuses_durable_children_and_cancels_with_parent(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "tasks.db"
+            store = TaskStore(path, clock=lambda: 1)
+            plan = {"bot": "42", "videos_per_run": 3}
+            batch = store.submit("owner", "batch", {"exploration": plan}, priority=2, expires=90)
+            lease = store.claim(5)
+            candidates = [("https://www.bilibili.com/video/BV11TCgz8EFb", False),
+                          ("https://www.bilibili.com/video/BV1i24P6rEmt", True)]
+            self.assertTrue(store.submit_exploration_items(lease, candidates))
+            reopened = TaskStore(path, clock=lambda: 1)
+            self.assertTrue(reopened.submit_exploration_items(lease, candidates))
+            self.assertEqual([state for state, _ in reopened.exploration_item_results(batch)], ["queued", "queued"])
+            self.assertTrue(reopened.cancel("owner", batch))
+            self.assertFalse(reopened.submit_exploration_items(lease, candidates))
+            self.assertEqual([state for state, _ in reopened.exploration_item_results(batch)], ["cancelled", "cancelled"])
+
+    def test_exploration_schedule_counts_rounds_independently_of_results_and_manual_runs(self):
         with tempfile.TemporaryDirectory() as root:
             store = TaskStore(Path(root) / "tasks.db", clock=lambda: 1)
             day = "2026-12-10"
             bot = "42"
-            revision = store.save_plan(bot, {"quota": 1, "attempt_quota": 3}, authorize=lambda: True)
+            revision = store.save_plan(bot, {"quota": 2, "videos_per_run": 3}, authorize=lambda: True)
             seed = {"exploration": {"bot": bot, "schedule": revision}}
             complete = {"status": "complete", "authentication": "anonymous", "reading_mode": "public_subtitles",
                         "summary": {"status": "generated"}}
@@ -27,30 +44,26 @@ class TaskStoreTests(unittest.TestCase):
 
             self.assertTrue(admit(0))
             self.assertFalse(admit(0))
-            self.assertFalse(admit(1))  # The outstanding task reserves the only completion slot.
             self.assertTrue(store.finish(store.claim(5), state="succeeded", document={"status": "partial"}))
             self.assertTrue(admit(1))
-            self.assertTrue(store.finish(store.claim(5), state="queued", document={"summary_evidence": complete}))
-            self.assertTrue(store.finish(store.claim(5), state="succeeded",
-                                         document={**complete, "summary": {"status": "unavailable"}}))
-            self.assertTrue(admit(2))
-            self.assertTrue(store.finish(store.claim(5), state="queued", document={"experience_evidence": complete}))
-            self.assertTrue(store.finish(store.claim(5), state="failed", document={"reason": "later_effect_failed"}))
-            revision = store.save_plan(bot, {"quota": 1, "attempt_quota": 4}, authorize=lambda: True)
-            self.assertFalse(admit(3))  # The complete read survived later steps and schedule revisions.
-
-            revision = store.save_plan(bot, {"quota": 4, "attempt_quota": 4}, authorize=lambda: True)
-            self.assertTrue(admit(3))
             self.assertTrue(store.finish(store.claim(5), state="failed", document={"status": "unavailable"}))
-            self.assertFalse(admit(4))
+            self.assertFalse(admit(2))
+            revision = store.save_plan(bot, {"quota": 2, "videos_per_run": 1}, authorize=lambda: True)
+            self.assertFalse(admit(0))
+            self.assertFalse(admit(1))
             self.assertTrue(store.admit_exploration_day(bot, revision, "2026-12-11", "owner", seed, 90))
 
     def test_exploration_legacy_plan_retains_its_existing_slot_count(self):
         with tempfile.TemporaryDirectory() as root:
             store = TaskStore(Path(root) / "tasks.db", clock=lambda: 1)
             revision = store.save_plan("42", {"quota": 2}, authorize=lambda: True)
-            self.assertEqual(store.plan("42")["config"], {"quota": 2, "attempt_quota": 2})
+            self.assertEqual(store.plan("42")["config"], {"quota": 2, "videos_per_run": 3})
             self.assertFalse(store.admit_exploration_day("42", revision, "2026-12-10", "owner", {}, 90, slot=2))
+            revision = store.save_plan("42", {"quota": 1, "attempt_quota": 4}, authorize=lambda: True)
+            self.assertEqual(store.plan("42")["config"], {"quota": 4, "videos_per_run": 3})
+            self.assertTrue(store.admit_exploration_day("42", revision, "2026-12-10", "owner", {}, 90, slot=3))
+            store.save_plan("43", {}, authorize=lambda: True)
+            self.assertEqual(store.plan("43")["config"], {"quota": 1, "videos_per_run": 3})
 
     def test_feed_excludes_only_the_current_bots_completed_public_video_reads(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -1070,6 +1083,63 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
 
 
 
+    async def test_exploration_round_reads_distinct_selected_videos_and_collects_partial_outcomes(self):
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
+        from fat_fish.core.identity import Role
+        from fat_fish.external_platform.dsh_evidence import CandidateBatchChoice
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        provider = ProviderId("qq", "test")
+        room = Conversation(provider, "bot", ChatKind.PRIVATE, "owner", "default")
+        event = MessageEvent(room, Account(provider, "owner"), "batch", 0, "")
+        runtime = SimpleNamespace(authorize=lambda _: SimpleNamespace(role=Role.OWNER, principal_id="owner"))
+        config = {"global_features": {"webresearch": True}, "external_interests": {
+            "bot": {"42": {"enabled": True, "revision": 3, "topics": {"公开主题": {}}}},
+        }}
+        urls = tuple("https://www.bilibili.com/video/" + native
+                     for native in ("BV11TCgz8EFb", "BV1i24P6rEmt", "BV1QUW46oEHM"))
+        items = [{"url": url, "title": "合成候选", "duration": "0:16"} for url in urls]
+        discovery = AsyncMock(return_value={"status": "candidates", "items": items})
+        choices = AsyncMock(return_value=CandidateBatchChoice(urls))
+        single_choice = AsyncMock()
+
+        async def read_video(url, **kwargs):
+            kind = ("complete", "partial", "unavailable")[urls.index(url)]
+            return json.dumps({"status": kind, "reading_mode": "public_subtitles", "authentication": "anonymous",
+                               "source": {"kind": "video", "url": url}, "text": "取证样本"})
+
+        with tempfile.TemporaryDirectory() as root, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}), \
+                patch("fat_fish.tasks.owner_reads.discover_videos", discovery), \
+                patch("fat_fish.tasks.owner_reads.bilibili_read._check_bili_cooldown"), \
+                patch("fat_fish.tasks.owner_reads.bilibili_read.probe_public_video_subtitles",
+                      new_callable=AsyncMock, return_value="listed"), \
+                patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", side_effect=read_video) as reader:
+            memory = AsyncMock(return_value="accepted")
+            tasks = OwnerReadTasks(Path(root) / "queue.db", lambda: runtime, lambda: config,
+                                   summarizer=SimpleNamespace(choose=single_choice, choose_many=choices,
+                                                              summarize=AsyncMock(return_value={"status": "generated"})),
+                                   memory_handoff=memory)
+            now = [100]
+            tasks.store.clock = lambda: now[0]
+            ident = tasks.submit_exploration(event, "owner", deliver_on_complete=True)
+            for _ in range(14):
+                await tasks.scheduler.executor.run_once()
+            now[0] += 6
+            self.assertTrue(await tasks.scheduler.executor.run_once())
+            current = tasks.status(event, "owner")
+            self.assertEqual(current, tasks.status(event, "owner", ident))
+            result = current["result"]
+            self.assertEqual((result["status"], result["attempted"]), ("batch_complete", 3))
+            self.assertEqual([item["status"] for item in result["items"]], ["complete", "partial"])
+            self.assertCountEqual([call.args[0] for call in reader.await_args_list], urls)
+            discovery.assert_awaited_once()
+            choices.assert_awaited_once()
+            single_choice.assert_not_awaited()
+            memory.assert_awaited_once()
+
     async def test_exploration_uses_bot_topics_and_rejects_out_of_set_selection(self):
         from dataclasses import replace
         from types import SimpleNamespace
@@ -2078,18 +2148,32 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
 
             first = instance()
             default = first.configure_schedule(event, "owner", args)["config"]
-            self.assertEqual((default["quota"], default["attempt_quota"]), (3, 5))
+            self.assertEqual((default["quota"], default["videos_per_run"]), (2, 3))
+            expanded = first.configure_schedule(event, "owner", (*args, "2", "6"))["config"]
+            self.assertEqual(expanded["videos_per_run"], 6)
             with self.assertRaises(ValueError):
-                first.configure_schedule(event, "owner", (*args, "3", "2"))
-            args = (*args, "1", "1")
+                first.configure_schedule(event, "owner", (*args, "2", "7"))
+            args = (*args, "1", "2")
             first.configure_schedule(event, "owner", args)
+            with patch.object(first, "_enqueue", return_value="fixture") as submit:
+                first.submit_exploration(event, "owner")
+                self.assertEqual(submit.call_args.kwargs["exploration"]["videos_per_run"], 2)
+                first.submit_exploration(event, "owner", "https://www.bilibili.com/video/BV11TCgz8EFb",
+                                         deliver_on_complete=True)
+                manual = submit.call_args.kwargs["exploration"]
+                self.assertEqual(manual["videos_per_run"], 1)
+                self.assertTrue(manual["deliver_on_complete"])
+                self.assertNotIn("schedule", manual)
             self.assertFalse(first.enqueue_due_exploration())
             from fat_fish.tasks.activity_window import due_slot
             from datetime import datetime, timezone
 
             now[0] = next(t for t in range(60, 3600)
                           if due_slot("42", datetime.fromtimestamp(t, timezone.utc), "00:01", "01:00", 1, t))
-            self.assertTrue(first.enqueue_due_exploration())
+            with patch.object(first.store, "admit_exploration_day",
+                              wraps=first.store.admit_exploration_day) as admit:
+                self.assertTrue(first.enqueue_due_exploration())
+                self.assertEqual(admit.call_args.args[4]["exploration"]["videos_per_run"], 2)
             restarted = instance()
             self.assertFalse(restarted.enqueue_due_exploration())
             restarted.configure_schedule(event, "owner", args)
