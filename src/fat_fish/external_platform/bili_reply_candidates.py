@@ -73,8 +73,21 @@ def _safe_mention_text(candidate):
 
 
 def mention_admission_rejection(runtime, policy_db, bot, proof):
-    """Check the actor and the admissibility of the exact native mention before classification."""
-    if proof.get("candidate", {}).get("trigger") != "verified_mention":
+    """Apply the actor boundary for a verified public notice."""
+    trigger = proof.get("candidate", {}).get("trigger")
+    if trigger == "owned_post_comment":
+        actor = proof.get("notice", {}).get("author")
+        if not CommentIntent._id(bot) or not CommentIntent._id(actor) or bot == actor or proof.get("author") != bot:
+            return "reply_not_authorized"
+        for address, slot in runtime.connections.copy().items():
+            if address.platform == "bilibili" and slot.enabled and slot.provider.bot == bot:
+                _, role = runtime.identities.resolve_principal(Account(address, actor))
+                if role == Role.BLOCKED:
+                    return "reply_not_authorized"
+        if BiliAccessStore(policy_db, bot).resolve(actor, authenticated=True)["revoked"]:
+            return "reply_not_authorized"
+        return None
+    if trigger != "verified_mention":
         return None
     if not mention_actor_allowed(runtime, policy_db, bot, proof):
         return "reply_not_authorized"
@@ -289,7 +302,7 @@ def _strip_native_bot_prefix(text, account, labels):
     return text[length + 1:].lstrip(" \t\r\n，,：:、\u00a0\u200b\u200c\u200d\u3000\ufeff")
 
 
-async def _verified_candidate(publisher, intent, coordinates, now, *, include_parent=False):
+async def _verified_candidate(publisher, intent, coordinates, now, *, include_parent=False, post_author=None):
     if not isinstance(coordinates, dict):
         return None
     reply, root, author, stamp = (coordinates.get(name) for name in ("reply", "root", "author", "time"))
@@ -329,6 +342,8 @@ async def _verified_candidate(publisher, intent, coordinates, now, *, include_pa
             if (isinstance(previous, str) and previous.strip()
                     and not sensitive_information(previous) and "://" not in previous):
                 parent_text = previous.strip()[:300]
+    elif post_author == publisher.account:
+        trigger = "owned_post_comment"
     else:
         return None
     return {"comment_id": reply, "thread_root": reply if root == "0" else root, "trigger": trigger,
@@ -344,9 +359,18 @@ async def revalidate_reply_candidate(publisher, intent, proof):
         return False
     try:
         async with asyncio.timeout(22):
+            post_author = None
+            if proof["candidate"].get("trigger") == "owned_post_comment":
+                if proof.get("author") != publisher.account:
+                    return False
+                source = await verified_public_reply_source(intent.target, intent.oid, intent.comment_type)
+                if source is None or source["author"] != publisher.account:
+                    return False
+                post_author = source["author"]
             verified = await _verified_candidate(
                 publisher, intent, proof.get("notice"), int(time.time()),
                 include_parent="public_parent_comment" in proof["candidate"],
+                post_author=post_author,
             )
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return False
@@ -398,7 +422,7 @@ async def verify_account_notice(notice):
         intent = CommentIntent(source["target"], source["oid"], source["comment_type"], "read-only")
         clean_notice = {name: notice.get(name) for name in ("reply", "root", "author", "time")}
         candidate = await _verified_candidate(_reply_publisher(), intent, clean_notice, int(time.time()),
-                                               include_parent=True)
+                                               include_parent=True, post_author=source["author"])
     except (TypeError, OSError, ValueError, subprocess.TimeoutExpired):
         return None
     if candidate is None:

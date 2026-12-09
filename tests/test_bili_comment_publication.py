@@ -100,6 +100,42 @@ class ReplyCandidateEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hit["trigger"], "verified_mention")
         self.assertEqual(hit["thread_root"], "29")
 
+    async def test_owned_top_level_comment_requires_exact_public_post_and_comment_author(self):
+        from fat_fish.external_platform.bili_reply_candidates import revalidate_reply_candidate, verify_account_notice
+
+        verify = "fat_fish.external_platform.bili_reply_candidates"
+        for target, kind, number in (("https://www.bilibili.com/video/BV11TCgz8EFb", "video", 1),
+                                      ("https://www.bilibili.com/opus/1234", "dynamic", 11)):
+            with self.subTest(kind=kind):
+                from fat_fish.integrations.bilibili_read import resolve
+
+                reference = resolve(target)
+                notice = {**self.notice, "uri": target, "oid": "5678", "type": number, "root": "0"}
+                top = {**self.public, "type": number, "root": "0", "parent": "0", "mentions": []}
+                evidence = {"source": {"url": target, "kind": kind, "native_id": reference.native_id},
+                            "authentication": "anonymous", "metadata": {"author_id": "42", "aid": "5678",
+                             "comment_target": {"type": number, "oid": "5678"}}}
+                intent = CommentIntent(target, "5678", number, "read-only")
+                self.publisher.read_public.return_value = top
+                with patch(verify + "._reply_publisher", return_value=self.publisher), patch(
+                    verify + ".read_target", new_callable=AsyncMock, return_value=json.dumps(evidence)
+                ) as read, patch(verify + ".time.time", return_value=100):
+                    proof = await verify_account_notice(notice)
+                    self.assertEqual(proof["candidate"]["trigger"], "owned_post_comment")
+                    self.assertEqual(proof["candidate"]["thread_root"], "29")
+                    self.assertEqual(proof["candidate"]["comment_id"], "29")
+                    self.assertTrue(await revalidate_reply_candidate(self.publisher, intent, proof))
+                    read.assert_awaited_with(target, public_only=True)
+                    self.publisher.read_public.return_value = {**top, "author": "43"}
+                    self.assertIsNone(await verify_account_notice(notice))
+                    self.publisher.read_public.return_value = {**top, "mentions": ["42"]}
+                    self.assertEqual((await verify_account_notice(notice))["candidate"]["trigger"], "verified_mention")
+                    self.publisher.read_public.return_value = top
+                    evidence["metadata"]["author_id"] = "43"
+                    read.return_value = json.dumps(evidence)
+                    self.assertIsNone(await verify_account_notice(notice))
+                    self.assertFalse(await revalidate_reply_candidate(self.publisher, intent, proof))
+
 
     async def test_verified_native_mention_keeps_read_request_when_no_separator_follows_label(self):
         from fat_fish.external_platform.bili_reply_candidates import (
