@@ -1677,6 +1677,21 @@ class PlatformGateway:
                 and (source := resolve(urls[0])) is not None):
             self._remember_bili_source(message, admission.principal_id, source.url)
 
+    def _remember_bili_preview_quote(self, actor, room, event, artifact, receipt):
+        native_id = getattr(event, "get_extra", lambda _: None)("_ffa_bili_preview_native_id")
+        if artifact[0] != "text" or not native_id:
+            return
+        from fat_fish.gateway.quote_context import quote_text_digest
+
+        scope = (actor, room)
+        self._bili_draft_quotes[scope] = (
+            self.pending.peek(actor, room), native_id,
+            (quote_text_digest(receipt), quote_text_digest("【系统】" + receipt)),
+        )
+        self._bili_draft_quotes.move_to_end(scope)
+        if len(self._bili_draft_quotes) > 128:
+            self._bili_draft_quotes.popitem(last=False)
+
     async def _publication_followup(self, slot, message, event, actor, pending, allowed, *, direct_edit=False):
         from fat_fish.gateway.pending_publication_intent import (
             PENDING_PUBLICATION_ACTIONS, exact_publication_followup, pending_publication_followup,
@@ -1690,7 +1705,8 @@ class PlatformGateway:
         action = "edit" if direct_edit and text.startswith("/") else exact_publication_followup(text)
         if message.media and action != "edit":
             return None
-        if action is None and pending[1] != "bili-dynamic":
+        deleting = pending[1] == "bili-dynamic-revision"
+        if action is None and pending[1] != "bili-dynamic" and not deleting:
             return None
         room = message.conversation.storage_key
         if self.pending.peek(actor, room) != pending:
@@ -1716,9 +1732,25 @@ class PlatformGateway:
                 draft = ledger.draft(actor[0], operation)
                 if not draft or draft["version"] != version or draft["digest"] != digest:
                     return None
-                body = draft["payload"].get("body")
-                media = draft["payload"].get("media")
+                document = draft["payload"]
+                if deleting:
+                    from fat_fish.external_platform.dynamic_revision import revision_images
+
+                    if document.get("kind") != "bilibili_dynamic_delete":
+                        return False
+                    if ledger.operation_state(actor[0], operation, version, digest) != "previewed":
+                        return None
+                    target = document.get("target")
+                    if not isinstance(target, str) or not re.fullmatch(r"[1-9][0-9]{0,23}", target):
+                        return None
+                    body = document.get("previous_body")
+                    media = revision_images(document)
+                    scope = {"操作": "删除", "目标链接": f"https://www.bilibili.com/opus/{target}"}
+                else:
+                    body, media = document.get("body"), document.get("media")
+                    scope = {}
                 return {
+                    **scope,
                     "正文节选": body[:300] if isinstance(body, str) and not sensitive_information(body) else "",
                     "附图数量": len(media) if isinstance(media, list) else 0,
                 }
@@ -1729,6 +1761,8 @@ class PlatformGateway:
                 return "changed"
             if preview is None:
                 return "changed"
+            if preview is False:
+                return None
             native_filter = getattr(slot.provider, "filter_recalled_history", None)
             filter_recalled = (lambda rows: native_filter(message.conversation, (), rows)) if native_filter else None
             chat, _, _ = await publication_context(
@@ -1738,6 +1772,7 @@ class PlatformGateway:
                 return "changed"
             action = await pending_publication_followup(
                 self.context, event.unified_msg_origin, text, preview=preview, chat=chat, quoted=verified_quote,
+                deleting=deleting,
             )
             logger.info("FFA Bilibili publication follow-up classified as %s", action)
         if action == "chat":
@@ -2226,17 +2261,7 @@ class PlatformGateway:
                                             artifact=artifact, refresh=action == "preview")
                 and self.pending.peek(actor, room) == preparing):
             self.pending.issue(actor, room, "bili-dynamic", (operation, version, digest, evidence))
-            native_id = getattr(event, "get_extra", lambda _: None)("_ffa_bili_preview_native_id")
-            if artifact[0] == "text" and native_id:
-                from fat_fish.gateway.quote_context import quote_text_digest
-
-                self._bili_draft_quotes[word_scope] = (
-                    self.pending.peek(actor, room), native_id,
-                    (quote_text_digest(receipt), quote_text_digest("【系统】" + receipt)),
-                )
-                self._bili_draft_quotes.move_to_end(word_scope)
-                if len(self._bili_draft_quotes) > 128:
-                    self._bili_draft_quotes.popitem(last=False)
+            self._remember_bili_preview_quote(actor, room, event, artifact, receipt)
             if artifact[0] == "word":
                 self._editable_bili_word_previews[word_scope] = (time.monotonic() + 1800, self.pending.peek(actor, room))
                 if len(self._editable_bili_word_previews) > 128:
@@ -2388,10 +2413,12 @@ class PlatformGateway:
             effect = "将随动态删除" if deleting else "编辑后原样保留"
             dimensions = "、".join(f"{item['width']}×{item['height']}" for item in originals)
             image_note = f"原图 {len(originals)} 张（{dimensions}） · {effect}\n"
+        confirmation = ("请在 90 秒内明确同意删除或发送 /confirm。发送 /cancel 可取消。"
+                        if deleting else "请在 90 秒内发送 /confirm 执行，或 /cancel 取消。")
         preview = (f"{operation_name}已发布的 B 站公开动态\n"
                    f"https://www.bilibili.com/opus/{document['target']}\n发布账号 UID {uid}\n{image_note}"
                    f"原正文\n{document['previous_body']}\n{revised_text}\n"
-                   "请在 90 秒内发送 /confirm 执行，或 /cancel 取消。")
+                   + confirmation)
         artifact = await self._deliver_publication_preview(runtime, message, event, preview_format, preview, authorized,
                                                           image=image)
         if artifact is None:
@@ -2400,6 +2427,8 @@ class PlatformGateway:
                 and await asyncio.to_thread(ledger.previewed, principal, operation, version, digest, artifact=artifact)
                 and self.pending.peek(actor, room) == preparing):
             self.pending.issue(actor, room, "bili-dynamic-revision", (operation, version, digest, None))
+            if deleting:
+                self._remember_bili_preview_quote(actor, room, event, artifact, preview)
         return None
 
     async def _deliver_publication_preview(self, runtime, message, event, format, receipt, is_owner, *,
@@ -4581,10 +4610,13 @@ class PlatformGateway:
                 elif publication_followup in {"clarify", "changed", "unverified_quote"}:
                     event.stop_event()
                     event.set_extra("_ffa_reply_is_command", True)
+                    clarification = ("你是要删除刚才预览中的动态吗？也可以发送 /cancel 取消。"
+                                     if pending[1] == "bili-dynamic-revision" else
+                                     "你是要直接发布刚才这版，还是要改稿？也可以发送 /cancel 取消。")
                     receipt = {
-                        "clarify": "你是要直接发布刚才这版，还是要改稿？也可以发送 /cancel 取消。",
-                        "changed": "预览已变化或过期，请重新提出发布要求。",
-                        "unverified_quote": "这条引用无法核对为当前预览。请在原私聊直接说要怎样修改，或发送 /cancel。",
+                        "clarify": clarification,
+                        "changed": "预览已变化或过期，请重新发起该操作。",
+                        "unverified_quote": "这条引用无法核对为当前预览。请在原私聊查看当前预览，再决定如何处理。",
                     }[publication_followup]
                     if await asyncio.to_thread(allowed):
                         await self._send_command_receipt(event, None, receipt)

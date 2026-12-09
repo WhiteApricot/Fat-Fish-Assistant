@@ -53,6 +53,114 @@ class PendingPublicationIntentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pending[1], "bili-dynamic")
         return pending
 
+    async def create_delete_preview(self):
+        from test_dynamic_revision import detail
+
+        tool = self.gateway.path.parent / "bili.mjs"
+        tool.touch()
+        reader = SimpleNamespace(read_text_detail=AsyncMock(return_value=detail("原动态的正文")),
+                                 read_image=AsyncMock())
+        with patch.dict("os.environ", {"FFA_BILI_WHALE_CLI": str(tool), "FFA_BILI_BOT_UID": "42",
+                                       "FFA_BILI_ENABLE_DYNAMIC_DELETE": "1"}), patch(
+            "fat_fish.external_platform.bili_dynamic_detail.WhalePublicDynamicReader", return_value=reader,
+        ):
+            event, downstream = await self.run_message("/bili revise delete https://www.bilibili.com/opus/55")
+        downstream.assert_not_awaited()
+        self.assertTrue(event.stopped)
+        self.assertIn("明确同意删除", self.gateway._deliver_publication_preview.await_args.args[4])
+        pending = self.gateway.pending.peek(self.actor, self.room.storage_key)
+        self.assertEqual(pending[1], "bili-dynamic-revision")
+        return pending
+
+    async def test_natural_confirmation_applies_only_to_current_deletion_after_admin_receipt(self):
+        from fat_fish.core.identity import Role
+
+        target = Account(self.provider_id, "67")
+        role_before = self.runtime.identities.resolve_principal(target)[1]
+        self.gateway.pending.issue(self.actor, self.room.storage_key, "global-admin", (target, Role.ADMIN))
+        self.gateway.context.conversation_manager = SimpleNamespace(
+            get_curr_conversation_id=AsyncMock(return_value="conversation"),
+            get_conversation=AsyncMock(return_value=SimpleNamespace(
+                user_id="office:FriendMessage:32", history=json.dumps([
+                    {"role": "assistant", "content": "此前已授予某账号全局管理员权限。"},
+                ], ensure_ascii=False),
+            )),
+        )
+        current = await self.create_delete_preview()
+        ledger = PublicationStore(self.gateway.path.with_name("ffa-external-operations.db"))
+        self.model.return_value = SimpleNamespace(completion_text="confirm")
+
+        async def submit(runtime, message, admission, args, event, *, confirmed):
+            operation, version, digest = current[2][:3]
+            self.assertTrue(confirmed)
+            self.assertEqual(args, ("send", operation, str(version), digest))
+            self.assertEqual(ledger.operation_state(self.actor[0], operation, version, digest), "approved")
+            claim = ledger.claim(self.actor[0], operation, version, digest, authorize=lambda: True)
+            self.assertEqual(claim["kind"], "bilibili_dynamic_delete")
+            self.assertEqual(claim["target"], "55")
+            return "B 站已接受删除请求，公开状态仍待核验。"
+
+        with patch.object(self.gateway, "_bili_dynamic_revision_command", side_effect=submit) as dispatch:
+            event, downstream = await self.run_message("确认")
+            downstream.assert_not_awaited()
+            self.assertEqual(len(event.sent), 1)
+            self.assertIn("B 站已接受删除请求", event.sent[0])
+            await self.run_message("/confirm")
+            dispatch.assert_awaited_once()
+        self.model.assert_awaited_once()
+        self.assertIsNone(self.model.await_args.kwargs["func_tool"])
+        inputs = json.loads(self.model.await_args.kwargs["prompt"])
+        self.assertIn("全局管理员", inputs["同一私聊近期消息"][0]["文字"])
+        self.assertEqual(inputs["最新预览"], {"操作": "删除", "目标链接": "https://www.bilibili.com/opus/55",
+                                            "正文节选": "原动态的正文", "附图数量": 0})
+        self.assertEqual(self.runtime.identities.resolve_principal(target)[1], role_before)
+        self.assertIsNone(self.gateway.pending.peek(self.actor, self.room.storage_key))
+
+    async def test_natural_deletion_ambiguity_and_cancellation_do_not_dispatch(self):
+        current = await self.create_delete_preview()
+        self.model.side_effect = [
+            SimpleNamespace(completion_text="edit"),
+            SimpleNamespace(completion_text="cancel"),
+        ]
+        with patch.object(self.gateway, "_bili_dynamic_revision_command") as dispatch:
+            event, downstream = await self.run_message("现在删了会有什么影响？")
+            downstream.assert_not_awaited()
+            self.assertIn("你是要删除刚才预览中的动态吗", event.sent[0])
+            self.assertEqual(current, self.gateway.pending.peek(self.actor, self.room.storage_key))
+            event, downstream = await self.run_message("还是保留这条吧")
+            downstream.assert_not_awaited()
+            self.assertEqual(event.sent, ["【系统】已取消待确认操作。"])
+            dispatch.assert_not_called()
+        self.assertIsNone(self.gateway.pending.peek(self.actor, self.room.storage_key))
+
+    async def test_natural_deletion_replacement_or_expiry_during_classification_never_dispatches(self):
+        from fat_fish.core.identity import Role
+
+        room = self.room.storage_key
+        target = Account(self.provider_id, "67")
+        for mode in ("new admin action", "expired"):
+            with self.subTest(mode=mode):
+                current = await self.create_delete_preview()
+
+                async def classify(**_):
+                    if mode == "new admin action":
+                        self.gateway.pending.issue(self.actor, room, "global-admin", (target, Role.ADMIN))
+                    else:
+                        self.time = current[3]
+                    return SimpleNamespace(completion_text="confirm")
+
+                self.model.side_effect = classify
+                with patch.object(self.gateway, "_bili_dynamic_revision_command") as dispatch:
+                    event, downstream = await self.run_message("确定")
+                    downstream.assert_not_awaited()
+                    self.assertIn("变化或过期", event.sent[0])
+                    dispatch.assert_not_called()
+                remaining = self.gateway.pending.peek(self.actor, room)
+                if mode == "new admin action":
+                    self.assertEqual(remaining[1], "global-admin")
+                else:
+                    self.assertIsNone(remaining)
+
     async def test_indirect_edit_uses_scoped_context_and_renews_exact_version(self):
         original = await self.create_draft()
         self.gateway.context.conversation_manager = SimpleNamespace(
