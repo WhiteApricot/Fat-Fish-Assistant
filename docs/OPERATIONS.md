@@ -44,3 +44,7 @@ Windows 用户从源码根目录的 CMD 入口管理肥鱼助手。向导会识�
 健康检查位于「聊天」设置页底部及「Bilibili → 账号」栏底部。「聊天」检查核心和各聊天平台。「Bilibili」检查独立登录文件、工具依赖、数据目录、FFmpeg、近期私信回执及深度阅读环境。点击「刷新状态」并查看检查时间。若显示连接中断，页面会标出上次结果。
 
 页面分别显示肥鱼助手核心、QQ、飞书、Bilibili、DeepSeek Harness 任务环境和 SnowLuma 控制台的状态。「待确认」时可以查看对应说明。Bilibili 的健康状态参考最近一次私信账号检查；空闲私信的轮询间隔最长为 3 分钟；DeepSeek Harness 任务环境的状态参考本次启动检查。普通 QQ、飞书聊天可在独立任务环境停用时继续使用。需要确认实际收发时，请在对应平台使用自己的账号发一条测试私聊。 [故障排查](TROUBLESHOOTING.md#deepseek-harness-桌面设置未就绪)
+
+Windows 安装使用本机媒体工具。自动探索使用受支持的官方 Windows 版 DeepSeek Harness，安装并完成任务环境登记后，肥鱼助手会在启动时检查可用性。Linux 服务端使用 Linux 版的任务环境和媒体工具。 [任务环境配置](developer/PROVIDER.md)
+
+Linux 上如需接入 QQ，可运行官方 Linux 版 SnowLuma，把 OneBot 反向连接地址和访问令牌配置为当前肥鱼助手实例的值。SnowLuma 管理、登录和 QQ 接入在 Linux 版 WebUI 里完成。 [SnowLuma 官方发行](https://github.com/SnowLuma/SnowLuma/releases)

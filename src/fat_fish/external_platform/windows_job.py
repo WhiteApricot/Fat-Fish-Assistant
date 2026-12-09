@@ -65,7 +65,7 @@ class WindowsJob:
         api.QueryInformationJobObject.argtypes = (w.HANDLE, c.c_int, c.c_void_p, w.DWORD, c.c_void_p)
         return api
 
-    def __init__(self, pid):
+    def __init__(self, pid, *, memory_bytes=None, max_processes=None):
         self._api = api = self._kernel()
         name = "Global\\FFA-external-" + uuid4().hex
         tracked = record_guard("windows_job", name)
@@ -80,6 +80,12 @@ class WindowsJob:
         try:
             limits = _ExtendedLimits()
             limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if memory_bytes is not None:
+                limits.basic.flags |= 0x0200  # JOB_OBJECT_LIMIT_JOB_MEMORY
+                limits.job_limit = memory_bytes
+            if max_processes is not None:
+                limits.basic.flags |= 0x0008  # JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+                limits.basic.active_process_limit = max_processes
             if not api.SetInformationJobObject(self._handle, 9, c.byref(limits), c.sizeof(limits)):
                 raise c.WinError(c.get_last_error())
             process = api.OpenProcess(0x0101, False, pid)  # PROCESS_SET_QUOTA | PROCESS_TERMINATE

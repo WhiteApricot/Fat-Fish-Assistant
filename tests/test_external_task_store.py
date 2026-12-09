@@ -97,16 +97,16 @@ class TaskStoreTests(unittest.TestCase):
 
     def test_windows_media_uses_its_own_bounded_lease_without_requiring_a_dsh_summarizer(self):
         from unittest.mock import patch
-        from fat_fish.external_platform import bili_media_wsl
+        from fat_fish.external_platform import bili_media_windows
         from fat_fish.tasks.executor import ReadExecutor
 
         with tempfile.TemporaryDirectory() as root, \
-                patch.object(bili_media_wsl.sys, "platform", "win32"), \
-                patch.object(bili_media_wsl, "configuration", return_value=("Ubuntu",)):
+                patch.object(bili_media_windows.sys, "platform", "win32"), \
+                patch.object(bili_media_windows, "configuration", return_value=(Path("ffmpeg.exe"), "a" * 64)):
             store = TaskStore(Path(root) / "queue.db", clock=lambda: 10)
-            runtime = ReadExecutor(store, None, timeout=45, media_budget=bili_media_wsl.read_task_budget)
+            runtime = ReadExecutor(store, None, timeout=45, media_budget=bili_media_windows.read_task_budget)
             for kind, slice_seconds, lease_seconds in (
-                ("frames", 230, 235), ("audio_transcription", 245, 250), ("vision_analysis", 245, 250),
+                ("frames", 55, 60), ("audio_transcription", 70, 75), ("vision_analysis", 70, 75),
                 ("related", 45, 50),
             ):
                 with self.subTest(kind=kind):

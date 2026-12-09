@@ -41,7 +41,28 @@ function signedMirror(primary, location) {
   return mirror.href
 }
 
+function redirectDiagnostic(response, requestedURL, location, backup, officialBackup, followed) {
+  let target
+  try { if (location) target = new URL(location) } catch { /* relative or invalid */ }
+  const requested = new URL(requestedURL)
+  const shape = location === null ? 'missing' : target ? 'absolute'
+    : location.startsWith('//') ? 'network_relative'
+      : location && !/^[a-z][a-z0-9+.-]*:/i.test(location) ? 'relative' : 'invalid'
+  return {
+    status: response.status,
+    location: shape,
+    https: target?.protocol === 'https:',
+    safe_cdn: Boolean(backup),
+    official_backup: officialBackup,
+    same_path: target?.pathname === requested.pathname,
+    same_query: target?.search === requested.search,
+    exact_response: response.url === requestedURL && !response.redirected,
+    followed,
+  }
+}
+
 let phase = 'tool_unavailable'
+const redirects = []
 
 try {
   const load = relative => import(pathToFileURL(path.join(tools, relative)).href)
@@ -108,12 +129,20 @@ try {
     const backup = safeBackup(location)
     const mirror = response.url === endpoint && !response.redirected ? signedMirror(item.url, location) : null
     await response.body?.cancel()
-    if (!backups.has(backup) && !mirror) stop('media_redirect')
-    requestedCDN = backups.has(backup) ? backup : mirror
+    const officialBackup = backups.has(backup)
+    const followed = officialBackup || Boolean(mirror)
+    redirects.push(redirectDiagnostic(response, requestedCDN, location, backup, officialBackup, followed))
+    if (!followed) stop('media_redirect')
+    requestedCDN = officialBackup ? backup : mirror
     response = await download()
   }
   if (restricted(response.status)) stop('platform_restricted')
-  if (response.status >= 300 && response.status < 400) stop('media_redirect')
+  if (response.status >= 300 && response.status < 400) {
+    const location = response.headers.get('location')
+    const backup = safeBackup(location)
+    redirects.push(redirectDiagnostic(response, requestedCDN, location, backup, backups.has(backup), false))
+    stop('media_redirect')
+  }
   if (response.status !== 200 && response.status !== 206) stop(phase)
   phase = 'invalid_media'
   const bounded = mediaStream(response, item.size, maxBytes)
@@ -125,6 +154,6 @@ try {
   const reason = error instanceof PublicMediaError ? error.message
     : error?.code === 'BILI_TRAFFIC_PAUSED' ? 'platform_restricted'
       : error?.name === 'TimeoutError' ? 'download_timeout' : phase
-  console.log(JSON.stringify({ error: reason }))
+  console.log(JSON.stringify(reason === 'media_redirect' ? { error: reason, redirects } : { error: reason }))
   process.exitCode = 3
 }

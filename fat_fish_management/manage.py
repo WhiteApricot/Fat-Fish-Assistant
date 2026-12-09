@@ -93,10 +93,12 @@ def _start_locked(instance,python):
     except OSError as error:
         raise ValueError(f"AstrBot 管理端口 {port} 不可绑定。请在本机实例设置中选择可用端口。") from error
     flags=getattr(subprocess,'CREATE_NO_WINDOW',0)
+    from fat_fish_management.bilibili_media import windows_media_environment
     from fat_fish_management.desktop_controls import runtime_environment
     from fat_fish_management.desktop_platforms import read_selection
     environment=dict(os.environ)
     runtime_environment(instance, environment)
+    windows_media_environment(instance, environment)
     environment["FFA_DESKTOP_PLATFORM_SELECTION"] = ",".join(read_selection(instance)[2]["enabled"])
     environment.pop('PYTHONPATH',None);environment.pop('PYTHONHOME',None)
     environment['PYTHONNOUSERSITE']='1'

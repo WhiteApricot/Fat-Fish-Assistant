@@ -1,6 +1,7 @@
 """Acquire a bounded anonymous Bilibili video and consume it in private scratch."""
 
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -14,6 +15,9 @@ from fat_fish.external_platform.bili_media import (
 from fat_fish.external_platform.tool_scratch import tool_scratch
 from fat_fish.integrations.bilibili_read import BiliTrafficPaused, _run_read_process, resolve, whale_public_tool_environment
 
+
+_REDIRECT_FLAGS = {"https", "safe_cdn", "official_backup", "same_path", "same_query", "exact_response", "followed"}
+_REDIRECT_LOCATIONS = ("missing", "absolute", "network_relative", "relative", "invalid")
 
 PUBLIC_MEDIA_FAILURES = {
     "tool_unavailable": "公开视频下载工具暂不可用，截图未生成。",
@@ -47,6 +51,19 @@ def public_media_reference(target, cid, duration):
     return reference
 
 
+def _log_media_redirects(redirects):
+    # Child output can contain remote response data. Log only the fixed diagnostic schema.
+    if not isinstance(redirects, list) or not 1 <= len(redirects) <= 2:
+        return
+    for hop in redirects:
+        if (not isinstance(hop, dict) or set(hop) != _REDIRECT_FLAGS | {"status", "location"}
+                or type(hop["status"]) is not int or not 300 <= hop["status"] < 400
+                or hop["location"] not in _REDIRECT_LOCATIONS
+                or any(type(hop[field]) is not bool for field in _REDIRECT_FLAGS)):
+            return
+    logging.getLogger("astrbot").info("FFA Bilibili media redirect %s", json.dumps(redirects, separators=(",", ":")))
+
+
 def capture_public_media(reference, cid, duration, workspace, consume):
     cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
     if not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
@@ -77,7 +94,13 @@ def capture_public_media(reference, cid, duration, workspace, consume):
         except (UnicodeError, ValueError):
             raise PublicMediaUnavailable("invalid_media") from None
         if result.returncode:
-            code = proof.get("error") if result.returncode == 3 and isinstance(proof, dict) and set(proof) == {"error"} else None
+            code = None
+            if result.returncode == 3 and isinstance(proof, dict):
+                if set(proof) == {"error"}:
+                    code = proof["error"]
+                elif set(proof) == {"error", "redirects"} and proof["error"] == "media_redirect":
+                    code = "media_redirect"
+                    _log_media_redirects(proof["redirects"])
             raise PublicMediaUnavailable(code)
         source = Path(scratch) / "public.mp4"
         try:

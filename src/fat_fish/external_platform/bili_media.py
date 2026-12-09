@@ -29,7 +29,7 @@ class MediaSandboxUnavailable(OSError):
 
 def media_tools_configured():
     if sys.platform == "win32":
-        from fat_fish.external_platform.bili_media_wsl import configuration
+        from fat_fish.external_platform.bili_media_windows import configuration
 
         return configuration() is not None
     return sys.platform.startswith("linux") and all(os.getenv(name) for name in (
@@ -173,9 +173,9 @@ def frame_commands(duration, *, view="frames"):
 
 def decode_media(launcher, source, scratch, env, commands, *, timeout=6):
     if launcher is None and sys.platform == "win32":
-        from fat_fish.external_platform.bili_media_wsl import decode
+        from fat_fish.external_platform.bili_media_windows import decode
 
-        return decode(source, scratch, commands)
+        return decode(source, scratch, commands, timeout=timeout)
     output = []
     for command in commands:
         args = [str(source) if value == "@sample" else value for value in command]

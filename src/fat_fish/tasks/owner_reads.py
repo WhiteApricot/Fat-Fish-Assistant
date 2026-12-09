@@ -33,7 +33,7 @@ class OwnerReadTasks:
                  autonomous_comments=None, autonomous_likes=None, autonomous_favorites=None, vision_provider=None,
                  dm_revision=None, learn_interests=None, card_indexed=None, card_requester=None,
                  mention_classifier=None, public_text=None):
-        from fat_fish.external_platform.bili_media_wsl import read_task_budget
+        from fat_fish.external_platform.bili_media_windows import read_task_budget
 
         self.store = TaskStore(path)
         self.runtime = runtime

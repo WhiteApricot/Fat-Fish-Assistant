@@ -47,9 +47,9 @@ DSH 0.2.2-rc.5 的 sdk-minimal 探测使用 deepseek-official 路由。正常退
 
 配置隔离媒体工具后，主人在原私聊可用 /bili frames <视频任务 ID> 提交短视频抽帧。来源须为已核验的单分 P、90 秒内视频。固定工具只可下载首个已核验 MP4，本次上限 12 MiB，抽帧请求按四处等间隔采样。片段和拼图只在本地短暂保留，结构化证据保留采样请求和样本大小，状态为部分阅读。/bili media <视频任务 ID> 在同一下载内另采样起始 12 秒内的单声道音频，返回采样率、时长和信号电平。画面语义、声音内容和完整性需要其他证据。
 
-Windows 使用 WSL 发行版中的固定 FFmpeg。在实例的 Bilibili 运行配置或进程环境设置 `FFA_BILI_MEDIA_WSL_DISTRO` 和 `FFA_BILI_MEDIA_WSL_UID`，选择启用 systemd 的发行版及非 root 用户。提供发行版内 `FFA_BILI_MEDIA_FFMPEG` 的规范绝对路径和 `FFA_BILI_MEDIA_FFMPEG_SHA256`。默认使用发行版的 `/usr/bin/bwrap`。如需使用已审计的自备 bubblewrap，提供 `FFA_BILI_MEDIA_WSL_BWRAP` 和 `FFA_BILI_MEDIA_WSL_BWRAP_SHA256`。Windows 只下载匿名可播放的完整渐进式样本，再经输入管道交给独立任务，解码环境不挂载 Windows 文件系统或账号配置。Windows Job 和 systemd 分别跟踪宿主和客体进程，客体有内存、CPU、进程数和时间限制。关闭时检查客体进程组清场。工具未配置或隔离启动失败时，保持其他视频资料可读并明确说明媒体采样不可用。
+Windows 受管实例从锁定的 `imageio-ffmpeg` Windows wheel 安装 `bin/ffmpeg.exe`。启动入口从已安装 wheel 的记录提供 `FFA_BILI_MEDIA_WINDOWS_FFMPEG` 和 `FFA_BILI_MEDIA_WINDOWS_FFMPEG_SHA256`。解码前核验摘要，在无网络能力的 Windows AppContainer 中运行，只授权固定程序和当前任务需要的本地文件。Windows Job 管理进程生命周期。输入仍限匿名可播放且通过来源校验的有界媒体。隔离启动失败时，其他视频资料仍可读取，回执会说明媒体采样不可用。升级运行实例后，旧 WSL 媒体配置可以清理。
 
-Windows 媒体任务与 DeepSeek Harness 共用 WSL 冷启动上限，给宿主启动保留最多 115 秒。启动、实际处理和宿主握手放在同一个 152 秒上限内。客体解码单元仍最多运行 24 秒，后续独立清场调用仍最多 42 秒。专用媒体执行与租约预算按下载、启动、处理和清场合并计算，本地采样分别为 230 秒和 235 秒。授权的单次视觉或转写任务各增加 15 秒。普通读取沿用原有预算，所有任务仍共享同一个重任务执行槽。清场不能确认时，保留原租约的进程隔离记录，待正常恢复流程核验后才释放执行槽。
+媒体任务的执行与租约预算覆盖下载、启动、处理和清场。授权的单次视觉或转写使用各自的附加预算。普通读取沿用原有预算，所有任务共享同一个重任务执行槽。清场不能确认时，保留原租约的进程隔离记录，待恢复流程核验后释放执行槽。
 
 日常私聊中的明确音视频问题可从 B 站专用读取入口提交同一个队列。先以本轮匿名元数据核验规范视频链接、CID 和单分 P 时长。只做本地采样时不发送模型样本。有当前已核验的明确链接时，只有主人的当前消息明确同意将该类样本发送给对应视觉或语音转写服务，才可选用外传任务。系统提示或网页资料不能授权。处理期间复核账户、会话准入、平台连接和撤回状态，交由现有唯一派发闸控制外部上传。结果经现有持久回送链路发回原会话，并标注本地采样、模型观察或语音转写的范围。
 
@@ -157,9 +157,15 @@ B 站自主短评和回复使用 Chat Core 当前配置的聊天模型，并从 
 
 Linux 宿主可配置 FFA_DSH_READONLY_LAUNCHER 与 FFA_DSH_READONLY_LAUNCHER_SHA256，Core 每次校验启动器并传入实例私有目录内的一次性目录、只读配置和作用域 ID。示例会替换沙箱中的 /tmp，因此工作区的绑定源需位于该临时挂载之外。仅专用 FFA_DSH_MODEL_API_KEY 可进入子进程，平台凭据与宿主环境不继承。无网络探测可用 [dsh-readonly-bwrap.sh](../../examples/config/dsh-readonly-bwrap.sh)。Linux 模型验收可用 [dsh-deepseek-bwrap.py](../../examples/config/dsh-deepseek-bwrap.py)，将该文件可执行地安装在受管目录并用其 SHA256 配置启动器。安装固定 DSH 到 /opt/deepseek-harness，并使 /usr/bin/bwrap 可用。配置专用 FFA_DSH_MODEL_API_KEY 后，可信启动器在沙箱外持有真实密钥，沙箱通过私有 Unix Socket 访问 DeepSeek 官方 Anthropic 兼容接口。模型仅允许 DeepSeek Flash，工具仅允许当前 FFA 证据桥。每个进程最多四次模型请求，单次输入 128 KiB、响应 512 KiB。就绪握手没有模型访问。所有 DSH 调用默认关闭，生产实例先通过短程 SDK、模型与清场冒烟再启用。
 
-Windows 可以显式指定 FFA_DSH_WSL_DISTRO 和 FFA_DSH_WSL_UID（客体内的非 root UID），并将启动器路径和 SHA256 配置为已验收的 Ubuntu 客体版本。WSL 模式只接收已准入的公开提示证据。冷启动预算使用 FFA_DSH_WSL_COLD_SECONDS，默认 115 秒，可设为 90 至 115 秒。模型回合继续使用 FFA_DSH_SLICE_SECONDS 的 18 至 40 秒，协议退出限 8 秒，另为 Windows 进程、管道和客体单元清理预留 55 秒。就绪和实际使用 DSH 的切片沿用同一个持久重任务租约。普通聊天、普通平台读取及已审批操作保留各自路径和限时。每项任务使用独立客体单元并确认清场。冷启动握手只验证 SDK 协议、进程及租约，启用真实模型前还需完成模型与授权边界验收。
+Windows 原生模式使用官方 DeepSeek Harness 桌面包中的 SDK。初始化后可从项目根目录用管理 Python 登记已安装的受管版本，安装位置不限。登记工具用 [Windows 运行时锁](../../manifests/dsh-windows-runtime.json)核验 `DeepSeek Harness.exe` 和 `resources/app.asar`，然后更新实例任务环境配置并保留旧配置备份。更换官方版本时，须重新核对两件文件、验证 SDK 与隔离行为，并更新锁。
 
-可在实例私有目录建立 ffa-dsh-runtime.json 持久启用运行时。必填字段为 version（1）、enabled（true）、runtime（linux 或 wsl）、launcher（绝对路径）和 sha256（固定启动器摘要）。WSL 另须提供 wsl_distro 和非 root 整数 wsl_uid。model、slice_seconds、cold_seconds 和 Linux 的 scoped_evidence 可按需填写。use_instance_deepseek_key 为 true 时只读取实例已有 private/deepseek-key.txt。配置文件不接受内联密钥。显式指定启动器的环境变量配置优先于文件，停用文件配置可设置 enabled 为 false。主机与文件模式不匹配时，DSH 保持不可用，平台读取按现有路径降级。
+```powershell
+python -m fat_fish_management.dsh_windows_setup --instance "D:\Feiyu\instance" --app-dir "D:\Apps\DeepSeek Harness"
+```
+
+Windows 原生模式只接收已准入的公开提示证据。SDK 进程运行在独立的 Windows AppContainer 和 Job 中，以受限管道完成 SDK 通信和模型代理。实际密钥留在宿主代理内，子进程仅有会话占位凭据。SDK 握手检查协议与生命周期，不代表选题和模型回合已通过。已有 WSL 配置可继续读取。兼容模式用 `FFA_DSH_WSL_COLD_SECONDS` 管理 90 至 115 秒的客体冷启动预算。两种 Windows 模式与 Linux 原生模式继续使用持久重任务租约。
+
+可在实例私有目录建立 `ffa-dsh-runtime.json` 持久启用运行时。公共字段为 `version`（1）、`enabled`、`runtime`（`windows`、`linux` 或 `wsl`）、`launcher`（绝对路径）和 `sha256`。Windows 原生另需 `asar_sha256`，WSL 兼容另需 `wsl_distro` 和非 root 整数 `wsl_uid`。`model`、`slice_seconds`、WSL 的 `cold_seconds` 和 Linux 的 `scoped_evidence` 可按需设置。`use_instance_deepseek_key` 为 true 时使用实例已有模型凭据。配置文件拒绝内联密钥。显式环境配置优先于配置文件，停用可设置 `enabled` 为 false。主机与后端不匹配时，任务环境保持不可用，常规平台读取仍可用。
 
 探索只在 Provider 声明完整阅读时，将证据交给另一个持久切片复用 N01 Content Card 与关联记忆。卡片主体是从 Bot 命名空间及执行账号派生的独立 UUID，来源授权复验主人身份及当前 Bot。未自动授予任何聊天会话召回权。当前指定视频属于部分材料，不产生 Bot 经历卡。
 

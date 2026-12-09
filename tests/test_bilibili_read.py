@@ -70,6 +70,8 @@ const migrations = {
   fragment: mirrorURL + '#preview',
   insecure: 'http://mirror.bilivideo.cn' + file + signature,
   external: 'https://bilivideo.cn.example.test' + file + signature,
+  relative: file + signature,
+  network_relative: '//mirror.bilivideo.cn' + file + signature,
 }
 globalThis.fetch = async (address, options) => {
   const primary = address === primaryURL
@@ -80,12 +82,15 @@ globalThis.fetch = async (address, options) => {
   appendFileSync(process.env.FIXTURE_LOG, primary ? 'primary\\n' : address === mirrorURL ? 'mirror\\n' : 'backup\\n')
   const mode = process.env.FIXTURE_CASE
   const redirect = location => {
-    const response = new Response('discard this response', {status: 302, headers: {location}})
+    const response = new Response('discard this response', {status: mode === 'unhandled_status' ? 300 : 302,
+      headers: location === undefined ? {} : {location}})
     Object.defineProperty(response, 'url', {value: mode === 'wrong_primary' ? officialBackup : address})
     Object.defineProperty(response, 'redirected', {value: mode === 'already_redirected'})
     return response
   }
   if (primary && Object.hasOwn(migrations, mode)) return redirect(migrations[mode])
+  if (mode === 'missing') return redirect()
+  if (mode === 'unhandled_status') return redirect(officialBackup)
   if (mode === 'mirror_chain') return redirect(officialBackup)
   if (mode === 'redirect') return redirect('https://example.test/should-not-appear')
   if (mode === 'wrong_signed_url') {
@@ -116,7 +121,25 @@ globalThis.fetch = async (address, options) => {
             }
             samples.update(dict.fromkeys(("wrong_primary", "already_redirected", "changed_query", "normalized_query", "changed_path",
                                           "normalized_path", "explicit_port", "credentials", "fragment", "insecure",
-                                          "external"), ("media_redirect", ["guard", "primary"])))
+                                          "external", "relative", "network_relative", "missing", "unhandled_status"),
+                                         ("media_redirect", ["guard", "primary"])))
+            diagnostic_fields = {
+                "status", "location", "https", "safe_cdn", "official_backup", "same_path", "same_query",
+                "exact_response", "followed",
+            }
+            diagnostic_expectations = {
+                "redirect": {"https": True, "safe_cdn": False},
+                "wrong_signed_url": {"safe_cdn": True, "official_backup": False},
+                "wrong_primary": {"same_path": True, "same_query": True, "exact_response": False},
+                "already_redirected": {"exact_response": False},
+                "changed_query": {"same_path": True, "same_query": False},
+                "changed_path": {"same_path": False, "same_query": True},
+                "insecure": {"https": False, "safe_cdn": False},
+                "relative": {"location": "relative", "safe_cdn": False},
+                "network_relative": {"location": "network_relative", "safe_cdn": False},
+                "missing": {"location": "missing", "safe_cdn": False},
+                "unhandled_status": {"status": 300, "official_backup": True},
+            }
             for mode, (error, expected_requests) in samples.items():
                 with self.subTest(mode=mode):
                     requests_log.write_text("", encoding="utf-8")
@@ -125,19 +148,70 @@ globalThis.fetch = async (address, options) => {
                         env={**os.environ, "FIXTURE_CASE": mode, "FIXTURE_LOG": str(requests_log)},
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=12,
                     )
-                    self.assertNotIn(b"should-not-appear", result.stdout + result.stderr)
-                    self.assertNotIn(b"expires=1", result.stdout + result.stderr)
+                    for private in (b"https:", b".bilivideo.", b"example.test", b"upgcxcode", b"should-not-appear",
+                                    b"expires=1", b"sign=A%2FV"):
+                        self.assertNotIn(private, result.stdout + result.stderr)
                     self.assertEqual(requests_log.read_text(encoding="utf-8").splitlines(), expected_requests)
                     file = tools / "public.mp4"
                     if error:
                         self.assertEqual(result.returncode, 3)
-                        self.assertEqual(json.loads(result.stdout), {"error": error})
+                        proof = json.loads(result.stdout)
+                        if error == "media_redirect":
+                            hops = proof.pop("redirects")
+                            self.assertEqual(len(hops), 2 if mode in {"chain", "mirror_chain"} else 1)
+                            for hop in hops:
+                                self.assertEqual(set(hop), diagnostic_fields)
+                            self.assertIs(hops[-1]["followed"], False)
+                            for key, value in diagnostic_expectations.get(mode, {}).items():
+                                self.assertEqual(hops[0][key], value)
+                            if len(hops) == 2:
+                                self.assertIs(hops[0]["followed"], True)
+                                self.assertIs(hops[0]["official_backup"], mode == "chain")
+                                self.assertIs(hops[1]["official_backup"], True)
+                        self.assertEqual(proof, {"error": error})
                         self.assertFalse(file.exists())
                     else:
                         self.assertEqual(result.returncode, 0)
                         self.assertEqual(json.loads(result.stdout)["bytes"], 12)
                         self.assertEqual(file.read_bytes(), b"0000ftyp----")
                         file.unlink()
+
+    def test_public_screenshot_logs_only_validated_redirect_fields(self):
+        import subprocess
+        from tempfile import TemporaryDirectory
+        from fat_fish.external_platform import bili_public_media
+
+        hop = {
+            "status": 302, "location": "absolute", "https": True, "safe_cdn": False,
+            "official_backup": False, "same_path": True, "same_query": False,
+            "exact_response": True, "followed": False,
+        }
+        private = "https://sample.bilivideo.com/private.mp4?sign=sample"
+        reference = resolve("https://www.bilibili.com/video/BV11TCgz8EFb")
+        with TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            cli = workspace / "bili.mjs"
+            cli.touch()
+            with patch.dict(os.environ, {"FFA_BILI_WHALE_CLI": str(cli)}), \
+                    patch.object(bili_public_media, "private_media_directory"), \
+                    patch.object(bili_public_media, "media_tools_configured", return_value=True), \
+                    patch.object(bili_public_media, "_pinned_path", return_value=None), \
+                    patch.object(bili_public_media, "whale_public_tool_environment", return_value={}), \
+                    patch.object(bili_public_media, "_run_read_process") as run:
+                for hops in ([hop], [{**hop, "location": private}], [{**hop, "extra": private}],
+                             [{**hop, "https": private}], [{**hop, "status": 302.0}]):
+                    with self.subTest(hops=hops):
+                        proof = {"error": "media_redirect", "redirects": hops}
+                        run.return_value = subprocess.CompletedProcess([], 3, json.dumps(proof).encode(), private.encode())
+                        service_logs = (self.assertLogs("astrbot", "INFO") if hops[0] is hop
+                                        else self.assertNoLogs("astrbot", "INFO"))
+                        with service_logs as logs, self.assertRaises(bili_public_media.PublicMediaUnavailable) as outcome:
+                            bili_public_media.capture_public_media(reference, "25", 16, workspace, None)
+                        self.assertEqual(outcome.exception.code, "media_redirect")
+                        self.assertEqual(str(outcome.exception), bili_public_media.PUBLIC_MEDIA_FAILURES["media_redirect"])
+                        if logs is not None:
+                            self.assertEqual(len(logs.output), 1)
+                            self.assertEqual(json.loads(logs.output[0].split("media redirect ", 1)[1]), [hop])
 
     def test_screenshot_decodes_one_time_point_and_verifies_image_bounds(self):
         from io import BytesIO
@@ -170,45 +244,42 @@ globalThis.fetch = async (address, options) => {
             with self.assertRaises(ValueError):
                 validate_screenshot(buffer.getvalue())
 
-    def test_windows_media_uses_bounded_pipe_and_recovers_guest_after_failure(self):
-        from pathlib import Path
+    def test_windows_media_bounds_output_and_releases_process_on_timeout(self):
         import subprocess
         import tempfile
-        from unittest.mock import patch
-        from fat_fish.external_platform import bili_media_wsl
-        from fat_fish.external_platform.bili_media import MediaSandboxUnavailable
+        from unittest.mock import Mock
+        from fat_fish.external_platform import bili_media_windows
 
         with tempfile.TemporaryDirectory() as directory:
-            source = Path(directory) / "video.mp4"
-            source.write_bytes(b"media-test")
-            response = subprocess.CompletedProcess([], 0, b"\x00\x00\x00\x02OK", b"")
-            with patch.object(bili_media_wsl, "configuration",
-                              return_value=("TestDistro", "1000", "/opt/ffmpeg", "a" * 64,
-                                            "/usr/bin/bwrap", "")), \
-                    patch.object(bili_media_wsl, "_wsl", return_value=["wsl.exe"]), \
-                    patch.object(bili_media_wsl, "_run_read_process", return_value=response) as launch, \
-                    patch.object(bili_media_wsl, "stop_guest") as stop, \
-                    patch.object(bili_media_wsl, "record_guard") as guard:
-                command = [["-i", "@sample", "pipe:1"]]
-                self.assertEqual(bili_media_wsl.decode(source, directory, command), [b"OK"])
-                args = launch.call_args.args[0]
-                self.assertIn("PrivateNetwork=yes", args)
-                self.assertIn("MemoryMax=384M", args)
-                self.assertIn("RuntimeMaxSec=24s", args)
-                self.assertEqual(launch.call_args.kwargs["timeout"], bili_media_wsl._WSL_MEDIA_TIMING.slice)
-                self.assertGreater(launch.call_args.kwargs["timeout"], 115)
-                self.assertNotIn(str(source), " ".join(args))
-                self.assertEqual(launch.call_args.kwargs["input_bytes"], b"media-test")
-                stop.assert_called_once_with(guard.call_args.args[1])
-                launch.side_effect = subprocess.TimeoutExpired("wsl.exe", bili_media_wsl._WSL_MEDIA_TIMING.slice)
-                with self.assertRaises(subprocess.TimeoutExpired):
-                    bili_media_wsl.decode(source, directory, command)
-                self.assertEqual(stop.call_count, 2)
-                launch.side_effect = None
-                launch.return_value = subprocess.CompletedProcess([], 3, b"", b"")
-                with self.assertRaises(MediaSandboxUnavailable):
-                    bili_media_wsl.decode(source, directory, command)
-                self.assertEqual(stop.call_count, 3)
+            sample = Path(directory) / "video.mp4"
+            executable = Path(directory) / "ffmpeg.exe"
+            box, process = Mock(), Mock()
+
+            def start(_argv, *, stdout, **_kwargs):
+                stdout.write(b"sample")
+                stdout.flush()
+                return process
+
+            box.start.side_effect = start
+            process.wait.return_value = 0
+            command = ["-i", "@sample", "pipe:1"]
+            self.assertEqual(bili_media_windows._decode_sample(box, executable, sample, directory, command, 6), b"sample")
+            args = box.start.call_args.args[0]
+            self.assertEqual(args[0], executable)
+            self.assertIn(str(sample), args)
+            self.assertIn("file,pipe", args)
+            self.assertEqual(args[args.index("-enable_drefs") + 1], "0")
+            self.assertEqual(box.start.call_args.kwargs["env"], {})
+            self.assertEqual(box.start.call_args.kwargs["memory_bytes"], 384 * 1024 * 1024)
+            process.close.assert_called_once()
+            process.wait.side_effect = subprocess.TimeoutExpired("isolated FFmpeg", 6)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                bili_media_windows._decode_sample(box, executable, sample, directory, command, 6)
+            self.assertEqual(process.close.call_count, 2)
+            process.wait.side_effect = None
+            with patch.object(bili_media_windows, "_MAX_OUTPUT", 4), self.assertRaisesRegex(ValueError, "output"):
+                bili_media_windows._decode_sample(box, executable, sample, directory, command, 6)
+            self.assertEqual(process.close.call_count, 3)
 
     def test_screenshot_distinguishes_local_isolation_from_missing_image(self):
         import asyncio
@@ -235,21 +306,80 @@ globalThis.fetch = async (address, options) => {
         self.assertIsNone(redirected_image)
 
     def test_windows_media_configuration_requires_explicit_pins(self):
-        import os
-        from unittest.mock import patch
-        from fat_fish.external_platform.bili_media_wsl import configuration
+        from fat_fish.external_platform.bili_media_windows import configuration
 
-        config = {"FFA_BILI_MEDIA_WSL_DISTRO": "Ubuntu", "FFA_BILI_MEDIA_WSL_UID": "1000",
-                  "FFA_BILI_MEDIA_FFMPEG": "/opt/ffmpeg", "FFA_BILI_MEDIA_FFMPEG_SHA256": "a" * 64}
+        executable = Path.cwd() / "ffmpeg.exe"
+        config = {"FFA_BILI_MEDIA_WINDOWS_FFMPEG": str(executable)}
         with patch.dict(os.environ, config, clear=True):
-            self.assertIsNotNone(configuration())
-            os.environ["FFA_BILI_MEDIA_WSL_BWRAP"] = "/opt/bin/bwrap"
             self.assertIsNone(configuration())
-            os.environ["FFA_BILI_MEDIA_WSL_BWRAP_SHA256"] = "b" * 64
-            self.assertIsNotNone(configuration())
-            for invalid in ("/opt/../mnt/c/ffmpeg", "C:\\ffmpeg.exe", "bin/ffmpeg"):
-                os.environ["FFA_BILI_MEDIA_FFMPEG"] = invalid
+            os.environ["FFA_BILI_MEDIA_WINDOWS_FFMPEG_SHA256"] = "a" * 64
+            self.assertEqual(configuration(), (executable, "a" * 64))
+            for invalid in ("bin/ffmpeg.exe", str(executable.with_suffix(".cmd"))):
+                os.environ["FFA_BILI_MEDIA_WINDOWS_FFMPEG"] = invalid
                 self.assertIsNone(configuration())
+
+    def test_windows_native_ffmpeg_samples_synthetic_media_without_network_or_private_files(self):
+        from contextlib import ExitStack
+        import shutil
+        import socket
+        import subprocess
+        import tempfile
+        from fat_fish.external_platform.bili_media import (
+            _AUDIO_COMMAND, MediaSandboxUnavailable, decode_media, frame_commands, make_storyboard,
+        )
+        from fat_fish.external_platform.bili_media_windows import configuration
+        from fat_fish.external_platform.windows_appcontainer import AppContainer
+
+        if os.name != "nt" or configuration() is None:
+            self.skipTest("Requires the pinned native Windows FFmpeg fixture")
+        executable, _ = configuration()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = root / "synthetic.mp4"
+            subprocess.run([
+                str(executable), "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=320x180:r=10",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000",
+                "-t", "2", "-c:v", "mpeg4", "-c:a", "aac", str(fixture),
+            ], creationflags=subprocess.CREATE_NO_WINDOW, check=True, timeout=10)
+            _, frames = frame_commands(2)
+            with (patch.dict(os.environ, {"FFA_BILI_MEDIA_WINDOWS_FFMPEG_SHA256": "0" * 64}),
+                  self.assertRaisesRegex(MediaSandboxUnavailable, "integrity mismatch")):
+                decode_media(None, fixture, directory, {}, frames)
+            *jpegs, pcm = decode_media(None, fixture, directory, {}, [*frames, _AUDIO_COMMAND])
+            self.assertGreater(len(make_storyboard(jpegs)), 0)
+            self.assertTrue(63_000 <= len(pcm) <= 66_000 and len(pcm) % 2 == 0)
+            private = root / "ungranted.mp4"
+            shutil.copyfile(fixture, private)
+            staged = root / "fixture-ffmpeg.exe"
+            shutil.copyfile(executable, staged)
+            with (ExitStack() as earlier, AppContainer() as box, socket.socket() as server,
+                  open(os.devnull, "rb") as stdin):
+                first = earlier.enter_context(AppContainer())
+                first.grant(fixture)
+                box.grant(root)
+                box.grant(staged, access="execute")
+                box.grant(fixture)
+                earlier.close()  # A different SID's cleanup must preserve this box's grant.
+                server.bind(("127.0.0.1", 0))
+                server.listen()
+                local_url = f"http://127.0.0.1:{server.getsockname()[1]}/fixture"
+                for source in (fixture, private, local_url):
+                    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+                        process = box.start(
+                            [staged, "-nostdin", "-v", "error", "-i", source, "-f", "null", "-"],
+                            cwd=root, env={}, stdin=stdin, stdout=stdout, stderr=stderr,
+                        )
+                        try:
+                            code = process.wait(5)
+                        finally:
+                            process.close()
+                    if source == fixture:
+                        self.assertEqual(code, 0)
+                    else:
+                        self.assertNotEqual(code, 0)
+                server.settimeout(0.2)
+                with self.assertRaises(TimeoutError):
+                    server.accept()
 
     def test_windows_file_input_crosses_job_launch_gate(self):
         import os
