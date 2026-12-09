@@ -148,6 +148,75 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
                     else:
                         read.assert_not_awaited()
 
+    async def test_qq_recent_video_evidence_uses_current_verified_source_only(self):
+        from fat_fish.core.identity import Role
+        from fat_fish.integrations import web_search
+        from fat_fish.integrations.qq_bili_card import RecentCardReads
+
+        old_url = "https://www.bilibili.com/video/BV11TCgz8EFb"
+        new_url = "https://www.bilibili.com/video/BV1QUW46oEHM"
+        base = convert(NativeEvent(platform="aiocqhttp", text=new_url))
+        scope = ("owner", base.sender.storage_key, base.conversation.storage_key)
+        now = 0
+        recent = RecentCardReads(clock=lambda: now)
+        recent.remember(scope, recent.begin(scope)[0], old_url, [base])
+        allowed = True
+        recent.remember(scope, recent.begin(scope)[0], new_url, [base], source_allowed=lambda: allowed)
+        _, latest = recent.begin(scope)
+        anchor = (latest.url, lambda: recent.current(latest))
+
+        async def evidence(target, fields, part, **_):
+            self.assertEqual(fields, {"comments"})
+            return json.dumps({"status": "partial", "source": {"url": target},
+                               "comments": {"status": "sampled", "items": [{"text": "实际热评"}]}},
+                              ensure_ascii=False)
+
+        cases = (
+            ("我是说，评论区最好笑的", "", None, anchor, new_url),
+            ("再看一下，评论区最搞笑的是什么", "", None, anchor, new_url),
+            ("我想问评论区最好笑的", "", None, anchor, new_url),
+            (old_url + " 评论区最好笑的", "", None, anchor, old_url),
+            ("再看一下，评论区最搞笑的是什么", "", None, None, None),
+            ("我是说，评论区最好笑的", "", Reply(id="99", sender_id="32"), anchor, None),
+            ("我是说，评论区最好笑的", "78", None, anchor, None),
+            ("我很喜欢这个视频的评论区", "", None, anchor, None),
+            ("另一部视频评论区最好笑的是什么", "", None, anchor, None),
+        )
+        for index, (text, group, quote, previous, expected) in enumerate(cases):
+            with self.subTest(text=text, group=group, quote=quote):
+                event = NativeEvent(platform="aiocqhttp", group=group, ident=str(index + 100), text=text,
+                                    parts=[quote] if quote else ())
+                event.set_extra("_ffa_message_event", convert(event))
+                event.set_extra("_ffa_platform_admission", SimpleNamespace(principal_id="owner", role=Role.OWNER))
+                event.set_extra("_ffa_qq_previous_card_read", previous)
+                request = SimpleNamespace(func_tool=None, system_prompt="")
+                focused = AsyncMock(side_effect=evidence)
+                with patch("fat_fish.integrations.bili_chat_video.focused_video_read", focused):
+                    tool = web_search.offer_search(event, request, {}, resolved_key="", may_search=lambda: True)
+                    await web_search.read_requested_page(event, request, tool)
+                if expected:
+                    focused.assert_awaited_once()
+                    self.assertEqual(focused.await_args.args[0], expected)
+                    self.assertEqual(event.get_extra("_ffa_qq_card_read_receipt"), (expected, not text.startswith("https://")))
+                    self.assertIn("实际热评", request.system_prompt)
+                else:
+                    focused.assert_not_awaited()
+                    if text.startswith(("我是说", "再看一下")) and not group:
+                        self.assertIn("提供链接或引用", request.system_prompt)
+
+        event = NativeEvent(platform="aiocqhttp", ident="200", text="我是说，评论区最好笑的")
+        event.set_extra("_ffa_message_event", convert(event))
+        event.set_extra("_ffa_platform_admission", SimpleNamespace(principal_id="owner", role=Role.OWNER))
+        event.set_extra("_ffa_qq_previous_card_read", anchor)
+        request = SimpleNamespace(func_tool=None, system_prompt="")
+        tool = web_search.offer_search(event, request, {}, resolved_key="", may_search=lambda: True)
+        self.assertIsNotNone(tool)
+        allowed = False
+        with patch("fat_fish.integrations.bili_chat_video.focused_video_read", AsyncMock()) as focused:
+            await web_search.read_requested_page(event, request, tool)
+        focused.assert_not_awaited()
+        self.assertIn("权限已变化", request.system_prompt)
+
     async def test_qq_quote_read_cancels_after_source_recall(self):
         from fat_fish.adapters.onebot_communication import OneBotCommunication
         from fat_fish.core.identity import Role

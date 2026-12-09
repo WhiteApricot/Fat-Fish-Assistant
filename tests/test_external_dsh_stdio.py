@@ -282,6 +282,28 @@ class DshSessionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DshEvidenceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_candidate_choice_separates_model_skip_invalid_response_and_runtime_unavailable(self):
+        from unittest.mock import AsyncMock
+        from fat_fish.external_platform.dsh_evidence import CandidateChoice, DshEvidenceSummarizer
+        from fat_fish.external_platform.dsh_sessions import SessionScope
+
+        scope = SessionScope("fixture", "owner", "room", "task")
+        url = "https://www.bilibili.com/video/BV1FAke00000/"
+        candidates = [{"url": url, "title": "Fixture", "duration": "4:32"}]
+        service = DshEvidenceSummarizer(None, model="fixture")
+        service._complete = AsyncMock(side_effect=["0", "2", "第 1 项", None, "1"])
+        expected = (
+            CandidateChoice(reason="no_suitable_candidate"),
+            CandidateChoice(reason="invalid_choice"),
+            CandidateChoice(reason="invalid_choice"),
+            CandidateChoice(reason="runtime_unavailable"),
+            CandidateChoice(url=url),
+        )
+        for outcome in expected:
+            self.assertEqual(await service.choose(scope, "Example", candidates, AsyncMock(return_value=True)),
+                             outcome)
+        self.assertIn('"duration": "4:32"', service._complete.await_args.args[1])
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux sandbox tool transport")
     async def test_task_socket_ignores_invalid_requests_rechecks_revoke_and_delivers_once(self):
         import asyncio

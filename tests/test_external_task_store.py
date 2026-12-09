@@ -991,7 +991,8 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             search.assert_awaited_once_with("公共主题", ())
             self.assertEqual(choose.await_args.args[2], [candidate])
             read.assert_not_awaited()
-            self.assertEqual(tasks.status(event, "owner", ident)["result"]["status"], "skipped")
+            self.assertEqual(tasks.status(event, "owner", ident)["result"],
+                             {"status": "skipped", "reason": "invalid_choice"})
             choose.return_value = url
             good = tasks.submit_exploration(replace(event, message_id="8"), "owner")
             for _ in range(4):
@@ -1007,6 +1008,30 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await tasks.scheduler.executor.run_once())
             self.assertEqual(tasks.status(event, "owner", revoked)["state"], "failed")
             read.assert_awaited_once()
+
+    async def test_exploration_does_not_read_on_choice_failure(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.external_platform.dsh_evidence import CandidateChoice
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        handler = SimpleNamespace(summarizer=SimpleNamespace(choose=AsyncMock()))
+        lease = SimpleNamespace(payload={"exploration": {"topic": "example"}},
+                                checkpoint={"candidates": [{"url": "https://www.bilibili.com/video/BV1FAke00000/"}]})
+        with patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", new_callable=AsyncMock) as read, \
+                patch("fat_fish.tasks.owner_reads.discover_videos", new_callable=AsyncMock) as feed:
+            for reason, status, failed in (
+                ("no_suitable_candidate", "skipped", False),
+                ("invalid_choice", "skipped", False),
+                ("runtime_unavailable", "unavailable", True),
+                ("invalid_candidates", "unavailable", True),
+            ):
+                handler.summarizer.choose.return_value = CandidateChoice(reason=reason)
+                result = await OwnerReadTasks._explore_slice(handler, lease, None, AsyncMock(return_value=True))
+                self.assertEqual(result.document, {"status": status, "reason": reason})
+                self.assertIs(result.failed, failed)
+            read.assert_not_awaited()
+            feed.assert_not_awaited()
 
 
 

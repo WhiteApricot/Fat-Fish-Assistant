@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId, key
 from fat_fish.core.identity import Role
 from fat_fish.external_platform.authorization_expiry import parse_expiry
-from fat_fish.external_platform.dsh_evidence import permits_summary_evidence
+from fat_fish.external_platform.dsh_evidence import CandidateChoice, permits_summary_evidence
 from fat_fish.integrations import bilibili_read
 from fat_fish.external_platform.dsh_sessions import SessionScope
 from fat_fish.external_platform.bili_search import (
@@ -696,12 +696,19 @@ class OwnerReadTasks:
         if "candidates" in checkpoint:
             items = checkpoint["candidates"]
             if not callable(getattr(self.summarizer, "choose", None)):
-                return ReadSlice({"status": "skipped", "reason": "runtime_unavailable"})
-            selection = await self.summarizer.choose(scope, plan["topic"], items, authorize)
+                return ReadSlice({"status": "unavailable", "reason": "runtime_unavailable"}, failed=True)
+            choice = await self.summarizer.choose(scope, plan["topic"], items, authorize)
             if not await authorize():
                 raise PermissionError("Exploration grant changed")
-            if selection is None or all(row["url"] != selection for row in items):
-                return ReadSlice({"status": "skipped", "reason": "no_suitable_candidate"})
+            if choice is None:
+                choice = CandidateChoice(reason="runtime_unavailable")
+            if isinstance(choice, CandidateChoice) and choice.reason is not None:
+                failed = choice.reason in {"runtime_unavailable", "invalid_candidates"}
+                return ReadSlice({"status": "unavailable" if failed else "skipped", "reason": choice.reason},
+                                 failed=failed)
+            selection = choice.url if isinstance(choice, CandidateChoice) else choice
+            if not isinstance(selection, str) or all(row["url"] != selection for row in items):
+                return ReadSlice({"status": "skipped", "reason": "invalid_choice"})
             return ReadSlice({"selection": selection}, resume_after=0)
         seen = await asyncio.to_thread(self.store.completed_exploration_videos, plan["bot"])
         result = await discover_videos(plan["topic"], seen)

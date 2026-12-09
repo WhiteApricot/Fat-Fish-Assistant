@@ -16,7 +16,7 @@ from fat_fish.integrations import bilibili_read
 
 _FIELDS = {
     "subtitles": re.compile(r"字幕|\b(?:subtitles?|captions?)\b", re.I),
-    "comments": re.compile(r"评[论論]|热评|熱評|\bcomments?\b", re.I),
+    "comments": re.compile(r"评[论論](?:[区區])?|热评|熱評|\bcomments?\b", re.I),
     "thread": re.compile(r"楼中楼|樓中樓|评[论論]的?回复|評論回覆|\b(?:comment threads?|replies)\b", re.I),
     "danmaku": re.compile(r"弹幕|彈幕|\bdanmaku\b", re.I),
     "hotspots": re.compile(r"(?:弹幕|彈幕).{0,8}(?:热区|熱區|高峰|密集|密度)|danmaku hotspots", re.I),
@@ -31,6 +31,7 @@ _ACTION = re.compile(
     r"哪(?:一|几)?(?:条|个|句|段|位|次|部分)|"
     r"\b(?:read|show|analyze|summari[sz]e|what|which|how)\b", re.I,
 )
+_ELLIPTICAL_FOCUS = re.compile(r"最[\u3400-\u9fff]{1,8}的(?:[一两三1-3]?条|部分|片段|一句)?(?:呢|吧)?[！!？?]?$")
 _NEGATED = re.compile(r"不要|不用|无需|不需要|不用看|别|別|不看|不读|跳过|略过|忽略|\b(?:without|ignore)\b", re.I)
 _PART = re.compile(r"(?:第\s*([1-9][0-9]?)\s*[pP]|(?<![a-zA-Z0-9])[pP]\s*([1-9][0-9]?)(?![0-9]))")
 
@@ -40,7 +41,9 @@ def video_focus(question):
     for clause in re.split(r"[，,。；;\n]|(?=但是|但|而是|只要|只看)", question):
         for name, pattern in _FIELDS.items():
             if (match := pattern.search(clause)) and not _NEGATED.search(clause[:match.start()]):
-                if _ACTION.search(clause) or "?" in clause or "？" in clause or pattern.fullmatch(clause.strip()):
+                if (_ACTION.search(clause) or "?" in clause or "？" in clause
+                        or pattern.fullmatch(clause.strip().rstrip("呢吧呀啊"))
+                        or _ELLIPTICAL_FOCUS.search(clause[match.end():].strip())):
                     fields.add(name)
     part = _PART.search(question)
     return frozenset(fields), int(part[1] or part[2]) if part else 1

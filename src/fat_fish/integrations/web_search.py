@@ -201,10 +201,7 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
     source_permission = None
     follows_card = False
     reads_quoted_card = False
-    first_clause = re.split(r"[，,。；;]", question, maxsplit=1)[0].strip()
-    refreshes_card_evidence = (bool(focus) and not _SEARCH_INTENT.search(question)
-                               and first_clause.startswith(("重新", "再"))
-                               and _BILI_DIRECT_READ.fullmatch(first_clause) is not None)
+    card_followup = not _SEARCH_INTENT.search(question) and is_card_followup(question, focus)
     if qq_private and not has_current_link and (quoted_card := event.get_extra("_ffa_verified_qq_quote_card")):
         link, verify = quoted_card
         if public_url(link) and bilibili_read.claims(link) and verify():
@@ -215,12 +212,17 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
                 reads_quoted_card = True
                 event.set_extra("_ffa_qq_card_followup_authorized", verify)
     if (qq_private and not has_current_link and not getattr(source, "reply_to", None)
-            and not getattr(source, "media", ()) and (is_card_followup(question) or refreshes_card_evidence)
+            and not getattr(source, "media", ()) and card_followup
             and (previous_card := event.get_extra("_ffa_qq_previous_card_read"))):
         link, verify = previous_card
         if (reference := bilibili_read.resolve(link)) is not None and reference.kind == "video" and verify():
             urls, source_permission, follows_card = (reference.url,), verify, True
             event.set_extra("_ffa_qq_card_followup_authorized", verify)
+    if qq_private and not has_current_link and not urls and focus and card_followup and not getattr(source, "media", ()):
+        request.system_prompt = (request.system_prompt or "") + (
+            "\n本轮无法核验用户问的是哪条 B 站视频。请简短说明需要提供链接或引用原来的视频卡片。"
+            "不要猜测视频或引用其他视频的资料。")
+        return
 
     gateway = platform_read_gateway()
     public_only = not account_reads
@@ -379,7 +381,8 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
                 wants_subtitles = "subtitles" in focus
                 if verified_video:
                     event.set_extra("_ffa_bili_read_video", wants_subtitles)
-                    if ((reads_native_card or reads_quoted_card or follows_card) and allowed()
+                    if (qq_private and (reads_native_card or reads_quoted_card or follows_card
+                                        or explicit_read or reads_content_question or reads_video_focus) and allowed()
                             and payload.get("status") in {"partial", "complete"}):
                         event.set_extra("_ffa_qq_card_read_receipt", (reference.url, follows_card))
                     if (account_reads and (follows_card or not focus and (
