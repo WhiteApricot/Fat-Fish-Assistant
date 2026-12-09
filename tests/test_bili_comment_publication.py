@@ -173,6 +173,50 @@ class ReplyCandidateEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(focused.await_args.args[1], {"comments"})
         self.assertIs(focused.await_args.kwargs["account_reads"], False)
 
+    async def test_description_mention_reads_only_the_verified_anonymous_video_metadata(self):
+        from dataclasses import asdict
+        from fat_fish.external_platform.bili_reply_candidates import classify_reply_mention, read_mention_context
+        from fat_fish.integrations.bilibili_read import resolve
+
+        reference = resolve("https://www.bilibili.com/video/BV11TCgz8EFb")
+        coords = {"oid": "123", "comment_type": 1}
+        text = "你能看到简介里的任务不？能的话做一下试试。"
+        proof = {"target": reference.url, **coords,
+                 "candidate": {"trigger": "verified_mention", "truncated": False, "text": text}}
+        intent = {"action": "read", "fields": ["description"], "part": 1}
+        chat = AsyncMock(return_value=SimpleNamespace(completion_text=json.dumps(intent)))
+        core = SimpleNamespace(get_using_provider_async=AsyncMock(return_value=SimpleNamespace(text_chat=chat)))
+        self.assertEqual(await classify_reply_mention(core, "verified-origin", proof), intent)
+        self.assertIsNone(chat.await_args.kwargs["func_tool"])
+        self.assertIn("简介", chat.await_args.kwargs["system_prompt"])
+
+        prose = "请口头猜一下纸条是什么。站外地址 https://example.invalid/task\n" + "例" * 1000
+        document = {"source": asdict(reference), "status": "partial", "authentication": "anonymous",
+                    "metadata": {"aid": "123"}, "description": prose, "text": "无关字幕"}
+        read = AsyncMock(return_value=json.dumps(document))
+        unavailable = {"reason": "mention_evidence_unavailable", "unavailable": ["description"]}
+        with patch("fat_fish.external_platform.bili_reply_candidates.read_target", read), patch(
+            "fat_fish.external_platform.bili_reply_candidates.focused_video_read", AsyncMock(),
+        ) as other_reader:
+            async def fetch(fetch_allowed=True):
+                return await read_mention_context(reference.url, proof, AsyncMock(return_value=True),
+                                                  intent=intent, coords=coords, allow_fetch=lambda: fetch_allowed)
+
+            result = await fetch()
+            read.assert_awaited_once_with(reference.url, public_only=True)
+            self.assertEqual(result["coverage"], "public_video_description")
+            self.assertLessEqual(len(result["text"].encode()), 1600)
+            self.assertIn("请口头猜一下纸条是什么", result["text"])
+            self.assertNotIn("example.invalid", result["text"])
+            self.assertNotIn("无关字幕", result["text"])
+            self.assertEqual(await fetch(False), unavailable)
+            read.assert_awaited_once()
+            for invalid in ({"metadata": {"aid": "999"}}, {"authentication": "verified_bot"}, {"description": ""},
+                            {"source": asdict(resolve("https://www.bilibili.com/video/BV1i24P6rEmt"))}):
+                read.return_value = json.dumps({**document, **invalid})
+                self.assertEqual(await fetch(), unavailable)
+            other_reader.assert_not_awaited()
+
     async def test_mention_uses_bounded_anonymous_subtitles_with_end_cues(self):
         from dataclasses import asdict
         from fat_fish.external_platform.bili_reply_candidates import read_mention_context
