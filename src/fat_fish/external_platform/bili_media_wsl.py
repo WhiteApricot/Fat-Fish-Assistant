@@ -20,7 +20,7 @@ MAX_OUTPUT = 384_000
 _GUEST_DECODER_SECONDS = 24
 _WSL_MEDIA_TIMING = DshWslTiming(MAX_WSL_COLD_START_SECONDS, _GUEST_DECODER_SECONDS)
 _EXTERNAL_MEDIA_FIELDS = {"audio_transcription", "vision_analysis"}
-_MEDIA_FIELDS = _EXTERNAL_MEDIA_FIELDS | {"frames"}
+_MEDIA_FIELDS = _EXTERNAL_MEDIA_FIELDS | {"frames", "screenshot"}
 
 
 def configuration():

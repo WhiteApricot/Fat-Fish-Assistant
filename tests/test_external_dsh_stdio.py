@@ -462,6 +462,24 @@ class DshEvidenceTests(unittest.IsolatedAsyncioTestCase):
         manager.resolve_selected_persona.assert_not_awaited()
         context.conversation_manager.assert_not_called()
 
+    async def test_unavailable_reply_reports_shape_or_runtime_without_logging_content(self):
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.external_platform.dsh_evidence import DshEvidenceSummarizer
+
+        runner = DshEvidenceSummarizer(None, model="fixture")
+        candidate = {"trigger": "verified_mention", "text": "你觉得热评里最好笑的是哪条？",
+                     "context": {"kind": "video", "coverage": "public_comment_sample", "text": "公开热评样本"}}
+        cases = [(None, "runtime_no_draft"), ("unexpected model text", "invalid_json"),
+                 ('{"reply":null}', "model_declined"), ('{"reply":12}', "invalid_shape")]
+        for response, reason in cases:
+            with self.subTest(reason=reason), patch.object(runner, "_complete", AsyncMock(return_value=response)), self.assertLogs(
+                "fat_fish.external_platform.dsh_evidence", level="INFO"
+            ) as log:
+                self.assertIsNone(await runner.suggest_reply(None, candidate, AsyncMock()))
+                self.assertIn(reason, log.output[0])
+                self.assertNotIn("公开热评样本", log.output[0])
+                self.assertNotIn("unexpected model text", log.output[0])
+
     async def test_engagement_rejects_unavailable_action_and_model_supplied_target(self):
         from unittest.mock import AsyncMock, patch
         from fat_fish.external_platform.dsh_evidence import DshEvidenceSummarizer

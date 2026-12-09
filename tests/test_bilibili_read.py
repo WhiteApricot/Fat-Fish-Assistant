@@ -8,6 +8,37 @@ from fat_fish.integrations.bilibili_read import article_evidence, claims, dynami
 
 
 class BilibiliReadTests(unittest.TestCase):
+    def test_screenshot_decodes_one_time_point_and_verifies_image_bounds(self):
+        from io import BytesIO
+        from pathlib import Path
+        from unittest.mock import patch
+        from PIL import Image
+        from fat_fish.external_platform.bili_media import _capture_screenshot, validate_screenshot
+        from fat_fish.integrations.bilibili_read import resolve
+
+        reference = resolve("https://www.bilibili.com/video/BV11TCgz8EFb")
+        with BytesIO() as buffer:
+            Image.new("RGB", (320, 180), "blue").save(buffer, format="JPEG")
+            image = buffer.getvalue()
+
+        def public_media(source, cid, duration, workspace, consume):
+            self.assertEqual((source, cid, duration), (reference, "25", 16))
+            return consume(None, Path("public.mp4"), "scratch", {})
+
+        with patch("fat_fish.external_platform.bili_public_media.capture_public_media", new=public_media), \
+                patch("fat_fish.external_platform.bili_media.decode_media", return_value=[image]) as decode:
+            self.assertEqual(_capture_screenshot(reference, "25", 16, 8.5, Path(".")), image)
+            commands = decode.call_args.args[-1]
+            self.assertEqual(len(commands), 1)
+            self.assertIn("8.500", commands[0])
+            self.assertIn("scale=640:640:force_original_aspect_ratio=decrease", commands[0])
+        with self.assertRaises(ValueError):
+            validate_screenshot(b"unverified image")
+        with BytesIO() as buffer:
+            Image.new("RGB", (1, 641), "blue").save(buffer, format="JPEG")
+            with self.assertRaises(ValueError):
+                validate_screenshot(buffer.getvalue())
+
     def test_windows_media_uses_bounded_pipe_and_recovers_guest_after_failure(self):
         from pathlib import Path
         import subprocess

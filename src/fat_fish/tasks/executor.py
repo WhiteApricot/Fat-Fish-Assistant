@@ -16,10 +16,23 @@ class ReadSlice:
     document: dict
     resume_after: float | None = None
     failed: bool = False
+    screenshot: bytes | None = None
 
 
 _READINESS_BUDGET = 75
 logger = logging.getLogger(__name__)
+
+
+def _account_reply_stage(checkpoint):
+    if "notices" not in checkpoint:
+        return "notification_read"
+    if "reply_proof" not in checkpoint:
+        return "notification_verify"
+    if "reply_context" not in checkpoint:
+        return "public_evidence"
+    if "reply_text" not in checkpoint:
+        return "reply_draft"
+    return "reply_dispatch"
 
 
 class ReadExecutor:
@@ -80,20 +93,27 @@ class ReadExecutor:
                 result = await self._run_slice(lease, remaining)
             delay = result.resume_after
             state = "failed" if result.failed else ("succeeded" if delay is None else "queued")
+            attachment = {} if result.screenshot is None else {"screenshot": result.screenshot}
             finished = await asyncio.to_thread(
                 self.store.finish, lease, state=state,
-                document=result.document, delay=0 if delay is None else delay,
+                document=result.document, delay=0 if delay is None else delay, **attachment,
             )
         except ProcessCleanupUnconfirmed:
             # Keep the durable lease fenced until the supervisor proves teardown.
             raise
         except Exception as error:
             reason = "timeout" if isinstance(error, TimeoutError) else "read_failed"
-            if lease.runtime_readiness and not isinstance(error, _ReadCancelled):
-                self.startup_readiness = "degraded"
-                logger.warning("FFA DSH SDK readiness unavailable (%s)", type(error).__name__)
-            finished = await asyncio.to_thread(self.store.finish, lease, state="failed",
-                                               document={"reason": reason})
+            document = {"reason": reason}
+            if not isinstance(error, _ReadCancelled):
+                error_type = type(error).__name__
+                if lease.runtime_readiness:
+                    self.startup_readiness = "degraded"
+                    logger.warning("FFA DSH SDK readiness unavailable (%s)", error_type)
+                elif "account_reply" in lease.payload:
+                    stage = _account_reply_stage(lease.checkpoint or {})
+                    document.update(stage=stage, error_type=error_type)
+                    logger.warning("FFA Bilibili account reply failed (stage=%s, type=%s)", stage, error_type)
+            finished = await asyncio.to_thread(self.store.finish, lease, state="failed", document=document)
         if not finished:
             await asyncio.to_thread(self.store.recover, lease)
         return True

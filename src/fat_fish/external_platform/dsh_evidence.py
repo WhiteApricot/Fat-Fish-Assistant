@@ -207,13 +207,27 @@ class DshEvidenceSummarizer:
                   '只返回 {"reply":null} 或 {"reply":"一句有实质内容的回应"}。\n'
                   + serialized)
         result = await self._complete(scope, prompt, authorize)
+        if result is None:
+            logger.info("FFA Bilibili reply draft unavailable (runtime_no_draft)")
+            return None
         try:
             draft = json.loads(result)
         except (TypeError, ValueError):
+            logger.info("FFA Bilibili reply draft unavailable (invalid_json)")
             return None
         if not isinstance(draft, dict) or set(draft) != {"reply"}:
+            logger.info("FFA Bilibili reply draft unavailable (invalid_shape)")
             return None
-        return bili_plain_text(draft["reply"]) if isinstance(draft["reply"], str) else None
+        if draft["reply"] is None:
+            logger.info("FFA Bilibili reply draft unavailable (model_declined)")
+            return None
+        if not isinstance(draft["reply"], str):
+            logger.info("FFA Bilibili reply draft unavailable (invalid_shape)")
+            return None
+        text = bili_plain_text(draft["reply"])
+        if not text:
+            logger.info("FFA Bilibili reply draft unavailable (empty_draft)")
+        return text or None
 
     async def _complete(self, scope, prompt, authorize, *, evidence=None):
         if not await authorize():

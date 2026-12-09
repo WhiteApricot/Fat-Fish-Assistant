@@ -20,6 +20,7 @@ from fat_fish.integrations.bilibili_read import (
 
 
 PUBLIC_MEDIA_DOWNLOAD_SECONDS = 23
+MAX_SCREENSHOT_BYTES = 128 * 1024
 
 
 def media_tools_configured():
@@ -70,6 +71,52 @@ async def read_video_frames(target, *, cid, duration, include_audio=False):
         return await _finish_blocking_read(_capture, reference, cid, duration, include_audio)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return {"status": "unavailable", "reason": "未取得预算内的视频画面样本"}
+
+
+def screenshot_time_valid(seconds, duration):
+    return (type(seconds) in {int, float} and type(duration) is int
+            and 0 <= seconds < duration <= 90)
+
+
+async def read_video_screenshot(target, *, cid, duration, seconds, workspace):
+    from fat_fish.external_platform.bili_public_media import public_media_reference
+
+    reference = public_media_reference(target, cid, duration)
+    if reference is None or not screenshot_time_valid(seconds, duration) or not media_tools_configured():
+        return {"status": "unavailable", "reason": "当前视频、时间点或本地抽帧环境不支持截图。"}, None
+    try:
+        image = await _finish_blocking_read(_capture_screenshot, reference, cid, duration, seconds, workspace)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {"status": "unavailable", "reason": "本次没能从该视频取得可发送的截图。"}, None
+    return {"status": "screenshot", "source": {"kind": "video", "native_id": reference.native_id,
+                                               "url": reference.url}, "seconds": seconds}, image
+
+
+def validate_screenshot(image):
+    from PIL import Image
+
+    if (not isinstance(image, bytes) or not 5 <= len(image) <= MAX_SCREENSHOT_BYTES
+            or not image.startswith(b"\xff\xd8\xff") or not image.endswith(b"\xff\xd9")):
+        raise ValueError("Invalid video screenshot")
+    with Image.open(BytesIO(image), formats=("JPEG",)) as frame:
+        if not 0 < min(frame.size) <= max(frame.size) <= 640:
+            raise ValueError("Screenshot dimensions outside budget")
+        frame.verify()
+    return image
+
+
+def _capture_screenshot(reference, cid, duration, seconds, workspace):
+    from fat_fish.external_platform.bili_public_media import capture_public_media
+
+    def extract(launcher, source, scratch, env):
+        command = ["-loglevel", "error", "-ss", f"{seconds:.3f}", "-i", "@sample",
+                   "-map", "0:v:0", "-an", "-frames:v", "1",
+                   "-vf", "scale=640:640:force_original_aspect_ratio=decrease", "-q:v", "5",
+                   "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"]
+        image, = decode_media(launcher, source, scratch, env, [command])
+        return validate_screenshot(image)
+
+    return capture_public_media(reference, cid, duration, workspace, extract)
 
 
 def _capture(reference, cid, duration, include_audio):

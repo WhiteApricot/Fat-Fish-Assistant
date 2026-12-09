@@ -47,6 +47,17 @@ _BILI_CONTENT_QUESTION = re.compile(
     r"\s*(?:是(?:个)?(?:什么|啥)|(?:讲|说|介绍)(?:了|的|的是)?(?:些什么|什么|些啥|啥))(?:啊|呀|呢|吗)?",
     re.I,
 )
+_BILI_CONTENT_ANALYSIS = re.compile(
+    r"(?:概括|总结|介绍).{0,10}(?:视频|片段|剧情|情节|内容)|"
+    r"(?:阅读|读一下|读一读)\s*(?:这(?:个|条|段)?)?\s*(?:视频|片段|内容)|"
+    r"(?:剧情|情节|故事|内容).{0,12}(?:讲|说|怎么|是什么)|"
+    r"(?:开头|中间|结尾|最后|里面|里头).{0,10}(?:说|讲|发生|出现).{0,8}(?:什么|啥)|"
+    r"(?:笑点|看点|梗)(?:解析|是什么|在哪|在哪里)|哪里好笑|为什么(?:好笑|搞笑)",
+)
+_BILI_MEDIA_EXCLUSION = re.compile(
+    r"(?:只|仅)(?:要|用|读|看|根据)?\s*字幕|(?:不要|别|无需|不用|不必|不做)\s*(?:抽帧|截帧|视频画面|画面|音频|原声)"
+)
+_BILI_SCREENSHOT_REFERENT = re.compile(r"视频|(?:这条|刚才那条)(?:的|第|在)|首\s*[pP]|第\s*\d+\s*[pP]")
 _BILI_SUBTITLE_PROVENANCE = (
     "优先使用本轮取得的字幕。如果这次未取得字幕，但已获准的上下文里有同一视频同一分 P 的明确旧字幕证据，"
     "仍可根据该证据直接回答内容，并注明「这次没拿到新字幕，下面根据上次留存的字幕」。"
@@ -90,6 +101,18 @@ def _bili_video_sample_provenance(payload):
 
 def _without_read_link(text):
     return URL.sub("", text).strip(" \t\r\n：:，,。！!？?、")
+
+
+def _asks_bili_video_content(question):
+    return bool(_BILI_DEEP_READ.fullmatch(question) or _BILI_CONTENT_QUESTION.fullmatch(question)
+                or _BILI_CONTENT_ANALYSIS.search(question) or _BILI_SUMMARY_CLAUSE.fullmatch(question))
+
+
+def _has_bili_subtitle_evidence(payload):
+    if payload.get("reading_mode") == "public_subtitles" and payload.get("status") == "complete":
+        return True
+    track = payload.get("subtitles")
+    return isinstance(track, dict) and bool(track.get("sample_lines") or track.get("sample"))
 
 
 def explicit_link_read(text):
@@ -286,7 +309,7 @@ def platform_read_gateway():
 def offer_search(event, request, settings, *, enabled=True, may_search, resolved_key=None, on_read=None):
     from astrbot.core.agent.tool import FunctionTool, ToolSet
     from fat_fish.integrations.bili_chat_video import (
-        _attach_cover, focused_video_read, media_fallback_for_unsubtitled_video,
+        _attach_cover, focused_video_read, media_fallback_for_unsubtitled_video, video_screenshot_request,
     )
 
     if request.func_tool:
@@ -308,20 +331,27 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
     urls = tuple(dict.fromkeys(url for url in current_urls if public_url(url)))[:10]
     explicit_read = explicit_link_read(current_text)
     question, focus, part_number, card_followup = _bili_video_question(current_text)
+    has_current_link = URL.search(current_text) is not None
+    quoted_card = event.get_extra("_ffa_verified_qq_quote_card")
+    screenshot = (video_screenshot_request(question) if has_current_link or quoted_card
+                  or _BILI_SCREENSHOT_REFERENT.search(question) else None)
     deep_read = _BILI_DEEP_READ.fullmatch(question) is not None
-    if deep_read and not focus:
+    asks_video_content = _asks_bili_video_content(question)
+    auto_media = asks_video_content and not focus and not screenshot and not _BILI_MEDIA_EXCLUSION.search(question)
+    if screenshot:
+        focus, card_followup = frozenset({"frames"}), True
+    elif deep_read and not focus:
         focus = frozenset({"subtitles"})
         card_followup = True
     qq_private = _qq_private(source)
-    has_current_link = URL.search(current_text) is not None
     source_permission = None
     follows_card = False
     reads_quoted_card = False
-    if qq_private and not has_current_link and (quoted_card := event.get_extra("_ffa_verified_qq_quote_card")):
+    if qq_private and not has_current_link and quoted_card:
         link, verify = quoted_card
         if public_url(link) and bilibili_read.claims(link) and verify():
             quote_read = explicit_link_read(f"{current_text}\n{link}")
-            if (quote_read or _BILI_CONTENT_QUESTION.fullmatch(question)
+            if (quote_read or asks_video_content
                     or focus and not _SEARCH_INTENT.search(question)):
                 urls, explicit_read, source_permission = (link,), quote_read, verify
                 reads_quoted_card = True
@@ -343,7 +373,8 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
     public_only = not account_reads
     has_platform_link = any(gateway.route(url, public_only=public_only) is not None for url in urls)
     route = gateway.route(urls[0], public_only=public_only) if len(urls) == 1 else None
-    reads_content_question = (route is not None and _BILI_CONTENT_QUESTION.fullmatch(question) is not None)
+    reads_content_question = (route is not None and asks_video_content and not _SEARCH_INTENT.search(question)
+                              and (route.reference is None or route.reference.kind == "video"))
     reads_video_focus = (bool(focus) and route is not None and not _SEARCH_INTENT.search(question)
                          and (route.reference is None or route.reference.kind == "video"))
     key = application_key(settings) if resolved_key is None else resolved_key
@@ -455,20 +486,26 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
                 if not route.available:
                     return "当前平台或所需的专用读取能力不可用。"
                 scoped_reader = None
-                if reads_video_focus and reference.kind == "video":
+                public_video_metadata = None
+                evidence_focus = focus if reads_video_focus else frozenset()
+                if reads_content_question and not (explicit_read and on_read is not None) and not evidence_focus:
+                    evidence_focus = frozenset({"subtitles"})
+                if evidence_focus and reference.kind == "video":
                     async def scoped_reader(target):
                         return await focused_video_read(
-                            target, focus, part_number, account_reads=account_reads, allowed=allowed,
+                            target, evidence_focus, part_number, account_reads=account_reads, allowed=allowed,
                             cover_attachment=lambda image, check: _attach_cover(event, request, image, check),
                         )
                 elif reference.kind == "video" and explicit_read and on_read is not None:
                     async def scoped_reader(target):
+                        nonlocal public_video_metadata
                         public = await bilibili_read.read_target(target, public_only=True, read_subtitles=True)
                         if not allowed():
                             raise PermissionError("Bilibili read authorization changed")
                         if not account_reads:
                             return public
                         public_result = json.loads(public)
+                        public_video_metadata = public_result
                         if public_result.get("status") == "complete":
                             return public
                         authenticated = await bilibili_read.read_target(target)
@@ -501,19 +538,35 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
                             and payload.get("status") in {"partial", "complete"}):
                         event.set_extra("_ffa_qq_card_read_receipt", (reference.url, follows_card))
                     media_fields = focus & _CHAT_MEDIA_FIELDS
-                    if deep_read and not media_fields and payload.get("subtitles", {}).get("status") != "sampled":
+                    needs_media_fallback = (auto_media and reads_content_question and not media_fields
+                                            and not _has_bili_subtitle_evidence(payload))
+                    if needs_media_fallback:
                         media_fields = frozenset({"frames", "audio"})
                     enqueue_media = event.get_extra("_ffa_enqueue_bili_chat_media")
-                    if (account_reads and media_fields and reads_video_focus and callable(enqueue_media)
+                    if screenshot and reads_video_focus and payload.get("status") == "partial" and allowed():
+                        if not account_reads or not callable(enqueue_media):
+                            media_status = "请在主人已认证的 QQ 或飞书私聊请求视频截图。"
+                        elif part_number != 1:
+                            media_status = "截图目前只支持可公开播放的短单分 P 视频。"
+                        elif screenshot[0] == "clarify":
+                            media_status = "请给一个具体时间点，例如「给我这条视频第 6 秒的截图」。"
+                        else:
+                            media_status = await enqueue_media(dict(payload), "screenshot", allowed, timestamp=screenshot[1])
+                        payload["media_request_status"] = media_status
+                        evidence = json.dumps(payload, ensure_ascii=False)
+                    elif (account_reads and media_fields and (reads_video_focus or needs_media_fallback)
+                            and callable(enqueue_media)
                             and payload.get("status") == "partial" and part_number == 1 and allowed()):
-                        mode = _chat_media_mode(question, media_fields,
-                                                direct_source=has_current_link and not reads_quoted_card and not follows_card)
+                        mode = ("local-media" if needs_media_fallback else _chat_media_mode(
+                            question, media_fields, direct_source=has_current_link and not reads_quoted_card and not follows_card,
+                        ))
+                        media_evidence = public_video_metadata if (needs_media_fallback
+                                         and payload.get("authentication") != "anonymous"
+                                         and public_video_metadata is not None) else payload
                         if mode is None:
                             media_status = "请分两次提交画面分析和语音转写，各次明确同意发送对应样本。"
                         else:
-                            media_status = await enqueue_media(payload, mode, allowed)
-                        if mode and mode.startswith("local-") and media_status.startswith("已安排"):
-                            media_status += "需要模型解读时，请附链接并明确同意发送所需的公开样本。"
+                            media_status = await enqueue_media(dict(media_evidence), mode, allowed)
                         payload["media_request_status"] = media_status
                         evidence = json.dumps(payload, ensure_ascii=False)
                     if (account_reads and not media_fields and (follows_card or not focus and (

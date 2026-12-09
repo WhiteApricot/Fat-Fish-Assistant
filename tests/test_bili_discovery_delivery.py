@@ -39,6 +39,40 @@ class BiliDiscoveryDeliveryTests(unittest.IsolatedAsyncioTestCase):
             store=SimpleNamespace(discovery_reply_origin=Mock(return_value=""), finish_discovery_reply=Mock()),
         )
 
+    async def test_screenshot_sends_verified_local_jpeg_to_original_private_route(self):
+        from io import BytesIO
+        from PIL import Image
+        from fat_fish.communication.model import Capability
+
+        with BytesIO() as buffer:
+            Image.new("RGB", (64, 32), "blue").save(buffer, format="JPEG")
+            image = buffer.getvalue()
+        self.runtime.connections["qq"].provider.capabilities = {Capability.IMAGE}
+        self.tasks.status = Mock(return_value={"state": "succeeded", "result": {"status": "screenshot", "seconds": 8}})
+        self.tasks.namespace = Mock(return_value="owner-room")
+        self.tasks.store.discovery_screenshot = Mock(return_value=image)
+        files = []
+
+        async def send(actor, target, reply, operation, *, recheck):
+            self.assertEqual((actor, target), (self.sender, self.room))
+            self.assertEqual(operation, "bili-discovery:task")
+            self.assertTrue(recheck())
+            self.assertIn("8 秒", reply.text)
+            media, = reply.media
+            self.assertEqual((media.kind, media.content_type), ("image", "image/jpeg"))
+            path = Path(media.reference)
+            self.assertEqual(path.read_bytes(), image)
+            self.assertNotIn(media.reference, reply.text)
+            files.append(path)
+            return True
+
+        self.runtime.send.side_effect = send
+        await self.gateway._deliver_bili_discovery(self.tasks, self.runtime, self.message, "principal", "task")
+        self.tasks.store.discovery_screenshot.assert_called_once_with("task", "owner-room")
+        self.tasks.store.finish_discovery_reply.assert_called_once_with("task")
+        self.runtime.send.assert_awaited_once()
+        self.assertFalse(files[0].exists())
+
     async def test_bili_read_delivery_requires_original_dm_revision(self):
         from fat_fish.communication.model import Account, Conversation, MessageEvent, ProviderId
 

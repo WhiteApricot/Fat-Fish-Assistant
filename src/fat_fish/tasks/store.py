@@ -2,6 +2,7 @@
 
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from hashlib import sha256
 import json
 import re
 import sqlite3
@@ -46,6 +47,11 @@ class TaskStore:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS external_discovery_delivery (
                     task TEXT PRIMARY KEY, origin TEXT NOT NULL
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS external_discovery_screenshot (
+                    task TEXT PRIMARY KEY, sha256 TEXT NOT NULL, jpeg BLOB NOT NULL
                 )
             """)
 
@@ -533,6 +539,10 @@ class TaskStore:
                     AND t.expires>? AND t.state NOT IN ('cancelled','expired')
                 )
             """, (now,))
+            db.execute("""
+                DELETE FROM external_discovery_screenshot
+                WHERE task NOT IN (SELECT task FROM external_discovery_delivery)
+            """)
             rows = db.execute("""
                 SELECT t.id,t.namespace,t.payload FROM external_discovery_delivery d JOIN external_read_task t ON d.task=t.id
                 WHERE t.state IN ('succeeded','failed') AND t.expires>?
@@ -543,6 +553,18 @@ class TaskStore:
     def finish_discovery_reply(self, task_id):
         with self.transaction() as db:
             db.execute("DELETE FROM external_discovery_delivery WHERE task=?", (task_id,))
+            db.execute("DELETE FROM external_discovery_screenshot WHERE task=?", (task_id,))
+
+    def discovery_screenshot(self, task_id, namespace):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            row = db.execute("""
+                SELECT a.sha256,a.jpeg FROM external_discovery_screenshot a
+                JOIN external_discovery_delivery d ON a.task=d.task JOIN external_read_task t ON a.task=t.id
+                WHERE t.id=? AND t.namespace=? AND t.expires>? AND t.state='succeeded'
+            """, (task_id, namespace, self.clock())).fetchone()
+        if row is None or sha256(row[1]).hexdigest() != row[0]:
+            return None
+        return row[1]
 
     def completed_exploration_videos(self, bot):
         with closing(sqlite3.connect(self.path, timeout=5)) as db:
@@ -663,11 +685,18 @@ class TaskStore:
         db.execute("DELETE FROM external_lease_owner WHERE token=?", (token,))
         db.execute("DELETE FROM external_lease_guard WHERE token=?", (token,))
 
-    def finish(self, lease, *, state, document, delay=0):
+    def finish(self, lease, *, state, document, delay=0, screenshot=None):
         if state not in {"queued", "succeeded", "failed"} or delay < 0:
             raise ValueError("Invalid completion")
         now = self.clock()
         body = json.dumps(document, allow_nan=False)
+        if screenshot is not None:
+            from fat_fish.external_platform.bili_media import MAX_SCREENSHOT_BYTES
+
+            if (state != "succeeded" or "screenshot" not in lease.payload
+                    or document.get("status") != "screenshot" or not isinstance(screenshot, bytes)
+                    or not 5 <= len(screenshot) <= MAX_SCREENSHOT_BYTES):
+                raise ValueError("Invalid task screenshot attachment")
         with self.transaction() as db:
             if self._settle_cancelled(db, lease):
                 return True
@@ -678,6 +707,11 @@ class TaskStore:
                 WHERE id=? AND token=? AND state='leased' AND lease_until>?
             """, (state, now + delay, state, body, state, body, lease.task_id, lease.token, now)).rowcount == 1
             if changed:
+                if screenshot is not None:
+                    db.execute("""
+                        INSERT INTO external_discovery_screenshot (task,sha256,jpeg)
+                        SELECT task,?,? FROM external_discovery_delivery WHERE task=?
+                    """, (sha256(screenshot).hexdigest(), screenshot, lease.task_id))
                 self._clear_supervision(db, lease.token)
             return changed
 

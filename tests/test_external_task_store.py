@@ -218,6 +218,30 @@ class TaskStoreTests(unittest.TestCase):
 
 
 class ReadExecutorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_account_reply_failure_retains_only_stage_and_error_type(self):
+        from fat_fish.tasks.executor import ReadExecutor, ReadSlice
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = TaskStore(Path(directory) / "tasks.db")
+            task = store.submit("scope", "event", {"account_reply": 1}, priority=2,
+                                expires=store.clock() + 120)
+
+            async def handle(lease):
+                if not lease.checkpoint:
+                    return ReadSlice({"notices": ["comment material"], "reply_proof": {"text": "sample"},
+                                      "reply_context": {"coverage": "public_comment_sample"}}, resume_after=0)
+                raise RuntimeError("details must not be logged or retained")
+
+            executor = ReadExecutor(store, handle)
+            self.assertTrue(await executor.run_once())
+            with self.assertLogs("fat_fish.tasks.executor", "WARNING") as log:
+                self.assertTrue(await executor.run_once())
+            self.assertEqual(store.status("scope", task), {"state": "failed", "result": {
+                "reason": "read_failed", "stage": "reply_draft", "error_type": "RuntimeError",
+            }})
+            self.assertIn("stage=reply_draft, type=RuntimeError", log.output[0])
+            self.assertNotIn("details must not", log.output[0])
+
     async def test_scheduler_cancels_readiness_and_holds_slot_until_cleanup(self):
         import asyncio
         from fat_fish.tasks.executor import ReadExecutor
@@ -1289,6 +1313,55 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             recalled = True
             self.assertTrue(await tasks.scheduler.executor.run_once())
             asr.assert_not_awaited()
+
+    async def test_screenshot_survives_restart_only_in_the_original_outbox(self):
+        from io import BytesIO
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from PIL import Image
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
+        from fat_fish.core.identity import Role
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        address = ProviderId("qq", "fixture")
+        message = MessageEvent(Conversation(address, "bot", ChatKind.PRIVATE, "owner", "owner"),
+                               Account(address, "owner"), "capture", 0, "")
+        url = "https://www.bilibili.com/video/BV11TCgz8EFb"
+        source = {"kind": "video", "url": url}
+        evidence = {"source": source, "authentication": "anonymous", "status": "partial",
+                    "metadata": {"duration_seconds": 16, "parts": [{"number": 1, "cid": "25"}]}}
+        admission = SimpleNamespace(role=Role.OWNER, principal_id="principal")
+        runtime = SimpleNamespace(authorize=lambda _: admission, connections={
+            address: SimpleNamespace(enabled=True, provider=SimpleNamespace(is_recalled=lambda _: False)),
+        })
+        with BytesIO() as buffer:
+            Image.new("RGB", (64, 32), "blue").save(buffer, format="JPEG")
+            media = buffer.getvalue()
+        snapshot = {"status": "screenshot", "source": source, "seconds": 8}
+        capture = AsyncMock(return_value=(snapshot, media))
+        config = lambda: {"global_features": {"webresearch": True}}
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "fat_fish.external_platform.bili_media.media_tools_configured", return_value=True,
+        ), patch("fat_fish.external_platform.bili_media.read_video_screenshot", capture):
+            path = Path(directory) / "tasks.db"
+            tasks = OwnerReadTasks(path, lambda: runtime, config)
+            with self.assertRaises(ValueError):
+                tasks.submit_chat_media(message, "principal", evidence, mode="screenshot", origin="",
+                                        authorize=lambda: True, timestamp=16)
+            task = tasks.submit_chat_media(message, "principal", evidence, mode="screenshot", origin="",
+                                           authorize=lambda: True, timestamp=8)
+            self.assertTrue(await tasks.scheduler.executor.run_once())
+            capture.assert_awaited_once_with(url, cid="25", duration=16, seconds=8,
+                                             workspace=path.parent.resolve() / "ffa-public-screenshots")
+            recovered = OwnerReadTasks(path, lambda: runtime, config)
+            result = recovered.status(message, "principal", task)
+            self.assertEqual(result["result"], {**snapshot, "purpose": "screenshot"})
+            scope = recovered.namespace(message, "principal")
+            self.assertIsNone(recovered.store.discovery_screenshot(task, "other"))
+            self.assertEqual(recovered.store.discovery_screenshot(task, scope), media)
+            self.assertEqual(next(recovered.recoverable_discovery_replies())[0], task)
+            recovered.store.finish_discovery_reply(task)
+            self.assertIsNone(recovered.store.discovery_screenshot(task, scope))
 
     async def test_autonomous_reply_waits_for_separate_slices_and_current_revision(self):
         from dataclasses import replace

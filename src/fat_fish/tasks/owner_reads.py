@@ -369,8 +369,9 @@ class OwnerReadTasks:
             raise ValueError("Media needs a verified short, single-part video")
         return target, {"cid": pages[0]["cid"], "duration": duration}
 
-    def submit_chat_media(self, message, principal, evidence, *, mode, origin, authorize, dm_revision=None):
-        from fat_fish.external_platform.bili_media import media_tools_configured
+    def submit_chat_media(self, message, principal, evidence, *, mode, origin, authorize, dm_revision=None,
+                          timestamp=None):
+        from fat_fish.external_platform.bili_media import media_tools_configured, screenshot_time_valid
 
         if not self.authorized(message, principal):
             raise PermissionError("Owner external reading is disabled")
@@ -399,6 +400,12 @@ class OwnerReadTasks:
             options["vision_analysis"] = {**part, "config": config, "view": mode}
         elif mode in {"local-frames", "local-media"}:
             options["frames"] = {**part, "include_audio": mode == "local-media"}
+        elif mode == "screenshot":
+            if message.conversation.provider.platform not in {"qq", "lark"}:
+                raise LookupError("This private route cannot deliver screenshots")
+            if not screenshot_time_valid(timestamp, part["duration"]):
+                raise ValueError("Screenshot timestamp outside verified video")
+            options["screenshot"] = {**part, "seconds": timestamp}
         else:
             raise ValueError("Unknown chat media mode")
         if not authorize():
@@ -1166,6 +1173,15 @@ class OwnerReadTasks:
                 lookup=self.vision_provider, authorize=authorize_vision,
                 claim=lambda: authorize_vision() and self.store.claim_media_dispatch(lease, "vision_analysis"),
             )
+        elif screenshot := seed.get("screenshot"):
+            from fat_fish.external_platform.bili_media import read_video_screenshot
+
+            result, image = await read_video_screenshot(
+                seed["target"], **screenshot, workspace=self.store.path.parent.resolve() / "ffa-public-screenshots",
+            )
+            if not await can_read():
+                raise PermissionError("Screenshot access changed")
+            return ReadSlice({**result, "purpose": "screenshot"}, failed=image is None, screenshot=image)
         elif frames := seed.get("frames"):
             from fat_fish.external_platform.bili_media import read_video_frames
 

@@ -457,8 +457,18 @@ class PlatformGateway:
         expected = f"{room.provider.instance}:FriendMessage:{room.thread}"
         return origin if origin == expected else None
 
-    async def _enqueue_bili_chat_media(self, runtime, message, principal, evidence, mode, allowed):
+    async def _enqueue_bili_chat_media(self, runtime, message, principal, evidence, mode, allowed, *, timestamp=None):
         platform = message.conversation.provider.platform
+        if mode == "screenshot":
+            from fat_fish.external_platform.bili_media import screenshot_time_valid
+
+            slot = runtime.connections.get(message.conversation.provider)
+            if (platform not in {"qq", "lark"} or message.conversation.kind is not ChatKind.PRIVATE
+                    or slot is None or not slot.enabled or Capability.IMAGE not in getattr(slot.provider, "capabilities", ())):
+                return "当前会话无法接收截图，请在主人已认证的 QQ 或飞书私聊请求。"
+            duration = (evidence.get("metadata") or {}).get("duration_seconds")
+            if type(duration) is int and 1 <= duration <= 90 and not screenshot_time_valid(timestamp, duration):
+                return f"这段视频时长 {duration} 秒，请指定播放范围内的时间点，例如「第 5 秒」。"
         revision = await asyncio.to_thread(self._bili_read_dm_revision, message, principal) if platform == "bilibili" else None
         origin = f"dm:{revision}" if revision is not None else self._capture_discovery_origin(runtime, message)
         if origin is None or (platform == "bilibili" and revision is None):
@@ -467,13 +477,18 @@ class PlatformGateway:
             return "本轮视频读取权限已变化。"
         tasks = self._start_external_reads()
         try:
+            options = {"timestamp": timestamp} if mode == "screenshot" else {}
             task = await asyncio.to_thread(tasks.submit_chat_media, message, principal, evidence,
-                                           mode=mode, origin=origin, dm_revision=revision, authorize=allowed)
+                                           mode=mode, origin=origin, dm_revision=revision, authorize=allowed, **options)
         except PermissionError:
             return "本轮视频读取权限已变化。"
         except (LookupError, ValueError):
+            if mode == "screenshot":
+                return "目前只能从可公开播放、90 秒内的单分 P 视频截取画面，且当前实例须支持本地抽帧。"
             return "当前视频或精读环境不支持所请求的受控采样。"
         self._notify_bili_discovery(tasks, runtime, message, principal, task, auto=True)
+        if mode == "screenshot":
+            return "已安排截取这个时间点，截到的图片会发回这条私聊。"
         return ("已安排本地音视频采样，完成后在这里回报。" if mode.startswith("local-")
                 else "已安排已授权的公开样本分析，完成后在这里回报。")
 
@@ -566,14 +581,19 @@ class PlatformGateway:
                                     await asyncio.to_thread(store.finish_discovery_reply, task_id)
                                     return
                                 slot.provider.observe(target, origin)
-                        text = self._format_bili_discovery(status)
-                        delivered = await runtime.send(message.sender, target, Outgoing("【系统】" + text),
-                                                       operation, recheck=allowed)
+                        result = status.get("result") or {}
+                        if result.get("status") == "screenshot":
+                            delivered = await self._deliver_bili_screenshot(
+                                runtime, tasks, message, principal, task_id, operation, result, allowed,
+                            )
+                        else:
+                            text = self._format_bili_discovery(status)
+                            delivered = await runtime.send(message.sender, target, Outgoing("【系统】" + text),
+                                                           operation, recheck=allowed)
                         # False means the transport already holds the same operation key.
                         await asyncio.to_thread(store.finish_discovery_reply, task_id)
                         if delivered:
                             self._remember_bili_page(message, principal, task_id, status)
-                            result = status.get("result") or {}
                             if result.get("status") in {"candidates", "empty_page"}:
                                 page = result.get("page", 1)
                                 title = f"B 站搜索第 {page} 页" if type(page) is int and 1 <= page <= 3 else "B 站搜索"
@@ -589,6 +609,36 @@ class PlatformGateway:
                     await asyncio.to_thread(store.finish_discovery_reply, task_id)
             except (OSError, RuntimeError, sqlite3.Error) as settle_error:
                 logger.info("FFA Bilibili discovery reply remains pending (%s)", type(settle_error).__name__)
+
+    async def _deliver_bili_screenshot(self, runtime, tasks, message, principal, task_id, operation, result, allowed):
+        from tempfile import TemporaryDirectory
+
+        from fat_fish.communication.model import Media, Outgoing
+        from fat_fish.external_platform.bili_media import validate_screenshot
+
+        target = message.conversation
+        slot = runtime.connections.get(target.provider)
+        image = await asyncio.to_thread(tasks.store.discovery_screenshot, task_id, tasks.namespace(message, principal))
+        if image is not None:
+            try:
+                await asyncio.to_thread(validate_screenshot, image)
+            except (OSError, ValueError):
+                image = None
+        if slot is None or not slot.enabled or Capability.IMAGE not in getattr(slot.provider, "capabilities", ()):
+            reply = Outgoing("【系统】原会话目前无法接收截图附件。")
+        elif image is None:
+            reply = Outgoing("【系统】截图已过期或无法核验，请重新指定时间点。")
+        else:
+            with TemporaryDirectory(prefix="feiyu-video-frame-", dir=self.path.parent) as directory:
+                path = Path(directory) / "视频截图.jpg"
+                await asyncio.to_thread(path.write_bytes, image)
+                seconds = result["seconds"]
+                if type(seconds) not in {float, int}:
+                    raise ValueError("Screenshot time missing from delivered result")
+                reply = Outgoing(f"视频第 {seconds:g} 秒附近的画面。",
+                                 (Media("image", str(path), "image/jpeg", path.name),))
+                return await runtime.send(message.sender, target, reply, operation, recheck=allowed)
+        return await runtime.send(message.sender, target, reply, operation, recheck=allowed)
 
     async def _deliver_bili_dm_read(self, runtime, message, principal, origin, status, allowed):
         service = self._external_dm
@@ -4807,8 +4857,8 @@ class PlatformGateway:
             if private and admission.role == Role.OWNER:
                 event.set_extra("_ffa_remember_bili_source", lambda url: self._remember_bili_source(
                     message, admission.principal_id, url))
-                event.set_extra("_ffa_enqueue_bili_chat_media", lambda evidence, mode, verify: self._enqueue_bili_chat_media(
-                    runtime, message, admission.principal_id, evidence, mode, verify))
+                event.set_extra("_ffa_enqueue_bili_chat_media", lambda evidence, mode, verify, **options:
+                    self._enqueue_bili_chat_media(runtime, message, admission.principal_id, evidence, mode, verify, **options))
             try:
                 await upload_attachments(event, self.context, allowed)
             except UnsupportedMedia as exc:
