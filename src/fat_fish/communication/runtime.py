@@ -31,7 +31,7 @@ class CommunicationProvider(Protocol):
     async def start(self): ...
     async def stop(self): ...
     async def healthy(self) -> bool: ...
-    async def send_checked(self, target: Conversation, message: Outgoing, allowed) -> None: ...
+    async def send_checked(self, target: Conversation, message: Outgoing, allowed) -> NativeReplyReceipt | None: ...
 
 
 @dataclass
@@ -500,7 +500,7 @@ class CommunicationRuntime:
         return result
 
     async def send(self, actor: Account, target: Conversation, message: Outgoing, operation_id, *,
-                   proactive=False, recheck=None):
+                   proactive=False, recheck=None, after_submit=None):
         identifier(operation_id)
         slot = self.connections.get(target.provider)
         if not slot:
@@ -541,7 +541,7 @@ class CommunicationRuntime:
             claimed = scope, operation_id
             self._inflight.add(claimed)
             try:
-                await checked(target, message, before_submit)
+                receipt = await checked(target, message, before_submit)
                 if not authorized:
                     raise RuntimeError("Provider returned without a successful submission check")
             except NotSubmitted:
@@ -553,9 +553,13 @@ class CommunicationRuntime:
                 raise
             finally:
                 self._inflight.discard(claimed)
-            recorded = self.seen.finish_delivery(scope, operation_id, "submitted")
+            native = receipt if isinstance(receipt, NativeReplyReceipt) and receipt.verified else None
+            recorded = self.seen.finish_delivery(scope, operation_id, "submitted",
+                                                receipt=native.message_id if native else None)
         if recorded:
             self.record_context_delivery(admission.principal_id, target, message)
+            if after_submit is not None and native is not None:
+                after_submit(native)
         if self.on_delivery is not None:
             try:
                 await self.on_delivery(self, actor, target, operation_id, proactive=proactive)

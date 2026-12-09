@@ -54,7 +54,7 @@ class PendingPublicationIntentTests(unittest.IsolatedAsyncioTestCase):
         downstream.assert_not_awaited()
         self.assertTrue(event.stopped)
         pending = self.gateway.pending.peek(self.actor, self.room.storage_key)
-        self.assertEqual(pending[1], "bili-dynamic")
+        self.assertEqual(pending[1], "bili-dynamic", event.sent)
         return pending
 
     async def create_delete_preview(self):
@@ -116,6 +116,7 @@ class PendingPublicationIntentTests(unittest.IsolatedAsyncioTestCase):
         inputs = json.loads(self.model.await_args.kwargs["prompt"])
         self.assertIn("全局管理员", inputs["同一私聊近期消息"][0]["文字"])
         self.assertEqual(inputs["最新预览"], {"操作": "删除", "目标链接": "https://www.bilibili.com/opus/55",
+                                            "送达形式": "会话消息", "素材类型": "纯文字，未附图",
                                             "正文节选": "原动态的正文", "附图数量": 0})
         self.assertEqual(self.runtime.identities.resolve_principal(target)[1], role_before)
         self.assertIsNone(self.gateway.pending.peek(self.actor, self.room.storage_key))
@@ -241,7 +242,9 @@ class PendingPublicationIntentTests(unittest.IsolatedAsyncioTestCase):
         generate_preview.assert_awaited_once()
         self.assertTrue(event.stopped)
         inputs = json.loads(self.model.await_args.kwargs["prompt"])
-        self.assertEqual(inputs["最新预览"], {"正文节选": body, "附图数量": 1})
+        self.assertEqual(inputs["最新预览"]["正文节选"], body)
+        self.assertEqual(inputs["最新预览"]["素材类型"], "图文")
+        self.assertEqual(inputs["最新预览"]["附图数量"], 1)
         current = self.gateway.pending.peek(actor, scope)
         self.assertEqual(current[2][:2], (operation, version + 1))
         self.assertEqual(current[3], self.time + 90)
@@ -406,10 +409,10 @@ class PendingPublicationIntentTests(unittest.IsolatedAsyncioTestCase):
 
         self.provider.reply_native = native_receipt
         original = await self.create_draft()
-        captured, native_id, digests = self.gateway._bili_draft_quotes[(self.actor, self.room.storage_key)]
-        digest = digests[0]
-        self.assertEqual(captured, original)
-        self.assertEqual(native_id, "42")
+        captured = self.gateway._bili_draft_quotes[(self.actor, self.room.storage_key)]
+        digest = captured.text_digests[0]
+        self.assertEqual(captured.pending, original)
+        self.assertEqual(captured.native_id, "42")
         self.provider.verify_private_bot_quote = AsyncMock(return_value=("41", digest))
         self.model.return_value = intent("cancel")
         event, downstream = await self.run_message("取消", parts=(Reply("41", "900"),))
@@ -422,3 +425,68 @@ class PendingPublicationIntentTests(unittest.IsolatedAsyncioTestCase):
         downstream.assert_not_awaited()
         self.assertEqual(event.sent, ["【系统】已取消待确认操作。"])
         self.assertIsNone(self.gateway.pending.peek(self.actor, self.room.storage_key))
+
+    async def test_pdf_acknowledgement_drives_current_text_only_revision_and_cancel(self):
+        from contextlib import closing
+        import sqlite3
+        from fat_fish.communication.model import Capability, NativeReplyReceipt
+
+        del self.gateway._deliver_publication_preview
+        self.provider.capabilities |= {Capability.FILE, Capability.MEDIA}
+        native_ids = iter(("om_initial_pdf", "om_revised_pdf"))
+
+        async def send(target, message, allowed):
+            self.assertTrue(allowed())
+            self.assertEqual(target, self.room)
+            self.assertEqual(message.media[0].kind, "file")
+            return NativeReplyReceipt(next(native_ids), True)
+
+        self.provider.send_checked = AsyncMock(side_effect=send)
+        self.provider.verify_private_file_quote = AsyncMock(return_value=True)
+        self.model.side_effect = [intent("edit"), intent("cancel"), intent("cancel")]
+
+        def preview_file(folder, *_args, **_kwargs):
+            path = Path(folder) / "bili.pdf"
+            path.write_bytes(b"fixture")
+            return path
+
+        with patch("fat_fish.external_platform.publication_preview.render_publication_preview", side_effect=preview_file), patch(
+            "fat_fish.gateway.platform_gateway.generate_publication", new=AsyncMock(return_value="新版正文。"),
+        ):
+            original = await self.create_draft()
+            self.assertEqual(self.gateway._bili_draft_quotes[(self.actor, self.room.storage_key)].native_id, "om_initial_pdf")
+            _, downstream = await self.run_message("太正式了，俏皮一些，写清学到了什么", parts=(Reply("om_initial_pdf", "900"),))
+            downstream.assert_not_awaited()
+            projected = json.loads(self.model.await_args.kwargs["prompt"])
+            self.assertTrue(projected["引用已核验为当前预览"])
+            self.assertEqual(projected["最新预览"]["送达形式"], "PDF 附件")
+            self.assertEqual(projected["最新预览"]["素材类型"], "纯文字，未附图")
+            revised = self.gateway.pending.peek(self.actor, self.room.storage_key)
+            self.assertEqual(revised[2][:2], (original[2][0], 2))
+            event, _ = await self.run_message("不发了", parts=(Reply("om_initial_pdf", "900"),))
+            self.assertIn("无法核对为当前预览", event.sent[0])
+            self.assertEqual(self.gateway.pending.peek(self.actor, self.room.storage_key), revised)
+
+            event, downstream = await self.run_message("不发了", parts=(Reply("om_revised_pdf", "900"),))
+            downstream.assert_not_awaited()
+            self.assertEqual(event.sent, ["【系统】已取消待确认操作。"])
+            self.assertIsNone(self.gateway.pending.peek(self.actor, self.room.storage_key))
+        self.assertEqual(self.provider.send_checked.await_count, 2)
+        with closing(sqlite3.connect(self.runtime.seen.path)) as db:
+            native_receipts = {row[0] for row in db.execute("SELECT message_id FROM delivery_receipt")}
+        self.assertEqual(native_receipts, {"om_initial_pdf", "om_revised_pdf"})
+
+    async def test_reference_to_expired_delivered_pdf_is_not_treated_as_new_draft(self):
+        self.gateway._deliver_publication_preview.return_value = ("pdf", "a" * 64)
+
+        async def delivered(_runtime, _message, event, *_args, **_kwargs):
+            event.set_extra("_ffa_bili_preview_native_id", "om_expired")
+            return "pdf", "a" * 64
+
+        self.gateway._deliver_publication_preview.side_effect = delivered
+        pending = await self.create_draft()
+        self.time = pending[3]
+        event, downstream = await self.run_message("帮我改一改这份动态草稿", parts=(Reply("om_expired", "900"),))
+        downstream.assert_not_awaited()
+        self.model.assert_not_awaited()
+        self.assertIn("变化或过期", event.sent[0])

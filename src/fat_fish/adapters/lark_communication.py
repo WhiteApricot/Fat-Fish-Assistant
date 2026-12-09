@@ -12,7 +12,7 @@ from fat_fish.adapters.astrbot_communication import AstrBotCommunication
 from fat_fish.adapters.lark_forwards import message_type, read_forward
 from fat_fish.adapters.lark_latency import attach_native_ingress, ensure_trace, submitted, trace
 from fat_fish.adapters.lark_retraction import LarkRetractions
-from fat_fish.communication.model import Capability, ChatKind, MessageRetraction, NotSubmitted
+from fat_fish.communication.model import Capability, ChatKind, MessageRetraction, NativeReplyReceipt, NotSubmitted
 from fat_fish.gateway.reply_schedule import WEB_PROGRESS_TYPE
 
 
@@ -356,8 +356,37 @@ class LarkCommunication(AstrBotCommunication):
 
         if self.context.platform_instance() is not adapter or not await self.healthy() or not allowed():
             raise NotSubmitted("Lark target authorization or adapter revoked")
+        receipt = None
+
+        async def create(request):
+            nonlocal receipt
+            response = await client.im.v1.message.acreate(request)
+            message_id = getattr(getattr(response, "data", None), "message_id", None) if response.success() else None
+            if isinstance(message_id, str) and re.fullmatch(r"om_[A-Za-z0-9_-]{1,120}", message_id):
+                receipt = NativeReplyReceipt(message_id, True)
+            return response
+
+        transport = SimpleNamespace(im=SimpleNamespace(v1=SimpleNamespace(message=SimpleNamespace(acreate=create))))
         if not await LarkMessageEvent._send_im_message(
-            client, content=json.dumps(content), msg_type=msg_type, receive_id=target.peer,
+            transport, content=json.dumps(content), msg_type=msg_type, receive_id=target.peer,
             receive_id_type="open_id" if target.kind is ChatKind.PRIVATE else "chat_id",
         ):
             raise ConnectionError("Lark media submission failed")
+        return receipt
+
+    async def verify_private_file_quote(self, event, message):
+        from fat_fish.adapters.lark_forwards import get_items
+
+        native = getattr(event.message_obj, "raw_message", None)
+        chat = getattr(native, "chat_id", None)
+        parent = message.reply_to
+        if (message.conversation.kind is not ChatKind.PRIVATE or message.conversation.provider != self.address
+                or message.conversation.bot != self.bot or not isinstance(chat, str) or not chat.startswith("oc_")
+                or getattr(native, "chat_type", None) != "p2p" or getattr(native, "message_id", None) != message.message_id
+                or not isinstance(parent, str) or not re.fullmatch(r"om_[A-Za-z0-9_-]{1,120}", parent)
+                or getattr(native, "parent_id", None) != parent):
+            return False
+        rows = await get_items(event.bot.im.v1.message, parent, 3)
+        return any(row.message_id == parent and row.chat_id == chat and row.msg_type == "file"
+                   and getattr(row, "deleted", False) is not True
+                   and getattr(row.sender, "sender_type", None) == "app" for row in rows)

@@ -827,8 +827,11 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(send.await_args.args[0].request_body.receive_id, "oc_team")
             self.assertIn('"image_key": "img_sample"', send.await_args.args[0].request_body.content)
             send.reset_mock()
-            await provider.send_checked(room, Outgoing("", (Media("file", str(path)),)), lambda: True)
+            send.return_value = SimpleNamespace(success=lambda: True, data=SimpleNamespace(message_id="om_file_preview"))
+            receipt = await provider.send_checked(room, Outgoing("", (Media("file", str(path)),)), lambda: True)
             self.assertEqual(send.await_args.args[0].request_body.msg_type, "file")
+            self.assertTrue(receipt.verified)
+            self.assertEqual(receipt.message_id, "om_file_preview")
             send.reset_mock()
             with self.assertRaises(NotSubmitted):
                 await provider.send_checked(room, outgoing, lambda: False)
@@ -943,6 +946,30 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(provider.track_inbound(native, message))
             self.assertFalse(await provider.verify_retraction(callback.await_args.args[1]))
             await provider.stop()
+
+    async def test_private_file_quote_requires_exact_native_chat_and_an_app_message(self):
+        from test_communication import NativeEvent
+
+        adapter = self.adapter()
+        address = ProviderId("lark", "lark-a")
+        provider = create_provider(address, "ou_bot", ProviderContext(lambda: adapter, AsyncMock()), {})
+        raw = SimpleNamespace(chat_type="p2p", chat_id="oc_private", message_id="om_followup", parent_id="om_preview")
+        event = NativeEvent(instance="lark-a", sender="ou_alice", bot="ou_bot", ident="om_followup", raw=raw)
+        event.bot = adapter.lark_api
+        message = convert(event)
+        record = {"message_id": "om_preview", "chat_id": "oc_private", "msg_type": "file",
+                  "deleted": False, "sender": SimpleNamespace(sender_type="app")}
+        with patch.object(adapter.lark_api.im.v1.message, "aget", new_callable=AsyncMock) as api:
+            for changes, expected in (({}, True), ({"chat_id": "oc_somewhere"}, False),
+                                      ({"message_id": "om_older"}, False), ({"deleted": True}, False),
+                                      ({"sender": SimpleNamespace(sender_type="user")}, False)):
+                row = SimpleNamespace(**(record | changes))
+                api.return_value = SimpleNamespace(success=lambda: True, data=SimpleNamespace(items=(row,)))
+                self.assertEqual(await provider.verify_private_file_quote(event, message), expected)
+            api.reset_mock()
+            raw.parent_id = "om_another"
+            self.assertFalse(await provider.verify_private_file_quote(event, message))
+            api.assert_not_awaited()
 
     async def test_quote_uses_parent_id_even_without_native_reply_component(self):
         from fat_fish.adapters.lark_quote import quote_context

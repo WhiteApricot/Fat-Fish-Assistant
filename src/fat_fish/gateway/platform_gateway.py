@@ -2599,6 +2599,9 @@ class PlatformGateway:
         from fat_fish.external_platform.publication_preview import PREVIEW_MIME, render_publication_preview
 
         room = message.conversation
+        record_native = getattr(event, "set_extra", None)
+        if record_native is not None:
+            record_native("_ffa_bili_preview_native_id", None)
         slot = getattr(runtime, "connections", {}).get(getattr(room, "provider", None))
         if format != "text" and slot is not None and Capability.FILE in slot.provider.capabilities:
             with TemporaryDirectory(prefix="ffa-bili-preview-", dir=self.path.parent) as folder:
@@ -2612,10 +2615,15 @@ class PlatformGateway:
                     logger.info("FFA publication file preview unavailable (%s)", type(exc).__name__)
                 else:
                     media = Media("file", str(path), PREVIEW_MIME[format], path.name)
+
+                    def remember_file_preview(receipt):
+                        if record_native is not None:
+                            record_native("_ffa_bili_preview_native_id", receipt.message_id)
+
                     try:
                         confirmed = await runtime.send(
                             message.sender, room, Outgoing("", (media,)),
-                            "bili-preview:" + message.event_id, recheck=is_owner,
+                            "bili-preview:" + message.event_id, recheck=is_owner, after_submit=remember_file_preview,
                         )
                     except (LookupError, OSError, PermissionError, ValueError, RuntimeError) as exc:
                         logger.info("FFA publication file preview not confirmed (%s)", type(exc).__name__)
