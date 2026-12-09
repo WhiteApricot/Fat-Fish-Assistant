@@ -8,7 +8,7 @@ from fat_fish.integrations.bilibili_read import article_evidence, claims, dynami
 
 
 class BilibiliReadTests(unittest.TestCase):
-    def test_public_screenshot_download_reports_bounded_causes_without_following_redirects(self):
+    def test_public_screenshot_restricts_redirects_and_reports_bounded_causes(self):
         import shutil
         import subprocess
         from tempfile import TemporaryDirectory
@@ -42,7 +42,7 @@ export async function apiGet(address) {
       code: 0, data: {bvid: 'BV11TCgz8EFb', cid: 25, duration: 16, pages: [{cid: 25}]},
     }
   return process.env.FIXTURE_CASE === 'segmented' ? {code: 0, data: {dash: {}}} : {
-    code: 0, data: {durl: [{url: 'https://sample.bilivideo.com/exact',
+    code: 0, data: {durl: [{url: 'https://sample.bilivideo.com/upgcxcode/25/video-1.mp4?expires=1&sign=A%2FV',
       backup_url: ['https://backup.bilivideo.cn/exact'],
       size: process.env.FIXTURE_CASE === 'over_budget' ? 15000000 : 12}]},
   }
@@ -51,23 +51,50 @@ export async function apiGet(address) {
             preflight = tools / "transport.mjs"
             preflight.write_text("""
 import { appendFileSync } from 'node:fs'
+const file = '/upgcxcode/25/video-1.mp4'
+const signature = '?expires=1&sign=A%2FV'
+const primaryURL = 'https://sample.bilivideo.com' + file + signature
+const mirrorURL = 'https://mirror.bilivideo.cn' + file + signature
+const officialBackup = 'https://backup.bilivideo.cn/exact'
+const migrations = {
+  mirror: mirrorURL,
+  mirror_chain: mirrorURL,
+  wrong_primary: mirrorURL,
+  already_redirected: mirrorURL,
+  changed_query: 'https://mirror.bilivideo.cn' + file + '?sign=A%2FV&expires=1',
+  normalized_query: 'https://mirror.bilivideo.cn' + file + '?expires=1&sign=A%2fV',
+  changed_path: 'https://mirror.bilivideo.cn/upgcxcode/25/other.mp4' + signature,
+  normalized_path: 'https://mirror.bilivideo.cn/upgcxcode/25/way/../video-1.mp4' + signature,
+  explicit_port: 'https://mirror.bilivideo.cn:443' + file + signature,
+  credentials: 'https://user@mirror.bilivideo.cn' + file + signature,
+  fragment: mirrorURL + '#preview',
+  insecure: 'http://mirror.bilivideo.cn' + file + signature,
+  external: 'https://bilivideo.cn.example.test' + file + signature,
+}
 globalThis.fetch = async (address, options) => {
-  const primary = address === 'https://sample.bilivideo.com/exact'
-  if ((!primary && address !== 'https://backup.bilivideo.cn/exact') || options.redirect !== 'manual' ||
-      new Headers(options.headers).get('range') !== 'bytes=0-' || new Headers(options.headers).has('cookie'))
+  const primary = address === primaryURL
+  const headers = new Headers(options.headers)
+  if ((!primary && address !== officialBackup && address !== mirrorURL) || options.redirect !== 'manual' ||
+      headers.get('range') !== 'bytes=0-' || headers.has('cookie') || headers.has('authorization'))
     throw new Error('Incorrect request scope')
-  appendFileSync(process.env.FIXTURE_LOG, primary ? 'primary\\n' : 'backup\\n')
+  appendFileSync(process.env.FIXTURE_LOG, primary ? 'primary\\n' : address === mirrorURL ? 'mirror\\n' : 'backup\\n')
   const mode = process.env.FIXTURE_CASE
-  if (mode === 'redirect') {
-    return new Response('discard this response', {status: 302, headers: {location: 'https://example.test/should-not-appear'}})
+  const redirect = location => {
+    const response = new Response('discard this response', {status: 302, headers: {location}})
+    Object.defineProperty(response, 'url', {value: mode === 'wrong_primary' ? officialBackup : address})
+    Object.defineProperty(response, 'redirected', {value: mode === 'already_redirected'})
+    return response
   }
+  if (primary && Object.hasOwn(migrations, mode)) return redirect(migrations[mode])
+  if (mode === 'mirror_chain') return redirect(officialBackup)
+  if (mode === 'redirect') return redirect('https://example.test/should-not-appear')
   if (mode === 'wrong_signed_url') {
-    return new Response('discard this response', {status: 302, headers: {location: 'https://backup.bilivideo.cn/exact?different=1'}})
+    return redirect(officialBackup + '?different=1')
   }
   if (primary && mode === 'rejected')
-    return new Response(null, {status: 403, headers: {location: 'https://backup.bilivideo.cn/exact'}})
+    return new Response(null, {status: 403, headers: {location: officialBackup}})
   if ((primary && ['backup','cooldown'].includes(mode)) || mode === 'chain')
-    return new Response('discard this response', {status: 302, headers: {location: 'https://backup.bilivideo.cn/exact'}})
+    return redirect(officialBackup)
   return new Response(Buffer.from('0000ftyp----'), {status: 206, headers: {
     'content-type': 'video/mp4', 'content-length': '12', 'content-range': 'bytes 0-11/12',
   }})
@@ -84,7 +111,12 @@ globalThis.fetch = async (address, options) => {
                 "over_budget": ("over_budget", []),
                 "valid": (None, ["guard", "primary"]),
                 "backup": (None, ["guard", "primary", "guard", "backup"]),
+                "mirror": (None, ["guard", "primary", "guard", "mirror"]),
+                "mirror_chain": ("media_redirect", ["guard", "primary", "guard", "mirror"]),
             }
+            samples.update(dict.fromkeys(("wrong_primary", "already_redirected", "changed_query", "normalized_query", "changed_path",
+                                          "normalized_path", "explicit_port", "credentials", "fragment", "insecure",
+                                          "external"), ("media_redirect", ["guard", "primary"])))
             for mode, (error, expected_requests) in samples.items():
                 with self.subTest(mode=mode):
                     requests_log.write_text("", encoding="utf-8")
@@ -94,6 +126,7 @@ globalThis.fetch = async (address, options) => {
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=12,
                     )
                     self.assertNotIn(b"should-not-appear", result.stdout + result.stderr)
+                    self.assertNotIn(b"expires=1", result.stdout + result.stderr)
                     self.assertEqual(requests_log.read_text(encoding="utf-8").splitlines(), expected_requests)
                     file = tools / "public.mp4"
                     if error:

@@ -21,6 +21,26 @@ const redirected = status => [301, 302, 303, 307, 308].includes(status)
 const safeBackup = value => {
   try { return safeMediaURL(value) } catch { return null }
 }
+
+function signedObject(value) {
+  if (typeof value !== 'string' || value.length > 8192) return null
+  // Accept only absolute URLs with an unambiguous, concrete MP4 path and no port,
+  // user information or fragment. Do not normalize a different signature into a match.
+  const match = /^https:\/\/[a-z0-9.-]+(\/(?:[a-z0-9_-]+\/)*[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.mp4)(\?[\x21-\x22\x24-\x7e]+)$/i.exec(value)
+  const href = match?.[0] === value && safeBackup(value)
+  if (!href) return null
+  const url = new URL(href)
+  return url.pathname === match[1] && url.search === match[2] ? url : null
+}
+
+function signedMirror(primary, location) {
+  const source = signedObject(primary)
+  const mirror = signedObject(location)
+  if (!source || !mirror || source.hostname === mirror.hostname ||
+      source.pathname !== mirror.pathname || source.search !== mirror.search) return null
+  return mirror.href
+}
+
 let phase = 'tool_unavailable'
 
 try {
@@ -84,10 +104,12 @@ try {
   phase = 'download_unavailable'
   let response = await download()
   if (redirected(response.status)) {
-    const backup = safeBackup(response.headers.get('location'))
+    const location = response.headers.get('location')
+    const backup = safeBackup(location)
+    const mirror = response.url === endpoint && !response.redirected ? signedMirror(item.url, location) : null
     await response.body?.cancel()
-    if (!backups.has(backup)) stop('media_redirect')
-    requestedCDN = backup
+    if (!backups.has(backup) && !mirror) stop('media_redirect')
+    requestedCDN = backups.has(backup) ? backup : mirror
     response = await download()
   }
   if (restricted(response.status)) stop('platform_restricted')
