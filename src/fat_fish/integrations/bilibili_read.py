@@ -1273,9 +1273,16 @@ async def read(reference, *, include_comments=False, owner_dynamic=False, public
                 public_comment_target = result.get("metadata", {}).get("comment_target")
                 if result["status"] == "partial" and not result["body_available"]:
                     try:
-                        result = await _finish_blocking_read(read_public_opus, reference) or result
+                        page = await _finish_blocking_read(read_public_opus, reference)
                     except (OSError, ValueError, subprocess.TimeoutExpired):
-                        pass
+                        page = None
+                    if page is not None:
+                        # The anonymous API is authoritative for the comment coordinates.
+                        author_id = result["metadata"]["author_id"]
+                        if not author_id or author_id != page["metadata"]["author_id"]:
+                            public_comment_target = None
+                        page["metadata"]["comment_target"] = public_comment_target
+                        result = page
                 account, profile = os.getenv("FFA_BILI_BOT_UID"), os.getenv("FFA_BILI_WHALE_PROFILE_DIR")
                 if owner_dynamic and account and profile and result["status"] == "partial" and not result["body_available"]:
                     try:

@@ -757,6 +757,58 @@ globalThis.fetch = async (address, options) => {
         self.assertEqual(result["status"], "partial")
 
 
+class BilibiliDynamicReadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_public_page_fallback_keeps_only_coordinates_with_matching_author(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import AsyncMock
+
+        from fat_fish.integrations.bilibili_read import read
+
+        reference = resolve("https://www.bilibili.com/opus/1234")
+        page_state = {"id": "1234", "isPreview": False, "fallback": {"id": ""},
+                      "detail": {"id_str": "1234", "type": 0,
+                                 "basic": {"comment_id_str": "9999", "comment_type": 17}, "modules": [
+                          {"module_type": "MODULE_TYPE_AUTHOR",
+                           "module_author": {"mid": "42", "pub_ts": "1700000010"}},
+                          {"module_type": "MODULE_TYPE_CONTENT", "module_content": {"paragraphs": [
+                              {"para_type": 1, "text": {"nodes": [
+                                  {"type": "TEXT_NODE_TYPE_WORD", "word": {"words": "公开正文"}},
+                              ]}},
+                          ]}},
+                          {"module_type": "MODULE_TYPE_STAT", "module_stat": {}},
+                      ]}}
+        html = ("<script>window.__INITIAL_STATE__ = " + json.dumps(page_state) + ";</script>").encode()
+        coordinate = {"oid": "9051", "type": 11}
+        for api_author, basic, expected in (
+            ("42", {"comment_id_str": "9051", "comment_type": 11}, coordinate),
+            ("43", {"comment_id_str": "9051", "comment_type": 11}, None),
+            (None, {"comment_id_str": "9051", "comment_type": 11}, None),
+            ("42", {}, None),
+        ):
+            with self.subTest(api_author=api_author, basic=basic), TemporaryDirectory() as directory:
+                cli = Path(directory) / "bili.mjs"
+                cli.touch()
+                api = {"code": 0, "data": {"item": {"id_str": "1234", "basic": basic,
+                       "modules": {"module_author": {"mid": api_author}}}}}
+                with (
+                    patch.dict(os.environ, {"FFA_BILI_WHALE_CLI": str(cli)}),
+                    patch("fat_fish.external_platform.bili_dynamic_detail.WhalePublicDynamicReader") as reader,
+                    patch("fat_fish.integrations.bilibili_read._public_html", return_value=html),
+                    patch("fat_fish.integrations.bilibili_read.read_public_comments",
+                          new_callable=AsyncMock, return_value={"status": "available"}) as comments,
+                ):
+                    reader.return_value.read = AsyncMock(return_value=api)
+                    result = json.loads(await read(reference, include_comments=True))
+                self.assertEqual(result["text"], "公开正文")
+                self.assertEqual(result["authentication"], "anonymous")
+                self.assertEqual(result["metadata"]["comment_target"], expected)
+                if expected is None:
+                    comments.assert_not_awaited()
+                    self.assertEqual(result["comments"], {"status": "target_unverified"})
+                else:
+                    comments.assert_awaited_once_with(reference, cli, expected)
+
+
 class BilibiliAudioTranscriptionTests(unittest.IsolatedAsyncioTestCase):
     async def test_audio_is_bounded_partial_evidence_and_revocation_prevents_upload(self):
         from io import BytesIO
