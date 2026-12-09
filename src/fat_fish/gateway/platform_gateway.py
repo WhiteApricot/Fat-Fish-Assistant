@@ -203,10 +203,11 @@ class PlatformGateway:
 
     def _record_command(self, key, words, result):
         name = words[0].removeprefix("/")
-        if name not in ROUTES or name in {"history", "help"}:
+        registration = self.commands.registrations.get(name)
+        if registration is None or name in {"history", "help"}:
             return
         label = name
-        if len(words) > 1 and words[1] in ROUTES.get(name, {}):
+        if len(words) > 1 and words[1] in registration.routes:
             label += " " + words[1]
         if name in {"memory", "groupmemory", "persona", "globalpersona", "privatepersona", "grouppersona"} or (
                 name == "bili" and len(words) > 1 and words[1] == "bind"):
