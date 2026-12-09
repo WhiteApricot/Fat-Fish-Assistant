@@ -282,6 +282,7 @@ class DailyPublicationVoiceTests(unittest.IsolatedAsyncioTestCase):
         for policy, items, mode in (
             ("highlight", readings, "highlight"), ("summary", readings, "summary"),
             ("both", readings, "summary"), ("both", readings[:1], "highlight"),
+            ("summary", readings[1:], "summary"),
         ):
             with self.subTest(policy=policy, count=len(items)):
                 self.assertEqual(await generate_daily_reflection(
@@ -295,11 +296,16 @@ class DailyPublicationVoiceTests(unittest.IsolatedAsyncioTestCase):
                 data = json.loads(arguments["prompt"])
                 self.assertEqual(data["范围"], mode)
                 self.assertEqual(data["表达风格"], ["轻松口语", "简洁短句", "俏皮幽默"])
-                self.assertEqual(len(data["公开阅读材料"]), 1 if mode == "highlight" else 2)
+                relevant = items[:1] if mode == "highlight" else items[:3]
+                self.assertEqual([entry["材料"] for entry in data["公开阅读材料"]],
+                                 [entry["材料"] for entry in relevant])
                 self.assertNotIn("不允许传入的私人附注", arguments["prompt"])
                 self.assertNotIn("不得外发的完整会话正文", arguments["prompt"])
                 self.assertNotIn("/bili publish", arguments["prompt"])
                 self.assertIn("第一人称", arguments["system_prompt"])
+                self.assertIn("材料没证实的细节或经历直接略去", arguments["system_prompt"])
+                self.assertIn("才简短说明", arguments["system_prompt"])
+                self.assertNotIn("看过画面或听过声音", arguments["system_prompt"])
         model.return_value = SimpleNamespace(completion_text="[OOC] 以下是系统发布操作。")
         self.assertIsNone(await generate_daily_reflection(
             context, conversation.user_id, "highlight", readings, platform="aiocqhttp",
