@@ -2,7 +2,7 @@
 import asyncio
 import json
 
-from fat_fish.gateway.quote_context import QUOTE_DEPTH, excerpt, with_neighbors
+from fat_fish.gateway.quote_context import PublicationQuote, QUOTE_DEPTH, excerpt, with_neighbors
 from fat_fish.adapters.lark_forwards import get_items, read_forward
 
 
@@ -28,6 +28,7 @@ def _text(row):
 async def quote_context(event, message, author_allowed, allowed=lambda: True):
     from lark_oapi.api.im.v1 import ListMessageRequest
 
+    event.set_extra("_ffa_publication_quote", None)
     chat = getattr(event.message_obj.raw_message, "chat_id", None)
     if not isinstance(chat, str) or not chat.startswith("oc_"):
         return ""
@@ -60,6 +61,10 @@ async def quote_context(event, message, author_allowed, allowed=lambda: True):
     own_quote = _text(parent)
     if parent.sender.id == message.sender.subject and own_quote and excerpt(own_quote):
         event.set_extra("_ffa_verified_own_quote", own_quote[:2500])
+    if event.is_private_chat() and own_quote and excerpt(own_quote):
+        event.set_extra("_ffa_publication_quote", PublicationQuote(
+            message.reply_to, own_quote[:1200], (), lambda: allowed() and author_allowed(parent.sender.id),
+        ))
     bot = message.conversation.bot
 
     async def ancestors():

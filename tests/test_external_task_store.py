@@ -1209,6 +1209,42 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(tasks.status(first, "owner", job)["result"], {"state": "succeeded"})
                 self.assertEqual(publish.await_args.args[4:7], (proof, text, 8))
 
+    async def test_account_mention_stops_before_model_when_public_subtitles_unavailable(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        service = SimpleNamespace(
+            revision=lambda: 7, target_allowed=lambda _: True, reply_recorded=lambda *_: False,
+            submit_reply=AsyncMock(),
+        )
+        suggest = AsyncMock()
+        proof = {"target": "https://www.bilibili.com/video/BV11TCgz8EFb", "author": "42",
+                 "oid": "123", "comment_type": 1, "notice": {"author": "44"}, "candidate": {
+                     "comment_id": "25", "trigger": "verified_mention", "truncated": False,
+                     "text": "请根据这条视频实际读到的字幕，解释一下结尾为什么好笑。",
+                 }}
+        with tempfile.TemporaryDirectory() as directory:
+            tasks = OwnerReadTasks(Path(directory) / "tasks.db", lambda: None, lambda: {},
+                                   summarizer=SimpleNamespace(suggest_reply=suggest), autonomous_comments=service)
+            tasks.store.authorizes_effect = lambda _: True
+            lease = SimpleNamespace(payload={"account_reply": 7, "principal": "owner"}, checkpoint={
+                "notices": [proof["notice"]], "reply_proof": proof, "skipped": {"notification_unverified": 1},
+            })
+            read = AsyncMock(return_value={"reason": "mention_evidence_unavailable", "unavailable": ["subtitles"]})
+            with patch("fat_fish.external_platform.bili_reply_candidates.mention_actor_allowed", return_value=True), patch(
+                "fat_fish.external_platform.bili_reply_candidates.read_mention_context", read,
+            ):
+                result = await tasks._account_reply_slice(lease, None, None, lambda: True)
+
+        self.assertEqual(result.document, {"status": "done", "skipped": {
+            "notification_unverified": 1, "mention_evidence_unavailable": 1,
+        }})
+        self.assertIsNone(result.resume_after)
+        read.assert_awaited_once()
+        suggest.assert_not_awaited()
+        service.submit_reply.assert_not_awaited()
+
     async def test_retired_reply_watch_cannot_fetch_or_send_queued_proposals(self):
         from dataclasses import replace
         from types import SimpleNamespace

@@ -276,6 +276,36 @@ class BilibiliReadTests(unittest.TestCase):
         paragraph["pic"] = {"pictures": [{}]}
         self.assertIsNone(_public_opus_detail(ref, html(), receipt_links=True))
 
+    def test_public_opus_image_receipt_keeps_verified_text_and_image_order(self):
+        from fat_fish.external_platform.image_publication import public_image_snapshot
+        from fat_fish.integrations.bilibili_read import _public_opus_detail, public_opus_evidence
+
+        ref = resolve("https://www.bilibili.com/opus/1234")
+        first = "https://i0.hdslb.com/bfs/new_dyn/first.png"
+        second = "https://i0.hdslb.com/bfs/new_dyn/second.png"
+        pictures = [{"url": first, "width": 645, "height": 865},
+                    {"url": second, "width": 728, "height": 970}]
+        state = {"id": "1234", "isPreview": False, "fallback": {"id": ""},
+                 "detail": {"id_str": "1234", "type": 0, "basic": {}, "modules": [
+                     {"module_type": "MODULE_TYPE_AUTHOR", "module_author": {"mid": "42", "pub_ts": "1700000010"}},
+                     {"module_type": "MODULE_TYPE_CONTENT", "module_content": {"paragraphs": [
+                         {"para_type": 1, "text": {"nodes": [
+                             {"type": "TEXT_NODE_TYPE_WORD", "word": {"words": "公开图文\n保留换行"}},
+                         ]}},
+                         {"para_type": 2, "pic": {"pics": pictures, "style": 0}},
+                     ]}},
+                     {"module_type": "MODULE_TYPE_STAT", "module_stat": {}},
+                 ]}}
+        html = "<script>window.__INITIAL_STATE__ = " + json.dumps(state, ensure_ascii=False) + ";</script>"
+        self.assertIsNone(public_opus_evidence(ref, html))
+        detail = _public_opus_detail(ref, html, receipt_images=True)
+        self.assertEqual(detail["readback_source"], "public_page_image_receipt")
+        self.assertEqual(public_image_snapshot(detail, dynamic_id="1234", account="42"),
+                         ("公开图文\n保留换行", 1700000010, pictures))
+        self.assertIsNone(public_image_snapshot(detail, dynamic_id="1234", account="43"))
+        self.assertIsNone(_public_opus_detail(ref, html.replace('"isPreview": false', '"isPreview": true'),
+                                              receipt_images=True))
+
     def test_dynamic_source_requires_matching_id_and_preserves_limits(self):
         reference = resolve("https://t.bilibili.com/1234")
         self.assertEqual(reference, resolve("https://www.bilibili.com/opus/1234"))

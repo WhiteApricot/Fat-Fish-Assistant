@@ -73,7 +73,7 @@ _COVERAGE = {
 _SEPARATE_COMMENTS = re.compile(r"评论(?:和|及|、)楼中楼|楼中楼(?:和|及|、)评论")
 
 
-def _sample_text(scope, limit):
+def _sample_text(scope, limit, *, timed=False):
     if not isinstance(scope, dict) or scope.get("status") != "sampled":
         return None
     rows = scope.get("items", scope.get("sample"))
@@ -82,10 +82,21 @@ def _sample_text(scope, limit):
     texts = []
     for row in rows:
         text = row.get("text") if isinstance(row, dict) else None
-        if isinstance(text, str) and text.strip() and not sensitive_information(text) and "://" not in text:
-            texts.append(text.strip()[:200])
-        if len(texts) == limit:
+        if not isinstance(text, str) or not text.strip() or sensitive_information(text) or "://" in text:
+            continue
+        text = text.strip()[:200]
+        if timed:
+            start, end = row.get("start_seconds"), row.get("end_seconds")
+            if type(start) not in {int, float} or type(end) not in {int, float} or not 0 <= start < end <= 1_000_000:
+                continue
+            text = f"{start:.2f}–{end:.2f} 秒：{text}"
+        texts.append(text)
+        if not timed and len(texts) == limit:
             break
+    if timed and len(texts) > limit:
+        # Include the end of the public subtitle track within the small evidence budget.
+        tail = limit // 2
+        texts = texts[:limit - tail] + (texts[-tail:] if tail else [])
     return "\n".join(texts) or None
 
 
@@ -133,7 +144,8 @@ async def _mention_samples(reference, fields, part, candidate, coords, allow_fet
                 samples["thread"] = sample
     if not allow_fetch():
         return {}
-    return {field: text for field, sample in sorted(samples.items()) if (text := _sample_text(sample, 6 // len(fields)))}
+    return {field: text for field, sample in sorted(samples.items())
+            if (text := _sample_text(sample, 6 // len(fields), timed=field == "subtitles"))}
 
 
 async def read_mention_context(target, proof, authorize, *, coords=None, allow_fetch=None):

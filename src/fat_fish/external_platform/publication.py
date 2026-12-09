@@ -74,6 +74,10 @@ class PublicationStore:
                 CREATE TABLE IF NOT EXISTS publication_image_submission (
                     id TEXT PRIMARY KEY, version INTEGER NOT NULL, remote_image TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS publication_delete_acceptance (
+                    id TEXT NOT NULL, version INTEGER NOT NULL, http_status INTEGER NOT NULL,
+                    PRIMARY KEY (id, version)
+                );
                 CREATE TABLE IF NOT EXISTS publication_experience (
                     id TEXT PRIMARY KEY, ready REAL NOT NULL, expires REAL NOT NULL
                 );
@@ -472,6 +476,28 @@ class PublicationStore:
                 WHERE publication.id=? AND owner=? AND version=? AND digest=? AND state='unknown'
             """, (operation, owner, version, digest)).fetchone()
             return row[0] if row else None
+
+    def remember_delete_acceptance(self, owner, operation, version, digest, *, account, http_status, code):
+        if type(http_status) is not int or not 200 <= http_status < 300 or type(code) is not int or code != 0:
+            return False
+        with self._transaction() as db:
+            return db.execute("""
+                INSERT INTO publication_delete_acceptance
+                SELECT p.id, p.version, ? FROM publication p JOIN publication_submission s USING(id, version)
+                WHERE p.id=? AND p.owner=? AND p.version=? AND p.digest=? AND p.state='unknown'
+                  AND json_extract(p.body, '$.kind')='bilibili_dynamic_delete'
+                  AND s.account=? AND s.account=json_extract(p.body, '$.account')
+                  AND s.dynamic_id=json_extract(p.body, '$.target')
+                ON CONFLICT(id, version) DO NOTHING
+            """, (http_status, operation, owner, version, digest, account)).rowcount == 1
+
+    def delete_accepted(self, owner, operation, version, digest, *, account):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            return bool(db.execute("""
+                SELECT 1 FROM publication p JOIN publication_delete_acceptance a USING(id, version)
+                JOIN publication_submission s USING(id, version)
+                WHERE p.id=? AND p.owner=? AND p.version=? AND p.digest=? AND s.account=?
+            """, (operation, owner, version, digest, account)).fetchone())
 
     def pending_submission(self, owner, operation, version, digest):
         return self._submission(owner, operation, version, digest, "unknown")

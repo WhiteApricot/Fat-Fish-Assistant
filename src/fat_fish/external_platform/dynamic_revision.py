@@ -22,6 +22,7 @@ class DynamicRevisionStatus(StrEnum):
     TARGET_PENDING = "target_pending"
     NOT_SUBMITTED = "not_submitted"
     UNKNOWN = "unknown"
+    ACCEPTED = "accepted"
     SUCCEEDED = "succeeded"
 
 
@@ -139,7 +140,8 @@ class DynamicRevision:
             return False
         return revision_preview_assets(actual) == revision_preview_assets(payload)
 
-    async def dispatch(self, owner, operation, version, digest, *, authorize) -> DynamicRevisionStatus:
+    async def dispatch(self, owner, operation, version, digest, *, authorize,
+                       defer_reconcile=False) -> DynamicRevisionStatus:
         if not await asyncio.to_thread(authorize):
             raise PermissionError("Dynamic edit authorization changed")
         candidate = await asyncio.to_thread(self.ledger.draft, owner, operation)
@@ -174,7 +176,7 @@ class DynamicRevision:
                 raise PermissionError("Dynamic edit lost its submission reservation")
 
         try:
-            await self.submit_checked(payload, accept)
+            receipt = await self.submit_checked(payload, accept)
         except NotSubmitted as error:
             if issued:
                 return DynamicRevisionStatus.UNKNOWN
@@ -186,6 +188,14 @@ class DynamicRevision:
             return DynamicRevisionStatus.UNKNOWN
         if not issued:
             return DynamicRevisionStatus.UNKNOWN
+        accepted = False
+        if (payload["kind"] == "bilibili_dynamic_delete" and isinstance(receipt, dict)
+                and receipt.get("status") == "accepted" and isinstance(platform := receipt.get("platform"), dict)):
+            accepted = await asyncio.to_thread(self.ledger.remember_delete_acceptance, owner, operation, version,
+                                               digest, account=self.account, http_status=platform.get("http"),
+                                               code=platform.get("code"))
+        if defer_reconcile:
+            return DynamicRevisionStatus.ACCEPTED if accepted else DynamicRevisionStatus.UNKNOWN
         return await self.reconcile(owner, operation, version, digest, authorize=authorize)
 
     async def reconcile(self, owner, operation, version, digest, *, authorize) -> DynamicRevisionStatus:
@@ -200,11 +210,14 @@ class DynamicRevision:
         payload, target, account, submitted = pending
         if not self._is_mutation(payload) or target != payload["target"] or account != self.account:
             return DynamicRevisionStatus.UNKNOWN
+        deleting = payload["kind"] == "bilibili_dynamic_delete"
+        accepted = deleting and await asyncio.to_thread(self.ledger.delete_accepted, owner, operation, version,
+                                                        digest, account=account)
+        unresolved = DynamicRevisionStatus.ACCEPTED if accepted else DynamicRevisionStatus.UNKNOWN
         try:
             detail = await self.reader(target)
         except (OSError, ValueError):
-            return DynamicRevisionStatus.UNKNOWN
-        deleting = payload["kind"] == "bilibili_dynamic_delete"
+            return unresolved
         if deleting:
             # Missing content or HTTP 404 can also be a restricted or moderated post.
             matched = detail == {"http_status": 410, "dynamic_id": target, "authentication": "anonymous"}
@@ -213,7 +226,7 @@ class DynamicRevision:
             matched = (actual == (payload["body"], payload["published_at"], revision_images(payload))
                        and await self._images_unchanged(payload))
         if not matched or not math.isfinite(submitted) or not 0 < submitted <= self.ledger.clock():
-            return DynamicRevisionStatus.UNKNOWN
+            return unresolved
         if not await asyncio.to_thread(authorize):
             raise PermissionError("Dynamic edit receipt access revoked")
         action = "delete" if deleting else "edit"
@@ -226,7 +239,7 @@ class DynamicRevision:
                                      "checked_at": self.ledger.clock()})
         settled = await asyncio.to_thread(self.ledger.settle, owner, operation, version, digest,
                                           succeeded=True, evidence=evidence)
-        return DynamicRevisionStatus.SUCCEEDED if settled else DynamicRevisionStatus.UNKNOWN
+        return DynamicRevisionStatus.SUCCEEDED if settled else unresolved
 
     def _is_edit(self, payload):
         return payload.get("kind") == "bilibili_dynamic_edit" and self._is_mutation(payload)

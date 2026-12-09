@@ -1,5 +1,6 @@
 """Read the pinned BiliWhale dynamic detail without platform credentials."""
 
+from functools import partial
 import json
 from pathlib import Path
 import re
@@ -45,6 +46,29 @@ class WhalePublicDynamicReader:
         if not isinstance(dynamic_id, str) or not re.fullmatch(r"[1-9][0-9]{0,23}", dynamic_id):
             raise ValueError("Invalid Bilibili dynamic ID")
         return await _finish_blocking_read(self._read, dynamic_id)
+
+    async def read_image_detail(self, dynamic_id):
+        """Read exact text and image positions when anonymous API detail omits the text."""
+        from fat_fish.external_platform.image_publication import public_image_snapshot
+
+        detail = await self.read(dynamic_id)
+        reference = resolve(f"https://www.bilibili.com/opus/{dynamic_id}")
+        current = dynamic_evidence(reference, detail)
+        metadata = current.get("metadata", {})
+        author, published = metadata.get("author_id"), metadata.get("published_at")
+        image_count = current.get("images_seen")
+        if (current.get("status") != "partial" or current.get("body_available")
+                or metadata.get("type") != "DYNAMIC_TYPE_DRAW" or not author or not published
+                or type(image_count) is not int or image_count < 1):
+            return detail
+        item = detail["data"]["item"]
+        if item.get("orig") is not None or item["modules"]["module_dynamic"].get("additional") is not None:
+            return detail
+        page = await _finish_blocking_read(partial(read_public_opus_detail, reference, True, receipt_images=True))
+        snapshot = public_image_snapshot(page, dynamic_id=dynamic_id, account=author)
+        if snapshot is None or snapshot[1] != published or len(snapshot[2]) != image_count:
+            return detail
+        return page
 
     async def read_text_detail(self, dynamic_id):
         """Supplement a matching but incomplete public text detail with its public page."""

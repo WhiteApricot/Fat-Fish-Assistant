@@ -246,6 +246,19 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
                 focused.assert_awaited_once()
                 self.assertEqual(focused.await_args.args, (url, frozenset({"comments"}), 1))
                 self.assertEqual(state["_ffa_qq_card_read_receipt"], (url, True))
+            comments = json.dumps({"source": {"url": url}, "status": "partial",
+                                   "comments": {"status": "sampled", "items": [{"text": "新热评"}]}},
+                                  ensure_ascii=False)
+            event, request, state = entry("重新看一下，评论区最好笑的评论是哪条",
+                                          _ffa_verified_qq_quote_card=(short, linked[1]))
+            with patch("fat_fish.integrations.bili_chat_video.focused_video_read",
+                       new=AsyncMock(return_value=comments)) as focused:
+                tool = web_search.offer_search(event, request, {}, may_search=lambda: True, resolved_key="")
+                self.assertIsNotNone(tool)
+                await web_search.read_requested_page(event, request, tool)
+                self.assertEqual(focused.await_args.args, (url, frozenset({"comments"}), 1))
+                self.assertIn("本轮实际读到当前视频的评论样本 1 条", request.system_prompt)
+                self.assertEqual(state["_ffa_qq_card_read_receipt"], (url, False))
             for question in ("晚安", "请再搜一下这个梗", "其他视频的评论区最好笑的评论是啥"):
                 event, request, _ = entry(question, _ffa_qq_previous_card_read=linked)
                 self.assertIsNone(web_search.offer_search(event, request, {}, may_search=lambda: True, resolved_key=""))

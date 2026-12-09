@@ -487,6 +487,16 @@ class OwnerReadTasks:
         checkpoint = lease.checkpoint or {}
         proof = checkpoint.get("reply_proof")
 
+        def next_notice(reason=None):
+            remaining = checkpoint["notices"][1:]
+            result = {"notices": remaining} if remaining else {"status": "done"}
+            skips = checkpoint.get("skipped", {})
+            if reason:
+                skips = {**skips, reason: skips.get(reason, 0) + 1}
+            if skips:
+                result["skipped"] = skips
+            return ReadSlice(result, resume_after=0 if remaining else None)
+
         def allowed():
             if not (authorize() and self.store.authorizes_effect(lease) and service.revision() == revision):
                 return False
@@ -509,8 +519,7 @@ class OwnerReadTasks:
         ):
             return ReadSlice({"status": "revoked"})
         if proof is not None and not await may_reply():
-            remaining = checkpoint["notices"][1:]
-            return ReadSlice({"notices": remaining}, resume_after=0) if remaining else ReadSlice({"status": "done"})
+            return next_notice("reply_not_authorized")
         if "notices" not in checkpoint:
             rows = await account_reply_notices()
             rows = [row for row in rows if isinstance(row, dict) and type(row.get("time")) is int
@@ -519,19 +528,24 @@ class OwnerReadTasks:
         notices = checkpoint["notices"]
         if proof is None:
             proof = await verify_account_notice(notices[0])
-            if proof is None or proof["candidate"]["truncated"] or not await may_reply():
-                return ReadSlice({"notices": notices[1:]}, resume_after=0) if len(notices) > 1 else ReadSlice({"status": "done"})
+            if proof is None or proof["candidate"]["truncated"]:
+                return next_notice("notification_unverified")
+            if not await may_reply():
+                return next_notice("reply_not_authorized")
             return ReadSlice({**checkpoint, "reply_proof": proof}, resume_after=0)
         candidate = proof["candidate"]
         if await asyncio.to_thread(service.reply_recorded, seed["principal"], proof["target"], candidate["comment_id"]):
-            remaining = notices[1:]
-            return ReadSlice({"notices": remaining}, resume_after=0) if remaining else ReadSlice({"status": "done"})
+            return next_notice("reply_already_recorded")
         coords = {name: proof[name] for name in ("oid", "comment_type")}
         target = proof["target"]
         if "reply_context" not in checkpoint:
             context = None
             if candidate.get("trigger") == "verified_mention":
                 context = await read_mention_context(target, proof, may_reply, coords=coords, allow_fetch=allowed)
+                if not await may_reply():
+                    return next_notice("reply_not_authorized")
+                if not context or not context.get("text"):
+                    return next_notice((context or {}).get("reason", "mention_evidence_unavailable"))
             return ReadSlice({**checkpoint, "reply_context": context}, resume_after=0)
         if checkpoint.get("reply_text") is None:
             scope = SessionScope(session_scope.instance, session_scope.principal, session_scope.conversation,
@@ -540,12 +554,14 @@ class OwnerReadTasks:
             if title := proof.get("public_title"):
                 material["public_title"] = title
             text = await self.summarizer.suggest_reply(scope, material, may_reply)
-            if text and await may_reply():
-                return ReadSlice({**checkpoint, "reply_text": text}, resume_after=0)
-        else:
-            await service.submit_reply(message, seed["principal"], target, coords, proof,
-                                       checkpoint["reply_text"], revision, allowed)
-        return ReadSlice({"notices": notices[1:]}, resume_after=0) if len(notices) > 1 else ReadSlice({"status": "done"})
+            if not await may_reply():
+                return next_notice("reply_not_authorized")
+            if not text:
+                return next_notice("reply_proposal_unavailable")
+            return ReadSlice({**checkpoint, "reply_text": text}, resume_after=0)
+        await service.submit_reply(message, seed["principal"], target, coords, proof,
+                                   checkpoint["reply_text"], revision, allowed)
+        return next_notice()
 
     def enqueue_due_exploration(self):
         bot = os.getenv("FFA_BILI_BOT_UID")

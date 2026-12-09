@@ -146,6 +146,23 @@ class ImagePublicationTests(unittest.IsolatedAsyncioTestCase):
                 picture["url"] = invalid
                 self.assertIsNone(public_image_snapshot(data, dynamic_id=NATIVE, account="42"))
 
+    async def test_image_receipt_defers_readback_and_still_requires_public_caption(self):
+        self._approve()
+        service = ImagePublication(self.store, self._tool, self.public_detail, "42")
+        args = "owner", "fixture", self.version, self.digest
+        self.assertEqual(await self._dispatch(service, defer_reconcile=True), "accepted")
+        self.public_detail.assert_not_awaited()
+        self.assertEqual(self.store.pending_submission(*args)[1], NATIVE)
+        self.assertIsNone(self.store.verified_submission(*args))
+        detail = self._detail(CDN)
+        modules = detail["data"]["item"]["modules"]
+        modules["module_dynamic"]["desc"]["text"] = None
+        self.public_detail.return_value = detail
+        self.assertEqual(await service.reconcile(*args, authorize=self._authorize), "unknown")
+        self.public_detail.return_value = self._detail(CDN)
+        self.assertEqual(await service.reconcile(*args, authorize=self._authorize), "succeeded")
+        self.assertEqual(self.stages, ["upload", "create"])
+
     def test_image_bridge_projects_documented_upload_identifier_without_requesting_it(self):
         import json
         import os
@@ -408,6 +425,29 @@ globalThis.fetch = async (address, options) => {{
 
 
 class ImagePublicationCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_later_public_proof_is_automatically_sent_to_original_room_once(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from fat_fish.gateway.platform_gateway import PlatformGateway
+
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        gateway = PlatformGateway(private=Path(folder))
+        runtime = SimpleNamespace(send=AsyncMock())
+        message = SimpleNamespace(sender="owner", conversation="original-room")
+        verify = AsyncMock(side_effect=["unknown", "succeeded"])
+        with patch("fat_fish.gateway.platform_gateway.asyncio.sleep", new=AsyncMock()):
+            for _ in range(2):
+                gateway._queue_bili_publication_readback(runtime, message, "fixture", authorized=lambda: True,
+                                                        verify=verify, receipt="已独立核验。")
+            await gateway._bili_publication_readbacks["fixture"]
+        self.assertEqual(verify.await_count, 2)
+        runtime.send.assert_awaited_once()
+        actor, room, outgoing, dispatch = runtime.send.await_args.args
+        self.assertEqual((actor, room, outgoing.text, dispatch),
+                         ("owner", "original-room", "【系统】已独立核验。", "bili-publication-verified:fixture"))
+        self.assertTrue(runtime.send.await_args.kwargs["recheck"]())
+
     async def test_complete_preview_replacement_and_exact_dispatch(self):
         import os
         from types import SimpleNamespace

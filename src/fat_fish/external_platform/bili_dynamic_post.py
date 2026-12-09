@@ -113,7 +113,7 @@ class WhaleTextPublisher:
                   "original_images": revision_images(payload)}
         with tool_scratch("ffa-bili-edit-") as directory:
             method = "publication/delete" if deleting else "publication/edit"
-            await self._request(bridge, method, params, authorize, directory)
+            return await self._request(bridge, method, params, authorize, directory)
 
     async def _record_platform_signal(self, http, code):
         if self.alarm_scope is None or classify_platform_signal(http_status=http, platform_code=code) is None:

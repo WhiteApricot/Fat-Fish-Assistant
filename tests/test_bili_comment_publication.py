@@ -101,6 +101,37 @@ class ReplyCandidateEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hit["thread_root"], "29")
 
 
+    async def test_mention_uses_bounded_anonymous_subtitles_with_end_cues(self):
+        from dataclasses import asdict
+        from fat_fish.external_platform.bili_reply_candidates import read_mention_context
+        from fat_fish.integrations.bilibili_read import project_subtitle_track, resolve
+
+        reference = resolve("https://www.bilibili.com/video/BV11TCgz8EFb")
+        proof = {"candidate": {"trigger": "verified_mention", "truncated": False,
+                               "text": "请根据这条视频实际读到的字幕，解释一下结尾为什么好笑。"}}
+        coords = {"oid": "123", "comment_type": 1}
+        track = project_subtitle_track({"body": [
+            {"from": i, "to": i + 1, "content": f"第{i + 1}句"}
+            for i in range(10)
+        ]}, "zh")
+        document = {"source": asdict(reference), "authentication": "anonymous", "metadata": {"aid": "123"},
+                    "subtitles": {"status": "sampled", "part": 1, "authentication": "anonymous", **track}}
+        focused = AsyncMock(return_value=json.dumps(document))
+        with patch("fat_fish.external_platform.bili_reply_candidates.focused_video_read", focused):
+            context = await read_mention_context(reference.url, proof, AsyncMock(return_value=True),
+                                                 coords=coords, allow_fetch=lambda: True)
+            self.assertEqual(context["coverage"], "public_subtitle_sample")
+            self.assertIn("9.00–10.00 秒：第10句", context["text"])
+            self.assertEqual(len(context["text"].splitlines()), 6)
+            self.assertIs(focused.await_args.kwargs["account_reads"], False)
+
+            document["subtitles"]["authentication"] = "verified_bot"
+            focused.return_value = json.dumps(document)
+            unavailable = await read_mention_context(reference.url, proof, AsyncMock(return_value=True),
+                                                     coords=coords, allow_fetch=lambda: True)
+            self.assertEqual(unavailable, {"reason": "mention_evidence_unavailable", "unavailable": ["subtitles"]})
+
+
 class AutonomousReplyDispatchTests(unittest.IsolatedAsyncioTestCase):
     async def test_generated_reply_dispatch_uses_exact_thread_and_settles_only_public_receipt(self):
         import time

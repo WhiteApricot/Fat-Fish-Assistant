@@ -97,6 +97,7 @@ class PlatformGateway:
         self._stopping = False
         self._native_pipelines = set()
         self._discovery_replies = {}
+        self._bili_publication_readbacks = {}
         self._bili_page_context = OrderedDict()
         self._onebot_inbox = OneBotInbox(self.path.parent)
         self._onebot_pending = set()
@@ -1751,7 +1752,13 @@ class PlatformGateway:
                                         expected_pending=None):
         from fat_fish.external_platform.image_publication import MAX_PUBLICATION_IMAGES
         from fat_fish.external_platform.publication import PublicationStore
-        from fat_fish.gateway.publication_request import needs_image_observation, publication_image_reference
+        from fat_fish.gateway.publication_image import (
+            native_publication_images, observe_publication_images, publication_images, publication_vision_provider,
+        )
+        from fat_fish.gateway.publication_request import (
+            bili_publication_context, needs_image_observation, publication_image_reference, referenced_publication_prose,
+        )
+        from fat_fish.gateway.quote_context import PublicationQuote
         from fat_fish.integrations.bilibili_read import claims, read_target, resolve
         from fat_fish.integrations.web_search import URL
 
@@ -1765,6 +1772,14 @@ class PlatformGateway:
             return "请由主人在已认证的私聊中发送发布要求。"
         if len(message.media) > MAX_PUBLICATION_IMAGES or any(media.kind != "image" for media in message.media):
             return f"图文草稿最多可附 {MAX_PUBLICATION_IMAGES} 张图片。"
+        quote = event.get_extra("_ffa_publication_quote")
+        if not isinstance(quote, PublicationQuote) or quote.message_id != getattr(message, "reply_to", None):
+            quote = None
+        elif not await asyncio.to_thread(quote.allowed):
+            return "引用的原消息已不可用，请重新发送这次要使用的文案或图片。"
+        contextual_platform = action == "draft_platform_context"
+        if contextual_platform:
+            action = "draft"
         recent = ()
         wants_recent, count = publication_image_reference(instruction)
         replaces_image = action == "edit" and re.search(
@@ -1774,7 +1789,15 @@ class PlatformGateway:
         if wants_recent and not message.media and (action == "draft" or replaces_image):
             if count is not None and not 1 <= count <= MAX_PUBLICATION_IMAGES:
                 return f"一次图文草稿最多可附 {MAX_PUBLICATION_IMAGES} 张图片。"
-            recent = self._recent_publication_images.resolve(photo_scope, count)
+            if quote is not None and quote.images:
+                if len(quote.images) > MAX_PUBLICATION_IMAGES or count is not None and len(quote.images) != count:
+                    return "引用的原消息所含图片数量与本次要求不符，请重新发送要使用的图片。"
+                recent = quote.images
+            elif getattr(message, "reply_to", None) and (quote is None or re.search(
+                    r"这(?:一|两|二|三|[123])?\s*张(?:图片|图|照片|漫画)", instruction)):
+                return "未能核实引用消息里的图片，请重新发送要使用的图片。"
+            else:
+                recent = self._recent_publication_images.resolve(photo_scope, count)
             if not recent:
                 return "当前私聊里没有足够的近期图片，请重新发送要附的图。"
         prior = self.pending.peek(actor, room)
@@ -1794,7 +1817,14 @@ class PlatformGateway:
             args = ("edit", operation, str(version))
         if not instruction:
             return "请告诉我想发布什么，或希望怎样修改草稿。"
-        refs = tuple(part.reference for part in message.media) or recent
+        if message.media and callable(getattr(event, "get_messages", None)):
+            refs = event.get_extra("_ffa_publication_current_images")
+            if refs is None:
+                refs = native_publication_images(event)
+            if len(refs) != len(message.media):
+                return "未能核实这条消息附带的图片，请重新发送要使用的图片。"
+        else:
+            refs = tuple(part.reference for part in message.media) or recent
         attachments = len(refs)
         if previous and not refs:
             refs = self._recent_publication_images.draft_references(photo_scope, prior[2][:3])
@@ -1806,33 +1836,82 @@ class PlatformGateway:
         slot = getattr(runtime, "connections", {}).get(message.conversation.provider)
         native = getattr(slot, "provider", None)
         is_recalled = getattr(native, "is_recalled", None)
+        native_filter = getattr(native, "filter_recalled_history", None)
+        filter_recalled = (lambda rows: native_filter(message.conversation, (), rows)) if native_filter else None
+        before = self.pending.peek(actor, room)
+        if action == "edit" and before != prior:
+            return "预览已变化或过期，请重新提出发布要求。"
+        chat, recent_history_source, persona_id = await publication_context(
+            self.context, event.unified_msg_origin, filter_recalled=filter_recalled)
+        nearby = ()
+        if contextual_platform and quote:
+            nearby = tuple([(text, verify) for text, verify in quote.nearby
+                            if bili_publication_context(text) and await asyncio.to_thread(verify)])
+        if contextual_platform and not (before and before[1] == "bili-dynamic"
+                or quote and bili_publication_context(quote.text)
+                or nearby
+                or any(bili_publication_context(row["文字"]) for row in chat[-4:])
+                or any(bili_publication_context(row) for row in self._recent_commands((principal, room))[-2:])):
+            return "这条图文是要发到 B 站吗？如果是，可以说「发个 B 站动态」。"
+        if self.pending.peek(actor, room) != before:
+            return "本次发布要求已变化或过期。"
         self._editable_bili_word_previews.pop((actor, room), None)
         self.pending.issue(actor, room, "bili-dynamic-preparing", (message.event_id,))
         preparing = self.pending.peek(actor, room)
 
         def current():
             return (allowed() and self.pending.peek(actor, room) == preparing
+                    and (quote is None or quote.allowed())
+                    and all(verify() for _, verify in nearby)
                     and (observation is None or self._recent_publication_images.current(observation))
                     and not (is_recalled and any(is_recalled(item) for item in photo_inputs)))
 
-        native_filter = getattr(native, "filter_recalled_history", None)
-        filter_recalled = (lambda rows: native_filter(message.conversation, (), rows)) if native_filter else None
-        chat, recent_history_source, persona_id = await publication_context(
-            self.context, event.unified_msg_origin, filter_recalled=filter_recalled)
         if not await asyncio.to_thread(current):
             return "本次发布要求已变化或过期。"
         described = re.search(r"(?:画面描述|图片描述|图里内容|图中内容)\s*[：:]\s*\S", instruction)
         visual = bool(attachments and needs_image_observation(instruction))
-        if visual and observation is None and not described:
+        packed = None
+        fresh_observation = None
+        platform = message.conversation.provider.platform
+        if visual and refs and not described:
+            vision = await publication_vision_provider(self.context, event.unified_msg_origin)
+            if vision is not None:
+                try:
+                    if previous and not (message.media or recent):
+                        packed = await asyncio.to_thread(ledger.image_asset, principal, operation, version, prior[2][2])
+                    else:
+                        packed = await publication_images(refs, platform, current)
+                except (OSError, ValueError):
+                    self.pending.consume_latest(actor, room)
+                    return "未能读取选中的图片，请重新发送要使用的图片。"
+                if packed is not None:
+                    fresh_observation = await observe_publication_images(vision, packed, current)
+                # An available image model must ground a new description in the selected bytes.
+                observation = None
+        if not await asyncio.to_thread(current):
+            return "本次发布要求已变化或过期。"
+        if visual and fresh_observation is None and observation is None and not described:
             self.pending.consume_latest(actor, room)
             return "可以附上这些图片。目前没有这组图的描述。请在发布要求里加一句「画面描述：……」，我再写具体感想。"
         links = [url for url in URL.findall(instruction) if claims(url)]
         if links or (previous is None and needs_previous_source(instruction)):
             recent_source = self._recent_bili_sources.get((*actor, room))
+            quote_links = [url for url in URL.findall(quote.text) if claims(url)] if quote else []
+            card = event.get_extra("_ffa_verified_qq_quote_card")
+            if not quote_links and card is not None and await asyncio.to_thread(card[1]):
+                quote_links = [card[0]]
             recent_url = (recent_source[1] if recent_source and time.monotonic() - recent_source[0] < 600
                           else recent_history_source)
-            source = (resolve(links[0]) if len(links) == 1 else
-                      resolve(recent_url) if not links and recent_url else None)
+            sources = links or quote_links or ([recent_url] if recent_url else [])
+            source = resolve(sources[0]) if len(sources) == 1 else None
+            if source is None and len(sources) == 1 and claims(sources[0]):
+                from fat_fish.integrations.bili_shortlink import expand_bilibili_shortlink
+
+                def may_expand():
+                    return current() and feature_enabled(self.chat_settings.read(), "webresearch", principal)
+
+                if await asyncio.to_thread(may_expand):
+                    source = await expand_bilibili_shortlink(sources[0], may_expand)
             if source is None:
                 self.pending.consume_latest(actor, room)
                 return "请提供一个明确的 B 站链接，我需要公开来源才能起草。"
@@ -1850,10 +1929,12 @@ class PlatformGateway:
                 return "该来源暂不适合用于公开动态。"
         if not await asyncio.to_thread(current):
             return "本次发布要求已变化或过期。"
+        quoted_prose = referenced_publication_prose(instruction, quote.text if quote else "")
         body = await generate_publication(self.context, event.unified_msg_origin, instruction, evidence=evidence,
-                                          previous=previous["payload"]["body"] if previous else None,
-                                          chat=() if visual else chat, attachments=attachments,
-                                          picture_observation=observation.text if observation else None,
+                                          previous=previous["payload"]["body"] if previous and not replaces_image else None,
+                                          chat=() if visual or quoted_prose else chat, attachments=attachments,
+                                          picture_observation=fresh_observation or (observation.text if observation else None),
+                                          picture_verified=fresh_observation is not None, referenced_prose=quoted_prose,
                                           platform="aiocqhttp" if message.conversation.provider.platform == "qq"
                                           else message.conversation.provider.platform, persona_id=persona_id)
         if not await asyncio.to_thread(current):
@@ -1861,17 +1942,49 @@ class PlatformGateway:
         if body is None:
             self.pending.consume_latest(actor, room)
             return "这次未能生成可用的动态草稿，请换一种说法再试。"
-        receipt = await self._bili_publication_command(runtime, message, admission, args, event, generated=body,
-                                                       preparing=preparing, evidence=evidence, recent_images=recent)
+        receipt = await self._bili_publication_command(
+            runtime, message, admission, args, event, generated=body, preparing=preparing,
+            evidence=evidence, recent_images=recent or (refs if message.media else ()),
+            prepared_images=packed, source_allowed=current,
+        )
         preview = self.pending.peek(actor, room)
         expected = (message.event_id, 1) if previous is None else (operation, version + 1)
         if refs and preview and preview[1] == "bili-dynamic" and preview[2][:2] == expected:
             self._recent_publication_images.bind_draft(photo_scope, preview[2][:3], refs)
         return receipt
 
+    def _queue_bili_publication_readback(self, runtime, message, operation, *, authorized, verify, receipt):
+        if (self._stopping or operation in self._bili_publication_readbacks
+                or len(self._bili_publication_readbacks) >= 4):
+            return
+
+        def allowed():
+            return not self._stopping and authorized()
+
+        async def deliver():
+            from fat_fish.communication.model import Outgoing
+
+            try:
+                async with asyncio.timeout(45):
+                    for delay in (2, 12):
+                        await asyncio.sleep(delay)
+                        if not await asyncio.to_thread(allowed):
+                            return
+                        if await verify() == "succeeded":
+                            await runtime.send(message.sender, message.conversation, Outgoing("【系统】" + receipt),
+                                               "bili-publication-verified:" + operation, recheck=allowed)
+                            return
+            except (TimeoutError, ConnectionError, LookupError, OSError, ValueError) as error:
+                logger.info("Bilibili publication follow-up deferred (%s)", type(error).__name__)
+
+        task = asyncio.create_task(deliver())
+        self._bili_publication_readbacks[operation] = task
+        task.add_done_callback(lambda _: self._bili_publication_readbacks.pop(operation, None))
+
     async def _bili_publication_command(self, runtime, message, admission, args, event, *, generated=None,
                                         preparing=None, evidence=None, confirmed=False, recent_images=(),
-                                        preview_format=None, ignore_word_attachment=False):
+                                        preview_format=None, ignore_word_attachment=False, prepared_images=None,
+                                        source_allowed=None):
         from fat_fish.external_platform.image_publication import MAX_PUBLICATION_IMAGES, image_group_description
         from fat_fish.external_platform.publication import PublicationStore
         from fat_fish.gateway.publication_image import publication_image, publication_images
@@ -1950,6 +2063,7 @@ class PlatformGateway:
             options = {}
             if image_operation and action == "send":
                 options["content"] = await asyncio.to_thread(ledger.image_asset, principal, operation, version, args[3])
+                options["defer_reconcile"] = True
                 if event is not None:
                     async def acknowledge_image_claim():
                         await self._send_command_receipt(
@@ -1973,12 +2087,27 @@ class PlatformGateway:
                         and re.fullmatch(r"[1-9][0-9]{0,23}", verified[1])):
                     return f"B 站公开动态已独立核验。https://www.bilibili.com/opus/{verified[1]}"
                 return "尚无与当前动态版本匹配的已核验回执。"
-            if status == "unknown" and image_operation and await asyncio.to_thread(is_owner):
+            if status in {"accepted", "unknown"} and image_operation and await asyncio.to_thread(is_owner):
+                pending = await asyncio.to_thread(ledger.pending_submission, principal, operation, version, args[3])
+                if (pending and pending[2] == os.getenv("FFA_BILI_BOT_UID")
+                        and re.fullmatch(r"[1-9][0-9]{0,23}", pending[1])):
+                    link = f"https://www.bilibili.com/opus/{pending[1]}"
+                    if action == "send":
+                        def may_recheck():
+                            return is_owner() and os.getenv("FFA_BILI_BOT_UID") == pending[2]
+
+                        self._queue_bili_publication_readback(
+                            runtime, message, operation, authorized=may_recheck,
+                            verify=lambda: service.reconcile(principal, operation, version, args[3],
+                                                              authorize=may_recheck),
+                            receipt=f"B 站图文动态已独立核验。{link}",
+                        )
+                    return f"B 站已返回图文动态链接，公开图文仍待核验。{link}"
                 stages = await asyncio.to_thread(ledger.image_dispatch_stages, principal, operation, version, args[3])
                 if stages == ("upload",):
                     return "素材上传已放行，动态创建尚未放行。原操作待对账。"
                 if stages == ("upload", "create"):
-                    return "动态创建已放行，平台结果待核验。请用 /bili publish reconcile 对账。"
+                    return "动态创建已放行，尚未取得平台动态编号。原操作不会重发。"
             return {
                 "not_submitted": "预检未提交。原操作不会重发。",
                 "failed": "平台结果已核验为失败。",
@@ -2002,18 +2131,20 @@ class PlatformGateway:
             preparing = self.pending.peek(actor, room)
 
         def preview_allowed():
-            return is_owner() and self.pending.peek(actor, room) == preparing
+            return (is_owner() and self.pending.peek(actor, room) == preparing
+                    and (source_allowed is None or source_allowed()))
 
-        attachment = None
+        attachment = prepared_images
         if recent_images or (message.media and not ignore_word_attachment):
             if (len(message.media) > MAX_PUBLICATION_IMAGES or any(media.kind != "image" for media in message.media)):
                 return f"一次图文草稿最多 {MAX_PUBLICATION_IMAGES} 张图片，请将正文和图片放在同一条私聊消息。"
             try:
                 platform = message.conversation.provider.platform
-                if recent_images:
-                    attachment = await publication_images(recent_images, platform, preview_allowed)
-                else:
-                    attachment = await publication_image(event, platform, preview_allowed)
+                if attachment is None:
+                    if recent_images:
+                        attachment = await publication_images(recent_images, platform, preview_allowed)
+                    else:
+                        attachment = await publication_image(event, platform, preview_allowed)
                 if len(image_group_description(attachment)) != (len(recent_images) or len(message.media)):
                     raise ValueError("Incomplete publication attachments")
             except PermissionError:
@@ -2074,7 +2205,7 @@ class PlatformGateway:
                            for number, asset in enumerate(assets, 1))
         account = f"发布账号 UID {document['account']}\n" if document.get("account") else ""
         prefix = f"{title}\n{account}{subtitle}"
-        suffix = ("\n\n请在 90 秒内发送 /confirm 发布，或 /cancel 取消。"
+        suffix = ("\n\n请在 90 秒内明确同意发布或发送 /confirm。发送 /cancel 可取消。"
                   "要修改可直接说「把这条动态改得更简短」。")
         if format == "word":
             suffix += "\n修改 Word 正文后，请在原私聊发回原文件名的文档。若改过文件名，可随文件附 /bili publish import。"
@@ -2174,9 +2305,23 @@ class PlatformGateway:
 
         if action in {"send", "reconcile"} and len(args) == 4:
             invoke = service.dispatch if action == "send" else service.reconcile
-            status = await invoke(principal, operation, int(args[2]), args[3], authorize=authorized)
+            version, digest = int(args[2]), args[3]
+            deleting = action == "send" and kind == "bilibili_dynamic_delete"
+            options = {"defer_reconcile": True} if deleting else {}
+            status = await invoke(principal, operation, version, digest, authorize=authorized, **options)
+            if deleting and status in {DynamicRevisionStatus.ACCEPTED, DynamicRevisionStatus.UNKNOWN}:
+                pending = await asyncio.to_thread(ledger.pending_submission, principal, operation, version, digest)
+                if pending and pending[2] == uid:
+                    self._queue_bili_publication_readback(
+                        runtime, message, operation, authorized=authorized,
+                        verify=lambda: service.reconcile(principal, operation, version, digest, authorize=authorized),
+                        receipt="B 站动态已删除，公开状态已独立核验。",
+                    )
+                if status is DynamicRevisionStatus.UNKNOWN:
+                    return "删除请求的结果待核验，原操作不会重发。"
             return {
                 DynamicRevisionStatus.SUCCEEDED: "已独立回读核验动态变更。",
+                DynamicRevisionStatus.ACCEPTED: "B 站已接受删除请求，公开状态仍待核验。",
                 DynamicRevisionStatus.NOT_SUBMITTED: "预检未提交。原操作不会重新发送。",
                 DynamicRevisionStatus.UNKNOWN: "动态变更结果待对账。可用 /bili revise reconcile 核验。",
                 DynamicRevisionStatus.TARGET_PENDING: "这条动态的上一次变更仍待核验。本次操作未提交。",
@@ -2352,7 +2497,7 @@ class PlatformGateway:
                 publisher = WhaleTextPublisher(cli.parent, os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "", uid,
                                                alarm_scope=alarm_scope)
             if image:
-                return ImagePublication(ledger, publisher.submit_image if publisher else None, reader.read, uid,
+                return ImagePublication(ledger, publisher.submit_image if publisher else None, reader.read_image_detail, uid,
                                         submit_images_checked=publisher.submit_images if publisher else None)
             return TextPublication(ledger, publisher.submit if publisher else None, reader.read_text_detail, uid)
         except ValueError:
@@ -3544,7 +3689,7 @@ class PlatformGateway:
             await asyncio.gather(*refreshes, return_exceptions=True)
         self._desktop_owner_refresh = None
         self._desktop_bili_owner_message = None
-        notifications = tuple(self._discovery_replies.values())
+        notifications = (*self._discovery_replies.values(), *self._bili_publication_readbacks.values())
         for pending in notifications:
             pending.cancel()
         if notifications:
@@ -4425,20 +4570,19 @@ class PlatformGateway:
                 if publication_followup == "chat":
                     request = None
                     publication_followup = None
-                if publication_followup == "cancel":
+                if publication_followup in {"confirm", "cancel"}:
                     request = None
-                    words = ["/cancel"]
+                    words = ["/" + publication_followup]
                     event.set_extra("_ffa_confirmation_captured", True)
                     event.set_extra("_ffa_confirmation_at_arrival", pending)
                     event.set_extra("_ffa_reply_is_command", True)
                 elif publication_followup == "edit" and request is None:
                     request = ("edit", message.text.strip())
-                elif publication_followup in {"confirm", "clarify", "changed", "unverified_quote"}:
+                elif publication_followup in {"clarify", "changed", "unverified_quote"}:
                     event.stop_event()
                     event.set_extra("_ffa_reply_is_command", True)
                     receipt = {
-                        "confirm": "请在原私聊、预览送达后 90 秒内发送 /confirm 发布。",
-                        "clarify": "要改刚才的动态，请告诉我怎么改。要发布请发 /confirm，要取消请发 /cancel。",
+                        "clarify": "你是要直接发布刚才这版，还是要改稿？也可以发送 /cancel 取消。",
                         "changed": "预览已变化或过期，请重新提出发布要求。",
                         "unverified_quote": "这条引用无法核对为当前预览。请在原私聊直接说要怎样修改，或发送 /cancel。",
                     }[publication_followup]
@@ -4484,6 +4628,9 @@ class PlatformGateway:
                     if token is not None:
                         await asyncio.to_thread(self._onebot_inbox.mark_mutation, *token)
                     if message.reply_to and media is not None and admission.role == Role.OWNER:
+                        from fat_fish.gateway.publication_image import native_publication_images
+
+                        event.set_extra("_ffa_publication_current_images", native_publication_images(event))
                         await media(event, message, allowed, author_allowed)
                         if await asyncio.to_thread(allowed):
                             self._remember_bili_quote(event, message, admission)

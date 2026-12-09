@@ -272,3 +272,93 @@ class NaturalPublicationTests(unittest.IsolatedAsyncioTestCase):
     def test_plain_text_keeps_topics_and_links_without_markdown_formatting(self):
         body = "# 标题\n---\n1. **喝水**\n- 睡觉\n[示例](https://www.bilibili.com)\n#日常#"
         self.assertEqual(bili_plain_text(body), "标题\n1、喝水\n· 睡觉\n示例（https://www.bilibili.com）\n#日常#")
+
+    async def test_quoted_image_draft_grounds_caption_in_the_exact_preview_images(self):
+        from io import BytesIO
+        from PIL import Image
+        from fat_fish.external_platform.image_publication import pack_images
+        from fat_fish.gateway.quote_context import PublicationQuote
+
+        gateway = PlatformGateway(private=Path(self.enterContext(tempfile.TemporaryDirectory())))
+        gateway._bili_publication_command = AsyncMock(return_value="preview")
+        provider = ProviderId("qq", "test")
+        sender = Account(provider, "owner")
+        room = Conversation(provider, "bot", ChatKind.PRIVATE, "owner", "owner")
+        owner = SimpleNamespace(role=Role.OWNER, principal_id="principal")
+        refs = ("https://gchat.qpic.cn/quoted-first", "https://gchat.qpic.cn/quoted-second")
+        images = []
+        for color in ("red", "blue"):
+            with BytesIO() as buffer:
+                Image.new("RGB", (32, 32), color).save(buffer, format="PNG")
+                images.append(buffer.getvalue())
+        assets = pack_images(images)
+        descriptions = []
+
+        async def caption(**request):
+            self.assertEqual(request["contexts"], [])
+            for path in request["image_urls"]:
+                with Image.open(path) as image:
+                    descriptions.append(image.getpixel((0, 0)))
+            return SimpleNamespace(completion_text="一张红图，另一张蓝图。")
+
+        model = AsyncMock(return_value=SimpleNamespace(completion_text="红蓝两色各有自己的脾气。"))
+        gateway.context = SimpleNamespace(
+            get_config=lambda **_: {"provider_settings": {"default_image_caption_provider_id": "configured"}},
+            get_provider_by_id=lambda _: SimpleNamespace(text_chat=caption),
+            get_using_provider_async=AsyncMock(return_value=SimpleNamespace(text_chat=model)),
+        )
+        photo_cache = gateway._recent_publication_images
+        scope = ((owner.principal_id, sender.storage_key), room.storage_key)
+        photo_cache.remember(scope, "stale", refs, ("stale-source",))
+        photo_cache.observe_delivery(scope, refs, "stale", ("stale-source",), "纸月亮漫画。")
+        unrelated = ("https://gchat.qpic.cn/unrelated",)
+        photo_cache.remember(scope, "latest", unrelated, ("latest-source",))
+        quote_live = True
+        quote = PublicationQuote("direct", "", refs, lambda: quote_live, (
+            ("我们刚谈的是发一条 B 站动态。", lambda: True),
+        ))
+        event = SimpleNamespace(unified_msg_origin="qq:FriendMessage:owner",
+                                get_extra=lambda name: quote if name == "_ffa_publication_quote" else None)
+        message = SimpleNamespace(conversation=room, sender=sender, event_id="draft", reply_to="direct", media=())
+        request = publication_request("用这两张图发个可爱的吐槽动态")
+        with patch("fat_fish.gateway.publication_image.publication_images", AsyncMock(return_value=assets)) as fetch:
+            receipt = await gateway._natural_bili_publication(
+                SimpleNamespace(), message, owner, event, request, lambda: True)
+        self.assertEqual(receipt, "preview")
+        self.assertEqual(fetch.await_args.args[0], refs)
+        self.assertEqual(descriptions, [(255, 0, 0), (0, 0, 255)])
+        self.assertIn("一张红图，另一张蓝图", model.await_args.kwargs["prompt"])
+        self.assertNotIn("纸月亮", model.await_args.kwargs["prompt"])
+        self.assertEqual(gateway._bili_publication_command.await_args.kwargs["prepared_images"], assets)
+        quote_live = False
+        self.assertFalse(gateway._bili_publication_command.await_args.kwargs["source_allowed"]())
+
+    async def test_publication_uses_only_the_explicitly_quoted_text_or_asks_the_platform(self):
+        from fat_fish.gateway.quote_context import PublicationQuote
+
+        gateway = PlatformGateway(private=Path(self.enterContext(tempfile.TemporaryDirectory())))
+        gateway._bili_publication_command = AsyncMock(return_value="preview")
+        provider = ProviderId("qq", "test")
+        sender = Account(provider, "owner")
+        room = Conversation(provider, "bot", ChatKind.PRIVATE, "owner", "owner")
+        owner = SimpleNamespace(role=Role.OWNER, principal_id="principal")
+        refs = ("https://gchat.qpic.cn/first", "https://gchat.qpic.cn/second")
+        gateway._recent_publication_images.remember(((owner.principal_id, sender.storage_key), room.storage_key),
+                                                    "home", refs)
+        quote = PublicationQuote("quote", "已经商量好的文字。", (), lambda: True)
+        event = SimpleNamespace(unified_msg_origin="scope",
+                                get_extra=lambda name: quote if name == "_ffa_publication_quote" else None)
+        message = SimpleNamespace(event_id="request", conversation=room, sender=sender, reply_to=None, media=())
+        with patch("fat_fish.gateway.platform_gateway.generate_publication", AsyncMock(return_value="草拟文字。")) as model:
+            request = publication_request("用这两张图发个可爱的吐槽动态")
+            self.assertIn("要发到 B 站吗", await gateway._natural_bili_publication(
+                SimpleNamespace(), message, owner, event, request, lambda: True))
+            model.assert_not_awaited()
+            message.reply_to = "quote"
+            request = publication_request("就用这个文案和那两张图，发个B站动态吧")
+            self.assertEqual("preview", await gateway._natural_bili_publication(
+                SimpleNamespace(), message, owner, event, request, lambda: True))
+        self.assertEqual(model.await_args.kwargs["referenced_prose"], "已经商量好的文字。")
+        self.assertEqual(gateway._bili_publication_command.await_args.kwargs["recent_images"], refs)
+        self.assertIsNone(publication_request("用这张图不要发动态"))
+        self.assertIsNone(publication_request("用这张图发个朋友圈动态"))

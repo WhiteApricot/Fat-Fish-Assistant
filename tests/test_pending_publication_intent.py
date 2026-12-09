@@ -135,28 +135,37 @@ class PendingPublicationIntentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(draft["payload"]["media"], [image_description(PNG)])
         self.assertIn("笑点", draft["payload"]["body"])
 
-    async def test_natural_confirmation_only_gives_command_and_cancel_sends_once(self):
+    async def test_natural_confirmation_dispatches_exact_preview_once(self):
         original = await self.create_draft()
         store = PublicationStore(self.gateway.path.with_name("ffa-external-operations.db"))
         self.model.return_value = SimpleNamespace(completion_text="confirm")
-        with patch.object(self.gateway, "_bili_text_publication") as publication:
-            for text in ("确认", "可以发了"):
-                event, downstream = await self.run_message(text)
-                downstream.assert_not_awaited()
-                self.assertTrue(event.stopped)
-                self.assertEqual(len(event.sent), 1)
-                self.assertIn("/confirm", event.sent[0])
-                classifier = json.loads(self.model.await_args.kwargs["prompt"])
-                self.assertEqual(classifier["当前主人消息"], text)
-                self.assertEqual(classifier["最新预览"]["正文节选"], "初稿，写得正式。")
-                self.assertEqual(original, self.gateway.pending.peek(self.actor, self.room.storage_key))
-                self.assertEqual(store.operation_state(self.actor[0], *original[2][:3]), "previewed")
-            publication.assert_not_called()
-        self.assertEqual(self.model.await_count, 2)
 
+        async def claim(owner, operation, version, digest, *, authorize):
+            self.assertEqual((owner, operation, version, digest), (self.actor[0], *original[2][:3]))
+            self.assertEqual(store.operation_state(owner, operation, version, digest), "approved")
+            self.assertIsNotNone(store.claim(owner, operation, version, digest, authorize=authorize))
+            return "unknown"
+
+        dispatch = AsyncMock(side_effect=claim)
+        with patch.object(self.gateway, "_bili_text_publication", return_value=SimpleNamespace(dispatch_manual=dispatch)):
+            event, downstream = await self.run_message("可以发了")
+            downstream.assert_not_awaited()
+            self.assertTrue(event.stopped)
+            self.assertEqual(len(event.sent), 1)
+            self.assertIn("结果待对账", event.sent[0])
+            await self.run_message("/confirm")
+        dispatch.assert_awaited_once()
+        self.model.assert_awaited_once()
+        classifier = json.loads(self.model.await_args.kwargs["prompt"])
+        self.assertEqual(classifier["当前主人消息"], "可以发了")
+        self.assertEqual(classifier["最新预览"]["正文节选"], "初稿，写得正式。")
+        self.assertIsNone(self.gateway.pending.peek(self.actor, self.room.storage_key))
+
+    async def test_natural_cancel_sends_once(self):
+        await self.create_draft()
         event, downstream = await self.run_message("取消。")
         downstream.assert_not_awaited()
-        self.assertEqual(self.model.await_count, 2)
+        self.model.assert_not_awaited()
         self.assertTrue(event.stopped)
         self.assertEqual(event.sent, ["【系统】已取消待确认操作。"])
         self.assertIsNone(self.gateway.pending.peek(self.actor, self.room.storage_key))
@@ -175,7 +184,7 @@ class PendingPublicationIntentTests(unittest.IsolatedAsyncioTestCase):
         downstream.assert_not_awaited()
         self.assertTrue(event.stopped)
         self.assertEqual(len(event.sent), 1)
-        self.assertIn("请告诉我怎么改", event.sent[0])
+        self.assertIn("直接发布刚才这版，还是要改稿", event.sent[0])
         self.assertEqual(original, self.gateway.pending.peek(self.actor, self.room.storage_key))
 
     async def test_natural_confirmation_after_preview_expiry_stays_in_chat(self):
@@ -186,6 +195,23 @@ class PendingPublicationIntentTests(unittest.IsolatedAsyncioTestCase):
         self.model.assert_not_awaited()
         self.assertEqual(event.sent, [])
         self.assertIsNone(self.gateway.pending.peek(self.actor, self.room.storage_key))
+
+    async def test_preview_replacement_during_classification_prevents_confirmation(self):
+        original = await self.create_draft()
+        replacement = ("other-operation", 2, "b" * 64, None)
+
+        async def replace_preview(**_):
+            self.gateway.pending.issue(self.actor, self.room.storage_key, original[1], replacement)
+            return SimpleNamespace(completion_text="confirm")
+
+        self.model.side_effect = replace_preview
+        with patch.object(self.gateway, "_bili_text_publication") as publication:
+            event, downstream = await self.run_message("确认")
+        publication.assert_not_called()
+        self.model.assert_awaited_once()
+        downstream.assert_not_awaited()
+        self.assertIn("变化或过期", event.sent[0])
+        self.assertEqual(self.gateway.pending.peek(self.actor, self.room.storage_key)[2], replacement)
 
     async def test_expiry_during_classification_prevents_revision(self):
         original = await self.create_draft()

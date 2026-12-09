@@ -91,6 +91,29 @@ class DynamicRevisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(self.ledger.pending_submission("owner", "operation", *edit))
         self.submit.assert_awaited_once()
 
+    async def test_delete_acceptance_reports_before_readback_and_preserves_freeze(self):
+        async def accepted(payload, authorize):
+            await self.send(payload, authorize)
+            return {"status": "accepted", "platform": {"http": 200, "code": 0}}
+
+        self.submit.side_effect = accepted
+        revision = await self.revision.prepare_delete("owner", "operation", "55", authorize=lambda: True)
+        self.approve(*revision, "delete-approval")
+        self.reader.reset_mock()
+        args = "owner", "operation", *revision
+        self.assertIs(await self.revision.dispatch(*args, authorize=lambda: True, defer_reconcile=True),
+                      DynamicRevisionStatus.ACCEPTED)
+        self.reader.assert_not_awaited()
+        self.assertEqual(self.ledger.operation_state(*args), "unknown")
+        self.assertTrue(self.ledger.delete_accepted(*args, account="42"))
+        self.assertFalse(self.ledger.delete_accepted(*args, account="43"))
+        self.reader.return_value = {"code": -404}
+        self.assertIs(await self.revision.reconcile(*args, authorize=lambda: True), DynamicRevisionStatus.ACCEPTED)
+        self.assertIsNone(self.ledger.verified_submission(*args))
+        self.reader.return_value = {"http_status": 410, "dynamic_id": "55", "authentication": "anonymous"}
+        self.assertIs(await self.revision.reconcile(*args, authorize=lambda: True), DynamicRevisionStatus.SUCCEEDED)
+        self.submit.assert_awaited_once()
+
     async def test_rejects_foreign_original_and_missing_owner_authorization(self):
         self.reader.return_value = detail("original", owner="47")
         with self.assertRaises(ValueError):

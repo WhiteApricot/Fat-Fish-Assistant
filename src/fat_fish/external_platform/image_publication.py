@@ -256,7 +256,8 @@ class ImagePublication:
                 return None
         return payload["media"]
 
-    async def dispatch_manual(self, owner, operation, version, digest, *, content, authorize, on_claim=None):
+    async def dispatch_manual(self, owner, operation, version, digest, *, content, authorize, on_claim=None,
+                              defer_reconcile=False):
         candidate = await asyncio.to_thread(self.ledger.draft, owner, operation)
         if not candidate or candidate["version"] != version or candidate["digest"] != digest:
             return "not_claimed"
@@ -322,6 +323,8 @@ class ImagePublication:
                                        native_id=native_id, account=self.account, submitted_at=stages["create"],
                                        remote_image=image):
             return "unknown"
+        if defer_reconcile:
+            return "accepted"
         return await self.reconcile(owner, operation, version, digest, authorize=authorize)
 
     async def reconcile(self, owner, operation, version, digest, *, authorize):

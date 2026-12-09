@@ -262,8 +262,8 @@ def _opus_receipt_link(node):
     return original if target and target.url == original else None
 
 
-def _public_opus_detail(reference, html, *, receipt_links=False):
-    """Admit only complete word-only Opus documents with independent page identity."""
+def _public_opus_detail(reference, html, *, receipt_links=False, receipt_images=False):
+    """Read exact public text and, only for image receipts, ordered picture metadata."""
     page = OpusState()
     page.feed(html)
     page.close()
@@ -295,8 +295,21 @@ def _public_opus_detail(reference, html, *, receipt_links=False):
             or not 1 <= len(paragraphs) <= 40):
         return None
     lines = []
+    pictures = []
     linked = False
     for paragraph in paragraphs:
+        if (receipt_images and isinstance(paragraph, dict) and type(paragraph.get("para_type")) is int
+                and paragraph["para_type"] == 2):
+            if any(value is not None for key, value in paragraph.items()
+                   if key not in {"para_type", "align", "format", "pic"}):
+                return None
+            gallery = paragraph.get("pic")
+            entries = gallery.get("pics") if isinstance(gallery, dict) and not set(gallery) - {"pics", "style"} else None
+            if (not isinstance(entries, list) or not 1 <= len(entries) <= 3 - len(pictures)
+                    or any(not isinstance(image, dict) for image in entries)):
+                return None
+            pictures.extend({key: image.get(key) for key in ("url", "width", "height")} for image in entries)
+            continue
         if (not isinstance(paragraph, dict) or type(paragraph.get("para_type")) is not int
                 or paragraph["para_type"] != 1 or any(value is not None for key, value in paragraph.items()
                     if key not in {"para_type", "align", "format", "text"})):
@@ -321,11 +334,17 @@ def _public_opus_detail(reference, html, *, receipt_links=False):
             words.append(text)
         lines.append("".join(words))
     content = "\n".join(lines)
-    if not content.strip() or len(content.encode()) > 8_000:
+    if not content.strip() or len(content.encode()) > 8_000 or (receipt_images and not pictures):
         return None
     projected = {"id_str": reference.native_id, "type": "DYNAMIC_TYPE_WORD", "basic": detail.get("basic"),
                  "modules": {"module_author": author, "module_dynamic": {"desc": {"text": content}}}}
     source = "public_page_canonical_links" if linked else "public_page_plain_text"
+    if receipt_images:
+        projected["type"] = "DYNAMIC_TYPE_DRAW"
+        projected["modules"]["module_dynamic"]["major"] = {
+            "type": "MAJOR_TYPE_DRAW", "draw": {"items": pictures},
+        }
+        source = "public_page_image_receipt"
     return {"code": 0, "data": {"item": projected}, "readback_source": source}
 
 
@@ -341,11 +360,12 @@ def public_opus_evidence(reference, html):
     return _opus_evidence(reference, _public_opus_detail(reference, html))
 
 
-def read_public_opus_detail(reference, receipt_links=False):
+def read_public_opus_detail(reference, receipt_links=False, *, receipt_images=False):
     html = _public_html(reference)
     if len(html) > 1_500_000:
         return None
-    return _public_opus_detail(reference, html.decode("utf-8", "strict"), receipt_links=receipt_links)
+    return _public_opus_detail(reference, html.decode("utf-8", "strict"),
+                               receipt_links=receipt_links, receipt_images=receipt_images)
 
 
 def read_public_opus(reference):

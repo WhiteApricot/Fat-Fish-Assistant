@@ -28,6 +28,7 @@ _FIELDS = {
 }
 _ACTION = re.compile(
     r"请|只要|看|读|查|发|找|取|分开说|分别说|列出|说说|说了|有什|了什|什么|啥|哪些|有哪些|有没有|总结|概括|讲|翻译|分析|怎么样|內容|内容|"
+    r"哪(?:一|几)?(?:条|个|句|段|位|次|部分)|"
     r"\b(?:read|show|analyze|summari[sz]e|what|which|how)\b", re.I,
 )
 _NEGATED = re.compile(r"不要|不用|无需|不需要|不用看|别|別|不看|不读|跳过|略过|忽略|\b(?:without|ignore)\b", re.I)
