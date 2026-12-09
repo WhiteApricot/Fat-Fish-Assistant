@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import AsyncMock
 
-from fat_fish.external_platform.dynamic_revision import DynamicRevision
+from fat_fish.external_platform.dynamic_revision import DynamicRevision, DynamicRevisionStatus
 from fat_fish.external_platform.publication import PublicationStore
 
 
@@ -67,11 +67,28 @@ class DynamicRevisionTests(unittest.IsolatedAsyncioTestCase):
         self.reader.return_value = {"code": -404}
         self.assertEqual(await self.revision.dispatch(*args, authorize=lambda: True), "unknown")
         self.assertEqual(await self.revision.dispatch("owner", "next", *edit_version, authorize=lambda: True),
-                         "not_claimed")
+                         DynamicRevisionStatus.TARGET_PENDING)
         self.reader.return_value = {"http_status": 410, "dynamic_id": "77", "authentication": "anonymous"}
         self.assertEqual(await self.revision.reconcile(*args, authorize=lambda: True), "unknown")
         self.reader.return_value["dynamic_id"] = "55"
         self.assertEqual(await self.revision.reconcile(*args, authorize=lambda: True), "succeeded")
+        self.submit.assert_awaited_once()
+
+    async def test_unknown_edit_blocks_approved_delete_without_sending(self):
+        edit = await self.revision.prepare_edit("owner", "operation", "55", "new text", authorize=lambda: True)
+        self.approve(*edit, "edit-approval")
+        self.assertIs(await self.revision.dispatch("owner", "operation", *edit, authorize=lambda: True),
+                      DynamicRevisionStatus.UNKNOWN)
+        delete = await self.revision.prepare_delete("owner", "delete", "55", authorize=lambda: True)
+        self.assertTrue(self.ledger.previewed("owner", "delete", *delete))
+        self.assertIs(await self.revision.dispatch("owner", "delete", *delete, authorize=lambda: True),
+                      DynamicRevisionStatus.NOT_CLAIMED)
+        self.assertTrue(self.ledger.approve("owner", "delete", *delete, "delete-approval", expires=180))
+        self.assertIs(await self.revision.dispatch("owner", "delete", *delete, authorize=lambda: True),
+                      DynamicRevisionStatus.TARGET_PENDING)
+        self.assertEqual(self.ledger.operation_state("owner", "delete", *delete), "approved")
+        self.assertIsNone(self.ledger.pending_submission("owner", "delete", *delete))
+        self.assertIsNotNone(self.ledger.pending_submission("owner", "operation", *edit))
         self.submit.assert_awaited_once()
 
     async def test_rejects_foreign_original_and_missing_owner_authorization(self):

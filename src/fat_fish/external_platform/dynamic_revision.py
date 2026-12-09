@@ -1,6 +1,7 @@
 """Prepare and reconcile exact, separately approved changes to published dynamics."""
 
 import asyncio
+from enum import StrEnum
 import hashlib
 import math
 import re
@@ -11,8 +12,17 @@ from fat_fish.external_platform.image_publication import (
     MAX_PUBLICATION_IMAGES, image_description, image_group_description, pack_images,
     public_image_snapshot, valid_public_image,
 )
+from fat_fish.external_platform.publication import UnreconciledDynamicRevision
 from fat_fish.integrations.bilibili_read import dynamic_evidence, resolve
 from fat_fish.memory.experience import contains_secret
+
+
+class DynamicRevisionStatus(StrEnum):
+    NOT_CLAIMED = "not_claimed"
+    TARGET_PENDING = "target_pending"
+    NOT_SUBMITTED = "not_submitted"
+    UNKNOWN = "unknown"
+    SUCCEEDED = "succeeded"
 
 
 def public_text_snapshot(detail, *, dynamic_id, account):
@@ -129,21 +139,24 @@ class DynamicRevision:
             return False
         return revision_preview_assets(actual) == revision_preview_assets(payload)
 
-    async def dispatch(self, owner, operation, version, digest, *, authorize):
+    async def dispatch(self, owner, operation, version, digest, *, authorize) -> DynamicRevisionStatus:
         if not await asyncio.to_thread(authorize):
             raise PermissionError("Dynamic edit authorization changed")
         candidate = await asyncio.to_thread(self.ledger.draft, owner, operation)
         if (candidate is None or candidate["version"] != version or candidate["digest"] != digest
                 or not self._is_mutation(candidate["payload"])):
-            return "not_claimed"
-        payload = await asyncio.to_thread(self.ledger.claim, owner, operation, version, digest, authorize=authorize)
+            return DynamicRevisionStatus.NOT_CLAIMED
+        try:
+            payload = await asyncio.to_thread(self.ledger.claim, owner, operation, version, digest, authorize=authorize)
+        except UnreconciledDynamicRevision:
+            return DynamicRevisionStatus.TARGET_PENDING
         if payload is None:
-            return "not_claimed"
+            return DynamicRevisionStatus.NOT_CLAIMED
         issued = False
         target = payload["target"]
         if not await self._images_unchanged(payload):
             saved = await asyncio.to_thread(self.ledger.record_not_submitted, owner, operation, version, digest, "preflight")
-            return "not_submitted" if saved else "unknown"
+            return DynamicRevisionStatus.NOT_SUBMITTED if saved else DynamicRevisionStatus.UNKNOWN
 
         def accept(account):
             nonlocal issued
@@ -164,31 +177,33 @@ class DynamicRevision:
             await self.submit_checked(payload, accept)
         except NotSubmitted as error:
             if issued:
-                return "unknown"
+                return DynamicRevisionStatus.UNKNOWN
             reason = str(error)
             reason = reason if reason in {"preflight", "revoked", "profile_of_tool", "invalid_text"} else "preflight"
             saved = await asyncio.to_thread(self.ledger.record_not_submitted, owner, operation, version, digest, reason)
-            return "not_submitted" if saved else "unknown"
+            return DynamicRevisionStatus.NOT_SUBMITTED if saved else DynamicRevisionStatus.UNKNOWN
         except (OSError, ValueError):
-            return "unknown"
+            return DynamicRevisionStatus.UNKNOWN
         if not issued:
-            return "unknown"
+            return DynamicRevisionStatus.UNKNOWN
         return await self.reconcile(owner, operation, version, digest, authorize=authorize)
 
-    async def reconcile(self, owner, operation, version, digest, *, authorize):
+    async def reconcile(self, owner, operation, version, digest, *, authorize) -> DynamicRevisionStatus:
         if not await asyncio.to_thread(authorize):
             raise PermissionError("Dynamic edit receipt access revoked")
         pending = await asyncio.to_thread(self.ledger.pending_submission, owner, operation, version, digest)
         if pending is None:
             verified = await asyncio.to_thread(self.ledger.verified_submission, owner, operation, version, digest)
-            return "succeeded" if verified and self._is_mutation(verified[0]) and verified[2] == self.account else "unknown"
+            if verified and self._is_mutation(verified[0]) and verified[2] == self.account:
+                return DynamicRevisionStatus.SUCCEEDED
+            return DynamicRevisionStatus.UNKNOWN
         payload, target, account, submitted = pending
         if not self._is_mutation(payload) or target != payload["target"] or account != self.account:
-            return "unknown"
+            return DynamicRevisionStatus.UNKNOWN
         try:
             detail = await self.reader(target)
         except (OSError, ValueError):
-            return "unknown"
+            return DynamicRevisionStatus.UNKNOWN
         deleting = payload["kind"] == "bilibili_dynamic_delete"
         if deleting:
             # Missing content or HTTP 404 can also be a restricted or moderated post.
@@ -198,7 +213,7 @@ class DynamicRevision:
             matched = (actual == (payload["body"], payload["published_at"], revision_images(payload))
                        and await self._images_unchanged(payload))
         if not matched or not math.isfinite(submitted) or not 0 < submitted <= self.ledger.clock():
-            return "unknown"
+            return DynamicRevisionStatus.UNKNOWN
         if not await asyncio.to_thread(authorize):
             raise PermissionError("Dynamic edit receipt access revoked")
         action = "delete" if deleting else "edit"
@@ -211,7 +226,7 @@ class DynamicRevision:
                                      "checked_at": self.ledger.clock()})
         settled = await asyncio.to_thread(self.ledger.settle, owner, operation, version, digest,
                                           succeeded=True, evidence=evidence)
-        return "succeeded" if settled else "unknown"
+        return DynamicRevisionStatus.SUCCEEDED if settled else DynamicRevisionStatus.UNKNOWN
 
     def _is_edit(self, payload):
         return payload.get("kind") == "bilibili_dynamic_edit" and self._is_mutation(payload)

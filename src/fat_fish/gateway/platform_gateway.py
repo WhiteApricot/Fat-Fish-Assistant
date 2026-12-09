@@ -2116,7 +2116,7 @@ class PlatformGateway:
         from fat_fish.external_platform.bili_dynamic_detail import WhalePublicDynamicReader
         from fat_fish.external_platform.bili_dynamic_post import WhaleTextPublisher
         from fat_fish.external_platform.dynamic_revision import (
-            DynamicRevision, revision_images, revision_preview_assets,
+            DynamicRevision, DynamicRevisionStatus, revision_images, revision_preview_assets,
         )
         from fat_fish.external_platform.image_publication import image_group_description
         from fat_fish.external_platform.publication import PublicationStore
@@ -2176,9 +2176,10 @@ class PlatformGateway:
             invoke = service.dispatch if action == "send" else service.reconcile
             status = await invoke(principal, operation, int(args[2]), args[3], authorize=authorized)
             return {
-                "succeeded": "已独立回读核验动态变更。",
-                "not_submitted": "预检未提交。原操作不会重新发送。",
-                "unknown": "动态变更结果待对账。可用 /bili revise reconcile 核验。",
+                DynamicRevisionStatus.SUCCEEDED: "已独立回读核验动态变更。",
+                DynamicRevisionStatus.NOT_SUBMITTED: "预检未提交。原操作不会重新发送。",
+                DynamicRevisionStatus.UNKNOWN: "动态变更结果待对账。可用 /bili revise reconcile 核验。",
+                DynamicRevisionStatus.TARGET_PENDING: "这条动态的上一次变更仍待核验。本次操作未提交。",
             }.get(status, "当前版本没有有效的变更审批。")
 
         self.pending.issue(actor, room, "bili-dynamic-preparing", (message.event_id,))

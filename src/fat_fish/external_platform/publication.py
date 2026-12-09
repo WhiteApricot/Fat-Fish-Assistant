@@ -15,6 +15,10 @@ from fat_fish.memory.experience import contains_secret
 IMAGE_PUBLICATION_EXECUTION_SECONDS = 230
 
 
+class UnreconciledDynamicRevision(Exception):
+    """An earlier mutation of the same dynamic has an unknown outcome."""
+
+
 class PublicationStore:
     def __init__(self, path, clock=time.time):
         self.path = path
@@ -233,7 +237,14 @@ class PublicationStore:
                 raise PermissionError("Publication authorization revoked")
             now = self.clock()
             row = db.execute("""
-                UPDATE publication SET state='unknown'
+                UPDATE publication SET state=CASE WHEN EXISTS (
+                    SELECT 1 FROM publication AS pending
+                    WHERE pending.state='unknown' AND pending.id!=publication.id
+                      AND json_extract(publication.body, '$.kind') IN ('bilibili_dynamic_edit','bilibili_dynamic_delete')
+                      AND json_extract(pending.body, '$.kind') IN ('bilibili_dynamic_edit','bilibili_dynamic_delete')
+                      AND json_extract(pending.body, '$.account')=json_extract(publication.body, '$.account')
+                      AND json_extract(pending.body, '$.target')=json_extract(publication.body, '$.target')
+                ) THEN 'approved' ELSE 'unknown' END
                 WHERE id=? AND owner=? AND version=? AND digest=? AND state='approved' AND expires>?
                 AND (? IS NULL OR json_extract(body, '$.kind')='bilibili_dynamic_image')
                 AND ((json_extract(body, '$.kind') IS NOT 'bilibili_dynamic_image'
@@ -244,14 +255,6 @@ class PublicationStore:
                 AND NOT EXISTS (
                     SELECT 1 FROM publication AS pending
                     WHERE pending.state='unknown' AND pending.id!=publication.id
-                      AND json_extract(publication.body, '$.kind') IN ('bilibili_dynamic_edit','bilibili_dynamic_delete')
-                      AND json_extract(pending.body, '$.kind') IN ('bilibili_dynamic_edit','bilibili_dynamic_delete')
-                      AND json_extract(pending.body, '$.account')=json_extract(publication.body, '$.account')
-                      AND json_extract(pending.body, '$.target')=json_extract(publication.body, '$.target')
-                )
-                AND NOT EXISTS (
-                    SELECT 1 FROM publication AS pending
-                    WHERE pending.state='unknown' AND pending.id!=publication.id
                       AND json_extract(publication.body, '$.kind')='bilibili_comment'
                       AND json_extract(pending.body, '$.kind')='bilibili_comment'
                       AND json_extract(publication.body, '$.account')=json_extract(pending.body, '$.account')
@@ -259,10 +262,12 @@ class PublicationStore:
                       AND json_extract(publication.body, '$.parent') IS json_extract(pending.body, '$.parent')
                       AND json_extract(publication.body, '$.body')=json_extract(pending.body, '$.body')
                 )
-                RETURNING body
+                RETURNING body, state
             """, (operation, owner, version, digest, now, image_execution, now)).fetchone()
             if row is None:
                 return None
+            if row["state"] == "approved":
+                raise UnreconciledDynamicRevision
             if image_execution is not None:
                 # A restarted dispatcher can inspect receipts but cannot resume physical writes.
                 token_hash = hashlib.sha256(image_execution.encode()).hexdigest()
