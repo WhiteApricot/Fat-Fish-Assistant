@@ -8,6 +8,12 @@
 
 离线回归在安装清单锁定的 `cryptography`、`psutil` 和 `tzdata` 后执行。按终端设置 `PYTHONPATH=src`，运行 `python -m unittest discover -s tests -v`。[CI 工作流](../../.github/workflows/core-tests.yml) · [外部依赖](../DEPENDENCIES.md)
 
+## 实机验收协作准则
+
+1. 需要用户配合时，由主 Agent 按顺序向用户提出操作请求。委派子 Agent 并行修复已发现的问题、准备后续验收及复验条件。
+2. 用户操作当前项时，提前准备后续独立可执行的项目。收到用户反馈后，尽快发出已准备好的下一项，减少用户等待。
+3. 每次只发出一项待用户操作的验收请求。收到当前项的用户反馈前，禁止发出任何下一项验收请求。
+
 ## 目录职责
 
 - 根目录 CMD 与 PowerShell 提供安装、日常启动、依赖配置和换机入口。管理后端在 `fat_fish_management/`。

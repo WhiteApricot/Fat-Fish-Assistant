@@ -37,12 +37,30 @@ for (let pn = 1; pn <= 3 && !found; pn += 1) {
   if (!Array.isArray(rows) || rows.length === 0) break
   found = rows.find(item => getId(item) === reply)
 }
+const members = found?.content?.members
+const mentionIds = Array.isArray(members) && members.length <= 10
+  ? members.map(member => String(member?.mid ?? member?.uid ?? '')) : []
+const nativeNames = new Map()
+function recordName(uid, name) {
+  if (!id.test(uid) || !mentionIds.includes(uid) || typeof name !== 'string' ||
+      !name.length || name.length > 64 || /[\u0000-\u001f@＠]/u.test(name)) return
+  const previous = nativeNames.get(uid)
+  if (previous === undefined || previous === name) nativeNames.set(uid, name)
+  else nativeNames.set(uid, null)
+}
+if (mentionIds.length > 0) {
+  members.forEach((member, index) => recordName(mentionIds[index], member?.uname))
+  const mapping = found.content?.at_name_to_mid
+  if (mapping && typeof mapping === 'object' && !Array.isArray(mapping)) {
+    Object.entries(mapping).slice(0, 10).forEach(([name, uid]) => recordName(String(uid), name))
+  }
+}
 const receipt = found ? {
   oid: String(found.oid), type: found.type, reply: getId(found),
   root: String(found.root_str ?? found.root), parent: String(found.parent_str ?? found.parent),
   author: String(found.mid ?? found.member?.mid), body: found.content?.message,
   created: found.ctime, visibility: found.state,
-  mentions: Array.isArray(found.content?.members) && found.content.members.length <= 10
-    ? found.content.members.map(member => String(member.mid ?? member.uid ?? '')) : [],
+  mentions: mentionIds,
+  ...(nativeNames.size ? { mention_names: Object.fromEntries([...nativeNames].filter(([, name]) => name)) } : {}),
 } : null
 process.stdout.write(JSON.stringify(receipt))

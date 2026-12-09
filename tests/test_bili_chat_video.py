@@ -109,6 +109,13 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
                       web_search._bili_video_sample_provenance(current_empty))
         self.assertEqual(web_search._bili_video_sample_provenance(failed), "")
 
+    def test_hotspot_provenance_distinguishes_text_sample_from_snapshot_counts(self):
+        danmaku = {"status": "sampled", "items": [{"time_seconds": 2, "text": "样本文字"}],
+                   "hotspots": [{"count": 33, "effective_count": 24}]}
+        evidence = web_search._bili_video_sample_provenance({"danmaku": danmaku})
+        self.assertIn("本轮展示 1 条弹幕文本样本", evidence)
+        self.assertIn("热区条数按可访问的弹幕快照统计", evidence)
+
     async def test_ordinary_platform_guard_uses_exact_user_intent_without_granting_cards(self):
         class FunctionTool:
             def __init__(self, name, **options):

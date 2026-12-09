@@ -19,6 +19,9 @@ from fat_fish.integrations.bilibili_read import (
 )
 
 
+PUBLIC_MEDIA_DOWNLOAD_SECONDS = 23
+
+
 def media_tools_configured():
     if sys.platform == "win32":
         from fat_fish.external_platform.bili_media_wsl import configuration

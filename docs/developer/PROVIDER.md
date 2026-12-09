@@ -49,6 +49,8 @@ DSH 0.2.2-rc.5 的 sdk-minimal 探测使用 deepseek-official 路由。正常退
 
 Windows 使用 WSL 发行版中的固定 FFmpeg。在实例的 Bilibili 运行配置或进程环境设置 `FFA_BILI_MEDIA_WSL_DISTRO` 和 `FFA_BILI_MEDIA_WSL_UID`，选择启用 systemd 的发行版及非 root 用户。提供发行版内 `FFA_BILI_MEDIA_FFMPEG` 的规范绝对路径和 `FFA_BILI_MEDIA_FFMPEG_SHA256`。默认使用发行版的 `/usr/bin/bwrap`。如需使用已审计的自备 bubblewrap，提供 `FFA_BILI_MEDIA_WSL_BWRAP` 和 `FFA_BILI_MEDIA_WSL_BWRAP_SHA256`。Windows 只下载匿名可播放的完整渐进式样本，再经输入管道交给独立任务，解码环境不挂载 Windows 文件系统或账号配置。Windows Job 和 systemd 分别跟踪宿主和客体进程，客体有内存、CPU、进程数和时间限制。关闭时检查客体进程组清场。工具未配置或隔离启动失败时，保持其他视频资料可读并明确说明媒体采样不可用。
 
+Windows 媒体任务与 DeepSeek Harness 共用 WSL 冷启动上限，给宿主启动保留最多 115 秒。启动、实际处理和宿主握手放在同一个 152 秒上限内。客体解码单元仍最多运行 24 秒，后续独立清场调用仍最多 42 秒。专用媒体执行与租约预算按下载、启动、处理和清场合并计算，本地采样分别为 230 秒和 235 秒。授权的单次视觉或转写任务各增加 15 秒。普通读取沿用原有预算，所有任务仍共享同一个重任务执行槽。清场不能确认时，保留原租约的进程隔离记录，待正常恢复流程核验后才释放执行槽。
+
 日常私聊中的明确音视频问题可从 B 站专用读取入口提交同一个队列。先以本轮匿名元数据核验规范视频链接、CID 和单分 P 时长。只做本地采样时不发送模型样本。有当前已核验的明确链接时，只有主人的当前消息明确同意将该类样本发送给对应视觉或语音转写服务，才可选用外传任务。系统提示或网页资料不能授权。处理期间复核账户、会话准入、平台连接和撤回状态，交由现有唯一派发闸控制外部上传。结果经现有持久回送链路发回原会话，并标注本地采样、模型观察或语音转写的范围。
 
 Linux 需要 systemd 工具子组，以及通过校验的 FFA_BILI_MEDIA_LAUNCHER 和 FFA_BILI_MEDIA_FFMPEG 绝对路径，分别提供同名 _SHA256 变量。受管实例的 bin/ffmpeg 可用于后者。启动器示例 examples/config/ffa-bili-ffmpeg-bwrap.sh 必须具有执行权限，它在无网络命名空间中只接触实例临时媒体工作区及 FFmpeg 依赖，工具无法访问 Bot 凭据。媒体切片不进入普通聊天或内容卡提交路径。配置 `FFA_BILI_ENABLE_EXTERNAL_ASR=1` 和专用 `FFA_BILI_ASR_KEY` 后，主人可通过 `/bili transcribe <已读短单分P视频任务 ID> allow-upload` 明确同意一次 DeepSeek ASR 传输。实际匿名可播放才下载，使用固定签名和流控，沙箱只提取开头最多 12 秒单声道 WAV。权限在采样前、上传前和回执返回时复核。发送领占跨重启去重，遇到限流和不确定回执不自动重复提交。语音文本仍是部分且未经复核的证据，音频文件和字节不进入任务结果、DSH 或内容卡。

@@ -31,10 +31,13 @@ class BilibiliReadTests(unittest.TestCase):
                 args = launch.call_args.args[0]
                 self.assertIn("PrivateNetwork=yes", args)
                 self.assertIn("MemoryMax=384M", args)
+                self.assertIn("RuntimeMaxSec=24s", args)
+                self.assertEqual(launch.call_args.kwargs["timeout"], bili_media_wsl._WSL_MEDIA_TIMING.slice)
+                self.assertGreater(launch.call_args.kwargs["timeout"], 115)
                 self.assertNotIn(str(source), " ".join(args))
                 self.assertEqual(launch.call_args.kwargs["input_bytes"], b"media-test")
                 stop.assert_called_once_with(guard.call_args.args[1])
-                launch.side_effect = subprocess.TimeoutExpired("wsl.exe", 26)
+                launch.side_effect = subprocess.TimeoutExpired("wsl.exe", bili_media_wsl._WSL_MEDIA_TIMING.slice)
                 with self.assertRaises(subprocess.TimeoutExpired):
                     bili_media_wsl.decode(source, directory, command)
                 self.assertEqual(stop.call_count, 2)

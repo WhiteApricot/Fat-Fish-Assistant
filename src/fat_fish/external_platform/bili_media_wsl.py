@@ -3,9 +3,11 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import sys
 from uuid import uuid4
 
-from fat_fish.external_platform.dsh_wsl import _environment, _wsl, stop_guest
+from fat_fish.external_platform.bili_media import PUBLIC_MEDIA_DOWNLOAD_SECONDS
+from fat_fish.external_platform.dsh_wsl import MAX_WSL_COLD_START_SECONDS, DshWslTiming, _environment, _wsl, stop_guest
 from fat_fish.external_platform.process_fence import record_guard
 from fat_fish.external_platform.process_priority import ProcessCleanupUnconfirmed
 from fat_fish.integrations.bilibili_read import _run_read_process
@@ -15,6 +17,10 @@ _WORKER = Path(__file__).with_name("bili_media_wsl_worker.py")
 _GATE = Path(__file__).with_name("dsh_wsl_worker.py")
 MAX_INPUT = 12 * 1024 * 1024
 MAX_OUTPUT = 384_000
+_GUEST_DECODER_SECONDS = 24
+_WSL_MEDIA_TIMING = DshWslTiming(MAX_WSL_COLD_START_SECONDS, _GUEST_DECODER_SECONDS)
+_EXTERNAL_MEDIA_FIELDS = {"audio_transcription", "vision_analysis"}
+_MEDIA_FIELDS = _EXTERNAL_MEDIA_FIELDS | {"frames"}
 
 
 def configuration():
@@ -33,6 +39,16 @@ def configuration():
             or not re.fullmatch(r"[0-9a-f]{64}", digest)):
         return None
     return distro, uid, str(ffmpeg), digest, str(bwrap), wrapper_digest
+
+
+def read_task_budget(payload):
+    if sys.platform != "win32" or not _MEDIA_FIELDS.intersection(payload) or configuration() is None:
+        return None
+    # Include download, client launch, Windows Job teardown and the independent guest control call.
+    seconds = PUBLIC_MEDIA_DOWNLOAD_SECONDS + _WSL_MEDIA_TIMING.slice + _WSL_MEDIA_TIMING.cleanup_reserve
+    if _EXTERNAL_MEDIA_FIELDS.intersection(payload):
+        seconds += 15  # The optional, existing one-shot ASR or vision request follows local extraction.
+    return seconds, seconds + 5
 
 
 def _extract_chunks(output, count):
@@ -68,13 +84,14 @@ def decode(source, scratch, commands):
               "--unit=" + name, "--uid=" + uid, "-p", "RuntimeDirectory=" + name,
               "-p", "RuntimeDirectoryMode=0700", "-p", "UMask=0077", "-p", "KillMode=control-group",
               "-p", "PrivateNetwork=yes", "-p", "NoNewPrivileges=yes",
-              "-p", "TimeoutStopSec=3s", "-p", "RuntimeMaxSec=24s",
+              "-p", "TimeoutStopSec=3s", "-p", f"RuntimeMaxSec={_GUEST_DECODER_SECONDS}s",
               "-p", "MemoryMax=384M", "-p", "CPUQuota=100%", "-p", "TasksMax=32",
               "/usr/bin/python3", "-IS", "-c", worker, name, ffmpeg, digest,
               bwrap, wrapper_digest or "-", json.dumps(commands)]
     record_guard("wsl_dsh", address)
     try:
-        result = _run_read_process(launch, cwd=scratch, env=_environment(), timeout=26, input_bytes=payload)
+        result = _run_read_process(launch, cwd=scratch, env=_environment(),
+                                   timeout=_WSL_MEDIA_TIMING.slice, input_bytes=payload)
     finally:
         try:
             stop_guest(address)

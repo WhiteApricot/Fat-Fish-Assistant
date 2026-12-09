@@ -28,6 +28,8 @@ class OwnerReadTasks:
     def __init__(self, path, runtime, settings, *, summarizer=None, memory_handoff=None, maintenance=None,
                  autonomous_comments=None, autonomous_likes=None, autonomous_favorites=None, vision_provider=None,
                  dm_revision=None, learn_interests=None, card_indexed=None, card_requester=None):
+        from fat_fish.external_platform.bili_media_wsl import read_task_budget
+
         self.store = TaskStore(path)
         self.runtime = runtime
         self.settings = settings
@@ -51,7 +53,8 @@ class OwnerReadTasks:
             budgets.update(readiness_timeout=wsl_timing.readiness, wsl_timing=wsl_timing,
                            needs_dsh=self._slice_uses_dsh)
         self.scheduler = ReadScheduler(
-            ReadExecutor(self.store, self._slice, timeout=45, prepare_runtime=prepare_runtime, **budgets),
+            ReadExecutor(self.store, self._slice, timeout=45, prepare_runtime=prepare_runtime,
+                         media_budget=read_task_budget, **budgets),
             enqueue_due=self.enqueue_due, maintenance=maintenance,
         )
 

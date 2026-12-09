@@ -21,6 +21,7 @@ _WORKER = Path(__file__).with_name("dsh_wsl_worker.py")
 _DISTRO = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _UNIT = re.compile(r"ffa-dsh-[a-f0-9]{32}")
 _CONTROL_TIMEOUT = 42
+MAX_WSL_COLD_START_SECONDS = 115
 
 
 @dataclass(frozen=True)
@@ -32,7 +33,7 @@ class DshWslTiming:
     cleanup_reserve = _CONTROL_TIMEOUT + 13
 
     def __post_init__(self):
-        if not (type(self.cold) is int and 90 <= self.cold <= 115
+        if not (type(self.cold) is int and 90 <= self.cold <= MAX_WSL_COLD_START_SECONDS
                 and type(self.warm) is int and 18 <= self.warm <= 40):
             raise ValueError("Invalid Windows DSH cold or warm budget")
 
@@ -97,7 +98,8 @@ async def _close_guest(address):
 
 
 class DshWslLauncher:
-    def __init__(self, distro, uid, executable, digest, *, model_key, scratch_root, rpc_timeout, cold_timeout=115):
+    def __init__(self, distro, uid, executable, digest, *, model_key, scratch_root, rpc_timeout,
+                 cold_timeout=MAX_WSL_COLD_START_SECONDS):
         binary = PurePosixPath(executable)
         if (not _DISTRO.fullmatch(distro) or not re.fullmatch(r"[1-9][0-9]{0,5}", uid)
                 or not binary.is_absolute() or ".." in binary.parts

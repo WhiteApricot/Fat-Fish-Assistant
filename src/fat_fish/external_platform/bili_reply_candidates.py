@@ -29,14 +29,14 @@ _READ_SELECTION = re.compile(
     r"^(?:(?:请|麻烦|帮我|能不能|能否|可以|想请你|你)\s*)*"
     r"(?:挑(?:选)?|选(?:出)?|找(?:出)?|列出|摘录|引用|说说|讲讲|告诉我|分析|对照|解释|看看|读读|查查)"
 )
-_FOCUSED_QUESTION = re.compile(r"什么|哪些|哪[一几]?[条句段]|为何|为什么|怎么|何处|哪里|呢[。！？!?]?$|[？?]")
+_FOCUSED_QUESTION = re.compile(r"什么|哪些|哪(?:一|几)?[条句段]|哪(?:一|几)?个|为何|为什么|怎么|何处|哪里|谁|呢[。！？!?]?$|[？?]")
 _LEADING_MENTION = re.compile(r"^[＠@][^\s，,：:]+[\s，,：:]+")
 _INTERACTION_REQUEST = re.compile(
     r"点赞|收藏|转发|私信|关注|举报|拉黑|删除|发布|发表|置顶|改权限|发(?:送|一?条)\s*(?:评论|弹幕|动态)"
     r"|(?:不要|别|无需|不用|不必)\s*(?:回[复覆]|互动)"
 )
 _DECLINED_READING = re.compile(r"(?:不要|别|不用|无需|不必)\s*(?:帮我\s*)?(?:读|看|查|总结|概括|解释|分析)")
-_MENTION_CLAUSES = re.compile(r"[，,。；;\n]")
+_MENTION_CLAUSES = re.compile(r"[，,。；;\n]|(?<=[！？!?])")
 _MAX_CONTEXT_BYTES = 4800
 
 
@@ -61,19 +61,24 @@ def mention_actor_allowed(runtime, policy_db, bot, proof):
     return BiliAccessStore(policy_db, bot).resolve(actor, authenticated=True, owner=owner)["may_read"]
 
 
-def _mention_question(text):
-    text = _LEADING_MENTION.sub("", text.strip())
+def _mention_question(text, *, native_prefix_removed=False):
+    text = text.strip()
+    if not native_prefix_removed and text.startswith(("@", "＠")):
+        text, matched = _LEADING_MENTION.subn("", text)
+        if not matched:
+            return ""
     return "，".join(clause for clause in _MENTION_CLAUSES.split(text) if not _DECLINED_READING.search(clause))
 
 
 def mention_requests_context(candidate):
-    if not isinstance(candidate, dict) or candidate.get("trigger") != "verified_mention" or candidate.get("truncated"):
+    if (not isinstance(candidate, dict) or candidate.get("trigger") != "verified_mention"
+            or candidate.get("truncated") or candidate.get("native_prefix_unmatched")):
         return False
     text = candidate.get("text")
     if (not isinstance(text, str) or _INTERACTION_REQUEST.search(text)
             or sensitive_information(text) or "://" in text):
         return False
-    command = _mention_question(text)
+    command = _mention_question(text, native_prefix_removed=candidate.get("native_prefix_removed") is True)
     if not _READ_SUBJECT.search(command):
         return False
     fields, _ = video_focus(command)
@@ -82,6 +87,9 @@ def mention_requests_context(candidate):
         if any(_READ_SELECTION.match(clause.strip()) for clause in clauses):
             return True
         if _FOCUSED_QUESTION.search(command) and video_evidence_followup(command, fields):
+            return True
+        if any(_FOCUSED_QUESTION.search(clause) and video_focus(clause)[0] & _COVERAGE.keys()
+               for clause in clauses):
             return True
     return bool(_QUESTION.search(command) or (
         _READ_VERB.search(command) and (_READ_VERB.match(command) or _POLITE_REQUEST.search(command))))
@@ -189,7 +197,9 @@ async def read_mention_context(target, proof, authorize, *, coords=None, allow_f
     if (not mention_requests_context(candidate) or reference is None or reference.url != target
             or reference.kind not in {"dynamic", "video"} or not await authorize()):
         return None
-    fields, part = video_focus(_mention_question(candidate["text"]))
+    fields, part = video_focus(_mention_question(
+        candidate["text"], native_prefix_removed=candidate.get("native_prefix_removed") is True,
+    ))
     if fields:
         if "thread" in fields and not _SEPARATE_COMMENTS.search(candidate["text"]):
             fields -= {"comments"}
@@ -249,6 +259,19 @@ def _notification_coordinates(publisher, intent=None):
     return value["rows"]
 
 
+def _strip_native_bot_prefix(text, account, labels):
+    if not text.startswith(("@", "＠")) or not isinstance(labels, dict):
+        return text
+    matching = [(len(name), uid) for uid, name in labels.items()
+                if isinstance(name, str) and 0 < len(name) <= 64 and text[1:].startswith(name)]
+    if not matching:
+        return text
+    length, uid = max(matching)
+    if uid != account or sum(size == length for size, _ in matching) != 1:
+        return text
+    return text[length + 1:].lstrip(" \t\r\n，,：:、\u00a0\u200b\u200c\u200d\u3000\ufeff")
+
+
 async def _verified_candidate(publisher, intent, coordinates, now, *, include_parent=False):
     if not isinstance(coordinates, dict):
         return None
@@ -266,8 +289,14 @@ async def _verified_candidate(publisher, intent, coordinates, now, *, include_pa
     if not isinstance(text, str) or not text.strip() or sensitive_information(text):
         return None
     parent_text = None
+    removed_prefix = unmatched_prefix = False
+    raw_text = text.strip()
     if isinstance(mentions, list) and publisher.account in mentions:
         trigger = "verified_mention"
+        labels = incoming.get("mention_names")
+        text = _strip_native_bot_prefix(raw_text, publisher.account, labels)
+        removed_prefix = text != raw_text
+        unmatched_prefix = bool(labels and not removed_prefix and raw_text.startswith(("@", "＠")))
     elif root != "0":
         parent = incoming["parent"]
         if parent == reply:
@@ -286,7 +315,9 @@ async def _verified_candidate(publisher, intent, coordinates, now, *, include_pa
     else:
         return None
     return {"comment_id": reply, "thread_root": reply if root == "0" else root, "trigger": trigger,
-            "published_at": incoming["created"], "text": text.strip()[:300], "truncated": len(text.strip()) > 300,
+            "published_at": incoming["created"], "text": text.strip()[:300], "truncated": len(raw_text) > 300,
+            **({"native_prefix_removed": True} if removed_prefix else {}),
+            **({"native_prefix_unmatched": True} if unmatched_prefix else {}),
             **({"public_parent_comment": parent_text} if parent_text else {})}
 
 

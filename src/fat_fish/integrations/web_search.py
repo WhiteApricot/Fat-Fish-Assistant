@@ -70,7 +70,14 @@ def _bili_video_sample_provenance(payload):
             continue
         items = result.get("items")
         if result.get("status") == "sampled" and isinstance(items, list) and items:
-            statements.append(f"本轮实际读到当前视频的{label}样本 {len(items)} 条。")
+            if field == "danmaku" and result.get("hotspots"):
+                statements.append(
+                    f"本轮展示 {len(items)} 条弹幕文本样本。热区条数按可访问的弹幕快照统计，"
+                    "排序采用去除疑似刷屏后的条数，分段 count 是快照的原始计数。"
+                    "用『快照中该段有多少条』说明密度，用文本样本说明实际看到的内容。"
+                )
+            else:
+                statements.append(f"本轮实际读到当前视频的{label}样本 {len(items)} 条。")
         elif result.get("status") == empty_status and items == []:
             statements.append(f"本轮成功读取{label}，返回范围内没有条目。")
     if not statements:

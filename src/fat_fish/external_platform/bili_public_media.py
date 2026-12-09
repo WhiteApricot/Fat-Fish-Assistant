@@ -7,7 +7,9 @@ import re
 import stat
 import sys
 
-from fat_fish.external_platform.bili_media import _pinned_path, media_tools_configured, private_media_directory
+from fat_fish.external_platform.bili_media import (
+    PUBLIC_MEDIA_DOWNLOAD_SECONDS, _pinned_path, media_tools_configured, private_media_directory,
+)
 from fat_fish.external_platform.tool_scratch import tool_scratch
 from fat_fish.integrations.bilibili_read import _run_read_process, resolve, whale_public_tool_environment
 
@@ -37,7 +39,7 @@ def capture_public_media(reference, cid, duration, workspace, consume):
         env = whale_public_tool_environment(scratch)
         result = _run_read_process(
             ["node", str(bridge), str(cli.parent), reference.native_id, cid, str(duration), scratch],
-            cwd=scratch, env=env, timeout=23,
+            cwd=scratch, env=env, timeout=PUBLIC_MEDIA_DOWNLOAD_SECONDS,
         )
         if result.returncode or not 0 < len(result.stdout) <= 1024:
             raise OSError("Public media source unavailable")

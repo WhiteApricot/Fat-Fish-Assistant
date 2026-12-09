@@ -101,6 +101,35 @@ class ReplyCandidateEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hit["thread_root"], "29")
 
 
+    async def test_verified_native_mention_keeps_read_request_when_no_separator_follows_label(self):
+        from fat_fish.external_platform.bili_reply_candidates import (
+            _verified_candidate, mention_requests_context, revalidate_reply_candidate,
+        )
+
+        requested = "你觉得热评里最好笑的是哪条？"
+        label = "小鲸鱼"
+        publisher = SimpleNamespace(account="42", read_public=AsyncMock())
+        for separator in ("", " ", "\u200b", "，"):
+            with self.subTest(separator=separator):
+                publisher.read_public.return_value = {
+                    **self.public, "created": 98, "body": f"@{label}{separator}{requested}",
+                    "mentions": ["42"], "mention_names": {"42": label},
+                }
+                candidate = await _verified_candidate(publisher, self.intent, self.notice, 100)
+                self.assertEqual(candidate["text"], requested)
+                self.assertTrue(candidate["native_prefix_removed"])
+                self.assertTrue(mention_requests_context(candidate))
+                with patch("fat_fish.external_platform.bili_reply_candidates.time.time", return_value=100):
+                    self.assertTrue(await revalidate_reply_candidate(publisher, self.intent, {
+                        "candidate": candidate, "notice": self.notice,
+                    }))
+
+        publisher.read_public.return_value.update(body=f"@{label}{requested}", mentions=["42", "43"],
+                                                  mention_names={"42": label, "43": label + "你觉得"})
+        candidate = await _verified_candidate(publisher, self.intent, self.notice, 100)
+        self.assertNotIn("native_prefix_removed", candidate)
+        self.assertFalse(mention_requests_context(candidate))
+
     async def test_mention_picks_one_verified_question_without_opening_generic_mentions(self):
         from dataclasses import asdict
         from fat_fish.external_platform.bili_reply_candidates import mention_requests_context, read_mention_context
@@ -116,12 +145,14 @@ class ReplyCandidateEvidenceTests(unittest.IsolatedAsyncioTestCase):
         focused = AsyncMock(return_value=json.dumps(document, ensure_ascii=False))
         with patch("fat_fish.external_platform.bili_reply_candidates.focused_video_read", focused):
             for text in ("@肥鱼助手 请挑一条你实际读到的公开热评，说说为什么好笑",
-                         "帮我选两句弹幕里最典型的话", "评论区都在讨论什么"):
+                         "帮我选两句弹幕里最典型的话", "评论区都在讨论什么",
+                         "哪一条热评最好笑呀？", "这视频的热评哪个最好笑？", "你觉得热评里最好笑的是哪条？"):
                 self.assertTrue(mention_requests_context({**shape, "text": text}), text)
             for text in ("@肥鱼助手 你好", "你最近怎么样", "热评都好有意思啊", "请关掉评论区",
+                         "你叫什么？我刚看了评论区", "这条热评最好笑",
                          "请挑一条热评然后帮我点赞", "请不要总结这些热评", "列出热评，但不要回复", "评论区 http://example.com"):
                 self.assertFalse(mention_requests_context({**shape, "text": text}), text)
-            proof = {"candidate": {**shape, "text": "请挑一条你实际读到的公开热评，说说为什么好笑"}}
+            proof = {"candidate": {**shape, "text": "你觉得热评里最好笑的是哪条？"}}
             context = await read_mention_context(reference.url, proof, AsyncMock(return_value=True),
                                                  coords=coords, allow_fetch=lambda: True)
         self.assertEqual(context, {"kind": "video", "text": "经过核验的公开热评", "coverage": "public_comment_sample"})

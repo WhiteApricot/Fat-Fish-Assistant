@@ -95,6 +95,30 @@ class TaskStoreTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 store.claim(50, readiness_seconds=181)
 
+    def test_windows_media_uses_its_own_bounded_lease_without_requiring_a_dsh_summarizer(self):
+        from unittest.mock import patch
+        from fat_fish.external_platform import bili_media_wsl
+        from fat_fish.tasks.executor import ReadExecutor
+
+        with tempfile.TemporaryDirectory() as root, \
+                patch.object(bili_media_wsl.sys, "platform", "win32"), \
+                patch.object(bili_media_wsl, "configuration", return_value=("Ubuntu",)):
+            store = TaskStore(Path(root) / "queue.db", clock=lambda: 10)
+            runtime = ReadExecutor(store, None, timeout=45, media_budget=bili_media_wsl.read_task_budget)
+            for kind, slice_seconds, lease_seconds in (
+                ("frames", 230, 235), ("audio_transcription", 245, 250), ("vision_analysis", 245, 250),
+                ("related", 45, 50),
+            ):
+                with self.subTest(kind=kind):
+                    payload = {kind: {}}
+                    task = store.submit("owner", kind, payload, priority=1, expires=500)
+                    lease = store.claim(50, select_lease_seconds=runtime._lease_seconds)
+                    self.assertEqual(lease.task_id, task)
+                    self.assertEqual(runtime._slice_seconds(payload, None), slice_seconds)
+                    self.assertEqual(lease.deadline, 10 + lease_seconds)
+                    self.assertIsNone(store.claim(50))
+                    self.assertTrue(store.finish(lease, state="succeeded", document={}))
+
     def test_priority_checkpoint_and_namespaced_cancel(self):
         with tempfile.TemporaryDirectory() as root:
             store = TaskStore(Path(root) / "queue.db", clock=lambda: 10)

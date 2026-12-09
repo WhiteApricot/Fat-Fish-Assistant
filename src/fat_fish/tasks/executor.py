@@ -27,7 +27,7 @@ class ReadExecutor:
 
     def __init__(self, store: TaskStore, handler: Callable[[Lease], Awaitable[ReadSlice]],
                  *, timeout: float = 20, prepare_runtime=None, readiness_timeout=_READINESS_BUDGET,
-                 wsl_timing=None, needs_dsh=None):
+                 wsl_timing=None, needs_dsh=None, media_budget=None):
         if not 0 < timeout < 300 or not 0 < readiness_timeout < 180:
             raise ValueError("External read timeout must be bounded")
         self.store = store
@@ -37,6 +37,7 @@ class ReadExecutor:
         self.readiness_timeout = readiness_timeout
         self.wsl_timing = wsl_timing
         self.needs_dsh = needs_dsh
+        self.media_budget = media_budget
         if wsl_timing is not None and not callable(needs_dsh):
             raise ValueError("Windows DSH requires a trusted slice selector")
         self.worker = worker_identity()
@@ -60,7 +61,7 @@ class ReadExecutor:
         if self.prepare_runtime is not None:
             reserve = self.wsl_timing.cleanup_reserve if self.wsl_timing is not None else 5
             options["readiness_seconds"] = self.readiness_timeout + reserve
-        if self.wsl_timing is not None:
+        if self.wsl_timing is not None or self.media_budget is not None:
             options["select_lease_seconds"] = self._lease_seconds
         lease = await asyncio.to_thread(self.store.claim, self.timeout + 5, **options)
         if lease is None:
@@ -98,14 +99,17 @@ class ReadExecutor:
         return True
 
     def _slice_seconds(self, payload, checkpoint):
-        if self.wsl_timing is not None and self.needs_dsh(payload, checkpoint):
-            return self.wsl_timing.slice
-        return self.timeout
+        return self._budgets(payload, checkpoint)[0]
 
     def _lease_seconds(self, payload, checkpoint):
-        if self.needs_dsh(payload, checkpoint):
-            return self.wsl_timing.slice + self.wsl_timing.cleanup_reserve
-        return self.timeout + 5
+        return self._budgets(payload, checkpoint)[1]
+
+    def _budgets(self, payload, checkpoint):
+        if self.media_budget is not None and (budget := self.media_budget(payload)) is not None:
+            return budget
+        if self.wsl_timing is not None and self.needs_dsh(payload, checkpoint):
+            return self.wsl_timing.slice, self.wsl_timing.slice + self.wsl_timing.cleanup_reserve
+        return self.timeout, self.timeout + 5
 
     def _recover_expired(self):
         if self.worker is None:
