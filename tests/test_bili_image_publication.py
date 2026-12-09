@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 
 from fat_fish.communication.model import NotSubmitted
 from fat_fish.external_platform.image_publication import ImagePublication, image_description
-from fat_fish.external_platform.publication import PublicationStore
+from fat_fish.external_platform.publication import IMAGE_PUBLICATION_EXECUTION_SECONDS, PublicationStore
 
 
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2Zt8AAAAASUVORK5CYII=")
@@ -30,11 +30,11 @@ class ImagePublicationTests(unittest.IsolatedAsyncioTestCase):
     def _authorize(self):
         return self.owner
 
-    def _approve(self):
+    def _approve(self, *, seconds=240):
         self.assertTrue(self.store.previewed("owner", "fixture", self.version, self.digest,
                                             artifact=("pdf", "a" * 64)))
         self.assertTrue(self.store.approve("owner", "fixture", self.version, self.digest,
-                                          "confirm-event", expires=self.clock + 240))
+                                          "confirm-event", expires=self.clock + seconds))
 
     def _detail(self, src):
         return {"code": 0, "data": {"item": {"id_str": NATIVE, "type": "DYNAMIC_TYPE_DRAW", "modules": {
@@ -51,9 +51,9 @@ class ImagePublicationTests(unittest.IsolatedAsyncioTestCase):
             self.stages.append(stage)
         return {"id": NATIVE, "image": CDN}
 
-    async def _dispatch(self, service, content=PNG):
+    async def _dispatch(self, service, content=PNG, **options):
         return await service.dispatch_manual("owner", "fixture", self.version, self.digest,
-                                             content=content, authorize=self._authorize)
+                                             content=content, authorize=self._authorize, **options)
 
     async def test_exact_approved_bytes_and_restart_readback(self):
         service = ImagePublication(self.store, self._tool, self.public_detail, "42")
@@ -87,25 +87,39 @@ class ImagePublicationTests(unittest.IsolatedAsyncioTestCase):
         self.payload["media"] = image_group_description(content)
         self.version, self.digest = self.store.save("owner", "fixture", self.payload,
                                                     previous_version=self.version, image=content)
-        self._approve()
+        self._approve(seconds=90)
         other = CDN.replace("verified", "second")
 
+        async def show_progress():
+            self.assertEqual(self.store.operation_state("owner", "fixture", self.version, self.digest), "unknown")
+            self.assertEqual(self.store.image_dispatch_stages("owner", "fixture", self.version, self.digest), ())
+
+        progress = AsyncMock(side_effect=show_progress)
+
         async def submit(body, pictures, *, authorize):
+            progress.assert_awaited_once()
             self.assertEqual(pictures, images)
-            for stage in ("upload", "upload", "create"):
-                authorize("42", stage)
-                self.stages.append(stage)
+            for _ in pictures:
+                authorize("42", "upload")
+                self.stages.append("upload")
+            # The fixed tool waits for its native write interval before create.
+            self.clock += 120
+            authorize("42", "create")
+            self.stages.append("create")
             return {"id": NATIVE, "images": [CDN, other]}
 
         multi = AsyncMock(side_effect=submit)
         single = AsyncMock()
         service = ImagePublication(self.store, single, self.public_detail, "42", submit_images_checked=multi)
-        self.assertEqual(await self._dispatch(service, pack_images(images[::-1])), "not_claimed")
+        self.assertEqual(await self._dispatch(service, pack_images(images[::-1]), on_claim=progress), "not_claimed")
+        progress.assert_not_awaited()
         result = self._detail(CDN)
-        pictures = result["data"]["item"]["modules"]["module_dynamic"]["major"]["draw"]["items"]
+        modules = result["data"]["item"]["modules"]
+        modules["module_author"]["pub_ts"] = self.clock + 120
+        pictures = modules["module_dynamic"]["major"]["draw"]["items"]
         pictures.insert(0, {"src": other, "width": 2, "height": 1})
         self.public_detail.return_value = result
-        self.assertEqual(await self._dispatch(service, content), "unknown")
+        self.assertEqual(await self._dispatch(service, content, on_claim=progress), "unknown")
         self.assertEqual(await self._dispatch(service, content), "not_claimed")
         pictures.reverse()
         pictures[0]["src"] = CDN.replace("https://", "http://", 1)
@@ -233,8 +247,43 @@ globalThis.fetch = async (address, options) => {{
         self.assertEqual(self.stages, ["upload"])
         reopened = PublicationStore(self.path, clock=lambda: self.clock)
         self.assertEqual(reopened.image_dispatch_stages("owner", "fixture", self.version, self.digest), ("upload",))
-        self.assertIsNone(reopened.release_image_stage("owner", "fixture", self.version, self.digest, "upload"))
+        self.assertIsNone(reopened.release_image_stage("owner", "fixture", self.version, self.digest, "create",
+                                                      execution="another-dispatch"))
         self.public_detail.assert_not_awaited()
+
+    async def test_cannot_start_an_image_execution_with_an_expired_approval(self):
+        self._approve(seconds=90)
+        self.clock += 90
+        submit = AsyncMock()
+        service = ImagePublication(self.store, submit, self.public_detail, "42")
+        self.assertEqual(await self._dispatch(service), "not_claimed")
+        self.assertEqual(self.store.image_dispatch_stages("owner", "fixture", self.version, self.digest), ())
+        submit.assert_not_awaited()
+
+    async def test_expired_execution_denies_create_even_when_tool_resumes(self):
+        async def stalled_tool(body, content, *, width, height, authorize):
+            authorize("42", "upload")
+            self.clock += IMAGE_PUBLICATION_EXECUTION_SECONDS
+            authorize("42", "create")
+            self.fail("Create unexpectedly authorized")
+
+        self._approve(seconds=90)
+        service = ImagePublication(self.store, stalled_tool, self.public_detail, "42")
+        self.assertEqual(await self._dispatch(service), "unknown")
+        self.assertEqual(self.store.image_dispatch_stages("owner", "fixture", self.version, self.digest), ("upload",))
+        self.assertEqual(await self._dispatch(service), "not_claimed")
+        self.public_detail.assert_not_awaited()
+
+    def test_followup_upload_requires_the_original_live_execution(self):
+        self._approve(seconds=90)
+        operation = ("owner", "fixture", self.version, self.digest)
+        self.assertIsNotNone(self.store.claim(*operation, authorize=self._authorize, image_execution="claimed-dispatch"))
+        self.assertEqual(self.store.release_image_stage(*operation, "upload", execution="claimed-dispatch"), self.clock)
+        self.assertIsNone(self.store.release_image_stage(*operation, "upload", execution="another-dispatch",
+                                                        repeat_upload=True))
+        self.clock += IMAGE_PUBLICATION_EXECUTION_SECONDS
+        self.assertIsNone(self.store.release_image_stage(*operation, "upload", execution="claimed-dispatch",
+                                                        repeat_upload=True))
 
     async def test_expired_asset_is_inaccessible_and_prevents_dispatch(self):
         self.clock += 86300
@@ -412,12 +461,27 @@ class ImagePublicationCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(delivered[2][1], [replacement, PNG])
             self.assertFalse(any(path.exists() for paths, _, _ in delivered for path in paths))
             self.assertNotIn("SHA-256", delivered[2][2])
-            dispatch = AsyncMock(return_value="unknown")
+            store = PublicationStore(gateway.path.with_name("ffa-external-operations.db"))
+
+            async def submit(owner, operation, version, digest, **options):
+                gateway._send_command_receipt.assert_not_awaited()
+                self.assertEqual(store.operation_state(owner, operation, version, digest), "approved")
+                claimed = store.claim(owner, operation, version, digest, authorize=options["authorize"])
+                self.assertIsNotNone(claimed)
+                await options["on_claim"]()
+                gateway._send_command_receipt.assert_awaited_once()
+                self.assertEqual(store.operation_state(owner, operation, version, digest), "unknown")
+                return "unknown"
+
+            dispatch = AsyncMock(side_effect=submit)
             gateway._bili_image_publication = lambda ledger, for_send, owner: SimpleNamespace(dispatch_manual=dispatch)
             self.assertIn("不会重发", await command("/confirm", "effect"))
             self.assertEqual(dispatch.await_args.kwargs["content"], bundle)
             self.assertEqual(dispatch.await_args.args[2], 2)
-        gateway._send_command_receipt.assert_not_awaited()
+            await command("/confirm", "duplicate")
+            dispatch.assert_awaited_once()
+        gateway._send_command_receipt.assert_awaited_once()
+        self.assertIn("已确认这版图文", gateway._send_command_receipt.await_args.args[2])
 
     async def test_natural_draft_can_reference_two_separate_recent_image_messages(self):
         from types import SimpleNamespace

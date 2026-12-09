@@ -12,6 +12,9 @@ from zoneinfo import ZoneInfo
 from fat_fish.memory.experience import contains_secret
 
 
+IMAGE_PUBLICATION_EXECUTION_SECONDS = 230
+
+
 class PublicationStore:
     def __init__(self, path, clock=time.time):
         self.path = path
@@ -59,6 +62,10 @@ class PublicationStore:
                 CREATE TABLE IF NOT EXISTS publication_image_dispatch (
                     id TEXT NOT NULL, version INTEGER NOT NULL, stage TEXT NOT NULL,
                     released_at REAL NOT NULL, PRIMARY KEY (id, version, stage)
+                );
+                CREATE TABLE IF NOT EXISTS publication_image_execution (
+                    id TEXT NOT NULL, version INTEGER NOT NULL, token_hash TEXT NOT NULL,
+                    expires REAL NOT NULL, PRIMARY KEY (id, version)
                 );
                 CREATE TABLE IF NOT EXISTS publication_image_submission (
                     id TEXT PRIMARY KEY, version INTEGER NOT NULL, remote_image TEXT NOT NULL
@@ -219,7 +226,7 @@ class PublicationStore:
             db.execute("INSERT INTO publication_approval_event VALUES (?)", (event,))
             return True
 
-    def claim(self, owner, operation, version, digest, *, authorize, receipt_scope=None):
+    def claim(self, owner, operation, version, digest, *, authorize, receipt_scope=None, image_execution=None):
         """Reserve one dispatch. An interrupted dispatch remains reconcilable."""
         with self._transaction() as db:
             if not authorize():
@@ -228,6 +235,7 @@ class PublicationStore:
             row = db.execute("""
                 UPDATE publication SET state='unknown'
                 WHERE id=? AND owner=? AND version=? AND digest=? AND state='approved' AND expires>?
+                AND (? IS NULL OR json_extract(body, '$.kind')='bilibili_dynamic_image')
                 AND ((json_extract(body, '$.kind') IS NOT 'bilibili_dynamic_image'
                         AND json_type(body, '$.original_image') IS NULL
                         AND json_type(body, '$.original_images') IS NULL)
@@ -252,9 +260,14 @@ class PublicationStore:
                       AND json_extract(publication.body, '$.body')=json_extract(pending.body, '$.body')
                 )
                 RETURNING body
-            """, (operation, owner, version, digest, now, now)).fetchone()
+            """, (operation, owner, version, digest, now, image_execution, now)).fetchone()
             if row is None:
                 return None
+            if image_execution is not None:
+                # A restarted dispatcher can inspect receipts but cannot resume physical writes.
+                token_hash = hashlib.sha256(image_execution.encode()).hexdigest()
+                db.execute("INSERT INTO publication_image_execution VALUES (?,?,?,?)",
+                           (operation, version, token_hash, now + IMAGE_PUBLICATION_EXECUTION_SECONDS))
             if receipt_scope is not None:
                 db.execute("INSERT INTO publication_submission_scope VALUES (?,?,?)",
                            (operation, receipt_scope, now))
@@ -401,23 +414,26 @@ class PublicationStore:
             return None
         return state
 
-    def release_image_stage(self, owner, operation, version, digest, stage):
-        if stage not in {"upload", "create"}:
+    def release_image_stage(self, owner, operation, version, digest, stage, *, execution, repeat_upload=False):
+        if stage not in {"upload", "create"} or (repeat_upload and stage != "upload"):
             raise ValueError("Invalid image publication stage")
+        token_hash = hashlib.sha256(execution.encode()).hexdigest()
         with self._transaction() as db:
             now = self.clock()
             result = db.execute("""
                 INSERT INTO publication_image_dispatch
-                SELECT id, version, ?, ? FROM publication
-                WHERE id=? AND owner=? AND version=? AND digest=? AND state='unknown' AND expires>?
-                  AND json_extract(body, '$.kind')='bilibili_dynamic_image'
-                  AND EXISTS (SELECT 1 FROM publication_image_asset a
-                              WHERE a.id=publication.id AND a.version=publication.version AND a.expires>?)
+                SELECT p.id, p.version, ?, ? FROM publication p
+                JOIN publication_image_execution e ON e.id=p.id AND e.version=p.version
+                JOIN publication_image_asset a ON a.id=p.id AND a.version=p.version
+                WHERE p.id=? AND p.owner=? AND p.version=? AND p.digest=? AND p.state='unknown'
+                  AND e.token_hash=? AND e.expires>? AND a.expires>?
+                  AND NOT EXISTS (SELECT 1 FROM publication_image_dispatch s
+                                  WHERE s.id=p.id AND s.version=p.version AND s.stage='create')
                   AND (?='upload' OR EXISTS (SELECT 1 FROM publication_image_dispatch s
-                                             WHERE s.id=publication.id AND s.version=publication.version
-                                               AND s.stage='upload'))
-                ON CONFLICT(id, version, stage) DO NOTHING
-            """, (stage, now, operation, owner, version, digest, now, now, stage))
+                                             WHERE s.id=p.id AND s.version=p.version AND s.stage='upload'))
+                ON CONFLICT(id, version, stage) DO UPDATE SET released_at=publication_image_dispatch.released_at
+                WHERE ?
+            """, (stage, now, operation, owner, version, digest, token_hash, now, now, stage, repeat_upload))
             return now if result.rowcount == 1 else None
 
     def image_dispatch_stages(self, owner, operation, version, digest):

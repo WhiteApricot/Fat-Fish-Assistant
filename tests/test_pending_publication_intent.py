@@ -137,17 +137,26 @@ class PendingPublicationIntentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_natural_confirmation_only_gives_command_and_cancel_sends_once(self):
         original = await self.create_draft()
-        event, downstream = await self.run_message("确认")
-        downstream.assert_not_awaited()
-        self.model.assert_not_awaited()
-        self.assertTrue(event.stopped)
-        self.assertEqual(len(event.sent), 1)
-        self.assertIn("/confirm", event.sent[0])
-        self.assertEqual(original, self.gateway.pending.peek(self.actor, self.room.storage_key))
+        store = PublicationStore(self.gateway.path.with_name("ffa-external-operations.db"))
+        self.model.return_value = SimpleNamespace(completion_text="confirm")
+        with patch.object(self.gateway, "_bili_text_publication") as publication:
+            for text in ("确认", "可以发了"):
+                event, downstream = await self.run_message(text)
+                downstream.assert_not_awaited()
+                self.assertTrue(event.stopped)
+                self.assertEqual(len(event.sent), 1)
+                self.assertIn("/confirm", event.sent[0])
+                classifier = json.loads(self.model.await_args.kwargs["prompt"])
+                self.assertEqual(classifier["当前主人消息"], text)
+                self.assertEqual(classifier["最新预览"]["正文节选"], "初稿，写得正式。")
+                self.assertEqual(original, self.gateway.pending.peek(self.actor, self.room.storage_key))
+                self.assertEqual(store.operation_state(self.actor[0], *original[2][:3]), "previewed")
+            publication.assert_not_called()
+        self.assertEqual(self.model.await_count, 2)
 
         event, downstream = await self.run_message("取消。")
         downstream.assert_not_awaited()
-        self.model.assert_not_awaited()
+        self.assertEqual(self.model.await_count, 2)
         self.assertTrue(event.stopped)
         self.assertEqual(event.sent, ["【系统】已取消待确认操作。"])
         self.assertIsNone(self.gateway.pending.peek(self.actor, self.room.storage_key))
@@ -168,6 +177,15 @@ class PendingPublicationIntentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(event.sent), 1)
         self.assertIn("请告诉我怎么改", event.sent[0])
         self.assertEqual(original, self.gateway.pending.peek(self.actor, self.room.storage_key))
+
+    async def test_natural_confirmation_after_preview_expiry_stays_in_chat(self):
+        original = await self.create_draft()
+        self.time = original[3]
+        event, downstream = await self.run_message("可以发了")
+        downstream.assert_awaited_once()
+        self.model.assert_not_awaited()
+        self.assertEqual(event.sent, [])
+        self.assertIsNone(self.gateway.pending.peek(self.actor, self.room.storage_key))
 
     async def test_expiry_during_classification_prevents_revision(self):
         original = await self.create_draft()

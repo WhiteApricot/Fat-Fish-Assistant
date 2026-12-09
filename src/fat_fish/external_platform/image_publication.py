@@ -6,6 +6,8 @@ from io import BytesIO
 import json
 import math
 import re
+from zlib import crc32
+from uuid import uuid4
 
 from fat_fish.communication.model import NotSubmitted
 from fat_fish.external_platform.bili_dynamic_post import DynamicCsrfRejected
@@ -74,7 +76,7 @@ def _canonical_public_image_url(value):
         value = "https://" + value[7:]
     return value if public_image_url(value) else None
 
-def normalize_image(raw):
+def _decode_static_image(raw):
     from PIL import Image, ImageOps
 
     if not 0 < len(raw) <= 3 * 1024 * 1024:
@@ -89,6 +91,11 @@ def normalize_image(raw):
     except (OSError, Image.DecompressionBombError) as error:
         raise ValueError("Invalid publication image") from error
     image.info.clear()
+    return image
+
+
+def normalize_image(raw):
+    image = _decode_static_image(raw)
     for size in (1600, 1024, 640):
         image.thumbnail((size, size))
         output = BytesIO()
@@ -97,6 +104,72 @@ def normalize_image(raw):
         if image_description(result) is not None:
             return result
     raise ValueError("Normalized image exceeds the publication size limit")
+
+
+_PNG_CHUNK_BOUNDS = {
+    b"IHDR": (13, 13), b"PLTE": (3, 768), b"IDAT": (0, 1024 * 1024),
+    b"IEND": (0, 0), b"tRNS": (1, 256), b"gAMA": (4, 4),
+    b"cHRM": (32, 32), b"sRGB": (1, 1),
+}
+
+
+def _safe_original_png(raw):
+    if image_description(raw) is None:
+        return False
+    view = memoryview(raw)
+    offset = 8
+    while offset + 12 <= len(raw):
+        length = int.from_bytes(view[offset:offset + 4], "big")
+        chunk = raw[offset + 4:offset + 8]
+        end = offset + 8 + length
+        bounds = _PNG_CHUNK_BOUNDS.get(chunk)
+        if (bounds is None or not bounds[0] <= length <= bounds[1] or end + 4 > len(raw)
+                or crc32(view[offset + 4:end]) != int.from_bytes(view[end:end + 4], "big")):
+            return False
+        if chunk == b"IEND":
+            return end + 4 == len(raw)
+        offset = end + 4
+    return False
+
+
+def prepare_publication_image(raw):
+    """Keep a safe native PNG or choose a lossless PNG near the upload limits."""
+    image = _decode_static_image(raw)
+    if _safe_original_png(raw):
+        return raw
+
+    def encode(side):
+        from PIL import Image
+
+        candidate = image.copy()
+        candidate.thumbnail((side, side), Image.Resampling.LANCZOS)
+        output = BytesIO()
+        candidate.save(output, format="PNG", optimize=True)
+        return output.getvalue()
+
+    ceiling = min(1600, max(image.size))
+    result = encode(ceiling)
+    if image_description(result) is not None:
+        return result
+
+    # A 256px RGBA candidate fits the byte budget even without effective compression.
+    # Refine the resolution with bounded work and always keep the best verified result.
+    if ceiling <= 256:
+        raise ValueError("Publication image exceeds the upload size limit")
+    low, high = 256, ceiling - 1
+    best = encode(low)
+    if image_description(best) is None:
+        raise ValueError("Publication image exceeds the upload size limit")
+    for _ in range(6):
+        if low >= high:
+            break
+        side = (low + high + 1) // 2
+        candidate = encode(side)
+        if image_description(candidate) is not None:
+            low, best = side, candidate
+        else:
+            high = side - 1
+    return best
 
 
 def _mapping(parent, key):
@@ -183,14 +256,16 @@ class ImagePublication:
                 return None
         return payload["media"]
 
-    async def dispatch_manual(self, owner, operation, version, digest, *, content, authorize):
+    async def dispatch_manual(self, owner, operation, version, digest, *, content, authorize, on_claim=None):
         candidate = await asyncio.to_thread(self.ledger.draft, owner, operation)
         if not candidate or candidate["version"] != version or candidate["digest"] != digest:
             return "not_claimed"
         assets = self._asset(candidate["payload"])
         if not assets or assets != image_group_description(content) or (len(assets) > 1 and self.submit_images_checked is None):
             return "not_claimed"
-        payload = await asyncio.to_thread(self.ledger.claim, owner, operation, version, digest, authorize=authorize)
+        execution = uuid4().hex
+        payload = await asyncio.to_thread(self.ledger.claim, owner, operation, version, digest,
+                                          authorize=authorize, image_execution=execution)
         if payload is None:
             return "not_claimed"
         stages = {}
@@ -202,15 +277,17 @@ class ImagePublication:
             if (account != self.account or "create" in stages or stage != expected or not authorize()
                     or self.ledger.image_asset(owner, operation, version, digest) != content):
                 raise PermissionError("Publication authorization changed")
-            if stage not in stages:
-                released_at = self.ledger.release_image_stage(owner, operation, version, digest, stage)
-                if released_at is None:
-                    raise PermissionError("Publication stage is no longer available")
-                stages[stage] = released_at
+            released_at = self.ledger.release_image_stage(owner, operation, version, digest, stage,
+                                                         execution=execution, repeat_upload=stage == "upload" and uploaded > 0)
+            if released_at is None:
+                raise PermissionError("Publication stage is no longer available")
+            stages.setdefault(stage, released_at)
             if stage == "upload":
                 uploaded += 1
 
         try:
+            if on_claim is not None:
+                await on_claim()
             if len(assets) == 1:
                 asset = assets[0]
                 receipt = await self.submit_image_checked(payload["body"], content, width=asset["width"],

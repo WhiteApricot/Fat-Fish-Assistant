@@ -1950,6 +1950,14 @@ class PlatformGateway:
             options = {}
             if image_operation and action == "send":
                 options["content"] = await asyncio.to_thread(ledger.image_asset, principal, operation, version, args[3])
+                if event is not None:
+                    async def acknowledge_image_claim():
+                        await self._send_command_receipt(
+                            event, None, "已确认这版图文，正在准备发布。平台结果会另行回报。",
+                            management=True, authorized=lambda: asyncio.to_thread(is_owner),
+                        )
+
+                    options["on_claim"] = acknowledge_image_claim
             status = await method(principal, operation, version, args[3], authorize=is_owner, **options)
             if action == "send" and status == "unknown" and await asyncio.to_thread(is_owner):
                 from fat_fish.external_platform.bili_write_alarms import BiliWriteAlarms
@@ -4429,7 +4437,7 @@ class PlatformGateway:
                     event.set_extra("_ffa_reply_is_command", True)
                     receipt = {
                         "confirm": "请在原私聊、预览送达后 90 秒内发送 /confirm 发布。",
-                        "clarify": "你是想改刚才的动态预览吗？请告诉我怎么改，也可以发送 /cancel 取消。",
+                        "clarify": "要改刚才的动态，请告诉我怎么改。要发布请发 /confirm，要取消请发 /cancel。",
                         "changed": "预览已变化或过期，请重新提出发布要求。",
                         "unverified_quote": "这条引用无法核对为当前预览。请在原私聊直接说要怎样修改，或发送 /cancel。",
                     }[publication_followup]

@@ -71,7 +71,12 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
         request = SimpleNamespace(func_tool=tools, system_prompt="")
         card = AsyncMock()
         permitted = True
-        evidence = {**PUBLIC_META, "thread": {"root": "20", "items": [{"text": "本轮楼中楼样本"}]}}
+        evidence = {
+            **PUBLIC_META,
+            "comments": {"status": "sampled", "reported_total": 30, "items": [{"text": "本轮热评"}]},
+            "thread": {"status": "sampled", "root": "20", "items": [{"text": "本轮楼中楼样本"}]},
+            "danmaku": {"status": "unavailable"},
+        }
         focused = AsyncMock(return_value=json.dumps(evidence, ensure_ascii=False))
         with patch.dict(sys.modules, {module.__name__: module}), patch.object(
             web_search, "bind_native_tool"
@@ -83,6 +88,10 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
             focused.assert_awaited_once()
             self.assertEqual(focused.await_args.args, (TARGET, frozenset({"comments", "thread"}), 1))
             tools.remove_tool.assert_not_called()
+            self.assertIn("本轮实际读到当前视频的评论样本 1 条", request.system_prompt)
+            self.assertIn("本轮实际读到当前视频的楼中楼回复样本 1 条", request.system_prompt)
+            self.assertIn("不能把上述结果说成旧记忆、权限不足或没读到", request.system_prompt)
+            self.assertNotIn("本轮实际读到当前视频的弹幕", request.system_prompt)
             context = SimpleNamespace(context=SimpleNamespace(event=event))
             self.assertIn("只能读取用户明确提供", await tool.call(context, query="读取 https://example.org/"))
             permitted = False
@@ -92,6 +101,13 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("本轮已请求联网", await tool.call(context, query="楼中楼"))
         focused.assert_awaited_once()
         card.assert_not_awaited()
+
+    def test_comment_provenance_distinguishes_empty_page_and_failed_read(self):
+        current_empty = {"comments": {"status": "empty_page", "items": []}}
+        failed = {"comments": {"status": "unavailable", "items": []}}
+        self.assertIn("本轮成功读取评论，返回范围内没有条目",
+                      web_search._bili_video_sample_provenance(current_empty))
+        self.assertEqual(web_search._bili_video_sample_provenance(failed), "")
 
     async def test_ordinary_platform_guard_uses_exact_user_intent_without_granting_cards(self):
         class FunctionTool:

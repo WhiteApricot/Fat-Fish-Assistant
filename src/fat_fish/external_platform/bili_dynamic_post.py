@@ -12,6 +12,7 @@ import sqlite3
 from fat_fish.communication.model import NotSubmitted
 from fat_fish.external_platform.bili_write_alarms import BiliWriteAlarms, classify_platform_signal
 from fat_fish.external_platform.dsh_stdio import DshProtocolError, DshStdio
+from fat_fish.external_platform.publication import IMAGE_PUBLICATION_EXECUTION_SECONDS
 from fat_fish.external_platform.tool_scratch import tool_scratch
 from fat_fish.integrations.bilibili_read import whale_tool_environment
 
@@ -77,7 +78,7 @@ class WhaleTextPublisher:
             await asyncio.to_thread((Path(directory) / "approved.png").write_bytes, content)
             return await self._request(Path(__file__).with_name("bili_dynamic_post.mjs"),
                                        "publication/submit-image", params, authorize, directory,
-                                       stages=("upload", "create"), timeout=230)
+                                       stages=("upload", "create"), timeout=IMAGE_PUBLICATION_EXECUTION_SECONDS)
 
     async def submit_images(self, text, images, *, authorize):
         from fat_fish.external_platform.image_publication import MAX_PUBLICATION_IMAGES, image_description
@@ -96,7 +97,8 @@ class WhaleTextPublisher:
                 await asyncio.to_thread((Path(directory) / file).write_bytes, content)
             return await self._request(Path(__file__).with_name("bili_dynamic_post.mjs"),
                                        "publication/submit-image", params, authorize, directory,
-                                       stages=("upload",) * len(images) + ("create",), timeout=230)
+                                       stages=("upload",) * len(images) + ("create",),
+                                       timeout=IMAGE_PUBLICATION_EXECUTION_SECONDS)
 
     async def revise(self, payload, authorize):
         deleting = payload["kind"] == "bilibili_dynamic_delete"

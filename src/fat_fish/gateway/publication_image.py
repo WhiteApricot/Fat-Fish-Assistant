@@ -9,7 +9,9 @@ import re
 from time import monotonic
 from urllib.parse import urlsplit
 
-from fat_fish.external_platform.image_publication import MAX_PUBLICATION_IMAGES, normalize_image, pack_images
+from fat_fish.external_platform.image_publication import (
+    MAX_PUBLICATION_IMAGES, pack_images, prepare_publication_image,
+)
 from fat_fish.integrations.text_files import fetch_bytes
 from fat_fish.memory.experience import sensitive_information
 
@@ -150,4 +152,4 @@ async def _read_image(reference, platform, allowed):
         raise ValueError("Image unavailable on the current native route")
     if not await asyncio.to_thread(allowed):
         raise PermissionError("Publication image authorization changed")
-    return await asyncio.to_thread(normalize_image, raw)
+    return await asyncio.to_thread(prepare_publication_image, raw)
