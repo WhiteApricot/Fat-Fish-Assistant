@@ -100,7 +100,7 @@ class BiliPublicText:
         title = candidate.get("public_title")
         if isinstance(title, str) and len(title) <= 150 and not sensitive_information(title):
             material["public_title"] = title
-        if candidate.get("trigger") == "verified_mention":
+        if candidate.get("trigger") == "verified_mention" and candidate.get("mention_reply_mode") != "ordinary":
             context = candidate.get("context")
             if not isinstance(context, dict) or context.get("kind") not in {"dynamic", "video"}:
                 return None

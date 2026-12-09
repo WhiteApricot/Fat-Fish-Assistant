@@ -329,8 +329,9 @@ class AutonomousReplyDispatchTests(unittest.IsolatedAsyncioTestCase):
                 path = Path(folder)
                 cli = path / "bili.mjs"
                 cli.touch()
-                settings = SimpleNamespace(apply=lambda _: SimpleNamespace(revision=7, enabled=True, mode="full"),
-                                           replies=lambda: {"quota": 2, "authors": []})
+                settings = SimpleNamespace(path=path / "policy.db",
+                                           apply=lambda _: SimpleNamespace(revision=7, enabled=True, mode="full"),
+                                           replies=lambda: {"stranger_replies_per_7d": 3, "authors": []})
                 service = AutonomousComments(path / "ledger.db", settings)
                 message = SimpleNamespace(conversation=SimpleNamespace(storage_key="owner-room"),
                                           sender=SimpleNamespace(subject="owner-account"))
@@ -368,10 +369,7 @@ class AutonomousReplyDispatchTests(unittest.IsolatedAsyncioTestCase):
                     result = await tasks._account_reply_slice(lease, message, None, lambda: True)
                     self.assertEqual(result.document, {"status": "done"})
                     repeated = await tasks._account_reply_slice(lease, message, None, lambda: True)
-                    if outcome == "succeeded":
-                        self.assertEqual(repeated.document["skipped"], {"reply_already_recorded": 1})
-                    else:
-                        self.assertEqual(repeated.document, {"status": "revoked"})
+                    self.assertEqual(repeated.document["skipped"], {"reply_already_recorded": 1})
                 publisher.submit.assert_awaited_once()
                 ledger = PublicationStore(service.operations)
                 self.assertEqual(ledger.has_unresolved_comments("42"), outcome == "unknown")
@@ -387,8 +385,9 @@ class AutonomousReplyDispatchTests(unittest.IsolatedAsyncioTestCase):
             cli.touch()
             options = {"FFA_BILI_WHALE_CLI": str(cli), "FFA_BILI_BOT_UID": "42",
                        "FFA_BILI_ENABLE_COMMENT_PUBLICATION": "1"}
-            settings = SimpleNamespace(apply=lambda _: SimpleNamespace(revision=7, enabled=True, mode="full"),
-                                       replies=lambda: {"quota": 2, "authors": []})
+            settings = SimpleNamespace(path=directory / "policy.db",
+                                       apply=lambda _: SimpleNamespace(revision=7, enabled=True, mode="full"),
+                                       replies=lambda: {"stranger_replies_per_7d": 3, "authors": []})
             service = AutonomousComments(directory / "ledger.db", settings)
 
             async def send(intent, authorize):
@@ -727,11 +726,11 @@ class CommentPublicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(proof, "succeeded")
         self.assertEqual(self.ledger.due_experiences()[0][0], "automatic")
 
-    async def test_autonomous_reply_seven_day_stranger_quota_and_followed_exemption(self):
+    async def test_autonomous_reply_uses_seven_day_actor_quota_and_owner_exemption(self):
         from dataclasses import replace
         actor = "a" * 64
 
-        def claim(operation, parent, limit=2):
+        def claim(operation, parent, limit=3):
             payload = comment_document(replace(self.intent, parent=parent), "42")
             result = self.ledger.claim_autonomous_comment(
                 "owner", operation, payload, revision=5, authorize=lambda: True, reply_actor=actor,
@@ -743,11 +742,13 @@ class CommentPublicationTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIsNotNone(claim("one", "81"))
         self.assertIsNotNone(claim("two", "82"))
-        self.assertIsNone(claim("three", "83"))
-        self.assertIsNotNone(claim("followed", "84", None))
-        self.assertIsNone(claim("followed", "84", None))
+        self.assertIsNotNone(claim("three", "83"))
+        self.assertIsNone(claim("four", "84"))
+        self.assertIsNotNone(claim("assistant-user", "84", 100))
+        self.assertIsNotNone(claim("owner", "85", None))
+        self.assertIsNone(claim("owner", "85", None))
         self.timeline[0] += 7 * 86400
-        self.assertIsNotNone(claim("next-week", "85"))
+        self.assertIsNotNone(claim("next-week", "86"))
 
     async def test_missing_tool_credentials_do_not_consume_dispatch_again(self):
         self.approve()

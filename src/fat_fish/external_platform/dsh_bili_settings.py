@@ -24,12 +24,10 @@ _SECTIONS = {
     "chat": {"web-on": (0, 0), "web-off": (0, 0), "commands-on": (0, 0), "commands-off": (0, 0),
              "persona": (1, 1), "persona-reset": (0, 0)},
     "schedule": {"status": (0, 0), "off": (0, 0), "on": (4, 6)},
-    "reply-policy": {"save": (1, 31)},
+    "reply-policy": {"save": (1, 32)},
     "recommend": {"status": (0, 0), "off": (0, 0), "at": (3, 5), "on": (4, 6)},
     "policy": {"status": (0, 0), "off": (0, 0), "at": (5, 6), "on": (6, 6)},
     "reply-watch": {"status": (0, 0), "off": (0, 0), "on": (4, 8)},
-    "access": {"refresh": (1, 1), "grant-read": (1, 1), "grant-dm": (1, 1),
-               "grant-recommend": (1, 1), "revoke-dm": (1, 1), "revoke-recommend": (1, 1), "revoke": (1, 1)},
 }
 
 
@@ -74,10 +72,6 @@ class SettingsRequest:
                 command = ("webresearch" if feature == "web" else "naturalcommand", "global", enabled)
             else:
                 command = ("globalpersona", "set", values[0]) if action == "persona" else ("globalpersona", "reset")
-        elif section == "access":
-            if not re.fullmatch(r"[1-9][0-9]{0,23}", values[0]):
-                raise ValueError("Invalid Bilibili peer")
-            command = ("access", values[0], action)
         else:
             base = ("interest", section) if section in {"mine", "bot"} else (section,)
             command = base if action == "status" and section != "recommend" else (*base, action, *values)

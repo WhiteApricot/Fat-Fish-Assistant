@@ -62,6 +62,7 @@ window.__ModuleLoader__.load({
         state?.credentials?.hasSess ? "已保存独立登录" : "尚未登录";
       return h(Card,{title:"B 站机器人账号",hint:"肥鱼助手使用这个独立账号。",
         action:h("span",{className:"fb-state","data-on":!!state?.credentials?.hasSess},status)},
+        h("p",{className:"fb-muted"},"日常 B 站私信只接收主人的消息，约每 5 分钟查收。其他用户只在 3 分钟绑定期内每 15 秒查收验证消息，绑定成功后尝试发一条私信确认。"),
         h("div",{className:"fb-actions"}, h("button",{className:"fb-btn fb-primary",disabled:busy||active,
           onClick:()=>login("/auth/qr/start",{})},"扫码登录"),
           active?h("button",{className:"fb-btn",disabled:busy,onClick:()=>login("/auth/qr/cancel",{id:flow})},"取消扫码"):null),
@@ -343,41 +344,47 @@ window.__ModuleLoader__.load({
     }
 
     function ReplyPolicy({state, restricted, busy, submit}) {
-      const [quota,setQuota]=useState(null);
+      const [userQuota,setUserQuota]=useState(null);
+      const [strangerQuota,setStrangerQuota]=useState(null);
       const [authors,setAuthors]=useState(null);
       const [error,setError]=useState("");
       const saved=state?.authors || [];
-      return h(Card,{title:"自动回复",hint:"全天处理可核验的提及和回复。Bot 已关注的用户不受陌生用户额度限制。"},
+      const supported=Number.isInteger(state?.assistant_user_replies_per_7d) &&
+        Number.isInteger(state?.stranger_replies_per_7d);
+      const userLimit=userQuota??String(state?.assistant_user_replies_per_7d??100);
+      const strangerLimit=strangerQuota??String(state?.stranger_replies_per_7d??state?.quota??3);
+      const disabled=busy||!supported;
+      return h(Card,{title:"自动回复",hint:"互动开启后约每 5 分钟检查公开 @ 和评论。额度按最近七天计算，设为 0 可关闭对应用户的公开自动回复。"},
+        h("ul",{className:"fb-list"},
+          h("li",null,h("strong",null,"主人")," · 由已验证的主人身份识别。"),
+          h("li",null,h("strong",null,"肥鱼助手用户")," · 机器人已关注的账号，或已验证绑定且目前仍能在 QQ 或飞书使用肥鱼助手的用户。"),
+          h("li",null,h("strong",null,"陌生用户")," · 其余用户。仅关注机器人仍属于这一类。")),
+        !supported?h("p",{className:"fb-note"},"更新肥鱼助手后可调整这两类回复额度。"):null,
         h("form",{onSubmit:async e=>{
           e.preventDefault();
+          if (disabled) return;
+          const valid=value=>/^(?:0|[1-9]\d?|100)$/.test(value);
+          if (!valid(userLimit)||!valid(strangerLimit)) {
+            setError("七天回复额度须为 0 至 100 的整数。");return;
+          }
           const ids=restricted?(authors??saved.join("\n")).split(/[\s，,]+/).filter(Boolean):saved;
           if(ids.length>30||new Set(ids).size!==ids.length||ids.some(id=>!/^[1-9]\d{0,23}$/.test(id))){
             setError("请输入不重复的 B 站 UID，最多 30 个。");return;
           }
           setError("");
-          if(await submit("reply-policy","save",[quota??String(state?.quota??2),...ids])){
-            setQuota(null);setAuthors(null);
+          if(await submit("reply-policy","save",[strangerLimit,"users="+userLimit,...ids])){
+            setUserQuota(null);setStrangerQuota(null);setAuthors(null);
           }
         }},
         h("div",{className:"fb-fields"},
-          label("每个陌生用户七天内最多回复",h("input",{type:"number",min:0,max:20,step:1,required:true,disabled:busy,
-            value:quota??String(state?.quota??2),onChange:e=>setQuota(e.target.value)}))),
-        restricted?label("额外允许的作者 UID", h("textarea",{rows:3,disabled:busy,value:authors??saved.join("\n"),
+          label("每位肥鱼助手用户七天内最多回复",h("input",{type:"number",min:0,max:100,step:1,required:true,disabled,
+            value:userLimit,onChange:e=>setUserQuota(e.target.value)})),
+          label("每位陌生用户七天内最多回复",h("input",{type:"number",min:0,max:100,step:1,required:true,disabled,
+            value:strangerLimit,onChange:e=>setStrangerQuota(e.target.value)}))),
+        restricted?label("额外允许的作者 UID", h("textarea",{rows:3,disabled,value:authors??saved.join("\n"),
           onChange:e=>setAuthors(e.target.value),placeholder:"一行一个 UID，覆盖该作者全部公开视频和动态"}),true):null,
         error?h("p",{role:"alert",className:"fb-note"},error):null,
-        h("div",{className:"fb-actions"},h("button",{type:"submit",className:"fb-btn fb-primary",disabled:busy},"保存"))));
-    }
-
-    function Access({busy,submit}) {
-      const [uid,set] = useState("");
-      const [action,choose] = useState("refresh");
-      const choices = [["refresh","检查关系"],["grant-read","允许读取"],["grant-dm","允许私信"],
-        ["grant-recommend","允许接收推荐"],["revoke-dm","关闭私信"],["revoke-recommend","停止推荐"],["revoke","撤回全部授权"]];
-      return h(Card,{title:"联系人权限",hint:"仅在需要手动管理某个 B 站联系人时使用。"},
-        h("form",{className:"fb-fields",onSubmit:e=>{e.preventDefault();void submit("access",action,[uid.trim()]);}},
-          label("联系人 B 站 UID",h("input",{inputMode:"numeric",value:uid,onChange:e=>set(e.target.value),disabled:busy})),
-          label("权限操作",pick(choices,action,choose,{disabled:busy})),
-          h("button",{className:"fb-btn",disabled:busy||!/^\d+$/.test(uid.trim())},"应用")));
+        h("div",{className:"fb-actions"},h("button",{type:"submit",className:"fb-btn fb-primary",disabled},"保存"))));
     }
 
     function PlatformAccess({state,busy,submit}) {
@@ -686,7 +693,7 @@ window.__ModuleLoader__.load({
           h("button",{className:"fb-tab",key,type:"button","aria-current":tab===key?"page":undefined,
             onClick:()=>{setTab(key);setReceipt("");}},title))),
         notice,
-        h("div",{className:"fb-stack",hidden:tab!=="account"},h(BotLogin),h(Access,{busy,submit}),tab==="account"?healthPanel:null),
+        h("div",{className:"fb-stack",hidden:tab!=="account"},h(BotLogin),tab==="account"?healthPanel:null),
         h("div",{className:"fb-stack",hidden:tab!=="interests"},
           h(Interest,{section:"mine",title:"推荐给我的内容",hint:"你喜欢的主题只用于给你选内容。",
             state:values?.mine,busy,submit}),
@@ -695,7 +702,7 @@ window.__ModuleLoader__.load({
           h(Schedule,{key:section,section,title,hint,state:values?.[section],busy,legacy,botInterest:values?.bot,submit,
             outcome:section==="recommend"?recommendationOutcome:undefined}))),
         h("div",{className:"fb-stack",hidden:tab!=="interaction"},
-          h(Card,{title:"互动模式",hint:"完全模式会对读完并生成内容卡的公开视频或动态发表评论，并处理评论区回复。受限模式只在自己与获准用户发布的内容下互动。禁用后仍可聊天、阅读和执行日程。"},
+          h(Card,{title:"互动模式",hint:"完全模式会对读完并生成内容卡的公开视频或动态发表评论，并处理评论区回复。受限模式只在机器人自己和指定作者发布的内容下互动。禁用后仍可聊天、阅读和执行日程。"},
             label("互动范围",pick([["off","禁用模式"],["restricted","受限模式"],["full","完全模式"]],
               interactionMode,
               value=>submit("interaction",legacy&&value==="restricted"?"on":value),{disabled:busy}))),

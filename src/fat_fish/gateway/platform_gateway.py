@@ -339,7 +339,7 @@ class PlatformGateway:
 
             operations = self.path.with_name("ffa-external-operations.db")
             interaction_settings = InteractionSettings(self.path.with_name("ffa-external-policy.db"))
-            comments = AutonomousComments(operations, interaction_settings)
+            comments = AutonomousComments(operations, interaction_settings, runtime=self.communication)
             likes = AutonomousLikes(operations, interaction_settings)
             favorites = AutonomousFavorites(operations, interaction_settings)
             manager = getattr(getattr(self, "context", None), "provider_manager", None)
@@ -935,9 +935,8 @@ class PlatformGateway:
         if args == ("recommend",):
             return await self._bili_recommend(runtime, message, admission, event)
         if args[:1] == ("recommend",):
-            if args[1:2] in {("on",), ("at",)} and not (await self._refresh_share_actor(
-                    runtime, message, admission.principal_id)).may_recommend:
-                return "主动推荐需要主人的明确推荐授权和当前获准身份。"
+            if admission.role != Role.OWNER:
+                return "只有主人可以使用 B 站推荐。"
             tasks = self._start_external_reads()
             try:
                 plan = await asyncio.to_thread(tasks.recommendations.configure, message, admission.principal_id,
@@ -972,7 +971,7 @@ class PlatformGateway:
         if args[:2] == ("interest", "mine"):
             actor = await self._refresh_share_actor(runtime, message, admission.principal_id)
             if not actor.may_recommend:
-                return "管理本人推荐兴趣需要当前的推荐授权。"
+                return "只有主人可以管理 B 站推荐兴趣。"
             return await asyncio.to_thread(self._bili_interest_command, runtime, message,
                                            admission.principal_id, args[1:])
         if admission.role != Role.OWNER:
@@ -1036,14 +1035,15 @@ class PlatformGateway:
             settings = InteractionSettings(self.path.with_name("ffa-external-policy.db"))
             if len(args) >= 3 and args[1] == "save":
                 try:
-                    await asyncio.to_thread(settings.replies, limit=int(args[2]), authors=args[3:],
+                    await asyncio.to_thread(self._save_bili_reply_policy, settings, args[2:],
                                             authorize=lambda: bool((live := runtime.authorize(message))
                                             and live.principal_id == admission.principal_id and live.role == Role.OWNER))
                 except (ValueError, PermissionError):
-                    return "设置未保存。请检查陌生人额度及作者 UID。"
+                    return "设置未保存。请检查回复额度及作者 UID。"
                 return "B 站自动回复策略已保存。"
             reply = await asyncio.to_thread(settings.replies)
-            return f"陌生用户每七天最多 {reply['quota']} 条，受限作者 " + ("、".join(reply["authors"]) or "无") + "。"
+            return (f"陌生用户每七天最多 {reply['stranger_replies_per_7d']} 条，"
+                    f"肥鱼助手用户最多 {reply['assistant_user_replies_per_7d']} 条。受限作者 " + ("、".join(reply["authors"]) or "无") + "。")
         if args[:1] == ("schedule",):
             tasks = self._start_external_reads()
             if args[1:2] == ("on",) and not tasks.exploration_configured:
@@ -1298,45 +1298,14 @@ class PlatformGateway:
         return matches[0] if len(matches) == 1 else None
 
     def _share_actor(self, runtime, message, principal):
-        from fat_fish.external_platform.bili_access import BiliAccessStore
         from fat_fish.external_platform.policy import Admission as ExternalAdmission
 
         current = runtime.authorize(message)
-        if current is None or current.principal_id != principal:
-            return ExternalAdmission(authenticated=False)
-        if current.role == Role.OWNER:
-            return ExternalAdmission(authenticated=True, owner=True)
-        bot = os.getenv("FFA_BILI_BOT_UID")
-        account = self._share_bili_account(runtime, principal, bot) if bot else None
-        if account is None:
-            return ExternalAdmission(authenticated=False)
-        access = BiliAccessStore(self.path.with_name("ffa-external-policy.db"), bot)
-        state = access.resolve(account.subject, authenticated=True)
-        return ExternalAdmission(authenticated=True, explicit_grant=state["explicit_grant"],
-                                 verified_mutual=state["verified_mutual"], revoked=state["revoked"],
-                                 recommendation_granted=state["recommend_granted"])
+        owner = bool(current and current.principal_id == principal and current.role == Role.OWNER)
+        return ExternalAdmission(authenticated=owner, owner=owner)
 
     async def _refresh_share_actor(self, runtime, message, principal):
-        from fat_fish.external_platform.bili_access import BiliAccessStore
-        from fat_fish.external_platform.bili_poller import WhalePrivateReader
-        from fat_fish.external_platform.policy import Admission as ExternalAdmission
-
-        actor = await asyncio.to_thread(self._share_actor, runtime, message, principal)
-        if actor.owner or actor.explicit_grant or actor.revoked or not actor.authenticated:
-            return actor
-        uid = os.getenv("FFA_BILI_BOT_UID")
-        account = await asyncio.to_thread(self._share_bili_account, runtime, principal, uid)
-        cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
-        if account is None or not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
-            return ExternalAdmission(authenticated=False)
-        try:
-            access = await asyncio.to_thread(BiliAccessStore, self.path.with_name("ffa-external-policy.db"), uid)
-            reader = WhalePrivateReader(tools=cli.parent, profile=os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "", bot=uid)
-            if await reader.refresh_relationship(access, peer=account.subject):
-                return await asyncio.to_thread(self._share_actor, runtime, message, principal)
-        except (OSError, ValueError):
-            pass
-        return ExternalAdmission(authenticated=False)
+        return await asyncio.to_thread(self._share_actor, runtime, message, principal)
 
     async def _dispatch_scheduled_bili_share(self, runtime, message, recipient, token, channel, *, authorize):
         admission = await asyncio.to_thread(runtime.authorize, message)
@@ -1367,7 +1336,7 @@ class PlatformGateway:
         principal = admission.principal_id
         actor = await self._refresh_share_actor(runtime, message, principal)
         if actor.role is ExternalRole.VISITOR:
-            return "分享需要主人的授权或已验证的 B 站获准身份。"
+            return "只有主人可以发送 B 站推荐。"
         if token is not None and not re.fullmatch(r"[0-9a-f]{32}", token):
             return "请提供当前推送回执中的有效编号。"
         path = self.path.with_name("ffa-external-reads.db")
@@ -1548,7 +1517,7 @@ class PlatformGateway:
             self.chat_settings.read(), "user", principal, purpose="recommendation")
         revision, topics = await asyncio.to_thread(snapshot)
         if not (await self._refresh_share_actor(runtime, message, principal)).may_recommend:
-            return "推荐需要主人的明确推荐授权和当前获准身份。"
+            return "只有主人可以请求 B 站推荐。"
         if not bot or not topics:
             return "当前没有已启用的推荐兴趣。"
 
@@ -1594,8 +1563,15 @@ class PlatformGateway:
         topics = "、".join(state["topics"])[:850] or "暂无"
         return f"{label}（{enabled}，修订 {state['revision']}）：{topics}。"
 
+    @staticmethod
+    def _save_bili_reply_policy(settings, args, *, authorize):
+        stranger, *authors = args
+        known = int(authors.pop(0).removeprefix("users=")) if authors and authors[0].startswith("users=") else None
+        return settings.replies(stranger_limit=int(stranger), assistant_user_limit=known,
+                                authors=authors, authorize=authorize)
+
     async def _bili_access_command(self, runtime, message, principal, args):
-        from fat_fish.external_platform.bili_access import BiliAccessStore
+        from fat_fish.external_platform.bili_access import BiliAccessStore, resolve_bili_identity
         from fat_fish.external_platform.bili_poller import WhalePrivateReader
 
         def authorize():
@@ -1607,41 +1583,28 @@ class PlatformGateway:
         uid = os.getenv("FFA_BILI_BOT_UID")
         if not uid:
             return "此实例尚未绑定 B 站 Bot UID。"
-        access = await asyncio.to_thread(BiliAccessStore, self.path.with_name("ffa-external-policy.db"), uid)
         peer, *options = args
-        try:
-            if options == ["refresh"]:
-                cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
-                if not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
-                    return "尚未配置固定版 BiliWhale，无法验证互关。"
-
-                def still_authorized():
-                    return authorize() and os.getenv("FFA_BILI_BOT_UID") == uid
-
+        if not re.fullmatch(r"[1-9][0-9]{0,23}", peer) or peer == uid or options not in ([], ["refresh"]):
+            return "B 站用户身份自动判定。可用 /bili access <UID> [refresh] 查询。"
+        access = await asyncio.to_thread(BiliAccessStore, self.path.with_name("ffa-external-policy.db"), uid)
+        if options:
+            cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
+            if not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
+                return "尚未配置固定版 BiliWhale，无法核验关注关系。"
+            try:
                 reader = WhalePrivateReader(tools=cli.parent, profile=os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "", bot=uid)
-                try:
-                    observed = await reader.refresh_relationship(access, peer=peer, authorize=still_authorized)
-                except OSError:
-                    return "未取得当前 Bot 的关注关系证据。"
-                if not observed:
-                    return "对端已撤权或策略版本已变化，本次关系结果未采用。"
-            elif options:
-                action = options[0]
-                revision = await asyncio.to_thread(access.change, peer, action, authorize_owner=authorize)
-                service = getattr(self, "_external_dm", None)
-                if action in {"revoke", "revoke-dm"} and service is not None and service.access.bot == uid:
-                    await asyncio.to_thread(service.discard_closed, peer)
-                if action == "revoke-dm":
-                    return "已关闭该 B 站私信会话授权。"
-                return f"已记录 B 站对端授权策略（修订 {revision}）。"
-            state = await asyncio.to_thread(access.resolve, peer, authenticated=True)
-        except ValueError:
-            return "用法：/bili access <对端 UID> [refresh|grant-read|grant-dm|revoke-dm|grant-recommend|revoke-recommend|revoke]"
-        return (f"B 站对端策略（修订 {state['revision']}）"
-                f"：{'已验证互关' if state['verified_mutual'] else '暂无有效互关证据'}，"
-                f"业务读取 {'允许' if state['may_read'] else '关闭'}，"
-                f"私信会话 {'已授权，仍需核验可达性' if state['dm_granted'] else '未授权'}，"
-                f"推荐 {'允许' if state['recommend_granted'] else '关闭'}。")
+                observed = await reader.refresh_relationship(
+                    access, peer=peer, authorize=lambda: authorize() and os.getenv("FFA_BILI_BOT_UID") == uid)
+            except (OSError, ValueError):
+                observed = False
+            if not observed:
+                return "未取得当前 Bot 的关注关系证据。"
+        identity = await asyncio.to_thread(resolve_bili_identity, runtime, uid, peer, authenticated=True)
+        state = await asyncio.to_thread(access.resolve, peer, authenticated=True, identity=identity)
+        if state["revoked"]:
+            return "该账号当前已被限制。"
+        label = {"owner": "主人", "assistant_user": "肥鱼助手用户", "stranger": "陌生用户"}[state["role"]]
+        return f"B 站 UID {peer} · {label}。"
 
     async def _bili_video_interaction_command(self, runtime, message, admission, action, args):
         from hashlib import sha256
@@ -3617,6 +3580,14 @@ class PlatformGateway:
             await self._dispatch_bili_chat(message, admission, allowed, publisher, reader)
 
         async def binding_receipt(account, body, allowed):
+            from fat_fish.external_platform.bili_access import BiliRole, resolve_bili_identity
+
+            identity = await asyncio.to_thread(
+                resolve_bili_identity, self.communication(), bot, account.subject,
+                authenticated=True, provider=address)
+            suffix = ("主人私信每 5 分钟检查一次。" if identity.role == BiliRole.OWNER
+                      else "此私信仅用于确认绑定。日常聊天请回到原平台。")
+            body = f"{body} {suffix}"
             ident, timestamp = await publisher.reply(account.subject, body, allowed)
             return await reader.verify_reply(account.subject, ident, body, timestamp)
 
@@ -3687,12 +3658,12 @@ class PlatformGateway:
             return runtime.scoped_identity_invitation(
                 message, admission, target, route.binding_context,
                 lambda: slot.enabled and slot.provider.bot == bot and route.binding_enabled(),
-                lambda: route.binding_allowed(subject), action)
+                lambda: route.binding_allowed(subject), action, ttl=route.binding_timeout)
 
         response, token = await asyncio.to_thread(manage)
         if token is None:
             return response
-        return f"请在 5 分钟内用指定账号向 Bot {bot} 私信。绑定验证码：/link {token}"
+        return f"请在 {route.binding_timeout} 秒内用指定账号向 Bot {bot} 私信。绑定验证码：/link {token}"
 
     async def _dispatch_bili_chat(self, message, admission, allowed, publisher, reader):
         from fat_fish.adapters.bili_astrbot_native import create_chat_event
@@ -3876,7 +3847,7 @@ class PlatformGateway:
             raise PermissionError("The desktop owner changed")
         settings = InteractionSettings(self.path.with_name("ffa-external-policy.db"))
         if request.section == "reply-policy":
-            await asyncio.to_thread(settings.replies, limit=int(command[2]), authors=command[3:], authorize=still_owner)
+            await asyncio.to_thread(self._save_bili_reply_policy, settings, command[2:], authorize=still_owner)
             return "B 站自动回复策略已保存。"
         mode = command[-1] if len(command) == 2 else None
         mode = "restricted" if mode == "on" else mode
@@ -3912,7 +3883,7 @@ class PlatformGateway:
         bili = "disabled"
         if dm:
             bili = "ready" if dm.last_verified_poll and time.monotonic() - dm.last_verified_poll <= max(
-                60, dm.idle_interval + dm.interval) else "unknown"
+                60, dm.owner_poll_interval + dm.interval) else "unknown"
         elif os.getenv("FFA_BILI_BOT_UID"):
             bili = "unknown"
         reads = self._external_reads

@@ -41,7 +41,7 @@ class BiliIdentityBindingTests(unittest.IsolatedAsyncioTestCase):
         from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
         from fat_fish.external_platform.bili_access import BiliAccessStore
         from fat_fish.external_platform.bili_communication import BiliInboxProvider
-        from fat_fish.external_platform.bili_poller import BiliDmService
+        from fat_fish.external_platform.bili_poller import BiliDmService, BiliPrivatePage
         from fat_fish.gateway.platform_gateway import PlatformGateway
         from fat_fish.memory.experience import contains_secret
         from test_communication import ControlledProvider
@@ -76,7 +76,8 @@ class BiliIdentityBindingTests(unittest.IsolatedAsyncioTestCase):
 
             receipt = AsyncMock(side_effect=deliver)
             enabled = True
-            service = BiliDmService(instance="fixture", access=access, inbox=inbox, fetch_page=AsyncMock(),
+            fetch = AsyncMock(side_effect=lambda *, bot, peer, cursor: BiliPrivatePage(bot, peer, "initial", ()))
+            service = BiliDmService(instance="fixture", access=access, inbox=inbox, fetch_page=fetch,
                                     authorize_scope=AsyncMock(return_value=True), handle=ordinary,
                                     binding_reader=proofs, binding_receipt=receipt,
                                     binding_enabled=lambda: enabled)
@@ -97,6 +98,7 @@ class BiliIdentityBindingTests(unittest.IsolatedAsyncioTestCase):
             result = event.send.await_args.args[0]
             token = re.search(r"/link ([A-Za-z0-9_-]{43})", result)[1]
             self.assertTrue(contains_secret(result))
+            self.assertIn("180 秒", result)
             target = Account(address, "456")
             self.assertIsNone(identities.principal_id(target))
             with self.assertRaises(PermissionError):
@@ -140,15 +142,16 @@ class BiliIdentityBindingTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(runtime.seen.delivery("identity-binding-receipt", digest), "completed")
             self.assertFalse(await allowed())
             ordinary.assert_not_awaited()
-            service.fetch_page.assert_not_awaited()
-            self.assertIsNone(inbox.cursor("fixture", "123", "456"))
+            fetch.assert_awaited_once_with(bot="123", peer="456", cursor=None)
+            self.assertEqual(inbox.cursor("fixture", "123", "456"), "initial")
             self.assertFalse(access.resolve("456", authenticated=True)["dm_granted"])
             self.assertIn("已验证", await gateway._bili_bind(runtime, message, admission, ("status", "456")))
             self.assertIn("绑定验证码", await gateway._bili_bind(runtime, message, admission, ("457",)))
             self.assertIn("已取消", await gateway._bili_bind(runtime, message, admission, ("cancel", "457")))
             self.assertFalse(identities.scoped_invitation_peers(service.binding_context))
             access.change("458", "grant-read", authorize_owner=lambda: True)
-            self.assertIn("已有身份或业务授权", await gateway._bili_bind(runtime, message, admission, ("458",)))
+            self.assertIn("绑定验证码", await gateway._bili_bind(runtime, message, admission, ("458",)))
+            await gateway._bili_bind(runtime, message, admission, ("cancel", "458"))
             enabled = False
             self.assertFalse(await allowed())
 
@@ -178,43 +181,49 @@ class BiliIdentityBindingTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(reopened.pending_binding_receipts(service.binding_context))
             self.assertEqual(receipt.await_count, 2)
 
+            issue_time = 5000
+            identities.clock = lambda: issue_time
+            pending = await gateway._bili_bind(runtime, message, admission, ("461",))
+            self.assertIn("180 秒", pending)
+            before = proofs.await_count
+            issue_time += 180
+            await service.poll_bindings(runtime)
+            self.assertEqual(proofs.await_count, before)
+            self.assertIsNone(identities.principal_id(Account(address, "461")))
+
 
 class BiliPollerTests(unittest.IsolatedAsyncioTestCase):
-    async def test_background_polling_backs_off_per_grant_and_resumes_after_delivery(self):
+    async def test_only_owner_binding_is_used_for_recurring_dm_polls(self):
         from types import SimpleNamespace
-        from unittest.mock import AsyncMock, patch
+        from unittest.mock import AsyncMock
+        from fat_fish.core.identity import Role
         from fat_fish.external_platform.bili_poller import BiliDmService
 
-        grants = [("123", 1), ("456", 1)]
-        access = SimpleNamespace(bot="789", closed_dm_grants=lambda: (), dm_grants=lambda: tuple(grants))
-        service = BiliDmService(instance="fixture", access=access, inbox=None, fetch_page=None,
-                                authorize_scope=None, handle=None, interval=15, binding_reader=AsyncMock())
-        runtime = object()
-        service._poll_peer = AsyncMock(side_effect=lambda _, peer, revision: peer == "456" or revision == 2)
-        service.poll_bindings = AsyncMock()
-
-        with patch("fat_fish.external_platform.bili_poller.monotonic", return_value=100) as clock:
-            async def poll_at(now):
-                clock.return_value = now
-                service._poll_peer.reset_mock()
-                await service.poll_once(runtime, respect_schedule=True)
-                return [(call.args[1], call.args[2]) for call in service._poll_peer.await_args_list]
-
-            self.assertEqual(await poll_at(100), [("123", 1), ("456", 1)])
-            self.assertEqual(await poll_at(115), [("456", 1)])
-            self.assertEqual(await poll_at(130), [("123", 1), ("456", 1)])
-            self.assertEqual(await poll_at(190), [("123", 1), ("456", 1)])
-            self.assertEqual(await poll_at(310), [("123", 1), ("456", 1)])
-            self.assertEqual(await poll_at(489), [("456", 1)])
-            self.assertEqual(await poll_at(490), [("123", 1)])
-            service._poll_peer.side_effect = None
-            service._poll_peer.return_value = True
-            self.assertEqual(await poll_at(670), [("123", 1), ("456", 1)])
-            self.assertEqual(await poll_at(685), [("123", 1), ("456", 1)])
-            grants[0] = ("123", 2)
-            self.assertEqual(await poll_at(686), [("123", 2)])
-
-        self.assertEqual(service.poll_bindings.await_count, 10)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            from fat_fish.external_platform.bili_access import BiliAccessStore
+            access = BiliAccessStore(path / "policy.db", "789")
+            inbox = BiliInbox(path / "inbox.db")
+            access.change("999", "grant-dm", authorize_owner=lambda: True)
+            identities = SimpleNamespace(
+                verified_chat_bindings=lambda provider: {"123": "owner-link", "456": "member-link"},
+                verified_bilibili_identity=lambda peer, provider: (
+                    (peer, Role.OWNER, True) if peer == "123" else (peer, Role.MEMBER, True)
+                ),
+            )
+            runtime = SimpleNamespace(identities=identities)
+            service = BiliDmService(instance="fixture", access=access, inbox=inbox, fetch_page=None,
+                                    authorize_scope=None, handle=None, binding_reader=AsyncMock())
+            service._poll_peer = AsyncMock()
+            service.poll_bindings = AsyncMock()
+            await service.poll_once(runtime)
+            service._poll_peer.assert_awaited_once_with(runtime, "123", 1)
+            self.assertEqual(service.owner_poll_interval, 300)
+            self.assertEqual(service.interval, 15)
+            self.assertEqual(service.binding_timeout, 180)
+            self.assertIsNone(service.live_dm(runtime, "456"))
+            self.assertIsNone(service.live_dm(runtime, "999"))
+            service.poll_bindings.assert_awaited_once_with(runtime)
 
     async def test_baseline_then_withdrawal_and_late_page(self):
         from unittest.mock import AsyncMock
@@ -467,7 +476,7 @@ class BiliDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 await service.poll_once(runtime)
                 self.assertIsNone(access.dm_revision("456"))
                 self.assertIsNone(inbox.cursor("fixture", "123", "456"))
-                self.assertTrue(access.resolve("456", authenticated=True)["may_read"])
+                self.assertTrue(access.resolve("456", authenticated=True, owner=True)["may_read"])
                 self.assertFalse(gateway.memory_bridge.authorize_source(
                     gateway.memory_bridge.authorization_ref(event), principal))
             self.assertIsNone(gateway._external_reads)
@@ -660,7 +669,7 @@ export async function guardedFetch(url, options) {
             try:
                 async def chat(message, admission, allowed):
                     self.assertTrue(await allowed())
-                    self.assertNotEqual(admission.principal_id, owner_principal)
+                    self.assertEqual(admission.principal_id, owner_principal)
                     self.assertEqual(identities.resolve_principal(message.sender)[0], admission.principal_id)
 
                 handle = AsyncMock(side_effect=chat)
@@ -668,15 +677,19 @@ export async function guardedFetch(url, options) {
                                         fetch_page=fetch, authorize_scope=AsyncMock(return_value=True), handle=handle)
                 await service.poll_once(runtime)
                 fetch.assert_not_awaited()
-                access.change("456", "grant-dm", authorize_owner=lambda: True)
+                import hashlib
+                peer = Account(address, "456")
+                token = identities.invite(owner, owner, peer, context="fixture")
+                identities.confirm_scoped_invitation(peer, hashlib.sha256(token.encode()).hexdigest(), "fixture",
+                                                     identities.clock(), authorize=lambda: True)
                 await service.poll_once(runtime)
                 fetch.assert_awaited_once_with(bot="123", peer="456", cursor=None)
                 old = dict(sender="456", type=1, key="before", ts=5, text="old private text")
                 generation = access.dm_revision("456")
                 self.assertTrue(inbox.stage(**scope, expected_cursor="fresh", next_cursor="old", rows=(old,),
                                             grant_revision=generation))
-                access.change("456", "revoke", authorize_owner=lambda: True)
-                service.discard_closed("456")
+                identities.unlink(owner, peer)
+                await service.poll_once(runtime)
                 self.assertEqual(inbox.pending(**scope), [])
                 self.assertIsNone(inbox.cursor(**scope))
                 self.assertFalse(inbox.stage(**scope, expected_cursor=None, next_cursor="stale", rows=(old,),
@@ -685,7 +698,9 @@ export async function guardedFetch(url, options) {
                     self.assertEqual(db.execute("SELECT text FROM bili_dm_event WHERE id='before'").fetchone()[0], "")
                 await service.poll_once(runtime)
                 fetch.assert_awaited_once()
-                access.change("456", "grant-dm", authorize_owner=lambda: True)
+                token = identities.invite(owner, owner, peer, context="fixture")
+                identities.confirm_scoped_invitation(peer, hashlib.sha256(token.encode()).hexdigest(), "fixture",
+                                                     identities.clock(), authorize=lambda: True)
                 await service.poll_once(runtime)
                 self.assertEqual(fetch.await_args.kwargs["cursor"], None)
                 self.assertEqual(inbox.pending(**scope), [])

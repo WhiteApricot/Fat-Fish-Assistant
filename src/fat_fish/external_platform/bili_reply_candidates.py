@@ -10,9 +10,7 @@ import subprocess
 import time
 
 from fat_fish.commands.contextual_intent import classify_scoped_intent
-from fat_fish.communication.model import Account
-from fat_fish.core.identity import Role
-from fat_fish.external_platform.bili_access import BiliAccessStore
+from fat_fish.external_platform.bili_access import BiliAccessStore, BiliRole, resolve_bili_identity
 from fat_fish.external_platform.bili_comment_post import CommentIntent, WhaleCommentPublisher, public_comment_point
 from fat_fish.integrations.bili_chat_video import VIDEO_DESCRIPTION_INTENT, focused_video_read
 from fat_fish.integrations.bilibili_read import (
@@ -40,25 +38,43 @@ _MENTION_PROMPT = (
 )
 
 
-def mention_actor_allowed(runtime, policy_db, bot, proof):
-    """Recheck that this exact verified public mention can open a read request."""
-    if not isinstance(proof, dict):
-        return False
-    candidate, notice = proof.get("candidate"), proof.get("notice")
-    if not isinstance(candidate, dict) or candidate.get("trigger") != "verified_mention" or not isinstance(notice, dict):
-        return False
+def public_reply_actor(runtime, policy_db, bot, proof):
+    if not isinstance(proof, dict) or not isinstance(notice := proof.get("notice"), dict):
+        return None
     actor = notice.get("author")
     if not CommentIntent._id(bot) or not CommentIntent._id(actor) or actor == bot:
+        return None
+    identity = resolve_bili_identity(runtime, bot, actor, authenticated=True)
+    return BiliAccessStore(policy_db, bot).resolve(actor, authenticated=True, identity=identity)
+
+
+async def refresh_reply_actor(runtime, policy_db, bot, proof, authorize):
+    """Use verified follow direction only, and do not retry an unavailable relationship inline."""
+    state = await asyncio.to_thread(public_reply_actor, runtime, policy_db, bot, proof)
+    if (state is None or state["revoked"] or state["role"] != BiliRole.STRANGER
+            or state["relationship_current"] or not await asyncio.to_thread(authorize)):
+        return
+    from fat_fish.external_platform.bili_poller import WhalePrivateReader
+
+    try:
+        publisher = _reply_publisher()
+        if publisher.account != bot:
+            return
+        reader = WhalePrivateReader(tools=publisher.tools, profile=publisher.profile, bot=bot)
+        access = await asyncio.to_thread(BiliAccessStore, policy_db, bot)
+        await reader.refresh_relationship(access, peer=proof["notice"]["author"], authorize=authorize)
+    except (OSError, ValueError, TypeError):
+        return
+
+
+def mention_actor_allowed(runtime, policy_db, bot, proof):
+    """Recheck that this exact verified public mention can open a read request."""
+    if not isinstance(proof, dict) or not isinstance(candidate := proof.get("candidate"), dict):
         return False
-    owner = False
-    for address, slot in runtime.connections.copy().items():
-        if address.platform != "bilibili" or not slot.enabled or slot.provider.bot != bot:
-            continue
-        _, role = runtime.identities.resolve_principal(Account(address, actor))
-        if role == Role.BLOCKED:
-            return False
-        owner = owner or role == Role.OWNER
-    return BiliAccessStore(policy_db, bot).resolve(actor, authenticated=True, owner=owner)["may_read"]
+    if candidate.get("trigger") != "verified_mention":
+        return False
+    state = public_reply_actor(runtime, policy_db, bot, proof)
+    return bool(state and state["may_read"])
 
 
 def _safe_mention_text(candidate):
@@ -75,24 +91,12 @@ def _safe_mention_text(candidate):
 def mention_admission_rejection(runtime, policy_db, bot, proof):
     """Apply the actor boundary for a verified public notice."""
     trigger = proof.get("candidate", {}).get("trigger")
-    if trigger == "owned_post_comment":
-        actor = proof.get("notice", {}).get("author")
-        if not CommentIntent._id(bot) or not CommentIntent._id(actor) or bot == actor or proof.get("author") != bot:
+    if trigger in {"owned_post_comment", "direct_reply", "verified_mention"}:
+        state = public_reply_actor(runtime, policy_db, bot, proof)
+        if state is None or state["revoked"] or (trigger == "owned_post_comment" and proof.get("author") != bot):
             return "reply_not_authorized"
-        for address, slot in runtime.connections.copy().items():
-            if address.platform == "bilibili" and slot.enabled and slot.provider.bot == bot:
-                _, role = runtime.identities.resolve_principal(Account(address, actor))
-                if role == Role.BLOCKED:
-                    return "reply_not_authorized"
-        if BiliAccessStore(policy_db, bot).resolve(actor, authenticated=True)["revoked"]:
-            return "reply_not_authorized"
-        return None
-    if trigger != "verified_mention":
-        return None
-    if not mention_actor_allowed(runtime, policy_db, bot, proof):
-        return "reply_not_authorized"
-    if _safe_mention_text(proof["candidate"]) is None:
-        return "mention_unusable"
+        if trigger == "verified_mention" and _safe_mention_text(proof["candidate"]) is None:
+            return "mention_unusable"
     return None
 
 

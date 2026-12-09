@@ -523,12 +523,12 @@ class BiliAccessTests(unittest.IsolatedAsyncioTestCase):
                 return_value={"bot_follows": True, "peer_follows": False},
             ) as observe:
                 first = await gateway._bili_command(runtime, message, owner, args, object())
-                self.assertIn("业务读取 关闭", first)
+                self.assertIn("肥鱼助手用户", first)
                 observe.return_value["peer_follows"] = True
                 refreshed = await gateway._bili_command(runtime, message, owner, args, object())
-                self.assertIn("已验证互关", refreshed)
-                self.assertIn("业务读取 允许", refreshed)
-                self.assertIn("私信会话 未授权", refreshed)
+                self.assertEqual(first, refreshed)
+                store = BiliAccessStore(gateway.path.with_name("ffa-external-policy.db"), "42")
+                self.assertFalse(store.resolve("51", authenticated=True)["dm_granted"])
 
                 def revoke_during_read(*_):
                     runtime.authorize = lambda _: None
@@ -560,27 +560,27 @@ class BiliAccessTests(unittest.IsolatedAsyncioTestCase):
             store = BiliAccessStore(path, "42", clock=lambda: now[0])
             self.assertTrue(store.observe_relationship("51", authenticated_bot="42", bot_follows=True,
                                                        peer_follows=False, revision=0))
-            self.assertEqual(store.resolve("51", authenticated=True, reachable=True)["role"], "visitor")
+            self.assertEqual(store.resolve("51", authenticated=True, reachable=True)["role"], "assistant_user")
             previous = store.revision("51")
             self.assertTrue(store.observe_relationship("51", authenticated_bot="42", bot_follows=True,
                                                        peer_follows=True, revision=previous))
             state = store.resolve("51", authenticated=True, reachable=True)
-            self.assertEqual(state["role"], "admitted")
+            self.assertEqual(state["role"], "assistant_user")
             self.assertFalse(state["may_contact"])
             self.assertFalse(store.observe_relationship("51", authenticated_bot="42", bot_follows=False,
                                                        peer_follows=False, revision=previous))
             now[0] += 121
-            self.assertEqual(store.resolve("51", authenticated=True)["role"], "visitor")
+            self.assertEqual(store.resolve("51", authenticated=True)["role"], "stranger")
             store.change("51", "grant-dm", authorize_owner=lambda: True)
             reopened = BiliAccessStore(path, "42", clock=lambda: now[0])
             self.assertFalse(reopened.resolve("51", authenticated=True)["may_read"])
-            self.assertTrue(reopened.resolve("51", authenticated=True, reachable=True)["may_contact"])
+            self.assertFalse(reopened.resolve("51", authenticated=True, reachable=True)["may_contact"])
             old = reopened.revision("51")
             reopened.change("51", "revoke", authorize_owner=lambda: True)
             self.assertFalse(reopened.observe_relationship("51", authenticated_bot="42", bot_follows=True,
                                                           peer_follows=True, revision=old))
             self.assertFalse(reopened.resolve("51", authenticated=True, reachable=True)["may_contact"])
-            self.assertEqual(BiliAccessStore(path, "43").resolve("51", authenticated=True)["role"], "visitor")
+            self.assertEqual(BiliAccessStore(path, "43").resolve("51", authenticated=True)["role"], "stranger")
 
 
 class ExternalInterestCommandTests(unittest.IsolatedAsyncioTestCase):
@@ -623,7 +623,7 @@ class ExternalInterestCommandTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RecommendationCommandTests(unittest.IsolatedAsyncioTestCase):
-    async def test_personal_recommendation_requires_separate_owner_grant(self):
+    async def test_personal_recommendation_is_owner_only_even_with_legacy_grant(self):
         from pathlib import Path
         import tempfile
         from types import SimpleNamespace
@@ -652,21 +652,13 @@ class RecommendationCommandTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(PermissionError):
                 access.change("51", "grant-recommend", authorize_owner=lambda: False)
             access.change("51", "grant-recommend", authorize_owner=lambda: True)
-            self.assertEqual(access.resolve("51", authenticated=True)["role"], "visitor")
+            self.assertEqual(access.resolve("51", authenticated=True)["role"], "stranger")
             access.change("51", "grant-read", authorize_owner=lambda: True)
-            self.assertIn("本人推荐兴趣", await command("interest", "mine", "add", "铁路"))
-            self.assertIn("本人推荐兴趣", await command("interest", "mine", "on"))
-            self.assertIn("请由主人", await command("interest", "bot", "add", "海洋"))
+            self.assertIn("只有主人", await command("interest", "mine", "add", "铁路"))
+            self.assertIn("只有主人", await command("recommend"))
+            self.assertIn("只有主人", await command("recommend", "status"))
             self.assertIn("请由主人", await command("publish", "draft", "公开发布"))
             self.assertFalse(access.resolve("51", authenticated=True)["dm_granted"])
-            access.change("51", "revoke-recommend", authorize_owner=lambda: True)
-            self.assertIn("需要当前的推荐授权", await command("interest", "mine", "add", "未获准"))
-            self.assertIn("明确推荐授权", await command("recommend"))
-            self.assertTrue(access.resolve("51", authenticated=True)["may_read"])
-            access.change("51", "grant-recommend", authorize_owner=lambda: True)
-            access.change("51", "revoke", authorize_owner=lambda: True)
-            access.change("51", "grant-read", authorize_owner=lambda: True)
-            self.assertFalse(access.resolve("51", authenticated=True)["recommend_granted"])
 
     async def test_recommendation_stays_in_current_conversation_and_deduplicates_across_platforms(self):
         from pathlib import Path
@@ -772,22 +764,13 @@ class ShareCommandTests(unittest.IsolatedAsyncioTestCase):
             event = MessageEvent(source, member, "1", 0, f"/bili share {token} lark")
             words = event.text.split()
             admission = runtime.authorize(event)
-            self.assertIn("获准身份", await gateway._bili_command(runtime, event, admission, words, object()))
+            self.assertIn("只有主人", await gateway._bili_command(runtime, event, admission, words, object()))
             access.change("77", "grant-read", authorize_owner=lambda: True)
+            self.assertIn("只有主人", await gateway._bili_command(runtime, event, admission, words, object()))
             impostor = MessageEvent(Conversation(qq, "botq", ChatKind.PRIVATE, "100", "100"), owner, "2", 0, event.text)
             self.assertIn("没有发给当前身份", await gateway._bili_command(runtime, impostor,
                                                                         runtime.authorize(impostor), words, object()))
-            evidence_active[0] = False
-            self.assertIn("来源失效", await gateway._bili_command(runtime, event, admission, words, object()))
-            self.assertFalse(attempts)
-            evidence_active[0] = True
-            shorthand = "/bili share lark".split()
-            self.assertIn("没有发给当前身份", await gateway._bili_command(
-                runtime, impostor, runtime.authorize(impostor), shorthand, object()))
-            self.assertIn("所选渠道投递", await gateway._bili_command(runtime, event, admission, shorthand, object()))
-            self.assertEqual(attempts, [(target, url)])
-            self.assertIn("原渠道", await gateway._bili_command(runtime, event, admission, words[:3]+["qq"], object()))
-            self.assertEqual(attempts, [(target, url)])
+            self.assertEqual(attempts, [])
             await runtime.stop_all()
 
     async def test_bili_share_does_not_accept_other_peer_or_retry_after_unknown(self):

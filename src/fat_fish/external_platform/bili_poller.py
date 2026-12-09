@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from time import monotonic
 
 from fat_fish.communication.model import Account, ChatKind, Conversation, ProviderId, key
+from fat_fish.external_platform.bili_access import BiliRole, resolve_bili_identity
 
 
 logger = logging.getLogger(__name__)
@@ -76,9 +77,12 @@ class BiliPrivatePoller:
 
 
 class BiliDmService:
-    """Poll explicitly granted conversations through the ordinary inbound runtime."""
+    """Keep owner chat polling independent of short-lived account binding checks."""
 
-    def __init__(self, *, instance, access, inbox, fetch_page, authorize_scope, handle, interval=30,
+    binding_timeout = 180
+    owner_poll_interval = 300
+
+    def __init__(self, *, instance, access, inbox, fetch_page, authorize_scope, handle, interval=15,
                  binding_reader=None, binding_receipt=None, binding_enabled=lambda: True, native=False,
                  task_reply=None):
         if not 5 <= interval <= 300:
@@ -95,9 +99,7 @@ class BiliDmService:
         self.task_reply = task_reply
         self.binding_enabled = binding_enabled
         self.interval = interval
-        self.idle_interval = max(interval, 180)
         self.last_verified_poll = 0
-        self._peer_polls = {}
         self._runner = None
 
     def start(self, runtime):
@@ -112,48 +114,47 @@ class BiliDmService:
             runner.cancel()
             await asyncio.gather(runner, return_exceptions=True)
             self._runner = None
-        self._peer_polls.clear()
 
-    async def _run(self, runtime):
+    async def _periodic(self, callback, runtime, interval):
         while True:
+            started = monotonic()
             try:
-                await self.poll_once(runtime, respect_schedule=True)
+                await callback(runtime)
             except (OSError, ValueError, sqlite3.Error):
                 logger.warning("Bilibili DM cycle unavailable")
-            await asyncio.sleep(self.interval)
+            await asyncio.sleep(max(0, interval - (monotonic() - started)))
 
-    def discard_closed(self, peer):
-        revision = self.access.closed_dm_revision(peer)
-        if revision is not None:
-            self.inbox.bind_grant(instance=self.instance, bot=self.access.bot, peer=peer, revision=revision)
+    async def _run(self, runtime):
+        loops = [self._periodic(self._poll_owner_chats, runtime, self.owner_poll_interval)]
+        if self.binding_reader is not None:
+            loops.append(self._periodic(self.poll_bindings, runtime, self.interval))
+        await asyncio.gather(*loops)
 
-    async def poll_once(self, runtime, *, respect_schedule=False):
-        if self.native:
-            def sync():
-                bindings = runtime.identities.verified_chat_bindings(self.binding_provider)
-                self.access.sync_chat_bindings(bindings)
+    def _owner_bindings(self, runtime):
+        bindings = runtime.identities.verified_chat_bindings(self.binding_provider)
+        return {peer: binding for peer, binding in bindings.items() if resolve_bili_identity(
+            runtime, self.access.bot, peer, authenticated=True, provider=self.binding_provider
+        ).role == BiliRole.OWNER}
 
-            await asyncio.to_thread(sync)
-        closed = await asyncio.to_thread(self.access.closed_dm_grants)
-        for peer, revision in closed:
+    async def _poll_owner_chats(self, runtime):
+        def sync():
+            bindings = self._owner_bindings(runtime)
+            self.access.sync_chat_bindings(bindings)
+            return bindings
+
+        bindings = await asyncio.to_thread(sync)
+        for peer, revision in await asyncio.to_thread(self.access.closed_dm_grants):
             await asyncio.to_thread(self.inbox.bind_grant, instance=self.instance, bot=self.access.bot,
                                     peer=peer, revision=revision)
-        grants = await asyncio.to_thread(self.access.dm_grants)
-        if respect_schedule:
-            self._peer_polls = {grant: self._peer_polls[grant] for grant in grants if grant in self._peer_polls}
-        for peer, revision in grants:
-            grant = (peer, revision)
-            due, delay = self._peer_polls.get(grant, (0, self.interval))
-            if respect_schedule and monotonic() < due:
-                continue
-            active = False
-            try:
-                active = await self._poll_peer(runtime, peer, revision)
-            except (OSError, ValueError, sqlite3.Error):
-                logger.warning("Bilibili DM conversation unavailable")
-            if respect_schedule:
-                delay = self.interval if active else min(self.idle_interval, delay * 2)
-                self._peer_polls[grant] = (monotonic() + delay, delay)
+        for peer, revision in await asyncio.to_thread(self.access.dm_grants):
+            if peer in bindings:
+                try:
+                    await self._poll_peer(runtime, peer, revision)
+                except (OSError, ValueError, sqlite3.Error):
+                    logger.warning("Bilibili owner DM conversation unavailable")
+
+    async def poll_once(self, runtime):
+        await self._poll_owner_chats(runtime)
         if self.binding_reader is not None:
             await self.poll_bindings(runtime)
 
@@ -173,7 +174,7 @@ class BiliDmService:
         return bool(re.fullmatch(r"[1-9][0-9]{0,23}", peer)) and peer != self.access.bot
 
     def binding_allowed(self, peer):
-        return not self.access.has_explicit_permissions(peer)
+        return not self.access.resolve(peer, authenticated=True)["revoked"]
 
     async def poll_bindings(self, runtime):
         address = self.binding_provider
@@ -213,7 +214,7 @@ class BiliDmService:
         if row is None:
             return None
         revision, binding = row
-        if binding and runtime.identities.verified_chat_bindings(self.binding_provider).get(peer) != binding:
+        if not binding or self._owner_bindings(runtime).get(peer) != binding:
             return None
         return revision
 

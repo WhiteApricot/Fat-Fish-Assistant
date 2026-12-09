@@ -9,7 +9,8 @@ import re
 
 from fat_fish.communication.model import key
 from fat_fish.external_platform.bili_comment_post import CommentIntent, WhaleCommentPublisher
-from fat_fish.external_platform.bili_reply_candidates import revalidate_reply_candidate
+from fat_fish.external_platform.bili_access import BiliRole
+from fat_fish.external_platform.bili_reply_candidates import public_reply_actor, revalidate_reply_candidate
 from fat_fish.external_platform.comment_publication import CommentPublication
 from fat_fish.external_platform.policy import Admission
 from fat_fish.external_platform.publication import PublicationStore
@@ -26,9 +27,10 @@ def public_video_commentable(evidence):
 
 
 class AutonomousComments:
-    def __init__(self, operations, settings):
+    def __init__(self, operations, settings, *, runtime=None):
         self.operations = operations
         self.settings = settings
+        self.runtime = runtime
 
     def mode(self):
         return self.settings.apply(Admission(authenticated=False)).mode
@@ -147,8 +149,18 @@ class AutonomousComments:
         ):
             return {"state": "insufficient_evidence"}
 
+        def current_actor():
+            runtime = self.runtime() if self.runtime is not None else None
+            return public_reply_actor(runtime, self.settings.path, bot, proof)
+
+        actor_state = await asyncio.to_thread(current_actor)
+        if actor_state is None or actor_state["revoked"]:
+            return {"state": "revoked"}
+        role = actor_state["role"]
+
         def still_authorized():
-            return (os.getenv("FFA_BILI_BOT_UID") == bot and authorize() and self.policy_revision() == revision)
+            return (os.getenv("FFA_BILI_BOT_UID") == bot and authorize() and self.policy_revision() == revision
+                    and (current := current_actor()) is not None and not current["revoked"] and current["role"] == role)
 
         if not await asyncio.to_thread(still_authorized):
             return {"state": "revoked"}
@@ -171,15 +183,12 @@ class AutonomousComments:
             return {"state": "evidence_changed"}
         operation = sha256(key("bot-reply", bot, target, intent.parent).encode()).hexdigest()
         actor = sha256(key("bot-reply-actor", bot, notice["author"]).encode()).hexdigest()
-        from fat_fish.external_platform.bili_poller import WhalePrivateReader
-
-        followed = False
-        try:
-            reader = WhalePrivateReader(tools=cli.parent, profile=os.getenv("FFA_BILI_WHALE_PROFILE_DIR"), bot=bot)
-            followed = await reader.bot_follows(peer=notice["author"])
-        except (OSError, ValueError, TypeError):
-            pass
-        limit = None if followed else (await asyncio.to_thread(self.settings.replies))["quota"]
+        limits = await asyncio.to_thread(self.settings.replies)
+        limit = None
+        if role == BiliRole.STRANGER:
+            limit = limits["stranger_replies_per_7d"]
+        elif role == BiliRole.ASSISTANT_USER:
+            limit = limits["assistant_user_replies_per_7d"]
         origin = key(message.conversation.storage_key, message.sender.subject)
         ledger = await asyncio.to_thread(PublicationStore, self.operations)
         service = CommentPublication(ledger, publisher)

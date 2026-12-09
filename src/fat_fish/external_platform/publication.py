@@ -347,7 +347,7 @@ class PublicationStore:
                   AND NOT EXISTS(SELECT 1 FROM publication_submission s WHERE s.id=publication.id)
             """, (owner, operation, version, digest, kind, folder, account, self.clock() - 60)).rowcount == 1
 
-    def claim_autonomous_comment(self, owner, operation, payload, *, revision, authorize, reply_actor=None, card_effect=False, stranger_limit=2):
+    def claim_autonomous_comment(self, owner, operation, payload, *, revision, authorize, reply_actor=None, card_effect=False, stranger_limit=3):
         """Reserve one authorized public comment or reply atomically with its rolling quota."""
         root, parent = payload.get("root"), payload.get("parent")
         if (type(revision) is not int or revision < 1 or payload.get("kind") != "bilibili_comment"
@@ -369,8 +369,8 @@ class PublicationStore:
                     return None
             elif reply_actor is not None:
                 if stranger_limit is not None:
-                    if type(stranger_limit) is not int or not 0 <= stranger_limit <= 20:
-                        raise ValueError("Invalid stranger reply quota")
+                    if type(stranger_limit) is not int or not 0 <= stranger_limit <= 100:
+                        raise ValueError("Invalid actor reply quota")
                     count = db.execute("""SELECT count(*) FROM publication_autonomous_reply c
                         JOIN publication p USING(id) WHERE c.account=? AND c.actor_hash=?
                         AND c.reserved>? AND p.state!='not_submitted'""",

@@ -272,7 +272,7 @@ class CommunicationRuntime:
                 return None
             return await submit()
 
-    def scoped_identity_invitation(self, event, admission, target, context, available, eligible, action):
+    def scoped_identity_invitation(self, event, admission, target, context, available, eligible, action, *, ttl=300):
         """Manage an exact-account challenge for a transport that polls specific peers."""
         current = self.authorize(event)
         if (event.conversation.kind is not ChatKind.PRIVATE or event.media or event.reply_to
@@ -292,7 +292,7 @@ class CommunicationRuntime:
             return "该账号尚未关联到当前身份。", None
         if previous is not None or not eligible():
             return "该账号已有身份或业务授权，请先在原渠道解除关联或请主人撤权。", None
-        return None, self.identities.invite(actor, actor, target, context=context)
+        return None, self.identities.invite(actor, actor, target, context=context, ttl=ttl)
 
     async def confirm_identity_proof(self, account, bot, context, digest, occurred, *, available, acknowledge):
         """Consume a verified private-transport proof and durably queue its receipt."""

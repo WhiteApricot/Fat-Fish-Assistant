@@ -41,32 +41,46 @@ class InteractionSettings:
                            (changed.revision, json.dumps(source, ensure_ascii=False), changed.revision))
             return changed
 
-    def replies(self, *, limit=None, authors=(), authorize=None):
+    def replies(self, *, stranger_limit=None, assistant_user_limit=None, authors=(), authorize=None, limit=None):
         import re
 
         with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
             db.execute("""CREATE TABLE IF NOT EXISTS interaction_replies (
-                id INTEGER PRIMARY KEY CHECK(id=1), quota INTEGER NOT NULL, authors TEXT NOT NULL
+                id INTEGER PRIMARY KEY CHECK(id=1), quota INTEGER NOT NULL, authors TEXT NOT NULL,
+                assistant_user_quota INTEGER NOT NULL DEFAULT 100
             )""")
-            if limit is None:
-                row = db.execute("SELECT quota,authors FROM interaction_replies WHERE id=1").fetchone()
-                return {"quota": row[0], "authors": json.loads(row[1])} if row else {"quota": 2, "authors": []}
-            if (type(limit) is not int or not 0 <= limit <= 20 or len(authors) > 30
+            if "assistant_user_quota" not in {column[1] for column in db.execute("PRAGMA table_info(interaction_replies)")}:
+                db.execute("ALTER TABLE interaction_replies ADD COLUMN assistant_user_quota INTEGER NOT NULL DEFAULT 100")
+            row = db.execute("SELECT quota,authors,assistant_user_quota FROM interaction_replies WHERE id=1").fetchone()
+            if limit is not None and stranger_limit is not None:
+                raise ValueError("Duplicate stranger reply limit")
+            if stranger_limit is None:
+                stranger_limit = limit
+            if stranger_limit is None and assistant_user_limit is None:
+                stranger, known, configured_authors = (row[0], row[2], json.loads(row[1])) if row else (3, 100, [])
+                return {"quota": stranger, "stranger_replies_per_7d": stranger,
+                        "assistant_user_replies_per_7d": known, "authors": configured_authors}
+            stranger = stranger_limit if stranger_limit is not None else row[0] if row else 3
+            known = assistant_user_limit if assistant_user_limit is not None else row[2] if row else 100
+            if (any(type(count) is not int or not 0 <= count <= 100 for count in (stranger, known))
+                    or len(authors) > 30
                     or len(set(authors)) != len(authors)
                     or any(not re.fullmatch(r"[1-9][0-9]{0,23}", uid) for uid in authors)):
                 raise ValueError("Invalid autonomous reply settings")
-            db.execute("BEGIN IMMEDIATE")
             if authorize is None or not authorize():
                 raise PermissionError("Owner authorization changed")
-            db.execute("""INSERT INTO interaction_replies VALUES (1, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET quota=excluded.quota,authors=excluded.authors""",
-                (limit, json.dumps(list(authors))))
+            db.execute("""INSERT INTO interaction_replies (id,quota,authors,assistant_user_quota) VALUES (1, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET quota=excluded.quota,authors=excluded.authors,
+                    assistant_user_quota=excluded.assistant_user_quota""",
+                (stranger, json.dumps(list(authors)), known))
             if db.execute("SELECT 1 FROM sqlite_schema WHERE name='interaction_policy'").fetchone():
                 db.execute("UPDATE interaction_policy SET revision=revision+1 WHERE id=1")
                 if db.execute("SELECT 1 FROM sqlite_schema WHERE name='interaction_source'").fetchone():
                     db.execute("""UPDATE interaction_source SET revision=revision+1
                                   WHERE revision=(SELECT revision-1 FROM interaction_policy WHERE id=1)""")
-            return {"quota": limit, "authors": list(authors)}
+            return {"quota": stranger, "stranger_replies_per_7d": stranger,
+                    "assistant_user_replies_per_7d": known, "authors": list(authors)}
 
     def source(self, revision):
         with closing(sqlite3.connect(self.path, timeout=5)) as db:

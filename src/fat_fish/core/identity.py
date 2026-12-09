@@ -114,6 +114,8 @@ class IdentityDirectory:
         invitation_fields = {row[1] for row in db.execute("PRAGMA table_info(invitations)")}
         if "context" not in invitation_fields:
             db.execute("ALTER TABLE invitations ADD COLUMN context TEXT")
+        if "issued_at" not in invitation_fields:
+            db.execute("ALTER TABLE invitations ADD COLUMN issued_at REAL")
 
     def require_native_access(self, provider):
         with self._native_access_lock:
@@ -397,6 +399,30 @@ class IdentityDirectory:
                 for platform, instance, subject in (json.loads(address),)
                 if (platform, instance) == (provider.platform, provider.instance)}
 
+    def verified_bilibili_identity(self, peer, provider=None):
+        """Return the Bilibili binding's current principal, role and active chat linkage."""
+        with self.transaction() as db:
+            address = Account(provider, peer).storage_key if provider is not None else None
+            blocked = db.execute("""
+                SELECT 1 FROM retired_accounts WHERE json_extract(address,'$[0]')='bilibili'
+                    AND json_extract(address,'$[2]')=? AND (? IS NULL OR address=?)
+            """, (peer, address, address)).fetchone()
+            rows = db.execute("""
+                SELECT b.principal_id, p.role, b.verification_method,
+                    EXISTS(SELECT 1 FROM identity_bindings c WHERE c.principal_id=b.principal_id
+                        AND c.revoked_at IS NULL AND json_extract(c.address,'$[0]') IN ('qq','lark'))
+                FROM identity_bindings b JOIN people p USING(principal_id)
+                WHERE b.revoked_at IS NULL AND json_extract(b.address,'$[0]')='bilibili'
+                    AND json_extract(b.address,'$[2]')=? AND (? IS NULL OR b.address=?)
+            """, (peer, address, address)).fetchall()
+        if blocked or any(role == Role.BLOCKED for _, role, _, _ in rows):
+            return None, Role.BLOCKED, False
+        verified = {(principal, Role(role), bool(linked)) for principal, role, method, linked in rows
+                    if method in {"adapter-invitation", "platform-link-code", "provider-owner-setup"}}
+        if len(verified) == 1:
+            return next(iter(verified))
+        return None, Role.BLOCKED if verified else Role.VISITOR, False
+
     def accounts_for(self, principal, provider):
         with self.transaction() as db:
             addresses = db.execute("""SELECT address FROM identity_bindings JOIN people USING(principal_id)
@@ -452,8 +478,10 @@ class IdentityDirectory:
         with self.transaction() as db:
             return db.execute("SELECT max(rowid) FROM identity_audit").fetchone()[0]
 
-    def invite(self, actor, existing, target, *, context=None):
+    def invite(self, actor, existing, target, *, context=None, ttl=300):
         """Authorize an exact target. Give the secret only to the intended recipient."""
+        if type(ttl) is not int or not 1 <= ttl <= 300:
+            raise ValueError("Invalid binding timeout")
         with self.transaction(write=True) as db:
             issuer, authority = self._lookup(db, actor)
             principal, role = self._lookup(db, existing)
@@ -475,9 +503,9 @@ class IdentityDirectory:
             db.execute("DELETE FROM invitations WHERE address=? AND issuer_address=? AND context IS ?",
                        (target.storage_key, actor.storage_key, context))
             db.execute("""
-                INSERT INTO invitations(digest,address,person,issuer,expires,issuer_address,context)
-                VALUES (?,?,?,?,?,?,?)
-            """, (self._digest(token), target.storage_key, principal, issuer, now + 300, actor.storage_key, context))
+                INSERT INTO invitations(digest,address,person,issuer,expires,issuer_address,context,issued_at)
+                VALUES (?,?,?,?,?,?,?,?)
+            """, (self._digest(token), target.storage_key, principal, issuer, now + ttl, actor.storage_key, context, now))
             self._audit(db, "binding-issued", target.storage_key, actor=actor.storage_key,
                         principal=self._lookup_identity(db, existing)[2])
             return token
@@ -590,12 +618,12 @@ class IdentityDirectory:
 
     def _confirm_exact_invitation(self, db, authenticated_target, digest, *, context=None, occurred=None,
                                   acknowledge=False):
-        row = db.execute("SELECT address, person, issuer, expires, issuer_address, context FROM invitations WHERE digest=?",
+        row = db.execute("SELECT address, person, issuer, expires, issuer_address, context, issued_at FROM invitations WHERE digest=?",
                          (digest,)).fetchone()
         now = self.clock()
         if (row is None or row[0] != authenticated_target.storage_key or row[3] <= now or row[5] != context
                 or (context is not None and not (type(occurred) in {int, float}
-                        and row[3] - 301 <= occurred <= now + 5))):
+                        and (row[6] if row[6] is not None else row[3] - 300) - 1 <= occurred <= now + 5))):
             raise PermissionError("Invalid or expired invitation")
         roles = dict(db.execute("SELECT id,role FROM people WHERE id IN (?,?)", (row[1], row[2])))
         minimum = Role.MEMBER if context is not None else Role.VISITOR

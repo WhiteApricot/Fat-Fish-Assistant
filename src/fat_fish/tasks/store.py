@@ -97,6 +97,11 @@ class TaskStore:
             db.execute("""CREATE TABLE IF NOT EXISTS external_explore_seen (
                 bot TEXT NOT NULL, url TEXT NOT NULL, task TEXT NOT NULL, PRIMARY KEY(bot,url)
             )""")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS external_account_reply_poll (
+                    account TEXT PRIMARY KEY, started REAL NOT NULL
+                )
+            """)
 
             db.execute("""
                 CREATE TABLE IF NOT EXISTS external_reply_watch (
@@ -494,6 +499,24 @@ class TaskStore:
                       AND lease_until>? AND expires>?
                 )
             """, (now, bot, revision, lease.task_id, lease.token, now, now)).rowcount == 1
+
+    def account_reply_poll_delay(self, lease, account, *, interval=300):
+        """Atomically reserve an actual account poll or return seconds until it can start."""
+        now = self.clock()
+        with self.transaction() as db:
+            if not db.execute("""
+                SELECT 1 FROM external_read_task WHERE id=? AND token=? AND state='leased'
+                    AND lease_until>? AND expires>?
+            """, (lease.task_id, lease.token, now, now)).fetchone():
+                return None
+            row = db.execute("SELECT started FROM external_account_reply_poll WHERE account=?", (account,)).fetchone()
+            if row is not None and (delay := row[0] + interval - now) > 0:
+                return delay
+            db.execute("""
+                INSERT INTO external_account_reply_poll VALUES (?, ?)
+                ON CONFLICT(account) DO UPDATE SET started=excluded.started
+            """, (account, now))
+            return 0
 
     def remember_watch_candidate(self, lease, bot, target, native_id):
         now = self.clock()

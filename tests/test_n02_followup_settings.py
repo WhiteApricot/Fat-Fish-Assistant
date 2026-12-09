@@ -98,6 +98,22 @@ class FollowupSettingsTests(unittest.TestCase):
                                          "created_at": time.time(), "values": []})
         self.assertEqual(request.command, ("webresearch", "global", "on"))
 
+    def test_desktop_reply_policy_keeps_named_user_quota_distinct_from_author_uids(self):
+        request = {"id": "2" * 32, "section": "reply-policy", "action": "save", "created_at": time.time()}
+        authors = [str(uid) for uid in range(40, 70)]
+        configured = SettingsRequest.parse({**request, "values": ["3", "users=100", *authors]})
+        self.assertEqual(configured.command, ("reply-policy", "save", "3", "users=100", *authors))
+        old = SettingsRequest.parse({**request, "values": ["3", "100"]})
+        self.assertEqual(old.command, ("reply-policy", "save", "3", "100"))
+        with self.assertRaises(ValueError):
+            SettingsRequest.parse({**request, "values": ["3", "users=100", *authors, "200"]})
+
+    def test_desktop_no_longer_accepts_individual_bilibili_access_actions(self):
+        request = {"id": "3" * 32, "section": "access", "created_at": time.time(), "values": ["42"]}
+        for action in ("refresh", "grant-read", "grant-dm", "grant-recommend", "revoke"):
+            with self.subTest(action=action), self.assertRaises(ValueError):
+                SettingsRequest.parse({**request, "action": action})
+
     def test_desktop_exploration_forwards_both_limits_and_accepts_older_forms(self):
         window = ["Asia/Taipei", "00:00", "24:00", "2026-12-31T20:30"]
         request = {"id": "1" * 32, "section": "schedule", "action": "on", "created_at": time.time()}
