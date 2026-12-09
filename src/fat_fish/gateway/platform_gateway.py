@@ -60,6 +60,7 @@ class _BiliPageContext:
     count: int
     heading: str
     search_request: str
+    failed: bool = False
     followups: tuple[MessageEvent, ...] = ()
 
 
@@ -183,8 +184,11 @@ class PlatformGateway:
         cutoff = time.monotonic() - 1800
         return [receipt for recorded, receipt in self._command_receipts.get(key, ()) if recorded > cutoff]
 
-    def _followup_receipts(self, key, text):
-        receipts = self._recent_commands(key)
+    def _followup_receipts(self, key, text, *, timed=False):
+        now = time.monotonic()
+        history = [(recorded, receipt) for recorded, receipt in self._command_receipts.get(key, ())
+                   if recorded > now - 1800]
+        receipts = [receipt for _, receipt in history]
         latest = [index for index, item in enumerate(receipts) if "正文已隐藏]" not in item][-2:]
         text = text.casefold()
         if (re.search(r"刚才|上一条|上一次|此前|之前|刚刚|\blast\b|\bprevious\b|\bjust now\b", text)
@@ -193,6 +197,8 @@ class PlatformGateway:
             if memory:
                 # Preserve the redacted memory receipt for this explicit request without replacing the latest safe result.
                 latest = sorted({memory[-1], *latest[-1:]})
+        if timed:
+            return [{"距本轮约几秒": int(now - history[index][0]), "回执": receipts[index]} for index in latest]
         return [receipts[index] for index in latest]
 
     def _record_command(self, key, words, result):
@@ -418,35 +424,44 @@ class PlatformGateway:
         chat, _, _ = await publication_context(self.context, event.unified_msg_origin, filter_recalled=filter_recalled)
         return chat
 
-    def _remember_bili_page(self, message, principal, task_id, snapshot):
+    def _remember_bili_page(self, message, principal, task_id, snapshot, *, delivered=True):
+        from fat_fish.external_platform.bili_search import RETRYABLE_SEARCH_ERRORS
+
         if message.conversation.kind is not ChatKind.PRIVATE:
             return
         scope = self._bili_page_scope(message, principal)
         result = snapshot.get("result") or {}
+        seed = snapshot.get("seed") or {}
+        failed = (snapshot["state"] == "failed" and result.get("error") in RETRYABLE_SEARCH_ERRORS
+                  and isinstance(seed.get("search"), str))
         if result.get("status") == "empty_page":
             self._bili_page_context.pop(scope, None)
-        if snapshot["state"] != "succeeded" or result.get("status") != "candidates" or not result.get("items"):
+        if not failed and (snapshot["state"] != "succeeded" or result.get("status") != "candidates"
+                           or not result.get("items")):
             return
         from fat_fish.gateway.quote_context import quote_text_digest
 
         text = "【系统】" + self._format_bili_discovery(snapshot)
-        page = result.get("page", 1)
+        page = result.get("page", seed.get("search_page", 1))
         if type(page) is not int or page < 1:
             return
         previous = self._bili_page_context.get(scope)
-        request = previous.search_request if previous is not None and page > 1 else message.text.strip()
+        request = seed.get("search") if failed else message.text.strip()
+        if not failed and previous is not None and page > 1:
+            request = previous.search_request
         if sensitive_information(request):
             request = ""
         now = time.monotonic()
         self._bili_page_context[scope] = _BiliPageContext(
-            expires=now + 300, task_id=task_id, source=message, digest=quote_text_digest(text),
-            delivered_at=now, page=page, count=len(result["items"]), heading=text.splitlines()[0], search_request=request[:200])
+            expires=now + 300, task_id=task_id, source=message, digest=quote_text_digest(text) if delivered else "",
+            delivered_at=now, page=page, count=len(result.get("items", ())), heading=text.splitlines()[0],
+            search_request=request[:200], failed=failed)
         self._bili_page_context.move_to_end(scope)
         if len(self._bili_page_context) > 128:
             self._bili_page_context.popitem(last=False)
 
     async def _natural_bili_page(self, runtime, message, principal, event=None):
-        from fat_fish.gateway.bili_search_intent import wants_next_bili_page
+        from fat_fish.gateway.bili_search_intent import wants_bili_search_retry, wants_next_bili_page
 
         scope = self._bili_page_scope(message, principal)
         previous = self._bili_page_context.get(scope)
@@ -471,7 +486,7 @@ class PlatformGateway:
             return None
         if message.reply_to:
             verify = getattr(slot.provider, "verify_private_bot_quote", None)
-            if verify is None or await verify(event, message) != (message.reply_to, previous.digest):
+            if not previous.digest or verify is None or await verify(event, message) != (message.reply_to, previous.digest):
                 remember_followup()
                 return None
         recalled = getattr(slot.provider, "is_recalled", None)
@@ -489,9 +504,11 @@ class PlatformGateway:
         command_scope = (principal, message.conversation.storage_key)
         receipts = tuple(receipt for recorded, receipt in self._command_receipts.get(command_scope, ())
                          if recorded > previous.delivered_at and not receipt.startswith("bili search："))[-2:]
-        if not await wants_next_bili_page(
+        classify = wants_bili_search_retry if previous.failed else wants_next_bili_page
+        label = "搜索失败状态" if previous.failed else "已送达回执"
+        if not await classify(
                 self.context, event.unified_msg_origin, text,
-                result={"已送达回执": previous.heading, "搜索请求": previous.search_request,
+                result={label: previous.heading, "搜索请求": previous.search_request,
                         "页码": previous.page, "候选数量": previous.count},
                 chat=chat, receipts=receipts, quoted=bool(message.reply_to)):
             remember_followup()
@@ -501,6 +518,8 @@ class PlatformGateway:
                 self._bili_page_context.pop(scope, None)
             return None
         if previous.expires > time.monotonic() and self._bili_page_context.get(scope) is previous:
+            if previous.failed:
+                event.set_extra("_ffa_bili_retry_search", True)
             return previous.task_id
         return None
 
@@ -623,6 +642,14 @@ class PlatformGateway:
                             if settled:
                                 await asyncio.to_thread(store.finish_discovery_reply, task_id)
                             return
+                        from fat_fish.external_platform.bili_search import RETRYABLE_SEARCH_ERRORS
+
+                        result = status.get("result") or {}
+                        if result.get("error") in RETRYABLE_SEARCH_ERRORS:
+                            latest = await asyncio.to_thread(tasks.latest_discovery, message, principal)
+                            if latest and latest["id"] == task_id:
+                                status = latest
+                                self._remember_bili_page(message, principal, task_id, status, delivered=False)
                         if await asyncio.to_thread(runtime.outbound_state, target, operation) is not None:
                             await asyncio.to_thread(store.finish_discovery_reply, task_id)
                             return
@@ -641,7 +668,6 @@ class PlatformGateway:
                                     await asyncio.to_thread(store.finish_discovery_reply, task_id)
                                     return
                                 slot.provider.observe(target, origin)
-                        result = status.get("result") or {}
                         if result.get("status") == "screenshot":
                             delivered = await self._deliver_bili_screenshot(
                                 runtime, tasks, message, principal, task_id, operation, result, allowed,
@@ -935,15 +961,21 @@ class PlatformGateway:
             tasks = self._start_external_reads()
             if args[-1] == "next":
                 origin = self._capture_discovery_origin(runtime, message)
+                expected = event.get_extra("_ffa_bili_expected_page") if hasattr(event, "get_extra") else None
+                retry = expected is not None and event.get_extra("_ffa_bili_retry_search")
+                submit = tasks.submit_search_retry if retry else tasks.submit_next_search
                 try:
-                    expected = event.get_extra("_ffa_bili_expected_page") if hasattr(event, "get_extra") else None
-                    task = await asyncio.to_thread(tasks.submit_next_search, message, admission.principal_id,
+                    task = await asyncio.to_thread(submit, message, admission.principal_id,
                                                    expected_task=expected, discovery_origin=origin)
                 except ValueError:
+                    if retry:
+                        return "这次搜索的状态已变化，无法按原请求重试。"
                     return "没有可继续的搜索页。可先用 /bili results 查看最近一次搜索。"
                 auto = self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task,
                                                   auto=origin is not None)
-                return None if auto else "下一页已入队。可用 /bili results 查看。"
+                if auto:
+                    return None
+                return "已重新搜索。可用 /bili results 查看。" if retry else "下一页已入队。可用 /bili results 查看。"
             cancelling = args[-1] == "cancel"
             snapshot = await asyncio.to_thread(tasks.latest_discovery, message, admission.principal_id,
                                                require_web=not cancelling)
@@ -4989,6 +5021,7 @@ class PlatformGateway:
                 return None
             await asyncio.to_thread(self.chat_settings.prepare, event, message, admission)
             event.set_extra("_ffa_recent_command_receipts", self._followup_receipts(receipt_key, message.text))
+            event.set_extra("_ffa_timed_program_receipts", self._followup_receipts(receipt_key, message.text, timed=True))
             event.set_extra("_ffa_command_intent_receipts", tuple(self._recent_commands(receipt_key)[-2:]))
             management_pending = None if pending and pending[1] in PENDING_PUBLICATION_ACTIONS else pending
             self._bind_management(runtime, message, admission, event, allowed, explicit_reminder, management_pending)

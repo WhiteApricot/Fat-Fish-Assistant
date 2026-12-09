@@ -15,7 +15,8 @@ from fat_fish.external_platform.dsh_evidence import CandidateChoice, permits_sum
 from fat_fish.integrations import bilibili_read
 from fat_fish.external_platform.dsh_sessions import SessionScope
 from fat_fish.external_platform.bili_search import (
-    MAX_SEARCH_PAGE, discover_videos, public_query, related_videos, search_videos, within_exploration_read_budget,
+    MAX_SEARCH_PAGE, RETRYABLE_SEARCH_ERRORS, discover_videos, public_query, related_videos, search_videos,
+    within_exploration_read_budget,
 )
 from fat_fish.persona.chat_settings import ChatSettings, feature_enabled
 from fat_fish.tasks.activity_window import due_slot, validate_window
@@ -192,6 +193,19 @@ class OwnerReadTasks:
         if type(page) is not int or not 1 <= page < MAX_SEARCH_PAGE:
             raise ValueError("No further search pages")
         return self._enqueue(message, principal, None, search=public_query(seed["search"]), search_page=page + 1,
+                             discovery_origin=discovery_origin)
+
+    def submit_search_retry(self, message, principal, *, expected_task, discovery_origin=None):
+        previous = self.latest_discovery(message, principal)
+        if not previous or previous["id"] != expected_task or previous["state"] != "failed":
+            raise ValueError("No matching failed search")
+        seed = previous["seed"]
+        page = seed.get("search_page", 1)
+        error = (previous["result"] or {}).get("error")
+        if (error not in RETRYABLE_SEARCH_ERRORS or not isinstance(seed.get("search"), str)
+                or type(page) is not int or not 1 <= page <= MAX_SEARCH_PAGE):
+            raise ValueError("Search cannot be retried")
+        return self._enqueue(message, principal, None, search=public_query(seed["search"]), search_page=page,
                              discovery_origin=discovery_origin)
 
     def submit_comments(self, message, principal, parent, *, page, sort):

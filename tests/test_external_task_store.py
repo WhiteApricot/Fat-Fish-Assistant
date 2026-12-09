@@ -925,6 +925,24 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(await restarted.scheduler.executor.run_once())
             second_page.assert_awaited_once_with("公开关键词", page=2)
             self.assertEqual(restarted.status(message, "owner-id", next_task)["result"]["page"], 2)
+            failure_event = replace(message, message_id="search-timeout")
+            failed_task = restarted.submit_search(failure_event, "owner-id", "另一个公开关键词")
+            with patch("fat_fish.tasks.owner_reads.search_videos", AsyncMock(return_value={
+                "status": "unavailable", "error": "tool_timeout",
+            })):
+                self.assertTrue(await restarted.scheduler.executor.run_once())
+            retry_event = replace(message, message_id="search-retry")
+            with self.assertRaises(ValueError):
+                restarted.submit_search_retry(retry_event, "owner-id", expected_task=next_task)
+            restarted.submit_search_retry(retry_event, "owner-id", expected_task=failed_task)
+            with patch("fat_fish.tasks.owner_reads.search_videos", AsyncMock(return_value={
+                "status": "unavailable", "error": "rate_limited",
+            })) as retry:
+                self.assertTrue(await restarted.scheduler.executor.run_once())
+            retry.assert_awaited_once_with("另一个公开关键词", page=1)
+            with self.assertRaises(ValueError):
+                restarted.submit_search_retry(replace(message, message_id="search-retry-again"), "owner-id",
+                                              expected_task=restarted.latest_discovery(message, "owner-id")["id"])
             with patch.dict("os.environ", {"FFA_BILI_BOT_UID": "43"}):
                 self.assertIsNone(restarted.latest_discovery(message, "owner-id"))
             anchor = "https://www.bilibili.com/video/BV11TCgz8EFb"

@@ -4,11 +4,25 @@ import unittest
 from unittest.mock import AsyncMock
 
 from fat_fish.gateway.bili_search_intent import (
-    classify_new_bili_search, is_new_bili_search_candidate, wants_next_bili_page,
+    classify_new_bili_search, is_new_bili_search_candidate, wants_bili_search_retry, wants_next_bili_page,
 )
 
 
 class BiliSearchIntentTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_search_retry_is_model_decided_in_conversation(self):
+        fn = AsyncMock(return_value=SimpleNamespace(completion_text="other"))
+        context = SimpleNamespace(get_using_provider_async=AsyncMock(
+            return_value=SimpleNamespace(text_chat=fn)))
+        failed = {"搜索请求": "DeepSeek Harness", "页码": 2, "搜索失败状态": "工具超时"}
+        text = "在 B 站搜这个"
+        self.assertFalse(await wants_bili_search_retry(context, "qq:private", text, result=failed,
+                                                        chat=("我们换个话题",)))
+        fn.return_value = SimpleNamespace(completion_text="retry")
+        self.assertTrue(await wants_bili_search_retry(context, "qq:private", text, result=failed,
+                                                       chat=("刚刚这次还没搜到",)))
+        self.assertEqual(json.loads(fn.await_args.kwargs["prompt"])["已核实失败的搜索"], failed)
+        self.assertIsNone(fn.await_args.kwargs["func_tool"])
+
     async def test_passes_bounded_recent_chat_and_verified_search_context(self):
         phrases = ("都不是我想看的 看下一页", "这批都翻完了，再给我看看后面搜到的")
         fn = AsyncMock(return_value=SimpleNamespace(completion_text="next"))

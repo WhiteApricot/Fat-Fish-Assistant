@@ -232,6 +232,28 @@ class BiliDiscoveryDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.tasks.status.assert_not_called()
         self.runtime.send.assert_not_awaited()
 
+    async def test_failed_search_stays_available_for_contextual_retry_when_delivery_is_unknown(self):
+        snapshot = {"id": "failed", "state": "failed", "seed": {"search": "公开关键词", "search_page": 2},
+                    "result": {"status": "unavailable", "error": "tool_timeout", "reason": "搜索超时"}}
+        self.tasks.status = Mock(return_value=snapshot)
+        self.tasks.latest_discovery = Mock(return_value=snapshot)
+        self.runtime.send.return_value = False
+        await self.gateway._deliver_bili_discovery(self.tasks, self.runtime, self.message, "principal", "failed")
+
+        event = SimpleNamespace(unified_msg_origin="qq:private:owner", set_extra=Mock())
+        classifier = AsyncMock(return_value=True)
+        followup = SimpleNamespace(**(vars(self.message) | {"text": "刚那次再试一下"}))
+        with patch("fat_fish.gateway.bili_search_intent.wants_bili_search_retry", classifier):
+            target = await self.gateway._natural_bili_page(self.runtime, followup, "principal", event)
+            self.assertEqual(target, "failed")
+            self.assertEqual(classifier.await_args.kwargs["result"]["搜索请求"], "公开关键词")
+            event.set_extra.assert_called_once_with("_ffa_bili_retry_search", True)
+
+            classifier.reset_mock()
+            followup.reply_to = "unverified-quote"
+            self.assertIsNone(await self.gateway._natural_bili_page(self.runtime, followup, "principal", event))
+            classifier.assert_not_awaited()
+
     @patch("fat_fish.gateway.bili_search_intent.wants_next_bili_page", new_callable=AsyncMock)
     async def test_natural_next_page_requires_same_owner_chat_and_delivered_search(self, classifier):
         snapshot = {"state": "succeeded", "result": {

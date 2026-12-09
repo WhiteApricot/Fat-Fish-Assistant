@@ -17,6 +17,8 @@ from fat_fish.memory.experience import contains_secret
 
 
 MAX_SEARCH_PAGE = 3
+SEARCH_TIMEOUT_SECONDS = 20
+RETRYABLE_SEARCH_ERRORS = frozenset({"tool_unavailable", "tool_timeout"})
 _SEARCH_FAILURES = {
     "bot_auth": "B 站 Bot 登录缺失或已失效，未执行搜索。",
     "bot_mismatch": "B 站 Bot 登录账号与配置不一致，未执行搜索。",
@@ -24,6 +26,7 @@ _SEARCH_FAILURES = {
     "rate_limited": "B 站请求受限或处于读取退避期，已暂停本次搜索。",
     "platform_rejected": "B 站拒绝了本次请求，未返回搜索结果。",
     "tool_unavailable": "B 站搜索工具暂不可用，未取得搜索结果。",
+    "tool_timeout": "B 站搜索等待超时，未取得结果。可以让我重试这次搜索。",
 }
 
 
@@ -182,7 +185,7 @@ async def search_videos(query, page=1):
             return _search_unavailable("bot_auth")
         bridge = Path(__file__).with_name("bili_search.mjs")
         run = _run_read_process(["node", str(bridge), str(cli.parent), account, str(page), query],
-                                cwd=cli.parent, env=whale_tool_environment(profile))
+                                cwd=cli.parent, env=whale_tool_environment(profile), timeout=SEARCH_TIMEOUT_SECONDS)
         if run.returncode or not 0 < len(run.stdout) < 65536:
             return None
         document = json.loads(run.stdout)
@@ -196,7 +199,9 @@ async def search_videos(query, page=1):
 
     try:
         result = await _finish_blocking_read(search)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        return _search_unavailable("tool_timeout")
+    except (OSError, ValueError):
         result = None
     return result or _search_unavailable()
 
