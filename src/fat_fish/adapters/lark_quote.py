@@ -1,6 +1,8 @@
 """Read an explicit Lark quote through the authenticated native SDK."""
 import asyncio
+import base64
 import json
+import re
 
 from fat_fish.gateway.quote_context import PublicationQuote, QUOTE_DEPTH, excerpt, with_neighbors
 from fat_fish.adapters.lark_forwards import get_items, read_forward
@@ -25,7 +27,45 @@ def _text(row):
     return ""
 
 
-async def quote_context(event, message, author_allowed, allowed=lambda: True):
+async def _publication_images(event, parent, allowed):
+    from lark_oapi.api.im.v1 import GetMessageResourceRequest
+
+    from fat_fish.external_platform.image_publication import MAX_PUBLICATION_IMAGES
+    from fat_fish.gateway.publication_image import _INPUT_LIMIT
+
+    try:
+        body = json.loads(parent.body.content)
+        if parent.msg_type == "image":
+            keys = [body.get("image_key")]
+        elif parent.msg_type == "post":
+            keys = [part.get("image_key") for line in body.get("content", ()) if isinstance(line, list)
+                    for part in line if isinstance(part, dict) and part.get("tag") == "img"]
+        else:
+            return ()
+        if (not 1 <= len(keys) <= MAX_PUBLICATION_IMAGES or not re.fullmatch(r"om_[A-Za-z0-9_-]+", parent.message_id)
+                or any(not isinstance(key, str) or not re.fullmatch(r"img_[A-Za-z0-9_-]{1,120}", key) for key in keys)):
+            return ()
+        api = event.bot.im.v1.message_resource
+        images = []
+        async with asyncio.timeout(5):
+            for key in keys:
+                if not await asyncio.to_thread(allowed):
+                    return ()
+                request = (GetMessageResourceRequest.builder().message_id(parent.message_id)
+                           .file_key(key).type("image").build())
+                result = await api.aget(request)
+                if not result.success() or result.file is None:
+                    return ()
+                raw = result.file.read(_INPUT_LIMIT + 1)
+                if not isinstance(raw, bytes) or not 1 <= len(raw) <= _INPUT_LIMIT:
+                    return ()
+                images.append("base64://" + base64.b64encode(raw).decode("ascii"))
+        return tuple(images) if await asyncio.to_thread(allowed) else ()
+    except (AttributeError, OSError, RuntimeError, TimeoutError, TypeError, ValueError):
+        return ()
+
+
+async def quote_context(event, message, author_allowed, allowed=lambda: True, *, image_visible=None):
     from lark_oapi.api.im.v1 import ListMessageRequest
 
     event.set_extra("_ffa_publication_quote", None)
@@ -59,11 +99,19 @@ async def quote_context(event, message, author_allowed, allowed=lambda: True):
     if not quote:
         return ""
     own_quote = _text(parent)
+    def quote_allowed():
+        return (allowed() and author_allowed(parent.sender.id)
+                and (image_visible is None or image_visible(chat, parent.message_id)))
+
+    images = ()
+    if (event.is_private_chat() and parent.sender.id == message.sender.subject
+            and event.get_extra("_ffa_publication_current_images") is not None):
+        images = await _publication_images(event, parent, quote_allowed)
     if parent.sender.id == message.sender.subject and own_quote and excerpt(own_quote):
         event.set_extra("_ffa_verified_own_quote", own_quote[:2500])
-    if event.is_private_chat() and own_quote and excerpt(own_quote):
+    if event.is_private_chat() and (images or own_quote and excerpt(own_quote)):
         event.set_extra("_ffa_publication_quote", PublicationQuote(
-            message.reply_to, own_quote[:1200], (), lambda: allowed() and author_allowed(parent.sender.id),
+            message.reply_to, own_quote[:1200], images, quote_allowed,
         ))
     bot = message.conversation.bot
 

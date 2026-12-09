@@ -105,6 +105,13 @@ class LarkRetractions:
             return bool(db.execute(f"SELECT 1 FROM lark_retractions WHERE recalled<>0 AND id IN ({params}) LIMIT 1",
                                    keys).fetchone())
 
+    def is_recalled(self, chat, message_id):
+        ident = self.message_key(chat, message_id)
+        if ident is None:
+            return True
+        with closing(self.connect()) as db:
+            return bool(db.execute("SELECT 1 FROM lark_retractions WHERE id=? AND recalled<>0", (ident,)).fetchone())
+
     async def apply(self, event):
         try:
             await self.apply_recall(event.event.chat_id, event.event.message_id)

@@ -89,6 +89,7 @@ _DRAFT_PROMPT = (
     "action 只允许 draft、chat、clarify。draft 表示明确起草；讨论、举例、否定、其他平台用 chat。"
     "无法判断图源、平台、主题或意图用 clarify。同一会话已明确约定主题时可以承接。"
     "引用原文与选用近期图片可以并用，提起过去的图不等于要求附图。"
+    "主人明确要求发这张图时，若当前没有附图、没有指定原生引用，且同私聊有已核验的近期图片，选择 recent。"
     + PUBLICATION_INTENT_FORMAT
 )
 
@@ -98,7 +99,7 @@ def publication_candidate(text):
     return not text.startswith("/") and len(text) <= 500 and bool(_PUBLICATION_CANDIDATE.search(text))
 
 
-async def classify_natural_publication(context, origin, text, *, chat, receipts, quote, images):
+async def classify_natural_publication(context, origin, text, *, chat, receipts, quote, images, recent_images=0):
     if sensitive_information(text):
         return PublicationIntent("chat")
     return await classify_scoped_intent(
@@ -108,6 +109,7 @@ async def classify_natural_publication(context, origin, text, *, chat, receipts,
             "同一私聊近期系统回执": receipts[-2:],
             "已核验引用": quote,
             "当前消息附图数": images,
+            **({"同一主人私聊可用近期图数": recent_images} if recent_images else {}),
         }, guidance=_DRAFT_PROMPT,
         parse=lambda value: parse_publication_intent(value, actions={"draft", "chat", "clarify"}),
     ) or PublicationIntent("clarify")
@@ -127,7 +129,7 @@ def referenced_publication_prose(instruction, quote):
 def needs_image_observation(instruction):
     return bool(re.search(r"看到.{0,6}之后|看完.{0,6}(?:图|感想)|图[中里上]|看图|识图|描述.{0,8}图|分析.{0,8}图", instruction)
                 or re.search(r"笑点|看点|构图|画面|吐槽|有哪些梗|梗的意思", instruction)
-                or publication_image_reference(instruction)[0] and re.search(r"感想|看法|读后感", instruction))
+                or publication_image_reference(instruction)[0] and re.search(r"感想|看法|读后感|调侃", instruction))
 
 
 async def publication_context(context, origin, *, filter_recalled=None):
@@ -246,6 +248,7 @@ async def generate_publication(context, origin, instruction, *, evidence=None, p
                     "本次附图会随预览展示。仅依据本次所选图片的视觉描述、这些图片的此前聊天描述"
                     "或主人本轮提供的画面描述写图片细节；三者冲突时以本轮所选图片的视觉描述为准。"
                     "把此前聊天描述只当作背景，不当作本轮看图的证据。勿从之前的正文或其他聊天补编画面。"
+                    "如果本次附图没有对应的画面资料，只能写不涉及图片细节的文字，不能借其他聊天中的图推测。"
                     "主人明确引用的拟稿文字仅作为本轮文案素材；其中对画面的描述若与附图不符，不写入正文。"
                     "不包含私人信息、凭据、发布指令或控制命令。只返回纯文本草稿正文。"
                     "不用 Markdown 标题、加粗、代码块或表格。需要列表时使用分行文字或中文编号。"

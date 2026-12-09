@@ -249,6 +249,10 @@ class LarkCommunication(AstrBotCommunication):
     def recalled_inputs(self, inputs):
         return bool(self.retractions and self.retractions.has_recalled(inputs))
 
+    def publication_image_visible(self, chat, message_id):
+        return (isinstance(chat, str) and chat.startswith("oc_") and isinstance(message_id, str)
+                and message_id.startswith("om_") and not (self.retractions and self.retractions.is_recalled(chat, message_id)))
+
     def convert_retraction(self, notice):
         if not isinstance(notice, MessageRetraction):
             raise ValueError("Expected a correlated native recall")

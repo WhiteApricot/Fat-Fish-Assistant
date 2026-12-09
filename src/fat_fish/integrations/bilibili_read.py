@@ -526,7 +526,7 @@ def _danmaku_hotspots(rows, duration):
     ]
 
 
-def project_danmaku(payload, cid, duration=None, *, hotspots=False):
+def project_danmaku(payload, cid, duration=None, *, hotspots=False, spread=False):
     """Consume a bounded XML snapshot tied to the verified first part."""
     unavailable = {"status": "unavailable", "scope": "first_part"}
     if not isinstance(payload, dict) or not cid or payload.get("cid") != cid:
@@ -557,9 +557,12 @@ def project_danmaku(payload, cid, duration=None, *, hotspots=False):
             continue
         if hotspots:
             timed_rows.append((timestamp, row.text[:200]))
-        if len(items) < limit:
+        if spread or len(items) < limit:
             items.append({"time_seconds": timestamp,
                           "text": _SENSITIVE_URL.sub("[已隐藏授权链接]", row.text)[:200]})
+    if spread and len(items) > 32:
+        items.sort(key=lambda item: item["time_seconds"])
+        items = [items[index * (len(items) - 1) // 31] for index in range(32)]
     timestamps = [item["time_seconds"] for item in items]
     return {"status": "sampled" if items else ("unavailable" if rows else "empty_snapshot"),
             "scope": "first_part", "cid": cid, "received": len(rows), "invalid": invalid, "items": items,
@@ -714,20 +717,24 @@ def _video_tool_context(reference, cli):
     return (tool, home, uid), None
 
 
-async def read_public_comments(reference, tool, target):
+async def read_public_comments(reference, tool, target, *, expanded=False):
 
     def read_page():
         bridge = Path(__file__).parent.parent / "external_platform" / "bili_dynamic_comments.mjs"
         with tool_scratch("ffa-bili-dynamic-comments-") as home:
             result = _run_read_process(["node", str(bridge), str(tool.parent), reference.native_id,
-                                        target["oid"], str(target["type"])],
+                                        target["oid"], str(target["type"]), *(["20"] if expanded else [])],
                                        cwd=home, env=whale_public_tool_environment(home))
+        if result.returncode == 5:
+            raise BiliTrafficPaused("Public comments restricted")
         if result.returncode or len(result.stdout) > 64000:
             return None
         return project_comment_page(json.loads(result.stdout), reference, target["oid"], page=1, sort="hot")
 
     try:
         evidence = await _finish_blocking_read(read_page)
+    except BiliTrafficPaused:
+        return {"status": "blocked", "reason": "B 站当前限制公开评论读取"}
     except (OSError, ValueError, subprocess.TimeoutExpired):
         evidence = None
     return ({**evidence, "comment_target": target, "authentication": "anonymous",
@@ -1148,6 +1155,8 @@ def read_public_video_part(reference, part, *, include_incomplete=False):
         return {"subtitle_read": "source_unverified"}
     try:
         result = _read_public_video_track(cli, reference, part)
+        if result.returncode == 4:
+            return {"subtitle_read": "cooldown"}
         if result.returncode or not 0 < len(result.stdout) <= 150_000:
             return {"subtitle_read": "unavailable"}
         payload = json.loads(result.stdout)
@@ -1182,8 +1191,8 @@ def read_public_video(reference, read_subtitles=False, *, subtitle_catalog=False
     with tool_scratch("ffa-bili-public-video-") as scratch:
         result = _run_read_process(["node", str(bridge), str(cli.parent), reference.native_id],
                                    cwd=scratch, env=whale_public_tool_environment(scratch))
-    if subtitle_catalog and result.returncode == 4:
-        return {"subtitle_catalog": "blocked"}
+    if result.returncode == 4:
+        return {"subtitle_catalog": "blocked"} if subtitle_catalog else _video_failure("rate_limited")
     if result.returncode or not 0 < len(result.stdout) <= 400_000:
         return _video_failure("read_unavailable")
     document = json.loads(result.stdout)

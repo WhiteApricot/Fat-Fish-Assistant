@@ -407,6 +407,8 @@ class PlatformGateway:
         from fat_fish.external_platform.bili_search import format_search_result, format_video_candidates
 
         result = snapshot["result"]
+        if snapshot.get("purpose") == "exploration":
+            return PlatformGateway._format_bili_task_status(snapshot)
         if not result:
             return f"候选查询状态：{snapshot['state']}。"
         if result.get("purpose") == "chat_media":
@@ -420,6 +422,91 @@ class PlatformGateway:
 
             return format_creator_activity(result)
         return format_search_result(result) or result.get("reason") or "B 站候选查询暂不可用。"
+
+    @staticmethod
+    def _format_bili_task_status(snapshot):
+        state = snapshot["state"]
+        result = snapshot["result"] or {}
+        exploration = snapshot.get("purpose") == "exploration"
+        subject = "探索" if exploration else "任务"
+        if result.get("reason") == "waiting_for_verified_teardown":
+            return f"{subject}正在等待上一段处理清理完成。"
+        pending = {"queued": "正在排队", "leased": "正在处理", "cancelling": "正在取消",
+                   "cancelled": "已取消", "expired": "已过期"}
+        if state in pending:
+            return f"{subject}{pending[state]}。"
+        kind = result.get("status")
+        if kind == "empty_page" and not result.get("creator"):
+            return "本页没有可展示的结果。"
+        if result.get("creator") or kind in {"related", "candidates"}:
+            return PlatformGateway._format_bili_discovery({**snapshot, "purpose": None})
+        if result.get("purpose") == "chat_media":
+            from fat_fish.integrations.web_search import format_bili_chat_media
+
+            return format_bili_chat_media(result)
+
+        def safe_text(value, limit):
+            if not isinstance(value, str) or sensitive_information(value):
+                return ""
+            return bili_plain_text(value).strip()[:limit]
+
+        reasons = {
+            "no_public_subtitle_catalog": "候选没有可读取的公开字幕，本次没有记录为已读。",
+            "candidates_exceed_read_budget": "候选超出了本次可用的阅读范围。",
+            "subtitle_catalog_blocked": "B 站暂时限制了字幕读取。",
+            "subtitle_catalog_unavailable": "暂时无法核实公开字幕。",
+            "exploration_evidence_unavailable": "没有取得足够的公开视频资料。",
+            "source_already_explored": "这一条已探索过。",
+            "no_suitable_candidate": "没有找到合适的公开内容。",
+            "invalid_choice": "没有找到可核验的候选。",
+            "runtime_unavailable": "任务环境暂不可用。",
+            "timeout": "本次处理超时。",
+            "revoked": "当前授权已变化。",
+        }
+        raw_reason = result.get("reason")
+        reason = reasons.get(raw_reason, "") if isinstance(raw_reason, str) else ""
+        if (not reason and isinstance(raw_reason, str) and re.match(r"[\u4e00-\u9fff]", raw_reason)
+                and not any(mark in raw_reason for mark in ("{", "}", "\n", "\r"))):
+            reason = safe_text(raw_reason, 160)
+        if kind in {"skipped", "paused", "revoked"}:
+            label = {"skipped": "已跳过", "paused": "已暂停", "revoked": "因授权变化停止"}[kind]
+            return f"本次{subject}{label}。" + reason
+        if state == "failed" or kind == "unavailable":
+            return f"{subject}未完成。" + (reason or "暂时没有取得可用资料。")
+        labels = {"partial": "已取得部分资料", "complete": "已完成读取", "screenshot": "已取得截图",
+                  "present": "已在收藏夹中", "absent": "不在收藏夹中",
+                  "track_unavailable": "没有可用的字幕轨道", "empty_window": "该时间段没有字幕"}
+        title = safe_text((result.get("metadata") or {}).get("title"), 100)
+        lines = [f"{subject}{labels.get(kind, '已完成')}。" + (f"《{title}》" if title else "")]
+        if kind == "tracks_listed":
+            codes = [item for item in result.get("available_languages", ())[:24]
+                     if isinstance(item, str) and re.fullmatch(r"[A-Za-z0-9-]{1,24}", item)]
+            lines.append("可用字幕语种：" + ("、".join(codes) if codes else "暂无") + "。")
+        summary = result.get("summary") or {}
+        if excerpt := safe_text(summary.get("text") if summary.get("status") == "generated" else result.get("text"), 800):
+            lines.append(excerpt)
+        for item in result.get("items", [])[:8]:
+            if not isinstance(item, dict) or not (text := safe_text(item.get("text"), 170)):
+                continue
+            ident = item.get("id") or item.get("comment_id")
+            suffix = f"（评论编号 {ident}）" if isinstance(ident, str) and re.fullmatch(r"[1-9][0-9]{0,31}", ident) else ""
+            lines.append("· " + text + suffix)
+        subtitles = result.get("subtitles") or {}
+        for cue in subtitles.get("sample", [])[:8]:
+            start, stop = cue.get("start_seconds"), cue.get("end_seconds")
+            if (type(start) in {int, float} and type(stop) in {int, float} and 0 <= start <= stop <= 1_000_000
+                    and (text := safe_text(cue.get("text"), 150))):
+                lines.append(f"{start:g}–{stop:g} 秒　{text}")
+        from fat_fish.integrations.bilibili_read import resolve
+
+        source = (result.get("source") or {}).get("url")
+        if isinstance(source, str) and (reference := resolve(source)) and reference.url == source:
+            lines.append(reference.url)
+        if exploration and kind == "partial":
+            lines.append("这些是部分证据，暂不记为完整读过。")
+        if exploration and result.get("experience") == "accepted":
+            lines.append("已记录这次阅读。")
+        return "\n".join(lines)[:1600]
 
     @staticmethod
     def _bili_page_scope(message, principal):
@@ -953,16 +1040,21 @@ class PlatformGateway:
             config = plan["config"]
             return (f"B 站定时探索修订 {plan['revision']}，每日 {config['starts']}–{config['stops']} "
                     f"（{config['timezone']}，{format_expiry(config['expires'], ZoneInfo(config['timezone']))}），每天最多探索 {config.get('quota', 1)} 条。"
-                    + (f"本轮任务 {plan['latest'][0]}（{plan['latest'][1]}）。" if plan["latest"] else ""))
+                    + ("今天已有探索安排。" if plan["latest"] else ""))
         if args[:1] == ("explore",) and len(args) <= 2:
             tasks = self._start_external_reads()
+            origin = (self._capture_discovery_origin(runtime, message)
+                      if message.conversation.provider.platform in {"qq", "lark"} else None)
             try:
                 target = args[1] if len(args) == 2 else None
-                task = await asyncio.to_thread(tasks.submit_exploration, message, admission.principal_id, target)
+                task = await asyncio.to_thread(tasks.submit_exploration, message, admission.principal_id, target,
+                                               discovery_origin=origin)
             except ValueError:
                 return "探索需要启用肥鱼助手的自主兴趣和 DeepSeek Harness。可附一个已授权探索的 B 站公开视频或动态链接。"
-            tasks.scheduler.notify()
-            return f"探索已入队：{task}。使用 /bili status {task} 查看。"
+            auto = self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task,
+                                              auto=origin is not None)
+            return ("已安排探索，完成后会在这里告诉你。"
+                    if auto else "已安排探索，可发送 /bili status 查看进度。")
         if len(args) >= 2 and args[0] == "search":
             tasks = self._start_external_reads()
             origin = self._capture_discovery_origin(runtime, message)
@@ -1114,7 +1206,7 @@ class PlatformGateway:
                 return "请提供当前私聊已完成的视频任务 ID、页码 1–3 和可选排序 hot 或 time。"
             tasks.scheduler.notify()
             return f"评论页已入队：{task}。使用 /bili status {task} 查看。"
-        if len(args) == 2 and args[0] in {"read", "status", "cancel"}:
+        if args == ("status",) or (len(args) == 2 and args[0] in {"read", "status", "cancel"}):
             tasks = self._start_external_reads()
             if args[0] == "read":
                 from fat_fish.integrations.bili_shortlink import expand_bilibili_shortlink
@@ -1146,23 +1238,11 @@ class PlatformGateway:
                 accepted = await asyncio.to_thread(tasks.cancel, message, admission.principal_id, args[1])
                 return ("已接受取消，运行中的读取会先清理再释放执行槽。"
                         if accepted else "当前会话没有可取消的该任务。")
-            status = await asyncio.to_thread(tasks.status, message, admission.principal_id, args[1])
+            status = await asyncio.to_thread(tasks.status, message, admission.principal_id,
+                                           args[1] if len(args) == 2 else None)
             if status is None:
-                return "当前会话没有可见的该任务。"
-            if status["result"] is None:
-                return f"任务状态：{status['state']}。"
-            result = status["result"]
-            if result.get("status") == "related":
-                from fat_fish.external_platform.bili_search import format_video_candidates
-
-                return format_video_candidates(result["items"], "B 站相关视频候选\n来源：" + result["anchor"])
-            if result.get("creator"):
-                from fat_fish.external_platform.bili_creator_activity import format_creator_activity
-
-                return format_creator_activity(result)
-            data = json.dumps(result, ensure_ascii=False)
-            suffix = "\n（回执截断）" if len(data) > 1600 else ""
-            return f"任务状态：{status['state']}。\n{data[:1600]}{suffix}"
+                return "当前私聊没有可查看的探索。" if len(args) == 1 else "当前会话没有可见的该任务。"
+            return self._format_bili_task_status(status)
 
         if args not in {(), ("interact",), *(("interact", mode) for mode in ("on", "off", "restricted", "full"))}:
             return "用法：/bili interact [full|restricted|off]、/bili read <链接>、/bili search <公开关键词>、/bili comments <视频任务 ID> <页码> [hot|time]、/bili thread <样本任务 ID> <根评论 ID> <页码>、/bili subtitles <视频任务 ID> <分 P> <语言>、/bili creator <任务 ID>、/bili <reply-candidates|reply-auto> <任务 ID>、/bili reply-watch、/bili favorite-status <视频任务 ID>、/bili <frames|media> <视频任务 ID>、/bili <transcribe|vision> <视频任务 ID> allow-upload、/bili status <任务 ID>、/bili cancel <任务 ID>、/bili feedback <B 站链接> <评价>、/bili policy"
@@ -1974,6 +2054,7 @@ class PlatformGateway:
         decision = await pending_publication_followup(
             self.context, event.unified_msg_origin, text, preview=preview, chat=chat, receipts=receipts,
             quote=quote_material, quoted=verified_quote, images=len(message.media), deleting=deleting, preparing=preparing,
+            recent_images=await asyncio.to_thread(self._recent_publication_images.count, (actor, room)),
         )
         action = decision.action
         logger.info("FFA Bilibili publication follow-up classified as %s", action)
@@ -2036,7 +2117,7 @@ class PlatformGateway:
                     return "引用的原消息所含图片数量与本次要求不符，请重新发送要使用的图片。"
                 recent = quote.images
             else:
-                recent = self._recent_publication_images.resolve(photo_scope, count)
+                recent = await asyncio.to_thread(self._recent_publication_images.resolve, photo_scope, count)
             if not recent:
                 return "当前私聊里没有足够的近期图片，请重新发送要附的图。"
         prior = self.pending.peek(actor, room)
@@ -2070,6 +2151,7 @@ class PlatformGateway:
             attachments = len(previous["payload"].get("media") or ())
         observation = self._recent_publication_images.observation(photo_scope, refs) if refs else None
         photo_inputs = self._recent_publication_images.source_inputs(photo_scope, refs)
+        photo_guards = self._recent_publication_images.source_guards(photo_scope, recent)
         if observation is not None:
             photo_inputs += observation.inputs
         slot = getattr(runtime, "connections", {}).get(message.conversation.provider)
@@ -2102,6 +2184,7 @@ class PlatformGateway:
             return (allowed() and self.pending.peek(actor, room) == preparing
                     and (quote is None or quote.allowed())
                     and all(verify() for _, verify in nearby)
+                    and all(verify() for verify in photo_guards)
                     and (observation is None or self._recent_publication_images.current(observation))
                     and not (is_recalled and any(is_recalled(item) for item in photo_inputs)))
 
@@ -4843,6 +4926,8 @@ class PlatformGateway:
                         publication_followup = await classify_natural_publication(
                             self.context, event.unified_msg_origin, message.text.strip(), chat=chat, receipts=receipts,
                             quote=quote_material, images=len(message.media),
+                            recent_images=await asyncio.to_thread(self._recent_publication_images.count,
+                                                                  (actor, message.conversation.storage_key)),
                         )
                         if self.pending.peek(actor, message.conversation.storage_key) != pending:
                             publication_followup = "changed"
@@ -4904,7 +4989,7 @@ class PlatformGateway:
                         ):
                             words = ["/bili", "search", query]
 
-            if (private and admission.role == Role.OWNER and message.conversation.provider.platform == "qq"
+            if (private and admission.role == Role.OWNER and message.conversation.provider.platform in {"qq", "lark"}
                     and message.media and all(part.kind == "image" for part in message.media)
                     and not event.get_extra("_ffa_material") and not message.reply_to
                     and await asyncio.to_thread(allowed)):
@@ -4915,7 +5000,19 @@ class PlatformGateway:
                     actor = (admission.principal_id, message.sender.storage_key)
                     photo_scope = (actor, message.conversation.storage_key)
                     source_inputs = tuple(item.message for item in turn.items) if turn else (source_message,)
-                    self._recent_publication_images.remember(photo_scope, message.event_id, refs, source_inputs)
+                    platform = message.conversation.provider.platform
+                    source_guard = None
+                    if platform == "lark":
+                        visible = getattr(slot.provider, "publication_image_visible", None)
+                        native_chat = getattr(getattr(event.message_obj, "raw_message", None), "chat_id", None)
+                        source_id = message.message_id
+                        if callable(visible):
+                            source_guard = lambda: visible(native_chat, source_id)
+                        else:
+                            source_guard = lambda: False
+                        source_inputs = tuple(replace(item, media=()) for item in source_inputs)
+                    self._recent_publication_images.remember(photo_scope, message.event_id, refs, source_inputs,
+                                                            platform=platform, source_allowed=source_guard)
                     publication_photo_candidate = (photo_scope, refs, source_inputs)
                     event.set_extra("_ffa_publication_photo_count", len(refs))
             if request is not None and private:

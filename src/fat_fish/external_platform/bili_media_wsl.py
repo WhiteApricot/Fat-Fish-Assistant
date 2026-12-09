@@ -41,8 +41,13 @@ def configuration():
     return distro, uid, str(ffmpeg), digest, str(bwrap), wrapper_digest
 
 
-def read_task_budget(payload):
-    if sys.platform != "win32" or not _MEDIA_FIELDS.intersection(payload) or configuration() is None:
+def read_task_budget(payload, checkpoint=None):
+    evidence = (checkpoint or {}).get("context_evidence", {})
+    metadata = evidence.get("metadata", {})
+    duration = metadata.get("duration_seconds")
+    exploration_sample = ({"comments", "danmaku"} <= evidence.keys() and "local_media" not in evidence
+                          and len(metadata.get("parts", ())) == 1 and type(duration) is int and 1 <= duration <= 90)
+    if sys.platform != "win32" or not (_MEDIA_FIELDS.intersection(payload) or exploration_sample) or configuration() is None:
         return None
     # Include download, client launch, Windows Job teardown and the independent guest control call.
     seconds = PUBLIC_MEDIA_DOWNLOAD_SECONDS + _WSL_MEDIA_TIMING.slice + _WSL_MEDIA_TIMING.cleanup_reserve

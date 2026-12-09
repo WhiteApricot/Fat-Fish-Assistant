@@ -800,13 +800,18 @@ class TaskStore:
         with closing(sqlite3.connect(self.path, timeout=5)) as db:
             db.row_factory = sqlite3.Row
             row = db.execute("""
-                SELECT state,result,lease_until,payload FROM external_read_task WHERE namespace=? AND id=?
+                SELECT state,result,lease_until,payload FROM external_read_task WHERE namespace=?
+                AND (id=? OR (? IS NULL AND json_type(payload,'$.exploration')='object'
+                             AND json_type(payload,'$.exploration.schedule') IS NULL))
                 AND (expires>? OR state IN ('leased','cancelling'))
-            """, (namespace, task_id, now)).fetchone()
+                ORDER BY created DESC,rowid DESC LIMIT 1
+            """, (namespace, task_id, task_id, now)).fetchone()
         if row is None:
             return None
-        if account_current is not None and not account_current(json.loads(row["payload"])):
+        seed = json.loads(row["payload"])
+        if account_current is not None and not account_current(seed):
             return {"state": "expired", "result": {"reason": "platform_account_changed"}}
+        scope = {"purpose": "exploration"} if "exploration" in seed else {}
         if row["state"] in {"leased", "cancelling"} and row["lease_until"] <= now:
-            return {"state": row["state"], "result": {"reason": "waiting_for_verified_teardown"}}
-        return {"state": row["state"], "result": json.loads(row["result"]) if row["result"] else None}
+            return {**scope, "state": row["state"], "result": {"reason": "waiting_for_verified_teardown"}}
+        return {**scope, "state": row["state"], "result": json.loads(row["result"]) if row["result"] else None}

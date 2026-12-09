@@ -65,13 +65,15 @@ def private_media_directory(workspace):
         raise PermissionError("Private media workspace required")
 
 
-async def read_video_frames(target, *, cid, duration, include_audio=False):
+async def read_video_frames(target, *, cid, duration, include_audio=False, public_workspace=None):
     reference = resolve(target)
     if (not media_tools_configured() or reference is None or reference.kind != "video"
             or not reference.native_id.startswith("BV") or not isinstance(cid, str)
             or not re.fullmatch(r"[1-9][0-9]{0,23}", cid) or type(duration) is not int or not 1 <= duration <= 90):
         return {"status": "unavailable", "reason": "不支持当前视频、分 P 或安全媒体配置"}
     try:
+        if public_workspace is not None:
+            return await _finish_blocking_read(_capture_public, reference, cid, duration, include_audio, public_workspace)
         return await _finish_blocking_read(_capture, reference, cid, duration, include_audio)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return {"status": "unavailable", "reason": "未取得预算内的视频画面样本"}
@@ -134,7 +136,7 @@ def _capture(reference, cid, duration, include_audio):
     if sys.platform == "win32":
         if not profile.is_absolute():
             raise ValueError("Absolute private media runtime path required")
-        return _capture_windows(reference, cid, duration, include_audio, profile.resolve(strict=True) / "ffa-media")
+        return _capture_public(reference, cid, duration, include_audio, profile.resolve(strict=True) / "ffa-media")
     if (not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file()
             or not profile.is_absolute() or not (profile / ".bili-ai" / "credentials.json").is_file()
             or not re.fullmatch(r"[1-9][0-9]{0,23}", uid)):
@@ -207,7 +209,7 @@ def make_storyboard(images, *, quality=75):
     return result.getvalue()
 
 
-def _capture_windows(reference, cid, duration, include_audio, workspace):
+def _capture_public(reference, cid, duration, include_audio, workspace):
     from fat_fish.external_platform.bili_public_media import capture_public_media
 
     def extract(launcher, source, scratch, env):

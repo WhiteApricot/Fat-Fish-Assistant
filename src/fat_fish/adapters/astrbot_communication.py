@@ -199,7 +199,8 @@ class AstrBotCommunication:
             return
         from fat_fish.adapters.lark_quote import quote_context
 
-        quote = await quote_context(event, message, author_allowed, allowed)
+        quote = await quote_context(event, message, author_allowed, allowed,
+                                    image_visible=getattr(self, "publication_image_visible", None))
         if not allowed():
             raise PermissionError("Quote authorization revoked")
         if not quote:

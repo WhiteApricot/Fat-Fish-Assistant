@@ -5,6 +5,7 @@ import base64
 import binascii
 from collections import OrderedDict
 from dataclasses import dataclass
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 import re
@@ -19,6 +20,7 @@ from fat_fish.integrations.text_files import fetch_bytes
 from fat_fish.memory.experience import sensitive_information
 
 _INPUT_LIMIT = 3 * 1024 * 1024
+_RECENT_INPUT_LIMIT = 16 * 1024 * 1024
 _QQ_CDN_DOMAINS = ("qpic.cn", "gtimg.cn", "multimedia.nt.qq.com.cn")
 
 
@@ -38,6 +40,15 @@ def native_publication_images(event):
                  for part in event.get_messages() if type(part).__name__ == "Image")
 
 
+def _is_native_lark_image(reference):
+    return (reference.startswith("base64://")
+            and 12 <= len(reference) <= (_INPUT_LIMIT + 2) // 3 * 4 + len("base64://"))
+
+
+def _observation_key(scope, references):
+    return scope, tuple(sha256(ref.encode()).digest() if ref.startswith("base64://") else ref for ref in references)
+
+
 @dataclass(frozen=True)
 class ImageObservation:
     expires: float
@@ -53,22 +64,31 @@ class RecentPublicationImages:
         self.observations = OrderedDict()
         self.drafts = OrderedDict()
 
-    def remember(self, scope, event, references, inputs=()):
+    def remember(self, scope, event, references, inputs=(), *, platform="qq", source_allowed=None):
+        admit = {"qq": _qq_image_url, "lark": _is_native_lark_image}.get(platform)
         if (not 1 <= len(references) <= MAX_PUBLICATION_IMAGES
-                or any(not isinstance(ref, str) or not _qq_image_url(ref) for ref in references)):
+                or admit is None or any(not isinstance(ref, str) or not admit(ref) for ref in references)):
             return
         now = self.clock()
         visible = [row for row in self.rooms.get(scope, ()) if row[0] > now]
         if any(row[1] == event for row in visible):
             return
-        self.rooms[scope] = (*visible[-2:], (now + 900, event, references, tuple(inputs)))
+        self.rooms[scope] = (*visible[-2:], (now + 900, event, references, tuple(inputs), source_allowed))
         self.rooms.move_to_end(scope)
-        if len(self.rooms) > 8:
+        while len(self.rooms) > 8 or sum(len(ref) for rows in self.rooms.values() for row in rows for ref in row[2]
+                                        if ref.startswith("base64://")) > _RECENT_INPUT_LIMIT:
+            if len(self.rooms) == 1 and len(self.rooms[scope]) > 1:
+                self.rooms[scope] = self.rooms[scope][1:]
+                continue
             self.rooms.popitem(last=False)
 
-    def resolve(self, scope, count):
+    def _visible_batches(self, scope):
         now = self.clock()
-        batches = [refs for expires, _, refs, _ in self.rooms.get(scope, ()) if expires > now]
+        return [refs for expires, _, refs, _, allowed in self.rooms.get(scope, ())
+                if expires > now and (allowed is None or allowed())]
+
+    def resolve(self, scope, count):
+        batches = self._visible_batches(scope)
         if not batches:
             return ()
         if count is None:
@@ -76,21 +96,28 @@ class RecentPublicationImages:
         images = tuple(image for refs in batches for image in refs)
         return images[-count:] if 1 <= count <= MAX_PUBLICATION_IMAGES and len(images) >= count else ()
 
+    def count(self, scope):
+        return min(MAX_PUBLICATION_IMAGES, sum(map(len, self._visible_batches(scope))))
+
     def source_inputs(self, scope, references):
         now = self.clock()
-        return tuple(item for expires, _, refs, inputs in self.rooms.get(scope, ())
+        return tuple(item for expires, _, refs, inputs, _ in self.rooms.get(scope, ())
                      if expires > now and set(refs).intersection(references) for item in inputs)
+
+    def source_guards(self, scope, references):
+        return tuple(allowed for expires, _, refs, _, allowed in self.rooms.get(scope, ())
+                     if expires > self.clock() and allowed is not None and set(refs).intersection(references))
 
     def observe_delivery(self, scope, references, turn, inputs, text):
         now = self.clock()
         if not inputs or not any(event == turn and expires > now and refs == references
-                                 for expires, event, refs, _ in self.rooms.get(scope, ())):
+                                 for expires, event, refs, _, _ in self.rooms.get(scope, ())):
             return
         text = " ".join(text.split())
         if (len(text) < 6 or sensitive_information(text) or re.search(r"<[/!]?\w|【系统】|://", text)
                 or re.search(r"没(?:能)?看(?:到|见)(?:这|您|你|图片|图)|无法看图|看不到(?:图片|图)|没有收到(?:图片|图)", text)):
             return
-        key = (scope, references)
+        key = _observation_key(scope, references)
         previous = self.observations.get(key)
         if previous and previous.turn == turn and self.current(previous):
             text = previous.text + "\n" + text
@@ -103,14 +130,15 @@ class RecentPublicationImages:
         return self.clock() < observation.expires
 
     def observation(self, scope, references):
-        result = self.observations.get((scope, references))
+        result = self.observations.get(_observation_key(scope, references))
         return result if result and self.current(result) else None
 
     def bind_draft(self, scope, version, references):
         key = (scope, version)
         self.drafts[key] = (self.clock() + 900, references)
         self.drafts.move_to_end(key)
-        if len(self.drafts) > 24:
+        while len(self.drafts) > 24 or sum(len(ref) for _, refs in self.drafts.values() for ref in refs
+                                         if ref.startswith("base64://")) > _RECENT_INPUT_LIMIT:
             self.drafts.popitem(last=False)
 
     def draft_references(self, scope, version):

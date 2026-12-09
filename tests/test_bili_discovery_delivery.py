@@ -39,6 +39,46 @@ class BiliDiscoveryDeliveryTests(unittest.IsolatedAsyncioTestCase):
             store=SimpleNamespace(discovery_reply_origin=Mock(return_value=""), finish_discovery_reply=Mock()),
         )
 
+    async def test_manual_exploration_starts_outbox_and_describes_receipts_in_chinese(self):
+        from fat_fish.communication.model import ProviderId
+
+        provider = ProviderId("qq", "test")
+        self.room.provider = provider
+        self.runtime.connections[provider] = self.runtime.connections["qq"]
+        admission = SimpleNamespace(role=Role.OWNER, principal_id="principal")
+        self.tasks.submit_exploration = Mock(return_value="internal-test-task")
+        self.tasks.status = Mock(return_value={"purpose": "exploration", "state": "leased", "result": None})
+        with patch.object(self.gateway, "_start_external_reads", return_value=self.tasks), patch.object(
+            self.gateway, "_notify_bili_discovery", return_value=True,
+        ) as notify:
+            queued = await self.gateway._bili_command(self.runtime, self.message, admission, ["/bili", "explore"], None)
+            status = await self.gateway._bili_command(self.runtime, self.message, admission, ["/bili", "status"], None)
+        self.tasks.submit_exploration.assert_called_once_with(self.message, "principal", None, discovery_origin="")
+        notify.assert_called_once_with(self.tasks, self.runtime, self.message, "principal", "internal-test-task", auto=True)
+        self.tasks.status.assert_called_once_with(self.message, "principal", None)
+        self.assertEqual(queued, "已安排探索，完成后会在这里告诉你。")
+        self.assertEqual(status, "探索正在处理。")
+
+    async def test_exploration_terminal_receipt_uses_same_outbox_without_raw_state(self):
+        self.tasks.status = Mock(return_value={"purpose": "exploration", "state": "succeeded", "result": {
+            "status": "skipped", "reason": "exploration_evidence_unavailable", "internal": "hidden",
+        }})
+        await self.gateway._deliver_bili_discovery(self.tasks, self.runtime, self.message, "principal", "task")
+        self.assertEqual(self.runtime.send.await_args.args[2].text,
+                         "【系统】本次探索已跳过。没有取得足够的公开视频资料。")
+        self.tasks.store.finish_discovery_reply.assert_called_once_with("task")
+
+    def test_latest_exploration_status_does_not_select_another_scope_or_scheduled_task(self):
+        from fat_fish.tasks.store import TaskStore
+
+        store = TaskStore(Path(self.folder) / "exploration-status.sqlite", clock=lambda: 10)
+        first = store.submit("origin", "manual", {"exploration": {"bot": "1"}}, priority=3, expires=100)
+        store.submit("origin", "automatic", {"exploration": {"schedule": 1}}, priority=3, expires=100)
+        store.submit("other", "manual", {"exploration": {"bot": "1"}}, priority=3, expires=100)
+        self.assertEqual(store.status("origin", None), store.status("origin", first))
+        self.assertEqual(store.status("origin", None), {"purpose": "exploration", "state": "queued", "result": None})
+        self.assertIsNone(store.status("unrelated", None))
+
     async def test_screenshot_sends_verified_local_jpeg_to_original_private_route(self):
         from io import BytesIO
         from PIL import Image

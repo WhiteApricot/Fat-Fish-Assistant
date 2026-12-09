@@ -40,7 +40,7 @@ _DELETE_PROMPT = (
 
 
 async def pending_publication_followup(context, origin, text, *, preview=None, chat=(), receipts=(),
-                                       quote=None, quoted=False, images=0, deleting=False, preparing=False):
+                                       quote=None, quoted=False, images=0, recent_images=0, deleting=False, preparing=False):
     text = text.strip()
     if not text or len(text) > 500 or sensitive_information(text):
         return PublicationIntent("clarify")
@@ -67,6 +67,7 @@ async def pending_publication_followup(context, origin, text, *, preview=None, c
             "引用已核验为当前预览": bool(quoted),
             "已核验引用": quote,
             "当前消息附图数": images,
+            **({"同一主人私聊可用近期图数": recent_images} if recent_images else {}),
             "同一私聊近期系统回执": receipts[-2:],
             "同一私聊近期消息": chat[-4:],
             "当前主人消息": text,

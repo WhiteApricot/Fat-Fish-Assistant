@@ -33,17 +33,17 @@ try {
   const { apiGet, signWbi } = await import(lib('bili-api.mjs'))
   const { guardedFetch } = await import(lib('traffic.mjs'))
   const nav = await apiGet(navUrl, {}, { noCache: true })
-  if (catalog && (restricted || blockedCode(nav?.code) || nav?.data?.isLogin === true)) process.exit(4)
+  if (restricted || blockedCode(nav?.code) || nav?.data?.isLogin === true) process.exit(4)
   if (![0, -101].includes(nav.code) || nav.data?.isLogin !== false || !nav.data.wbi_img) process.exit(3)
   playerUrl = base + '/x/player/wbi/v2?' + signWbi({ bvid, cid }, nav.data.wbi_img)
   const player = await apiGet(playerUrl, {}, { noCache: true })
   const tracks = player.data?.subtitle?.subtitles
-  if (catalog && (restricted || blockedCode(player?.code) || player?.code === -101)) process.exit(4)
+  if (restricted || blockedCode(player?.code) || player?.code === -101) process.exit(4)
   if (player.code !== 0 || !Array.isArray(tracks)) process.exit(3)
   if (catalog && tracks.length === 0) showCatalog('empty')
   else await readTrack(tracks, guardedFetch)
 } catch {
-  process.exitCode = catalog && restricted ? 4 : 3
+  process.exitCode = restricted ? 4 : 3
 }
 
 async function readTrack(tracks, guardedFetch) {
@@ -64,6 +64,7 @@ async function readTrack(tracks, guardedFetch) {
   const response = await guardedFetch(trackUrl, { redirect: 'error', headers: {
     referer: 'https://www.bilibili.com/video/' + bvid + '/',
   } })
+  if (restricted || [401, 403, 412, 429].includes(response.status)) process.exit(4)
   if (!response.ok || !response.body) process.exit(3)
   const reader = response.body.getReader()
   const chunks = []

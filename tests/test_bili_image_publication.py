@@ -523,6 +523,24 @@ class ImagePublicationCommandTests(unittest.IsolatedAsyncioTestCase):
         gateway._send_command_receipt.assert_awaited_once()
         self.assertIn("已确认这版图文", gateway._send_command_receipt.await_args.args[2])
 
+    async def test_lark_recent_image_is_private_and_remains_recall_checked(self):
+        from fat_fish.gateway.publication_image import RecentPublicationImages
+
+        cache = RecentPublicationImages()
+        scope = ("owner", "lark-thread")
+        other = ("owner", "qq-thread")
+        lark_image = ("base64://aW1hZ2UtZml4dHVyZQ==",)
+        visible = [True]
+        cache.remember(scope, "inbound-lark", lark_image, platform="lark", source_allowed=lambda: visible[0])
+        cache.remember(other, "inbound-qq", lark_image, platform="qq")
+        self.assertEqual(cache.count(scope), 1)
+        self.assertEqual(cache.resolve(scope, 1), lark_image)
+        self.assertEqual(cache.resolve(other, 1), ())
+        self.assertTrue(cache.source_guards(scope, lark_image)[0]())
+        visible[0] = False
+        self.assertEqual(cache.count(scope), 0)
+        self.assertFalse(cache.source_guards(scope, lark_image)[0]())
+
     async def test_natural_draft_can_reference_two_separate_recent_image_messages(self):
         from types import SimpleNamespace
         from unittest.mock import patch

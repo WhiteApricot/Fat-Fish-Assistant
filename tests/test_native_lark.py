@@ -971,6 +971,38 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await provider.verify_private_file_quote(event, message))
             api.assert_not_awaited()
 
+    async def test_publication_quote_fetches_only_current_private_owners_native_image(self):
+        from io import BytesIO
+
+        from fat_fish.adapters.lark_quote import quote_context
+        from test_communication import NativeEvent
+
+        fixture = NativeEvent("lark", "lark-a", sender="ou_alice", ident="om_current")
+        fixture.message_obj.raw_message = SimpleNamespace(chat_id="oc_private", parent_id="om_image")
+        fixture.set_extra("_ffa_publication_current_images", ())
+        image = SimpleNamespace(success=lambda: True, file=BytesIO(b"image bytes"))
+        resource = AsyncMock(return_value=image)
+        parent = SimpleNamespace(message_id="om_image", chat_id="oc_private", msg_type="image", create_time="",
+                                 sender=SimpleNamespace(id="ou_alice", sender_type="user"),
+                                 body=SimpleNamespace(content='{"image_key":"img_v3_fixture"}'))
+        api = AsyncMock(return_value=SimpleNamespace(success=lambda: True, data=SimpleNamespace(items=(parent,))))
+        fixture.bot = SimpleNamespace(im=SimpleNamespace(v1=SimpleNamespace(
+            message=SimpleNamespace(aget=api), message_resource=SimpleNamespace(aget=resource),
+        )))
+        message = convert(fixture)
+        await quote_context(fixture, message, lambda _: True, image_visible=lambda *_: True)
+        proof = fixture.get_extra("_ffa_publication_quote")
+        self.assertEqual(proof.images, ("base64://aW1hZ2UgYnl0ZXM=",))
+        self.assertTrue(proof.allowed())
+        resource.assert_awaited_once()
+        request = resource.await_args.args[0]
+        self.assertEqual(request.paths, {"message_id": "om_image", "file_key": "img_v3_fixture"})
+
+        resource.reset_mock()
+        await quote_context(fixture, message, lambda _: True, image_visible=lambda *_: False)
+        resource.assert_not_awaited()
+        self.assertIsNone(fixture.get_extra("_ffa_publication_quote"))
+
     async def test_quote_uses_parent_id_even_without_native_reply_component(self):
         from fat_fish.adapters.lark_quote import quote_context
         from test_communication import NativeEvent

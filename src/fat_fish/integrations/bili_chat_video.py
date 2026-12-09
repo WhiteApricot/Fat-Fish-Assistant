@@ -167,7 +167,7 @@ def _tool():
     return None
 
 
-def _public_media(reference, kind, part, *, hotspots=False):
+def _public_media(reference, kind, part, *, hotspots=False, expanded=False):
     cli = _tool()
     if cli is None:
         return None
@@ -178,14 +178,17 @@ def _public_media(reference, kind, part, *, hotspots=False):
     with tool_scratch("ffa-bili-chat-evidence-") as directory:
         run = bilibili_read._run_read_process(argv, cwd=directory,
                                               env=bilibili_read.whale_public_tool_environment(directory))
+    if run.returncode == 5 and kind == "danmaku":
+        return {"status": "blocked", "reason": "B 站当前限制公开媒体读取"}
     if run.returncode or not 0 < len(run.stdout) <= (3_200_000 if kind == "danmaku" else 360_000):
         return None
     document = json.loads(run.stdout)
     if not isinstance(document, dict) or document.get("bvid") != reference.native_id or document.get("kind") != kind:
         return None
     if kind == "danmaku":
-        sample = bilibili_read.project_danmaku(document, part["cid"], part["duration_seconds"], hotspots=hotspots)
-        if sample.get("status") == "sampled":
+        sample = bilibili_read.project_danmaku(document, part["cid"], part["duration_seconds"],
+                                              hotspots=hotspots, spread=expanded)
+        if sample.get("status") == "sampled" and not expanded:
             sample["items"] = sample["items"][:15]
             timestamps = [row["time_seconds"] for row in sample["items"]]
             sample["observed_sample"] = {"start_seconds": min(timestamps), "end_seconds": max(timestamps),
@@ -243,6 +246,25 @@ def _attach_cover(event, request, image, allowed):
         Path(file.name).unlink(missing_ok=True)
         raise
     return True
+
+
+async def read_exploration_sample(reference, metadata, field):
+    """Use one anonymous interaction sample per exploration slice."""
+    cli = _tool()
+    if field == "comments" and cli is not None:
+        return await bilibili_read.read_public_comments(reference, cli, {"oid": metadata["aid"], "type": 1},
+                                                       expanded=True)
+    if field == "danmaku" and metadata.get("parts"):
+        try:
+            result = await bilibili_read._finish_blocking_read(
+                partial(_public_media, expanded=True), reference, "danmaku", metadata["parts"][0],
+            )
+            return result or {"status": "unavailable"}
+        except bilibili_read.BiliTrafficPaused:
+            return {"status": "blocked"}
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+    return {"status": "unavailable"}
 
 
 async def focused_video_read(target, fields, part_number, *, account_reads, allowed, cover_attachment):

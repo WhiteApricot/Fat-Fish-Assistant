@@ -478,7 +478,7 @@ class OwnerReadTasks:
             **part, "config": config, **({"view": view} if view != "frames" else {}),
         })
 
-    def submit_exploration(self, message, principal, target=None):
+    def submit_exploration(self, message, principal, target=None, *, discovery_origin=None):
         if not self.authorized(message, principal):
             raise PermissionError("Owner external reading is disabled")
         bot = os.getenv("FFA_BILI_BOT_UID")
@@ -492,7 +492,8 @@ class OwnerReadTasks:
             if ref is None or ref.kind not in {"dynamic", "video"}:
                 raise ValueError("Unsupported public exploration seed")
             exploration["seed"] = ref.url
-        return self._enqueue(message, principal, None, priority=3, exploration=exploration)
+        return self._enqueue(message, principal, None, priority=3, exploration=exploration,
+                             discovery_origin=discovery_origin)
 
 
     def configure_schedule(self, message, principal, args):
@@ -794,7 +795,75 @@ class OwnerReadTasks:
         if included == len(parts):
             document.update(status="complete", subtitle_read="complete", reading_mode="public_subtitles",
                             coverage=f"完成全部 {included} 个分 P 的公开字幕阅读。未核验画面、音频、评论或弹幕。")
+        elif not cooldown:
+            return ReadSlice({"context_evidence": document}, resume_after=0)
         return ReadSlice({"summary_evidence": document}, resume_after=0)
+
+    async def _explore_public_context(self, checkpoint, authorize):
+        from fat_fish.external_platform.bili_media import media_tools_configured, read_video_frames
+        from fat_fish.integrations.bili_chat_video import read_exploration_sample
+        from fat_fish.memory.experience import sensitive_information
+
+        evidence = dict(checkpoint["context_evidence"])
+        source = evidence.get("source", {})
+        reference = bilibili_read.resolve(source.get("url") or "")
+        metadata = evidence.get("metadata", {})
+        if (reference is None or reference.kind != "video" or source.get("native_id") != reference.native_id
+                or evidence.get("authentication") != "anonymous" or not metadata.get("aid")):
+            return ReadSlice({"status": "unavailable", "reason": "exploration_evidence_unavailable"}, failed=True)
+
+        for field in ("comments", "danmaku"):
+            if field in evidence:
+                continue
+            sample = await read_exploration_sample(reference, metadata, field)
+            if not await authorize():
+                raise PermissionError("Exploration grant changed")
+            if sample.get("status") == "blocked":
+                return ReadSlice({"source": source, "status": "unavailable", "reason": "exploration_platform_restricted"},
+                                 failed=True)
+            items = []
+            seen = set()
+            for row in sample.get("items", ()):
+                text = row["text"].strip()
+                if not text or text in seen or sensitive_information(text):
+                    continue
+                seen.add(text)
+                item = {"text": text[:95]}
+                if field == "danmaku":
+                    item["time_seconds"] = row["time_seconds"]
+                items.append(item)
+            evidence[field] = {"status": sample.get("status"), "items": items}
+            return ReadSlice({"context_evidence": evidence}, resume_after=0)
+
+        parts = metadata.get("parts", ())
+        duration = metadata.get("duration_seconds")
+        if ("local_media" not in evidence and len(parts) == 1 and type(duration) is int and 1 <= duration <= 90
+                and await asyncio.to_thread(media_tools_configured)):
+            media = await read_video_frames(reference.url, cid=parts[0]["cid"], duration=duration, include_audio=True,
+                                           public_workspace=self.store.path.parent.resolve() / "ffa-public-exploration")
+            if not await authorize():
+                raise PermissionError("Exploration grant changed")
+            audio = media.get("audio", {})
+            evidence["local_media"] = {"status": media.get("status"), "frame_seconds": media.get("requested_sample_seconds"),
+                                       "audio_signal": audio.get("status")}
+            return ReadSlice({"context_evidence": evidence}, resume_after=0)
+
+        description = evidence.get("description") or ""
+        if not isinstance(description, str) or sensitive_information(description):
+            description = ""
+        description = description.strip()[:500]
+        if not (description or evidence.get("text") or any(evidence[name]["items"] for name in ("comments", "danmaku"))):
+            return ReadSlice({"source": source, "status": "unavailable", "reason": "exploration_evidence_unavailable"},
+                             failed=True)
+        projected = {key: evidence[key] for key in ("collected_at", "subtitle_read", "comments", "danmaku", "local_media")
+                     if key in evidence}
+        projected.update(source=source, metadata={key: metadata[key] for key in ("title", "author", "duration_seconds")
+                                                  if key in metadata},
+                         description=description, text=evidence.get("text", "")[:900], status="partial",
+                         origin="bot_exploration", authentication="anonymous", reading_mode="public_context_sample",
+                         coverage="根据公开视频简介、实际取得的评论和首分 P 弹幕样本整理。讨论反映观众观点，不能当成画面或声音。"
+                                  "本地抽帧和音频信号只证明取样，不代表理解画面、听懂声音或完整阅读。")
+        return ReadSlice({"summary_evidence": projected}, resume_after=0)
 
     async def _explore_slice(self, lease, scope, authorize):
         plan = lease.payload["exploration"]
@@ -803,6 +872,8 @@ class OwnerReadTasks:
             raise PermissionError("Exploration grant changed")
         if "subtitle_parts_pending" in checkpoint:
             return await self._explore_subtitle_parts(checkpoint["subtitle_parts_pending"], authorize)
+        if "context_evidence" in checkpoint:
+            return await self._explore_public_context(checkpoint, authorize)
         selection = checkpoint.get("selection") or plan.get("seed")
         if selection:
             reference = bilibili_read.resolve(selection)
@@ -812,7 +883,7 @@ class OwnerReadTasks:
                 self.store.reserve_exploration_source, plan["bot"], reference.url, lease.task_id
             ):
                 return ReadSlice({"status": "skipped", "reason": "source_already_explored"})
-            options = {"read_subtitles": True} if reference.kind == "video" else {}
+            options = {"read_subtitles": True} if reference.kind == "video" and not checkpoint.get("no_public_track") else {}
             evidence = json.loads(await bilibili_read.read_target(reference.url, include_comments=True,
                                                                  public_only=True, **options))
             if not await authorize():
@@ -820,6 +891,9 @@ class OwnerReadTasks:
             if evidence.get("status") in {"partial", "complete"} and permits_summary_evidence(evidence):
                 if reference.kind == "video" and evidence.get("subtitle_read") == "sequential":
                     return ReadSlice({"subtitle_parts_pending": {"base": evidence, "collected": []}}, resume_after=0)
+                if (reference.kind == "video" and evidence["status"] == "partial" and evidence.get("metadata", {}).get("aid")
+                        and evidence.get("subtitle_read") not in {"cooldown", "source_unverified"}):
+                    return ReadSlice({"context_evidence": evidence}, resume_after=0)
                 return ReadSlice({"summary_evidence": {**evidence, "origin": "bot_exploration"}}, resume_after=0)
             return ReadSlice(evidence, failed=True)
         if "candidates" in checkpoint:
@@ -837,10 +911,10 @@ class OwnerReadTasks:
             probes = [*probes, outcome]
             if len(probes) < len(items):
                 return ReadSlice({"candidates": items, "subtitle_probes": probes}, resume_after=0)
-            readable = [item for item, outcome in zip(items, probes) if outcome == "listed"]
+            readable = [item if outcome == "listed" else {**item, "subtitle_catalog": "empty"}
+                        for item, outcome in zip(items, probes) if outcome in {"listed", "empty"}]
             if not readable:
-                reason = "no_public_subtitle_catalog" if "empty" in probes else "candidates_exceed_read_budget"
-                return ReadSlice({"status": "skipped", "reason": reason})
+                return ReadSlice({"status": "skipped", "reason": "candidates_exceed_read_budget"})
             return ReadSlice({"readable_candidates": readable}, resume_after=0)
         if "readable_candidates" in checkpoint:
             items = checkpoint["readable_candidates"]
@@ -858,6 +932,8 @@ class OwnerReadTasks:
             selection = choice.url if isinstance(choice, CandidateChoice) else choice
             if not isinstance(selection, str) or all(row["url"] != selection for row in items):
                 return ReadSlice({"status": "skipped", "reason": "invalid_choice"})
+            if any(item["url"] == selection and item.get("subtitle_catalog") == "empty" for item in items):
+                return ReadSlice({"selection": selection, "no_public_track": True}, resume_after=0)
             return ReadSlice({"selection": selection}, resume_after=0)
         seen = await asyncio.to_thread(self.store.completed_exploration_videos, plan["bot"])
         result = await discover_videos(plan["topic"], seen)
@@ -1338,7 +1414,7 @@ class OwnerReadTasks:
             result = {**result, "purpose": "chat_media"}
         return ReadSlice(result, failed=result.get("status") == "unavailable")
 
-    def status(self, message, principal, task_id):
+    def status(self, message, principal, task_id=None):
         if not self.authorized(message, principal):
             raise PermissionError("Owner external reading is disabled")
         def scope_current(seed):

@@ -128,7 +128,7 @@ class ReadExecutor:
         return self._budgets(payload, checkpoint)[1]
 
     def _budgets(self, payload, checkpoint):
-        if self.media_budget is not None and (budget := self.media_budget(payload)) is not None:
+        if self.media_budget is not None and (budget := self.media_budget(payload, checkpoint)) is not None:
             return budget
         if self.wsl_timing is not None and self.needs_dsh(payload, checkpoint):
             return self.wsl_timing.slice, self.wsl_timing.slice + self.wsl_timing.cleanup_reserve

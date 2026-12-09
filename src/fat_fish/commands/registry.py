@@ -17,7 +17,7 @@ ROUTES = {
     'cancel': {'': {0}},
     'undo': {'': {0}, '*': {1}},
     'new': {'': {0}},
-    'bili': {'': {0}, 'interest': set(range(2, 83)), 'access': {2, 3}, 'interact': {1, 2}, 'policy': {1, 2, 5, 6, 7, 8}, 'publish': set(range(1, 1504)), 'comment': set(range(2, 1006)), 'share': {2, 3, 4}, 'read': {2}, 'explore': {1, 2}, 'recommend': {1, 2, 6}, 'schedule': {1, 2, 6}, 'search': set(range(2, 122)), 'results': {1, 2}, 'related': {2}, 'creator': {2}, 'comments': {3, 4}, 'thread': {4}, 'subtitles': {4}, 'status': {2}, 'cancel': {2}},
+    'bili': {'': {0}, 'interest': set(range(2, 83)), 'access': {2, 3}, 'interact': {1, 2}, 'policy': {1, 2, 5, 6, 7, 8}, 'publish': set(range(1, 1504)), 'comment': set(range(2, 1006)), 'share': {2, 3, 4}, 'read': {2}, 'explore': {1, 2}, 'recommend': {1, 2, 6}, 'schedule': {1, 2, 6}, 'search': set(range(2, 122)), 'results': {1, 2}, 'related': {2}, 'creator': {2}, 'comments': {3, 4}, 'thread': {4}, 'subtitles': {4}, 'status': {1, 2}, 'cancel': {2}},
     'naturalcommand': {'': {0}, 'on': {1}, 'off': {1}, 'global': {1, 2}},
     'websearch': {'': {0}, 'on': {1}, 'off': {1}, 'global': {1, 2}, 'sources': {1, 2}},
     'memory': {'': {0}, 'help': {1}, 'reset': {1}, 'search': {2}, 'update': {3}, 'delete': {2},

@@ -62,6 +62,7 @@ async function extra() {
   const response = await guardedFetch(asset, { headers: {
     referer: 'https://www.bilibili.com/video/' + bvid + '/',
   } })
+  if ([401, 403, 412, 429].includes(response.status)) process.exit(5)
   if (kind === 'cover') {
     if (!/^image\/(?:jpeg|png|webp)(?:;|$)/i.test(response.headers.get('content-type') ?? '')) return null
     const data = await bounded(response, 256 * 1024)
