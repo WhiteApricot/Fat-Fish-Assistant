@@ -41,4 +41,3 @@ export function mediaStream(response, expectedBytes, maxBytes) {
     },
   })), { status: response.status, headers: response.headers })
 }
-
