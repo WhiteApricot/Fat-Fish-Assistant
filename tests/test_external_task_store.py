@@ -1048,20 +1048,24 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
         summary = AsyncMock(return_value={"status": "generated", "text": "fixture"})
         with tempfile.TemporaryDirectory() as root, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}), \
                 patch("fat_fish.tasks.owner_reads.discover_videos", search), \
+                patch("fat_fish.tasks.owner_reads.bilibili_read.probe_public_video_subtitles",
+                      new_callable=AsyncMock, return_value="listed") as probe, \
                 patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", read):
             tasks = OwnerReadTasks(Path(root) / "queue.db", lambda: runtime, lambda: config,
                                    summarizer=SimpleNamespace(choose=choose, summarize=summary))
             ident = tasks.submit_exploration(event, "owner")
             self.assertTrue(await tasks.scheduler.executor.run_once())
             self.assertTrue(await tasks.scheduler.executor.run_once())
+            self.assertTrue(await tasks.scheduler.executor.run_once())
             search.assert_awaited_once_with("公共主题", ())
+            probe.assert_awaited_once_with(url)
             self.assertEqual(choose.await_args.args[2], [candidate])
             read.assert_not_awaited()
             self.assertEqual(tasks.status(event, "owner", ident)["result"],
                              {"status": "skipped", "reason": "invalid_choice"})
             choose.return_value = url
             good = tasks.submit_exploration(replace(event, message_id="8"), "owner")
-            for _ in range(4):
+            for _ in range(5):
                 self.assertTrue(await tasks.scheduler.executor.run_once())
             result = tasks.status(event, "owner", good)["result"]
             self.assertEqual(result["origin"], "bot_exploration")
@@ -1083,7 +1087,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
 
         handler = SimpleNamespace(summarizer=SimpleNamespace(choose=AsyncMock()))
         lease = SimpleNamespace(payload={"exploration": {"topic": "example"}},
-                                checkpoint={"candidates": [{"url": "https://www.bilibili.com/video/BV1FAke00000/"}]})
+                                checkpoint={"readable_candidates": [{"url": "https://www.bilibili.com/video/BV1FAke00000/"}]})
         with patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", new_callable=AsyncMock) as read, \
                 patch("fat_fish.tasks.owner_reads.discover_videos", new_callable=AsyncMock) as feed:
             for reason, status, failed in (
@@ -1099,7 +1103,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             read.assert_not_awaited()
             feed.assert_not_awaited()
 
-    async def test_exploration_keeps_feed_order_and_only_filters_definitely_oversized_durations(self):
+    async def test_exploration_probes_three_candidates_in_feed_order_and_selects_only_listed(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch
         from fat_fish.external_platform.dsh_evidence import CandidateChoice
@@ -1108,24 +1112,61 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
         durations = ["22:01", "13:25", "", "5:3", "15:00", "16:67", "00:15:01"]
         candidates = [{"url": f"https://www.bilibili.com/video/BV1FAke0000{index}/", "duration": duration}
                       for index, duration in enumerate(durations)]
-        allowed = candidates[1:6]
-        selection = CandidateChoice(url=allowed[0]["url"])
+        selection = CandidateChoice(url=candidates[2]["url"])
         choose = AsyncMock(return_value=selection)
         handler = SimpleNamespace(summarizer=SimpleNamespace(choose=choose))
         lease = SimpleNamespace(payload={"exploration": {"topic": "example"}},
                                 checkpoint={"candidates": candidates})
         authorize = AsyncMock(return_value=True)
         with patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", new_callable=AsyncMock) as read, \
-                patch("fat_fish.tasks.owner_reads.discover_videos", new_callable=AsyncMock) as feed:
+                patch("fat_fish.tasks.owner_reads.discover_videos", new_callable=AsyncMock) as feed, \
+                patch("fat_fish.tasks.owner_reads.bilibili_read.probe_public_video_subtitles",
+                      new_callable=AsyncMock, side_effect=["empty", "listed", "over_budget"]) as probe:
+            for index, expected in enumerate(candidates[1:4], 1):
+                self.assertFalse(OwnerReadTasks._slice_uses_dsh(lease.payload, lease.checkpoint))
+                result = await OwnerReadTasks._explore_slice(handler, lease, None, authorize)
+                self.assertEqual(result.resume_after, 0)
+                self.assertEqual(probe.await_count, index)
+                self.assertEqual(probe.await_args.args, (expected["url"],))
+                lease.checkpoint = result.document
+                choose.assert_not_awaited()
+            self.assertTrue(OwnerReadTasks._slice_uses_dsh(lease.payload, lease.checkpoint))
             result = await OwnerReadTasks._explore_slice(handler, lease, None, authorize)
             self.assertEqual(result.document, {"selection": selection.url})
-            self.assertEqual(choose.await_args.args[2], allowed)
+            self.assertEqual(choose.await_args.args[2], [candidates[2]])
             lease.checkpoint = {"candidates": [candidates[0], candidates[-1]]}
             result = await OwnerReadTasks._explore_slice(handler, lease, None, authorize)
             self.assertEqual(result.document, {"status": "skipped", "reason": "candidates_exceed_read_budget"})
             choose.assert_awaited_once()
             read.assert_not_awaited()
             feed.assert_not_awaited()
+
+    async def test_exploration_stops_probing_on_platform_restriction_or_revocation(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        candidates = [{"url": "https://www.bilibili.com/video/BV1FAke00000/"},
+                      {"url": "https://www.bilibili.com/video/BV1FAke00001/"}]
+        handler = SimpleNamespace(summarizer=SimpleNamespace(choose=AsyncMock()))
+        lease = SimpleNamespace(payload={"exploration": {"topic": "example"}},
+                                checkpoint={"candidates": candidates})
+        with patch("fat_fish.tasks.owner_reads.bilibili_read.probe_public_video_subtitles",
+                   new_callable=AsyncMock) as probe, \
+                patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", new_callable=AsyncMock) as read:
+            for outcome in ("blocked", "unavailable"):
+                probe.reset_mock()
+                probe.return_value = outcome
+                result = await OwnerReadTasks._explore_slice(handler, lease, None, AsyncMock(return_value=True))
+                self.assertEqual(result.document, {"status": "unavailable", "reason": f"subtitle_catalog_{outcome}"})
+                self.assertTrue(result.failed)
+                self.assertIsNone(result.resume_after)
+                probe.assert_awaited_once_with(candidates[0]["url"])
+            probe.return_value = "listed"
+            with self.assertRaises(PermissionError):
+                await OwnerReadTasks._explore_slice(handler, lease, None, AsyncMock(side_effect=[True, False]))
+            handler.summarizer.choose.assert_not_awaited()
+            read.assert_not_awaited()
 
 
 

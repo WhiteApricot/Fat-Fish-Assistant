@@ -66,6 +66,7 @@ models/
 /WORKFLOW.local.md
 
 !/tests/test_bilibili_read.py
+!/tests/test_bili_subtitle_catalog.py
 
 !/tests/test_external_task_store.py
 !/tests/test_n02_daily_summaries.py

@@ -25,6 +25,9 @@ from fat_fish.tasks.scheduler import ReadScheduler
 from fat_fish.tasks.store import TaskStore
 
 
+_EXPLORATION_SUBTITLE_SHORTLIST = 3
+
+
 class OwnerReadTasks:
     def __init__(self, path, runtime, settings, *, summarizer=None, memory_handoff=None, maintenance=None,
                  autonomous_comments=None, autonomous_likes=None, autonomous_favorites=None, vision_provider=None,
@@ -79,7 +82,7 @@ class OwnerReadTasks:
         if "exploration" in seed and "engagement_evidence" in checkpoint:
             return not checkpoint.get("engagement_proposal")
         return ("summary_evidence" in checkpoint or "suggest_comment" in checkpoint
-                or ("exploration" in seed and "candidates" in checkpoint))
+                or ("exploration" in seed and "readable_candidates" in checkpoint))
 
     @property
     def exploration_configured(self):
@@ -805,9 +808,27 @@ class OwnerReadTasks:
                 return ReadSlice({"summary_evidence": {**evidence, "origin": "bot_exploration"}}, resume_after=0)
             return ReadSlice(evidence, failed=True)
         if "candidates" in checkpoint:
-            items = [item for item in checkpoint["candidates"] if within_exploration_read_budget(item)]
+            items = [item for item in checkpoint["candidates"] if within_exploration_read_budget(item)][
+                :_EXPLORATION_SUBTITLE_SHORTLIST]
             if not items:
                 return ReadSlice({"status": "skipped", "reason": "candidates_exceed_read_budget"})
+            probes = checkpoint.get("subtitle_probes", [])
+            outcome = await bilibili_read.probe_public_video_subtitles(items[len(probes)]["url"])
+            if not await authorize():
+                raise PermissionError("Exploration grant changed")
+            if outcome not in {"listed", "empty", "over_budget"}:
+                reason = "subtitle_catalog_blocked" if outcome == "blocked" else "subtitle_catalog_unavailable"
+                return ReadSlice({"status": "unavailable", "reason": reason}, failed=True)
+            probes = [*probes, outcome]
+            if len(probes) < len(items):
+                return ReadSlice({"candidates": items, "subtitle_probes": probes}, resume_after=0)
+            readable = [item for item, outcome in zip(items, probes) if outcome == "listed"]
+            if not readable:
+                reason = "no_public_subtitle_catalog" if "empty" in probes else "candidates_exceed_read_budget"
+                return ReadSlice({"status": "skipped", "reason": reason})
+            return ReadSlice({"readable_candidates": readable}, resume_after=0)
+        if "readable_candidates" in checkpoint:
+            items = checkpoint["readable_candidates"]
             if not callable(getattr(self.summarizer, "choose", None)):
                 return ReadSlice({"status": "unavailable", "reason": "runtime_unavailable"}, failed=True)
             choice = await self.summarizer.choose(scope, plan["topic"], items, authorize)

@@ -1133,17 +1133,21 @@ def project_public_video_reading(reference, metadata, payload):
             "coverage": "完成首分 P 公开字幕阅读。未核验画面、音频、评论或弹幕。"}
 
 
+def _read_public_video_track(cli, reference, part, *options):
+    bridge = Path(__file__).parent.parent / "external_platform" / "bili_public_video_subtitles.mjs"
+    with tool_scratch("ffa-bili-public-subtitles-") as scratch:
+        return _run_read_process(["node", str(bridge), str(cli.parent), reference.native_id, part["cid"], *options],
+                                 cwd=scratch, env=whale_public_tool_environment(scratch))
+
+
 def read_public_video_part(reference, part, *, include_incomplete=False):
     cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
     if (not reference.native_id.startswith("BV") or not cli.is_absolute() or cli.name != "bili.mjs"
             or not cli.is_file() or not re.fullmatch(r"[1-9][0-9]{0,23}", part["cid"])
             or not 0 < part["duration_seconds"] <= (1_000_000 if include_incomplete else MAX_PUBLIC_SUBTITLE_PART_SECONDS)):
         return {"subtitle_read": "source_unverified"}
-    bridge = Path(__file__).parent.parent / "external_platform" / "bili_public_video_subtitles.mjs"
     try:
-        with tool_scratch("ffa-bili-public-subtitles-") as scratch:
-            result = _run_read_process(["node", str(bridge), str(cli.parent), reference.native_id, part["cid"]],
-                                       cwd=scratch, env=whale_public_tool_environment(scratch))
+        result = _read_public_video_track(cli, reference, part)
         if result.returncode or not 0 < len(result.stdout) <= 150_000:
             return {"subtitle_read": "unavailable"}
         payload = json.loads(result.stdout)
@@ -1170,7 +1174,7 @@ async def read_public_video_subtitle_part(reference, part, *, include_incomplete
     return await _finish_blocking_read(read_public_video_part, reference, part)
 
 
-def read_public_video(reference, read_subtitles=False):
+def read_public_video(reference, read_subtitles=False, *, subtitle_catalog=False):
     cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
     if not reference.native_id.startswith("BV") or not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
         return _video_failure("tool_unavailable")
@@ -1178,6 +1182,8 @@ def read_public_video(reference, read_subtitles=False):
     with tool_scratch("ffa-bili-public-video-") as scratch:
         result = _run_read_process(["node", str(bridge), str(cli.parent), reference.native_id],
                                    cwd=scratch, env=whale_public_tool_environment(scratch))
+    if subtitle_catalog and result.returncode == 4:
+        return {"subtitle_catalog": "blocked"}
     if result.returncode or not 0 < len(result.stdout) <= 400_000:
         return _video_failure("read_unavailable")
     document = json.loads(result.stdout)
@@ -1195,7 +1201,7 @@ def read_public_video(reference, read_subtitles=False):
                 "description": _SENSITIVE_URL.sub("[已隐藏授权链接]", description[:5000])
                 if isinstance(description, str) else "",
                 "coverage": "仅核实公开视频元数据和简介，未读取字幕、视频画面、音频或互动区。"}
-    if not read_subtitles:
+    if not (read_subtitles or subtitle_catalog):
         return evidence
     parts = metadata["parts"]
     total = sum(part["duration_seconds"] for part in parts)
@@ -1205,6 +1211,16 @@ def read_public_video(reference, read_subtitles=False):
     if (len({part["cid"] for part in parts}) != part_count
             or (part_count == 1 and total != metadata["duration_seconds"])):
         return {**evidence, "subtitle_read": "source_unverified"}
+    if subtitle_catalog:
+        result = _read_public_video_track(cli, reference, parts[0], "--catalog")
+        if result.returncode == 4:
+            return {"subtitle_catalog": "blocked"}
+        if result.returncode == 0 and 0 < len(result.stdout) <= 64:
+            payload = json.loads(result.stdout)
+            for status in ("empty", "listed"):
+                if payload == {"status": status}:
+                    return {"subtitle_catalog": status}
+        return {"subtitle_catalog": "unavailable"}
     if part_count > 1:
         return {**evidence, "description": evidence["description"][:400], "subtitle_read": "sequential"}
     part, = metadata["parts"]
@@ -1215,6 +1231,22 @@ def read_public_video(reference, read_subtitles=False):
         if len(json.dumps(document, ensure_ascii=False, allow_nan=False)) > 12_000:
             return {**evidence, "subtitle_read": "over_budget"}
     return result
+
+
+async def probe_public_video_subtitles(target):
+    """Check the anonymous first-part track directory without downloading a track."""
+    reference = resolve(target)
+    if reference is None or reference.kind != "video":
+        return "unavailable"
+    try:
+        result = await _finish_blocking_read(lambda: read_public_video(reference, subtitle_catalog=True))
+    except BiliTrafficPaused:
+        return "blocked"
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return "unavailable"
+    if result.get("subtitle_read") == "over_budget":
+        return "over_budget"
+    return result.get("subtitle_catalog", "unavailable")
 
 
 async def read(reference, *, include_comments=False, owner_dynamic=False, public_only=False, read_subtitles=False):

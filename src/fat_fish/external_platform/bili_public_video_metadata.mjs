@@ -8,7 +8,8 @@ if (!path.isAbsolute(tools) || !/^BV[A-Za-z0-9]{10}$/.test(bvid ?? '')) process.
 const route = new URL('https://api.bilibili.com/x/web-interface/view')
 route.searchParams.set('bvid', bvid)
 const fetch = globalThis.fetch
-globalThis.fetch = (address, options = {}) => {
+let restricted = false
+globalThis.fetch = async (address, options = {}) => {
   const request = new URL(address)
   const headers = new Headers(options.headers)
   const query = request.searchParams
@@ -19,13 +20,17 @@ globalThis.fetch = (address, options = {}) => {
   if (request.origin !== route.origin || request.username || request.password || request.hash ||
       (!nav && !exactVideo) || (options.method ?? 'GET').toUpperCase() !== 'GET' ||
       headers.has('cookie') || headers.has('authorization')) throw new Error('Public video scope changed')
-  return fetch(address, { ...options, redirect: 'error' })
+  const response = await fetch(address, { ...options, redirect: 'error' })
+  if ([401, 403, 412, 429].includes(response.status)) restricted = true
+  return response
 }
 
 try {
   const lib = pathToFileURL(path.join(tools, 'lib', 'bili-api.mjs'))
   const { apiGet } = await import(lib.href)
   const response = await apiGet(route.href, {}, { noCache: true })
+  if (restricted || [-412, -352, -799, -509, -10403, -101, -403, -105, 12015].includes(response?.code))
+    process.exit(4)
   const video = response?.data
   if (response?.code !== 0 || video?.bvid !== bvid || !Array.isArray(video.pages)) process.exit(3)
   // Keep the platform response inside this process and omit media links entirely.
