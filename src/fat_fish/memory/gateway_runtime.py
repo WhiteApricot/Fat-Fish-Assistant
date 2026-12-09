@@ -189,7 +189,7 @@ class Mem0GatewayMemory:
     def bot_experience_subject(self, bot):
         return str(uuid5(NAMESPACE_URL, key("ffa-bilibili-bot", self.settings.get("bot_namespace", "ffa"), bot)))
 
-    async def recommend_read_experiences(self, bot, topics, *, excluded_targets=()):
+    async def recommend_read_experiences(self, bot, topics, *, excluded_targets=(), required_card=None):
         """Only trusted Core code may directly read the independent Bot scope."""
         from fat_fish.integrations.bilibili_read import resolve
 
@@ -197,7 +197,8 @@ class Mem0GatewayMemory:
         if runtime is None or bot != os.getenv("FFA_BILI_BOT_UID") or not topics:
             return ()
         scope = self.public_scope(self.bot_experience_subject(bot))
-        hits = await runtime.recommendable_cards(scope, topics, excluded_targets=excluded_targets)
+        options = {} if required_card is None else {"required_card": required_card}
+        hits = await runtime.recommendable_cards(scope, topics, excluded_targets=excluded_targets, **options)
         unique = {}
         for entry in hits:
             reference = resolve(entry.source_ref or "")

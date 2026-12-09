@@ -296,6 +296,10 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(fit[0][0], doc["source"]["url"])
                 self.assertEqual(fit[0][2].synopsis, "字幕描述了一段太空漫游。")
                 self.assertEqual(await self.bridge.recommend_read_experiences("42", ("其他主题",)), ())
+                self.assertEqual(await self.bridge.recommend_read_experiences(
+                    "42", ("公开素材",), required_card=(fit[0][0], fit[0][2].event_id)), fit)
+                self.assertEqual(await self.bridge.recommend_read_experiences(
+                    "42", ("公开素材",), required_card=(fit[0][0], "previous-reading")), ())
                 user = self.bridge.scope(message.conversation, "principal")
                 self.assertEqual(await runtime.recall("公开素材", (user,), principal="principal",
                                                       purpose="private_chat"), [])

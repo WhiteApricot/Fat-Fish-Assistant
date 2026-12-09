@@ -1,6 +1,7 @@
 """Recipient-bound recommendations from existing Bot reading cards."""
 import asyncio
 from datetime import datetime, time
+from hashlib import sha256
 import os
 import re
 from zoneinfo import ZoneInfo
@@ -16,6 +17,7 @@ from fat_fish.tasks.executor import ReadSlice
 _BILI_CHANNELS = {Channel.BILIBILI_DM.value, Channel.BILIBILI_MENTION.value}
 _CHANNELS = {"here", *(item.value for item in Channel)}
 _TIMED_GRACE_SECONDS = 300
+_EXPLORATION_DELIVERY_SECONDS = 120
 _MAX_DAILY_RECOMMENDATIONS = 10
 
 
@@ -43,16 +45,20 @@ def _canonical_video(target):
 
 
 async def deliver_recommendation(store, memory, recipient, bot, topics, authorize, deliver, *, day=None,
-                                 quota=1, slot_start=None, target_allowed=None):
+                                 quota=1, slot_start=None, target_allowed=None, required_card=None):
     runtime = memory.runtime
     if runtime is None:
         return "empty"
     if not await asyncio.to_thread(authorize):
         raise PermissionError("Recommendation grant changed")
     excluded = await asyncio.to_thread(store.recommendation_exclusions, recipient)
-    candidates = await memory.recommend_read_experiences(bot, topics, excluded_targets=excluded)
+    if required_card and required_card[0] in excluded:
+        return "already_recommended"
+    options = {} if required_card is None else {"required_card": required_card}
+    candidates = await memory.recommend_read_experiences(bot, topics, excluded_targets=excluded, **options)
     for target, title, evidence in candidates:
-        if target_allowed is not None and not target_allowed(target):
+        if (target_allowed is not None and not target_allowed(target)
+                or required_card is not None and (target, evidence.event_id) != required_card):
             continue
         if not await asyncio.to_thread(authorize):
             raise PermissionError("Recommendation grant changed")
@@ -202,6 +208,36 @@ class ScheduledRecommendations:
                 self.store.submit(self.tasks.namespace(message, recipient), seed["message"], seed,
                                   priority=3, expires=stop)
 
+    def enqueue_exploration(self, message, recipient, task_id, evidence):
+        """Queue the just-read video while its public card is being indexed."""
+        target = evidence.get("source", {}).get("url")
+        if (evidence.get("status") != "complete" or evidence.get("authentication") != "anonymous"
+                or evidence.get("reading_mode") != "public_subtitles"
+                or not isinstance(target, str) or not _canonical_video(target)):
+            return None
+        plan = self.store.recommendation_plans(recipient).get(recipient)
+        if plan is None:
+            return None
+        config, now = plan["config"], self.store.clock()
+        bot = os.getenv("FFA_BILI_BOT_UID")
+        if (not bot or config["bot"] != bot or config["expires"] <= now
+                or not self.authorized(self.tasks.runtime(), message, recipient)):
+            return None
+        day = datetime.fromtimestamp(now, ZoneInfo(config["timezone"])).date().isoformat()
+        channel, delivery_room, delivery_sender = self._delivery(config)
+        trigger = key("exploration-recommendation", recipient, task_id)
+        event = sha256(key("bot-exploration", task_id, target).encode()).hexdigest()
+        detail = {"day": day, "revision": plan["revision"], "bot": bot, "quota": config.get("quota", 1),
+                  "channel": channel, "room": delivery_room, "sender": delivery_sender,
+                  "required_card": [target, event]}
+        seed = {"room": config["room"], "sender": config["sender"], "message": trigger,
+                "principal": recipient, "recommendation": detail}
+        source = self.tasks._source_message(seed)
+        if not self.authorized(self.tasks.runtime(), source, recipient):
+            return None
+        return self.store.submit(self.tasks.namespace(source, recipient), trigger, seed,
+                                 priority=2, expires=min(config["expires"], now + _EXPLORATION_DELIVERY_SECONDS))
+
     async def run(self, lease):
         seed = lease.payload
         message = self.tasks._source_message(seed)
@@ -211,6 +247,7 @@ class ScheduledRecommendations:
         bot, day = spec["bot"], spec["day"]
         channel = spec.get("channel", "here")
         quota, slot_start = spec.get("quota", 1), spec.get("slot_start")
+        required_card = tuple(spec["required_card"]) if "required_card" in spec else None
         delivery = self.tasks._source_message({
             "room": spec.get("room", seed["room"]), "sender": spec.get("sender", seed["sender"]),
             "message": seed["message"],
@@ -225,7 +262,12 @@ class ScheduledRecommendations:
             if plan is None or plan["revision"] != spec["revision"] or os.getenv("FFA_BILI_BOT_UID") != bot:
                 return False
             config = plan["config"]
-            actual_day, active, _, active_slot, active_start = self._window(config)
+            if required_card is None:
+                actual_day, active, _, active_slot, active_start = self._window(config)
+            else:
+                now = self.store.clock()
+                actual_day = datetime.fromtimestamp(now, ZoneInfo(config["timezone"])).date().isoformat()
+                active, active_slot, active_start = now < config["expires"], 0, None
             return (active and day == actual_day and config["room"] == source.storage_key
                     and config["sender"] == message.sender.subject and config["bot"] == bot
                     and config.get("quota", 1) == quota and active_slot == spec.get("slot", 0)
@@ -335,7 +377,8 @@ class ScheduledRecommendations:
         try:
             status = await deliver_recommendation(self.store, self.memory, recipient, bot, topics, authorize, deliver,
                                                   day=day, quota=quota, slot_start=slot_start,
-                                                  target_allowed=_canonical_video if external else None)
+                                                  target_allowed=_canonical_video if external else None,
+                                                  required_card=required_card)
         except PermissionError:
             return ReadSlice({"status": "revoked"})
         if delivery_reason is None:
@@ -345,4 +388,5 @@ class ScheduledRecommendations:
         result = {"status": status}
         if delivery_reason:
             result["reason"] = delivery_reason
-        return ReadSlice(result, resume_after=120 if status in {"empty", "not_submitted"} else None)
+        delay = 5 if required_card and status == "empty" else 120
+        return ReadSlice(result, resume_after=delay if status in {"empty", "not_submitted"} else None)

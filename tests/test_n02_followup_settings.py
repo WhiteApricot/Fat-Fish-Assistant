@@ -7,7 +7,7 @@ import time
 import unittest
 from zoneinfo import ZoneInfo
 
-from fat_fish.external_platform.dsh_bili_settings import SettingsRequest
+from fat_fish.external_platform.dsh_bili_settings import SettingsRequest, desktop_values
 from fat_fish.external_platform.interaction_settings import InteractionSettings
 from fat_fish.external_platform.policy import Admission
 from fat_fish.integrations.bili_chat_video import video_focus
@@ -97,6 +97,29 @@ class FollowupSettingsTests(unittest.TestCase):
         request = SettingsRequest.parse({"id": "1" * 32, "section": "chat", "action": "web-on",
                                          "created_at": time.time(), "values": []})
         self.assertEqual(request.command, ("webresearch", "global", "on"))
+
+    def test_desktop_exploration_forwards_both_limits_and_accepts_older_forms(self):
+        window = ["Asia/Taipei", "00:00", "24:00", "2026-12-31T20:30"]
+        request = {"id": "1" * 32, "section": "schedule", "action": "on", "created_at": time.time()}
+        for limits in ([], ["2"], ["3", "5"]):
+            with self.subTest(limits=limits):
+                result = SettingsRequest.parse({**request, "values": [*window, *limits]})
+                self.assertEqual(result.command, ("schedule", "on", *window[:3], "2026-12-31T20:30:00+08:00", *limits))
+        with self.assertRaises(ValueError):
+            SettingsRequest.parse({**request, "values": [*window, "3", "5", "bilibili_dm"]})
+
+    def test_desktop_exploration_limits_default_and_read_back_without_account_metadata(self):
+        def schedule(entry):
+            return desktop_values(interests={}, interaction=False, exploration=entry,
+                                  recommendation=None, daily=None, watch=None, now=1)["schedule"]
+
+        self.assertEqual(schedule(None), {"enabled": False, "permanent": False, "quota": 3, "attempt_quota": 5})
+        config = {"quota": 2, "expires": 100, "bot": "private-fixture", "timezone": "Asia/Taipei"}
+        self.assertEqual(schedule({"enabled": True, "config": config}),
+                         {"enabled": True, "permanent": False, "quota": 2, "attempt_quota": 2,
+                          "expires": 100, "timezone": "Asia/Taipei"})
+        current = schedule({"enabled": True, "config": {**config, "quota": 3, "attempt_quota": 7}})
+        self.assertEqual((current["quota"], current["attempt_quota"]), (3, 7))
 
     def test_danmaku_hotspots_count_full_accessible_snapshot_only_when_requested(self):
         ordinary = {"cid": "5", "xml": "<i>" + "<d p='16,1'>你好</d>" * 52 + "<d p='31,1'>弹幕</d></i>"}

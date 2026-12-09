@@ -85,6 +85,7 @@ window.__ModuleLoader__.load({
     const channelNames = {here:"原私聊", qq:"QQ 私聊", lark:"飞书私聊", bilibili_dm:"B 站私信",
       bilibili_mention:"视频评论 @ 我"};
     const recommendationQuotaLimit = 10;
+    const explorationQuotaLimit = 12;
     const display = text => typeof text === "string" ? text.replace(/\bFFA\b/g, "肥鱼助手")
       .replace(/[（(]修订\s*\d+[）)]|修订\s*\d+[，、：]?/g, "")
       .replace(/本轮任务\s+[a-f0-9]{32}[^\n]*/g, "").trim() : "";
@@ -119,7 +120,8 @@ window.__ModuleLoader__.load({
       const modes = policy.match(/范围 (summary|highlight)([、,](?:summary|highlight))?/);
       return {
         mine:titles("mine"), bot:titles("bot"), interaction:{enabled:/[：:]开启/.test(status.interaction || "")},
-        schedule:readWindow(explore,explore.match(new RegExp("[（(]" + zonePattern + "[）)]"))?.[1]),
+        schedule:{...readWindow(explore,explore.match(new RegExp("[（(]" + zonePattern + "[），,)]"))?.[1]),
+          quota:Number(explore.match(/每天最多探索\s*(\d+)\s*条/)?.[1])||1},
         recommend:rec,
         policy:{...readWindow(policy,policy.match(new RegExp("时区 " + zonePattern))?.[1]),mode:/时段 \d\d:\d\d/.test(policy)?"window":"at",
           scope:modes?.[2]?"both":modes?.[1],quota:Number(policy.match(/每日额度 (\d+)/)?.[1])||1},
@@ -211,7 +213,7 @@ window.__ModuleLoader__.load({
     }
 
     const schedules = [
-      ["schedule","定时探索","每条探索随机落在允许时段，每次只读一条。"],
+      ["schedule","定时探索","在允许时段随机安排探索，每次选一条内容。"],
       ["recommend","每日推荐","按你的兴趣，从已经读过的内容中挑选。"],
       ["policy","自主日总结","从本周期的公开阅读中选一篇谈感想。开启后会按授权自动发布。"],
     ];
@@ -224,7 +226,8 @@ window.__ModuleLoader__.load({
       return {zone, permanent:state.permanent===true, mode:section==="recommend"&&state.starts&&!state.at ? "window" : state.mode || "at",
         start:state.at || state.starts || (section==="schedule" ? "20:30" : "21:00"),
         stop:state.stops ?? "22:00", channel:Object.hasOwn(channelNames,state.channel) ? state.channel : "here", scope:state.scope || "both",
-        allDay:state.starts==="00:00"&&state.stops==="24:00", quota:String(state.quota || 1), interval:String(state.interval || 1),
+        allDay:state.starts==="00:00"&&state.stops==="24:00", quota:String(state.quota || 1),
+        attemptQuota:String(state.attempt_quota ?? state.quota ?? 1), interval:String(state.interval || 1),
         ...(savedExpiry ? timeParts(state.expires * 1000, zone) : {...fallback,expiryTime:"23:59"})};
     }
 
@@ -240,6 +243,7 @@ window.__ModuleLoader__.load({
       const missingExpiry = legacy && state?.enabled && !state.expires;
       const missingBotTopics = section==="schedule" && botInterest &&
         (!botInterest.enabled || !botInterest.topics?.length);
+      const explorationLimits = section==="schedule" && Object.hasOwn(state || {}, "attempt_quota");
       const explorationHint = "请先在「设置 → 聊天」启用肥鱼助手的自主兴趣，并添加至少一个主题。";
       const today = timeParts(Date.now(),next.zone).date;
       async function save(event) {
@@ -252,6 +256,14 @@ window.__ModuleLoader__.load({
         const start = permitsAllDay && next.allDay ? "00:00" : next.start;
         const stop = permitsAllDay && next.allDay ? "24:00" : next.stop || "24:00";
         if (windowed && start >= stop) {setError("结束时间须晚于开始时间。");return;}
+        if (section==="schedule") {
+          const complete=Number(next.quota), attempts=Number(explorationLimits ? next.attemptQuota : next.quota);
+          const valid=value=>Number.isInteger(value) && value>=1 && value<=explorationQuotaLimit;
+          if (!valid(complete) || !valid(attempts)) {
+            setError("每日条数须为 1 至 "+explorationQuotaLimit+"。");return;
+          }
+          if (attempts<complete) {setError("每日尝试次数不能少于完成上限。");return;}
+        }
         if (section==="recommend") {
           const quota=Number(next.quota);
           if (!Object.hasOwn(channelNames,next.channel)) {setError("请选择有效的送达方式。");return;}
@@ -265,7 +277,7 @@ window.__ModuleLoader__.load({
         const window = [next.zone,start,stop,expiry];
         const point = [next.zone,next.start,expiry];
         const actions = {
-          schedule:["on",[...window,next.quota]],
+          schedule:["on",[...window,next.quota,...(explorationLimits?[next.attemptQuota]:[])]],
           recommend:windowed?["on",[...window,next.channel,next.quota]]
                            :["at",[...point,next.channel,...(legacy?[]:[next.quota])]],
           policy:windowed?["on",[next.zone,expiry,next.scope,next.quota,next.start,stop]]
@@ -280,6 +292,8 @@ window.__ModuleLoader__.load({
         legacyWindow?h("p",{className:"fb-note"},"现有时段会保留。请更新肥鱼助手后再修改每日时段。"):null,
         missingExpiry?h("p",{className:"fb-note"},"现有到期日暂无法显示。保存更改时请重新选择。"):null,
         missingBotTopics?h("p",{className:"fb-note"},explorationHint):null,
+        explorationLimits?h("p",{className:"fb-extra"},
+          "已开启每日推荐时，合格内容读完就会尝试送到推荐设置的渠道。手动探索和推送不占自动额度。"):null,
         h("form",{onSubmit:save},
           h("fieldset",{disabled:busy,style:{border:0,margin:0,padding:0,minWidth:0}},
             h("div",{className:"fb-fields"},
@@ -289,8 +303,12 @@ window.__ModuleLoader__.load({
                 value=>change("allDay",value==="all"))):null,
               permitsAllDay&&next.allDay?null:clock(windowed?"开始时间":"每日时间",next.start,value=>change("start",value)),
               windowed&&!(permitsAllDay&&next.allDay)?clock("结束时间",next.stop || "24:00",value=>change("stop",value),true):null,
-              section==="schedule"?label("每日最多探索",h("input",{type:"number",min:1,max:12,step:1,required:true,
+              section==="schedule"?label(explorationLimits?"每日最多完成阅读":"每日最多探索",
+                h("input",{type:"number",min:1,max:explorationQuotaLimit,step:1,required:true,
                 value:next.quota,onChange:e=>change("quota",e.target.value),style:{width:"80px"}})):null,
+              explorationLimits?label("每日最多尝试",h("input",{type:"number",min:1,max:explorationQuotaLimit,step:1,
+                required:true,value:next.attemptQuota,onChange:e=>change("attemptQuota",e.target.value),
+                style:{width:"80px"}})):null,
               section==="policy" ? label("内容偏重",pick([["both","按当日内容选择"],["summary","汇总阅读"],
                 ["highlight","重点写一篇"]],next.scope,value=>change("scope",value))) : null,
               section==="policy" && !windowed && !legacy ? label("多久发一次",

@@ -480,7 +480,8 @@ class OwnerReadTasks:
             **part, "config": config, **({"view": view} if view != "frames" else {}),
         })
 
-    def submit_exploration(self, message, principal, target=None, *, discovery_origin=None):
+    def submit_exploration(self, message, principal, target=None, *, discovery_origin=None,
+                           deliver_on_complete=False):
         if not self.authorized(message, principal):
             raise PermissionError("Owner external reading is disabled")
         bot = os.getenv("FFA_BILI_BOT_UID")
@@ -489,6 +490,8 @@ class OwnerReadTasks:
             raise ValueError("Bot exploration needs explicitly enabled topics and DSH")
         topic = public_query(topics[int(message.event_id[:8], 16) % len(topics)])
         exploration = {"bot": bot, "revision": revision, "topic": topic}
+        if deliver_on_complete:
+            exploration["deliver_on_complete"] = True
         if target is not None:
             ref = bilibili_read.resolve(target)
             if ref is None or ref.kind not in {"dynamic", "video"}:
@@ -510,7 +513,7 @@ class OwnerReadTasks:
         if args == ("off",):
             self.store.save_plan(bot, None, authorize=authorize)
             return self.store.plan(bot)
-        if len(args) not in {5, 6} or args[0] != "on":
+        if len(args) not in {5, 6, 7} or args[0] != "on":
             raise ValueError("Invalid exploration schedule")
         if not self.exploration_configured:
             raise ValueError("DSH exploration runtime is not configured")
@@ -519,12 +522,13 @@ class OwnerReadTasks:
         if any(not re.fullmatch(r"[0-9]{2}:[0-9]{2}", value) for value in (starts, stops)):
             raise ValueError("Invalid schedule window")
         validate_window(starts, stops)
-        quota = int(limit[0]) if limit else 1
-        if not 1 <= quota <= 12:
-            raise ValueError("Invalid exploration quota")
+        quota = int(limit[0]) if limit else 3
+        attempt_quota = int(limit[1]) if len(limit) == 2 else max(quota, 5)
+        if not 1 <= quota <= attempt_quota <= 12:
+            raise ValueError("Invalid completion or attempt quota")
         window_minutes = (1440 if stops == "24:00" else int(stops[:2])*60+int(stops[3:])) - (
             int(starts[:2])*60+int(starts[3:]))
-        if window_minutes < quota * 5:
+        if window_minutes < attempt_quota * 5:
             raise ValueError("Allow at least five minutes per exploration")
         expires = parse_expiry(expiration, self.store.clock())
         revision, topics = ChatSettings.external_interest_snapshot(self.settings(), "bot", bot, purpose="exploration")
@@ -534,7 +538,8 @@ class OwnerReadTasks:
             public_query(topic)
         config = {"room": message.conversation.storage_key, "sender": message.sender.subject,
                   "principal": principal, "topics_revision": revision, "timezone": zone.key,
-                  "starts": starts, "stops": stops, "expires": expires, "quota": quota}
+                  "starts": starts, "stops": stops, "expires": expires, "quota": quota,
+                  "attempt_quota": attempt_quota}
         self.store.save_plan(bot, config, authorize=authorize)
         return self.store.plan(bot)
 
@@ -716,7 +721,7 @@ class OwnerReadTasks:
         now = self.store.clock()
         config = plan["config"]
         local = datetime.fromtimestamp(now, ZoneInfo(config["timezone"]))
-        slot = due_slot(bot, local, config["starts"], config["stops"], config.get("quota", 1), now)
+        slot = due_slot(bot, local, config["starts"], config["stops"], config["attempt_quota"], now)
         if slot is None or now >= config["expires"]:
             return False
         index, window_end = slot
@@ -728,14 +733,15 @@ class OwnerReadTasks:
         seed = {"room": config["room"], "sender": config["sender"], "principal": config["principal"],
                 "message": f"exploration-{bot}-{date}-{index}", "target": None,
                 "platform_account": self._platform_account(),
-                "exploration": {"bot": bot, "revision": revision, "topic": topic, "schedule": plan["revision"]}}
+                "exploration": {"bot": bot, "revision": revision, "topic": topic, "schedule": plan["revision"],
+                                "deliver_on_complete": True}}
         message = self._source_message(seed)
         if not self.authorized(message, config["principal"]):
             return False
         return self.store.admit_exploration_day(bot, plan["revision"], date.isoformat(),
                                                 self.namespace(message, config["principal"]), seed,
                                                 min(now + 1800, window_end, config["expires"]),
-                                                slot=index, quota=config.get("quota", 1))
+                                                slot=index)
 
     @staticmethod
     def _source_message(seed):
@@ -1289,6 +1295,9 @@ class OwnerReadTasks:
                 raise PermissionError("Exploration memory grant changed")
             evidence = {**evidence, "experience": outcome}
             if outcome in {"accepted", "duplicate"}:
+                if plan and plan.get("deliver_on_complete") and self.recommendations is not None:
+                    await asyncio.to_thread(self.recommendations.enqueue_exploration,
+                                            message, seed["principal"], lease.task_id, evidence)
                 await self._learn_from_reading(evidence, read_granted)
             if evidence.get("authentication") == "anonymous":
                 target = evidence.get("source", {}).get("url")

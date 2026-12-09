@@ -23,7 +23,7 @@ _SECTIONS = {
     "platform-access": {"add": (3, 3), "remove": (3, 3)},
     "chat": {"web-on": (0, 0), "web-off": (0, 0), "commands-on": (0, 0), "commands-off": (0, 0),
              "persona": (1, 1), "persona-reset": (0, 0)},
-    "schedule": {"status": (0, 0), "off": (0, 0), "on": (4, 5)},
+    "schedule": {"status": (0, 0), "off": (0, 0), "on": (4, 6)},
     "reply-policy": {"save": (1, 31)},
     "recommend": {"status": (0, 0), "off": (0, 0), "at": (3, 5), "on": (4, 6)},
     "policy": {"status": (0, 0), "off": (0, 0), "at": (5, 6), "on": (6, 6)},
@@ -174,13 +174,22 @@ def desktop_values(*, interests, interaction, exploration, recommendation, daily
     recommendation_values = {"channel": "here", "quota": 1, **window(
         recommendation, keys=("timezone", "starts", "stops", "expires", "at", "channel", "quota"),
     )}
+    exploration_values = window(
+        exploration, keys=("timezone", "starts", "stops", "expires", "quota", "attempt_quota"),
+        enabled=bool(exploration and exploration["enabled"]),
+    )
+    if (exploration or {}).get("config"):
+        exploration_values.setdefault("quota", 1)
+        exploration_values.setdefault("attempt_quota", exploration_values["quota"])
+    else:
+        exploration_values.update(quota=3, attempt_quota=5)
     return {
         **{name: {"enabled": state.get("enabled") is True, "topics": list(state.get("topics", ())),
                     **({"learning": state.get("learning") is True} if name == "bot" else {})}
            for name, state in interests.items()},
         "interaction": ({"enabled": interaction.enabled, "mode": interaction.mode}
                         if hasattr(interaction, "mode") else {"enabled": interaction}),
-        "schedule": window(exploration, enabled=bool(exploration and exploration["enabled"])),
+        "schedule": exploration_values,
         "recommend": recommendation_values,
         "policy": daily_values,
         "reply-watch": watch_values,

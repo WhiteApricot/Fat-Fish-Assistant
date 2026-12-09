@@ -817,10 +817,11 @@ class MemoryRuntime:
                     raise
                 time.sleep(delay)
 
-    async def recommendable_cards(self, scope, topics, *, excluded_targets=()):
+    async def recommendable_cards(self, scope, topics, *, excluded_targets=(), required_card=None):
         """Rank existing public cards locally without exporting recommendation interests."""
         if not self.ready or not self.allow_cards or scope.kind != "public" or not topics:
             return ()
+        target, event = required_card or (None, None)
 
         def read():
             rows = self._public_card_snapshot("""
@@ -829,8 +830,9 @@ class MemoryRuntime:
                 JOIN job j USING(operation) JOIN policy s ON s.scope=c.scope
                 WHERE c.scope=? AND p.visible=1 AND s.enabled=1
                   AND c.url NOT IN (SELECT value FROM json_each(?))
+                  AND (? IS NULL OR (c.url=? AND j.event=?))
                 ORDER BY c.updated DESC LIMIT 100
-            """, (scope.namespace, json.dumps(excluded_targets)))
+            """, (scope.namespace, json.dumps(excluded_targets), target, target, event))
 
             ranked = []
             for row in rows:

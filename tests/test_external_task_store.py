@@ -6,6 +6,52 @@ from fat_fish.tasks.store import TaskStore
 
 
 class TaskStoreTests(unittest.TestCase):
+    def test_exploration_attempts_and_completed_reading_are_counted_separately(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = TaskStore(Path(root) / "tasks.db", clock=lambda: 1)
+            day = "2026-12-10"
+            bot = "42"
+            revision = store.save_plan(bot, {"quota": 1, "attempt_quota": 3}, authorize=lambda: True)
+            seed = {"exploration": {"bot": bot, "schedule": revision}}
+            complete = {"status": "complete", "authentication": "anonymous", "reading_mode": "public_subtitles",
+                        "summary": {"status": "generated"}}
+
+            manual = store.submit("owner", "manual", {"exploration": {"bot": bot, "deliver_on_complete": True}},
+                                  priority=3, expires=90)
+            lease = store.claim(5)
+            self.assertEqual(lease.task_id, manual)
+            self.assertTrue(store.finish(lease, state="succeeded", document=complete))
+
+            def admit(slot):
+                return store.admit_exploration_day(bot, revision, day, "owner", seed, 90, slot=slot)
+
+            self.assertTrue(admit(0))
+            self.assertFalse(admit(0))
+            self.assertFalse(admit(1))  # The outstanding task reserves the only completion slot.
+            self.assertTrue(store.finish(store.claim(5), state="succeeded", document={"status": "partial"}))
+            self.assertTrue(admit(1))
+            self.assertTrue(store.finish(store.claim(5), state="queued", document={"summary_evidence": complete}))
+            self.assertTrue(store.finish(store.claim(5), state="succeeded",
+                                         document={**complete, "summary": {"status": "unavailable"}}))
+            self.assertTrue(admit(2))
+            self.assertTrue(store.finish(store.claim(5), state="queued", document={"experience_evidence": complete}))
+            self.assertTrue(store.finish(store.claim(5), state="failed", document={"reason": "later_effect_failed"}))
+            revision = store.save_plan(bot, {"quota": 1, "attempt_quota": 4}, authorize=lambda: True)
+            self.assertFalse(admit(3))  # The complete read survived later steps and schedule revisions.
+
+            revision = store.save_plan(bot, {"quota": 4, "attempt_quota": 4}, authorize=lambda: True)
+            self.assertTrue(admit(3))
+            self.assertTrue(store.finish(store.claim(5), state="failed", document={"status": "unavailable"}))
+            self.assertFalse(admit(4))
+            self.assertTrue(store.admit_exploration_day(bot, revision, "2026-12-11", "owner", seed, 90))
+
+    def test_exploration_legacy_plan_retains_its_existing_slot_count(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = TaskStore(Path(root) / "tasks.db", clock=lambda: 1)
+            revision = store.save_plan("42", {"quota": 2}, authorize=lambda: True)
+            self.assertEqual(store.plan("42")["config"], {"quota": 2, "attempt_quota": 2})
+            self.assertFalse(store.admit_exploration_day("42", revision, "2026-12-10", "owner", {}, 90, slot=2))
+
     def test_feed_excludes_only_the_current_bots_completed_public_video_reads(self):
         with tempfile.TemporaryDirectory() as folder:
             store = TaskStore(Path(folder) / "queue.db")
@@ -1264,6 +1310,46 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("experience", tasks.status(event, "owner", partial)["result"])
             memory.assert_awaited_once()
 
+    async def test_exploration_queues_recommendation_only_after_eligible_card_handoff(self):
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, Mock, patch
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
+        from fat_fish.core.identity import Role
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        address = ProviderId("qq", "fixture")
+        room = Conversation(address, "bot", ChatKind.PRIVATE, "owner", "default")
+        event = MessageEvent(room, Account(address, "owner"), "push", 0, "")
+        runtime = SimpleNamespace(authorize=lambda _: SimpleNamespace(role=Role.OWNER, principal_id="owner"))
+        config = {"global_features": {"webresearch": True}, "external_interests": {
+            "bot": {"42": {"enabled": True, "revision": 1, "topics": {"Public": {}}}},
+        }}
+        url = "https://www.bilibili.com/video/BV11TCgz8EFb"
+        evidence = {"source": {"url": url, "kind": "video"}, "status": "complete",
+                    "reading_mode": "public_subtitles", "authentication": "anonymous", "text": "Subtitle"}
+        for enabled, handoff, expected in ((False, "accepted", False), (True, "accepted", True),
+                                           (True, "duplicate", True), (True, "disabled", False)):
+            with self.subTest(enabled=enabled, handoff=handoff), tempfile.TemporaryDirectory() as root, patch.dict(
+                "os.environ", {"FFA_BILI_BOT_UID": "42"},
+            ), patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", AsyncMock(return_value=json.dumps(evidence))):
+                model = SimpleNamespace(choose=AsyncMock(), summarize=AsyncMock(return_value={"status": "generated"}))
+                offer = Mock(return_value=None)
+                tasks = OwnerReadTasks(Path(root) / "tasks.db", lambda: runtime, lambda: config,
+                                       summarizer=model, memory_handoff=AsyncMock(return_value=handoff))
+                tasks.recommendations = SimpleNamespace(enqueue_exploration=offer)
+                task = tasks.submit_exploration(event, "owner", url, deliver_on_complete=enabled)
+                for _ in range(3):
+                    self.assertTrue(await tasks.scheduler.executor.run_once())
+                self.assertEqual(tasks.status(event, "owner", task)["result"]["experience"], handoff)
+                if expected:
+                    offer.assert_called_once()
+                    origin, principal, source_task, completed = offer.call_args.args
+                    self.assertEqual((origin.conversation, principal, source_task), (room, "owner", task))
+                    self.assertEqual(completed["source"]["url"], url)
+                else:
+                    offer.assert_not_called()
+
     async def test_multipart_public_subtitles_resume_and_require_verified_parts_before_memory(self):
         import json
         from types import SimpleNamespace
@@ -1991,6 +2077,11 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(unconfigured.configure_schedule(event, "owner", ()))
 
             first = instance()
+            default = first.configure_schedule(event, "owner", args)["config"]
+            self.assertEqual((default["quota"], default["attempt_quota"]), (3, 5))
+            with self.assertRaises(ValueError):
+                first.configure_schedule(event, "owner", (*args, "3", "2"))
+            args = (*args, "1", "1")
             first.configure_schedule(event, "owner", args)
             self.assertFalse(first.enqueue_due_exploration())
             from fat_fish.tasks.activity_window import due_slot

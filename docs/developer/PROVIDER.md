@@ -153,7 +153,9 @@ B 站自主短评和回复使用 Chat Core 当前配置的聊天模型，并从 
 
 主人可在已配置隔离 DSH 且启用 Bot 兴趣的实例用 `/bili explore` 触发单次低优先级探索。队列依次固定公开主题、用固定 BiliWhale `feed` 的搜索源选题、由 DSH 选取或跳过、再读取及摘要。暂存配置只包含获准的 Bot 主题、公开已读视频标识和当前限流预算。原工具的候选打分、质量门槛及过滤继续复用。候选不直接入卡或推送，用户的推荐兴趣留在本地。Core 只接受候选集中的链接，每个切片复核主体、联网许可和兴趣修订。定时活动使用下面的队列计划。完整阅读可进入 Bot 的内容卡与关联记忆，供独立的推荐流程使用。
 
-主人用 `/bili schedule on <IANA 时区> <开始 HH:MM> <结束 HH:MM> <带时区到期时间>` 设置当日内的探索窗口，用 `/bili schedule off` 撤销。开启时校验隔离 DSH 已配置，计划固定当前 Bot 兴趣修订。宿主缺少隔离 DSH 时，旧计划可查询或关闭，暂停入队。根据每日条数分散入队，每次读取一条，跨重启和同日更新策略仍校验历史预留槽。已触发时可通过 schedule 查看最新任务 ID 并使用 status 读取。窗口外跳过错过的执行。
+主人用 `/bili schedule on <IANA 时区> <开始 HH:MM> <结束 HH:MM 或 24:00> <带时区到期时间或 permanent> [每日完整条数] [每日尝试次数]` 设置探索窗口，用 `/bili schedule off` 撤销。新建计划默认完整读 3 条、最多尝试 5 次，每项限 1 至 12，尝试次数须至少等于完整条数。只有旧上限的计划沿用原值作为两种额度。调度按配置时区在窗口内为每次尝试确定当日时点，每次最多读一条，不补跑错过的时段。SQLite 用 Bot、当地日期和时段去重。入队占用一次尝试并为未终止任务预留一个完成位置。公开完整阅读完成后，与持久检查点同事务结算，后续互动或推送结果不影响已读计数。部分阅读、跳过和失败不增加完整条数。手动探索不占自动日程额度。计划固定 Bot 兴趣修订，并在宿主缺少隔离运行时时暂停入队。
+
+定时探索与显式 `/bili explore push [链接]` 在完整视频证据完成内容卡交接后，可向现有推荐服务提交独立的持续任务。推荐订阅继续控制送达渠道、当日额度和授权。普通 `/bili explore` 只回报原会话。
 
 Linux 宿主可配置 FFA_DSH_READONLY_LAUNCHER 与 FFA_DSH_READONLY_LAUNCHER_SHA256，Core 每次校验启动器并传入实例私有目录内的一次性目录、只读配置和作用域 ID。示例会替换沙箱中的 /tmp，因此工作区的绑定源需位于该临时挂载之外。仅专用 FFA_DSH_MODEL_API_KEY 可进入子进程，平台凭据与宿主环境不继承。无网络探测可用 [dsh-readonly-bwrap.sh](../../examples/config/dsh-readonly-bwrap.sh)。Linux 模型验收可用 [dsh-deepseek-bwrap.py](../../examples/config/dsh-deepseek-bwrap.py)，将该文件可执行地安装在受管目录并用其 SHA256 配置启动器。安装固定 DSH 到 /opt/deepseek-harness，并使 /usr/bin/bwrap 可用。配置专用 FFA_DSH_MODEL_API_KEY 后，可信启动器在沙箱外持有真实密钥，沙箱通过私有 Unix Socket 访问 DeepSeek 官方 Anthropic 兼容接口。模型仅允许 DeepSeek Flash，工具仅允许当前 FFA 证据桥。每个进程最多四次模型请求，单次输入 128 KiB、响应 512 KiB。就绪握手没有模型访问。所有 DSH 调用默认关闭，生产实例先通过短程 SDK、模型与清场冒烟再启用。
 

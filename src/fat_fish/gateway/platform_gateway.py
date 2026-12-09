@@ -1034,29 +1034,36 @@ class PlatformGateway:
             try:
                 plan = await asyncio.to_thread(tasks.configure_schedule, message, admission.principal_id, args[1:])
             except (ValueError, ZoneInfoNotFoundError):
-                return "用法：/bili schedule [off|on <IANA 时区> <开始 HH:MM> <结束 HH:MM 或 24:00> <有时区的到期时间或 permanent> [每日条数]]"
+                return ("用法：/bili schedule [off|on <IANA 时区> <开始 HH:MM> <结束 HH:MM 或 24:00> "
+                        "<有时区的到期时间或 permanent> [每日完整条数] [每日尝试次数]]")
             if not plan or not plan["enabled"]:
                 return "B 站定时探索已关闭。"
             if not tasks.exploration_configured:
                 return "已保留定时探索计划。当前实例未配置隔离 DSH，任务不会入队。"
             config = plan["config"]
-            return (f"B 站定时探索修订 {plan['revision']}，每日 {config['starts']}–{config['stops']} "
-                    f"（{config['timezone']}，{format_expiry(config['expires'], ZoneInfo(config['timezone']))}），每天最多探索 {config.get('quota', 1)} 条。"
+            return (f"B 站定时探索每日 {config['starts']}–{config['stops']} "
+                    f"（{config['timezone']}，{format_expiry(config['expires'], ZoneInfo(config['timezone']))}）。"
+                    f"每日最多完整读 {config['quota']} 条，最多尝试 {config['attempt_quota']} 次。"
                     + ("今天已有探索安排。" if plan["latest"] else ""))
-        if args[:1] == ("explore",) and len(args) <= 2:
+        if args[:1] == ("explore",) and (len(args) <= 2 or len(args) == 3 and args[1] == "push"):
             tasks = self._start_external_reads()
             origin = (self._capture_discovery_origin(runtime, message)
                       if message.conversation.provider.platform in {"qq", "lark"} else None)
+            deliver = args[1:2] == ("push",)
+            targets = args[2:] if deliver else args[1:]
             try:
-                target = args[1] if len(args) == 2 else None
+                target = targets[0] if targets else None
                 task = await asyncio.to_thread(tasks.submit_exploration, message, admission.principal_id, target,
-                                               discovery_origin=origin)
+                                               discovery_origin=origin, deliver_on_complete=deliver)
             except ValueError:
                 return "探索需要启用肥鱼助手的自主兴趣和 DeepSeek Harness。可附一个已授权探索的 B 站公开视频或动态链接。"
             auto = self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task,
                                               auto=origin is not None)
-            return ("已安排探索，完成后会在这里告诉你。"
-                    if auto else "已安排探索，可发送 /bili status 查看进度。")
+            result = ("已安排探索，完成后会在这里告诉你。"
+                      if auto else "已安排探索，可发送 /bili status 查看进度。")
+            if deliver:
+                result += "完整读完后，会按已开启的推荐设置尝试推送。"
+            return result
         if len(args) >= 2 and args[0] == "search":
             tasks = self._start_external_reads()
             origin = self._capture_discovery_origin(runtime, message)

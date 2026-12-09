@@ -1,4 +1,5 @@
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -87,6 +88,37 @@ class TimedRecommendationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((actor, room), (self.lark_actor, self.lark_room))
         self.assertIn("公开字幕概括", body.text)
         self.assertIn(self.target, body.text)
+
+    async def test_exploration_push_waits_for_exact_card_and_runs_outside_daily_slot(self):
+        service = self.configure("lark")
+        source = {"status": "complete", "reading_mode": "public_subtitles", "authentication": "anonymous",
+                  "source": {"url": self.target}}
+        task = "completed-exploration"
+        self.assertIsNone(service.enqueue_exploration(self.source, self.recipient, task,
+                                                       {**source, "status": "partial"}))
+        self.assertIsNotNone(service.enqueue_exploration(self.source, self.recipient, task, source))
+        self.assertTrue(await self.tasks.scheduler.executor.run_once())
+        self.runtime.send.assert_not_awaited()  # The only indexed card is from an older reading.
+        self.proof.event_id = sha256(key("bot-exploration", task, self.target).encode()).hexdigest()
+        self.now += 5
+        self.assertTrue(await self.tasks.scheduler.executor.run_once())
+        self.runtime.send.assert_awaited_once()
+        actor, room, body, _ = self.runtime.send.await_args.args
+        self.assertEqual((actor, room), (self.lark_actor, self.lark_room))
+        self.assertIn(self.target, body.text)
+        self.assertEqual(self.bridge.recommend_read_experiences.await_args.kwargs["required_card"],
+                         (self.target, self.proof.event_id))
+        self.assertTrue(self.store.recommendation_day_reserved(self.recipient, "2026-12-08"))
+
+    async def test_exploration_push_respects_plan_revocation(self):
+        service = self.configure("here")
+        source = {"status": "complete", "reading_mode": "public_subtitles", "authentication": "anonymous",
+                  "source": {"url": self.target}}
+        self.assertIsNotNone(service.enqueue_exploration(self.source, self.recipient, "finished", source))
+        service.configure(self.source, self.recipient, ("off",))
+        self.assertTrue(await self.tasks.scheduler.executor.run_once())
+        self.runtime.send.assert_not_awaited()
+        self.bridge.recommend_read_experiences.assert_not_awaited()
 
     async def test_timed_recommendation_unknown_bili_route_never_falls_back_or_retries(self):
         selected = []

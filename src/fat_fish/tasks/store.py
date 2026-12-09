@@ -82,6 +82,12 @@ class TaskStore:
                     bot TEXT NOT NULL, local_day TEXT NOT NULL, PRIMARY KEY(bot, local_day)
                 )
             """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS external_explore_complete (
+                    task TEXT PRIMARY KEY
+                )
+            """)
+            db.execute("CREATE INDEX IF NOT EXISTS external_read_task_explore_slot ON external_read_task(dedupe)")
 
             db.execute("""CREATE TABLE IF NOT EXISTS external_explore_seen (
                 bot TEXT NOT NULL, url TEXT NOT NULL, task TEXT NOT NULL, PRIMARY KEY(bot,url)
@@ -376,7 +382,11 @@ class TaskStore:
             """, (f"explore-day:{bot}:%", self.clock())).fetchone() if row else None
         if row is None:
             return None
-        return {"revision": row[0], "enabled": bool(row[1]), "config": json.loads(row[2]), "latest": latest}
+        config = json.loads(row[2])
+        if row[1] and "attempt_quota" not in config:
+            config.setdefault("quota", 1)
+            config["attempt_quota"] = config["quota"]
+        return {"revision": row[0], "enabled": bool(row[1]), "config": config, "latest": latest}
 
     def save_plan(self, bot, config, *, authorize):
         body = json.dumps(config or {}, sort_keys=True, allow_nan=False)
@@ -389,20 +399,38 @@ class TaskStore:
                 RETURNING revision
             """, (bot, config is not None, body)).fetchone()[0]
 
-    def admit_exploration_day(self, bot, revision, local_day, namespace, payload, expires, *, slot=0, quota=1):
+    def admit_exploration_day(self, bot, revision, local_day, namespace, payload, expires, *, slot=0):
         now = self.clock()
         if expires <= now:
             return False
         body = json.dumps(payload, sort_keys=True, allow_nan=False)
         with self.transaction() as db:
-            if not db.execute("""
-                SELECT 1 FROM external_explore_plan WHERE bot=? AND revision=? AND enabled=1
-            """, (bot, revision)).fetchone():
+            plan = db.execute("""
+                SELECT config FROM external_explore_plan WHERE bot=? AND revision=? AND enabled=1
+            """, (bot, revision)).fetchone()
+            if plan is None:
+                return False
+            config = json.loads(plan[0])
+            quota = config.get("quota", 1)
+            attempt_quota = config.get("attempt_quota", quota)
+            if not 0 <= slot < attempt_quota:
                 return False
             day_slot = local_day if slot == 0 else f"{local_day}#{slot}"
-            used = db.execute("SELECT count(*) FROM external_explore_day WHERE bot=? AND (local_day=? OR local_day LIKE ?)",
-                              (bot, local_day, local_day + "#%")).fetchone()[0]
-            if used >= quota or not db.execute("INSERT OR IGNORE INTO external_explore_day VALUES (?, ?)",
+            used, reserved = db.execute("""
+                SELECT count(*), count(CASE WHEN c.task IS NOT NULL
+                    OR (t.state IN ('queued','leased','cancelling') AND t.expires>?)
+                    OR (t.state='succeeded' AND json_extract(t.result,'$.status')='complete'
+                        AND json_extract(t.result,'$.authentication')='anonymous'
+                        AND (json_extract(t.result,'$.reading_mode') IS NOT 'public_subtitles'
+                             OR json_extract(t.result,'$.summary.status')='generated'))
+                    THEN 1 END)
+                FROM external_explore_day AS d
+                LEFT JOIN external_read_task AS t ON t.dedupe=?||d.local_day
+                LEFT JOIN external_explore_complete AS c ON c.task=t.id
+                WHERE d.bot=? AND (d.local_day=? OR d.local_day LIKE ?)
+            """, (now, f"explore-day:{bot}:", bot, local_day, local_day + "#%")).fetchone()
+            if used >= attempt_quota or reserved >= quota or not db.execute(
+                    "INSERT OR IGNORE INTO external_explore_day VALUES (?, ?)",
                                                (bot, day_slot)).rowcount:
                 return False
             db.execute("""
@@ -707,6 +735,13 @@ class TaskStore:
                 WHERE id=? AND token=? AND state='leased' AND lease_until>?
             """, (state, now + delay, state, body, state, body, lease.task_id, lease.token, now)).rowcount == 1
             if changed:
+                exploration = lease.payload.get("exploration") or {}
+                evidence = document.get("experience_evidence", document)
+                if ("schedule" in exploration and state != "failed" and evidence.get("status") == "complete"
+                        and evidence.get("authentication") == "anonymous"
+                        and (evidence.get("reading_mode") != "public_subtitles"
+                             or evidence.get("summary", {}).get("status") == "generated")):
+                    db.execute("INSERT OR IGNORE INTO external_explore_complete VALUES (?)", (lease.task_id,))
                 if screenshot is not None:
                     db.execute("""
                         INSERT INTO external_discovery_screenshot (task,sha256,jpeg)
