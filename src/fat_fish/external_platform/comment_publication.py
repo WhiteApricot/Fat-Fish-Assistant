@@ -68,7 +68,8 @@ class CommentPublication:
             nonlocal submitted_at
             if (submitted_at is not None or account != self.publisher.account or not authorize()
                     or self.ledger.operation_state(owner, operation, version, digest,
-                                                   require_live_manual=manual) != "unknown"):
+                                                   require_live_manual=manual) != "unknown"
+                    or (not manual and self.ledger.has_unresolved_comments(account, excluding=operation))):
                 raise PermissionError("Comment authorization revoked")
             submitted_at = self.ledger.clock()
 

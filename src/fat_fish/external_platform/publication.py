@@ -398,17 +398,17 @@ class PublicationStore:
         return 1, digest
 
     @staticmethod
-    def _unknown_comments(db, account):
+    def _unknown_comments(db, account, excluding=None):
         return db.execute("""
             SELECT 1 FROM publication
             WHERE state='unknown' AND json_extract(body, '$.kind')='bilibili_comment'
-              AND json_extract(body, '$.account')=?
+              AND json_extract(body, '$.account')=? AND (? IS NULL OR id!=?)
             LIMIT 1
-        """, (account,)).fetchone() is not None
+        """, (account, excluding, excluding)).fetchone() is not None
 
-    def has_unresolved_comments(self, account):
+    def has_unresolved_comments(self, account, *, excluding=None):
         with closing(sqlite3.connect(self.path, timeout=5)) as db:
-            return self._unknown_comments(db, account)
+            return self._unknown_comments(db, account, excluding)
 
     def operation_state(self, owner, operation, version, digest, *, require_live_manual=False):
         with closing(sqlite3.connect(self.path, timeout=5)) as db:

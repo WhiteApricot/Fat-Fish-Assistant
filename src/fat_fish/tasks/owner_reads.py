@@ -555,8 +555,11 @@ class OwnerReadTasks:
                 result["skipped"] = skips
             return ReadSlice(result, resume_after=0 if remaining else None)
 
-        def rejection():
-            if not (authorize() and self.store.authorizes_effect(lease) and service.revision() == revision):
+        def rejection(*, reserving=False):
+            # The ledger atomically checks unresolved comments when it claims the write.
+            # Authorization during that claim or its dispatch must not re-enter the ledger.
+            active_revision = service.policy_revision if reserving else service.revision
+            if not (authorize() and self.store.authorizes_effect(lease) and active_revision() == revision):
                 return "reply_not_authorized"
             if proof is not None:
                 reason = mention_admission_rejection(self.runtime(), self.store.path.with_name("ffa-external-policy.db"),
@@ -628,7 +631,8 @@ class OwnerReadTasks:
                 return next_notice("reply_proposal_unavailable")
             return ReadSlice({**checkpoint, "reply_text": text}, resume_after=0)
         await service.submit_reply(message, seed["principal"], target, coords, proof,
-                                   checkpoint["reply_text"], revision, allowed)
+                                   checkpoint["reply_text"], revision,
+                                   lambda: rejection(reserving=True) is None)
         return next_notice()
 
     @staticmethod

@@ -40,14 +40,15 @@ class AutonomousComments:
                                        or author in self.settings.replies()["authors"]))
 
 
-    def _enabled_revision(self):
+    def policy_revision(self):
+        """Recheck the active policy without touching the publication ledger."""
         if os.getenv("FFA_BILI_ENABLE_COMMENT_PUBLICATION") != "1":
             return None
         policy = self.settings.apply(Admission(authenticated=False))
         return policy.revision if policy.enabled else None
 
     def revision(self):
-        current = self._enabled_revision()
+        current = self.policy_revision()
         bot = os.getenv("FFA_BILI_BOT_UID")
         if (current is None or not bot or
                 (self.operations.is_file() and PublicationStore(self.operations).has_unresolved_comments(bot))):
@@ -92,7 +93,7 @@ class AutonomousComments:
 
         def still_authorized():
             return (os.getenv("FFA_BILI_BOT_UID") == bot and authorize()
-                    and self._enabled_revision() == revision and self.target_allowed(author))
+                    and self.policy_revision() == revision and self.target_allowed(author))
 
         if not await asyncio.to_thread(still_authorized):
             return {"state": "revoked"}
@@ -138,7 +139,7 @@ class AutonomousComments:
         bot = os.getenv("FFA_BILI_BOT_UID") or ""
 
         def still_authorized():
-            return (os.getenv("FFA_BILI_BOT_UID") == bot and authorize() and self._enabled_revision() == revision)
+            return (os.getenv("FFA_BILI_BOT_UID") == bot and authorize() and self.policy_revision() == revision)
 
         if not await asyncio.to_thread(still_authorized):
             return {"state": "revoked"}

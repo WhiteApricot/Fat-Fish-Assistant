@@ -211,6 +211,7 @@ class AutonomousReplyDispatchTests(unittest.IsolatedAsyncioTestCase):
         from fat_fish.external_platform.autonomous_comments import AutonomousComments
         from fat_fish.external_platform.bili_reply_candidates import _verified_candidate
         from fat_fish.external_platform.dsh_evidence import DshEvidenceSummarizer
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
 
         stamp = int(time.time())
         target = "https://www.bilibili.com/opus/1234"
@@ -256,12 +257,20 @@ class AutonomousReplyDispatchTests(unittest.IsolatedAsyncioTestCase):
                     "fat_fish.external_platform.autonomous_comments.WhaleCommentPublisher", return_value=publisher,
                 ), patch("fat_fish.external_platform.bili_poller.WhalePrivateReader.bot_follows",
                          AsyncMock(return_value=False)):
-                    proof = {"candidate": candidate, "notice": notice}
-                    coords = {"oid": "5678", "comment_type": 11}
-                    send_args = (message, "owner", target, coords, proof, draft, 7)
-                    result = await service.submit_reply(*send_args, lambda: True)
-                    self.assertEqual(result["state"], outcome)
-                    self.assertEqual((await service.submit_reply(*send_args, lambda: True))["state"], "not_claimed")
+                    tasks = OwnerReadTasks(path / "tasks.db", lambda: None, lambda: {}, autonomous_comments=service)
+                    tasks.store.authorizes_effect = lambda _: True
+                    proof = {"candidate": candidate, "notice": notice, "target": target,
+                             "author": "42", "oid": "5678", "comment_type": 11}
+                    lease = SimpleNamespace(payload={"account_reply": 7, "principal": "owner"}, checkpoint={
+                        "notices": [notice], "reply_proof": proof, "reply_context": None, "reply_text": draft,
+                    })
+                    result = await tasks._account_reply_slice(lease, message, None, lambda: True)
+                    self.assertEqual(result.document, {"status": "done"})
+                    repeated = await tasks._account_reply_slice(lease, message, None, lambda: True)
+                    if outcome == "succeeded":
+                        self.assertEqual(repeated.document["skipped"], {"reply_already_recorded": 1})
+                    else:
+                        self.assertEqual(repeated.document, {"status": "revoked"})
                 publisher.submit.assert_awaited_once()
                 ledger = PublicationStore(service.operations)
                 self.assertEqual(ledger.has_unresolved_comments("42"), outcome == "unknown")
