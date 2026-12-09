@@ -51,13 +51,20 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
 
     def test_comment_chat_evidence_preserves_text_and_projects_requested_details(self):
         row = {"id": "123", "text": "难道是我派的活吗", "reply_count": 4}
-        evidence = {"comments": {"status": "sampled", "items": [row], "reported_total": 6}}
-        ordinary = web_search._bili_chat_video_evidence(evidence, frozenset())
+        evidence = {"comments": {"status": "sampled", "items": [row], "reported_total": 6, "page": 1},
+                    "danmaku": {"hotspots": [{"count": 12, "effective_count": 8, "start_seconds": 10}]}}
+        ordinary = web_search._bili_chat_evidence(evidence, frozenset())
         self.assertEqual(ordinary["comments"]["items"], [{"text": row["text"]}])
         self.assertNotIn("reported_total", ordinary["comments"])
-        breakdown = web_search._bili_chat_video_evidence(evidence, frozenset({"counts"}))
+        self.assertNotIn("page", ordinary["comments"])
+        self.assertEqual(ordinary["danmaku"]["hotspots"], [{"start_seconds": 10}])
+        breakdown = web_search._bili_chat_evidence(evidence, frozenset({"counts"}))
         self.assertEqual(breakdown["comments"]["reported_total"], 6)
         self.assertNotIn("id", breakdown["comments"]["items"][0])
+        self.assertEqual(breakdown["danmaku"]["hotspots"][0]["count"], 12)
+        requested = web_search._bili_chat_evidence(evidence, frozenset({"identifiers", "diagnostics"}))
+        self.assertEqual(requested["comments"]["items"][0]["id"], row["id"])
+        self.assertEqual(requested["comments"]["page"], 1)
         self.assertEqual(evidence["comments"]["items"], [row])
 
     def test_missing_subtitles_proposes_only_configured_samples_without_claiming_media(self):
@@ -93,7 +100,7 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
         ))
         state = {"_ffa_message_event": source, "_ffa_platform_admission": SimpleNamespace(
             principal_id="owner", role=Role.OWNER,
-        )}
+        ), "_ffa_bili_video_intent": ("evidence", frozenset({"comments", "thread"}), False, None, frozenset({"counts"}))}
         event = SimpleNamespace(message_str=text, get_extra=state.get, set_extra=state.__setitem__)
         tools = SimpleNamespace(remove_tool=Mock())
         request = SimpleNamespace(func_tool=tools, system_prompt="")
@@ -140,9 +147,94 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
     def test_hotspot_provenance_distinguishes_text_sample_from_snapshot_counts(self):
         danmaku = {"status": "sampled", "items": [{"time_seconds": 2, "text": "样本文字"}],
                    "hotspots": [{"count": 33, "effective_count": 24}]}
-        evidence = web_search._bili_video_sample_provenance({"danmaku": danmaku})
+        evidence = web_search._bili_video_sample_provenance({"danmaku": danmaku}, show_counts=True)
         self.assertIn("本轮展示 1 条弹幕文本样本", evidence)
         self.assertIn("热区条数按可访问的弹幕快照统计", evidence)
+
+    async def test_hot_comment_prefetch_does_not_supply_counts_without_explicit_model_detail(self):
+        class FunctionTool:
+            def __init__(self, name, **options):
+                self.name = name
+
+        module = ModuleType("astrbot.core.agent.tool")
+        module.FunctionTool = FunctionTool
+        module.ToolSet = list
+        text = f"读一下 {TARGET} 的热评，看看都在聊什么"
+        source = SimpleNamespace(text=text, conversation=SimpleNamespace(
+            storage_key="qq", kind=ChatKind.PRIVATE, provider=SimpleNamespace(platform="qq"),
+        ))
+        comments = {"status": "sampled", "page": 1, "reported_total": 30, "items": [
+            {"text": body, "id": str(index), "reply_count": 3}
+            for index, body in enumerate(("实际热评甲", "实际热评乙", "实际热评丙"), start=1)
+        ]}
+        for selection in (None, ("evidence", frozenset({"comments"}), False, None, frozenset())):
+            with self.subTest(selection=selection):
+                state = {"_ffa_message_event": source, "_ffa_bili_video_intent": selection,
+                         "_ffa_platform_admission": SimpleNamespace(principal_id="owner", role=Role.OWNER)}
+                event = SimpleNamespace(message_str=text, get_extra=state.get, set_extra=state.__setitem__)
+                request = SimpleNamespace(func_tool=None, system_prompt="")
+                focused = AsyncMock(return_value=json.dumps({**PUBLIC_META, "comments": comments}))
+                with patch.dict(sys.modules, {module.__name__: module}), patch.object(web_search, "bind_native_tool"), \
+                        patch.object(bili_chat_video, "focused_video_read", focused):
+                    tool = web_search.offer_search(event, request, {}, may_search=lambda: True, resolved_key="")
+                    await web_search.read_requested_page(event, request, tool)
+                self.assertIn("实际热评甲", request.system_prompt)
+                self.assertIn("不要从引述条目数推出或顺带汇报", request.system_prompt)
+                self.assertNotIn("评论样本 3 条", request.system_prompt)
+                self.assertNotIn("reported_total", request.system_prompt)
+                self.assertNotIn("reply_count", request.system_prompt)
+                self.assertNotIn("collected_at", request.system_prompt)
+
+    def test_feedback_preserves_specific_reason_for_requested_evidence(self):
+        specific = "无法核验当前内容的公开评论页"
+        payload = {
+            "comments": {"status": "unavailable", "reason": specific, "failure_code": "read_unavailable"},
+            "danmaku": {"status": "unavailable", "failure_code": "rate_limited"},
+        }
+        self.assertEqual(web_search._bili_read_feedback(payload, {"comments"}), specific)
+        self.assertEqual(web_search._bili_read_feedback(payload, {"hotspots"}),
+                         bilibili_read.BILI_READ_FAILURES["rate_limited"])
+        self.assertEqual(web_search._bili_read_feedback(payload, {"subtitles"}), "")
+
+    async def test_dynamic_and_article_prefetch_use_bilibili_style_and_safe_specific_reason(self):
+        class FunctionTool:
+            def __init__(self, name, **options):
+                self.name = name
+
+        module = ModuleType("astrbot.core.agent.tool")
+        module.FunctionTool = FunctionTool
+        module.ToolSet = list
+        cases = (
+            ("https://www.bilibili.com/opus/1234", {"status": "complete", "text": "动态正文", "body_field": "desc.text"}),
+            ("https://www.bilibili.com/read/cv1234", {"status": "unavailable", "reason": "平台返回访问受限"}),
+            ("https://www.bilibili.com/read/cv1234", {"status": "unavailable", "reason": "token: example-secret",
+                                                    "failure_code": "rate_limited"}),
+        )
+        for target, data in cases:
+            with self.subTest(target=target, data=data):
+                text = f"读一下 {target}"
+                source = SimpleNamespace(text=text, conversation=SimpleNamespace(storage_key="qq"))
+                state = {"_ffa_message_event": source,
+                         "_ffa_platform_admission": SimpleNamespace(principal_id="owner", role=Role.OWNER)}
+                event = SimpleNamespace(message_str=text, get_extra=state.get, set_extra=state.__setitem__)
+                request = SimpleNamespace(func_tool=None, system_prompt="")
+                payload = {"source": {"url": target, "native_id": "1234"}, **data}
+                read = AsyncMock(return_value=json.dumps(payload))
+                with patch.dict(sys.modules, {module.__name__: module}), patch.object(web_search, "bind_native_tool"), \
+                        patch.object(bilibili_read, "read_target", read):
+                    tool = web_search.offer_search(event, request, {}, may_search=lambda: True, resolved_key="")
+                    await web_search.read_requested_page(event, request, tool)
+                self.assertIn("B 站读取结果", request.system_prompt)
+                self.assertIn("用日常聊天语气直接回答", request.system_prompt)
+                self.assertNotIn("native_id", request.system_prompt)
+                self.assertNotIn("body_field", request.system_prompt)
+                self.assertNotIn("example-secret", request.system_prompt)
+                if "text" in data:
+                    self.assertIn(data["text"], request.system_prompt)
+                elif "failure_code" in data:
+                    self.assertEqual(state["_ffa_bili_read_feedback"], bilibili_read.BILI_READ_FAILURES["rate_limited"])
+                else:
+                    self.assertEqual(state["_ffa_bili_read_feedback"], data["reason"])
 
     async def test_video_media_routes_keep_subtitle_priority_and_exact_screenshot_scope(self):
         class FunctionTool:
