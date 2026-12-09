@@ -9,7 +9,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -278,6 +278,37 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("简短", receipts[0])
         self.assertIn("标准", receipts[1])
 
+    async def test_delivered_program_receipts_reach_plain_chat_within_original_scope(self):
+        from fat_fish.communication.model import Media, Outgoing
+
+        owner = Account(self.providers[0], "31")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        original = await self.event(owner, "请列出候选")
+        room = convert(original).conversation
+        principal = self.ids.principal_id(owner)
+        text = "【系统】B 站搜索第 1 页。\n第一条是探险故事。"
+        self.gateway._record_program_receipt(principal, room, Outgoing(
+            text, media=(Media("file", "private-file-metadata"),),
+        ))
+        self.gateway._record_program_receipt(principal, room, "请使用 /link " + "A" * 43)
+        followup = await self.event(owner, "第一条讲什么")
+        receipt, = followup.get_extra("_ffa_recent_command_receipts")
+        self.assertIn("第一条是探险故事", receipt)
+        self.assertNotIn("private-file-metadata", receipt)
+        self.assertNotIn("A" * 43, repr(followup.get_extra("_ffa_command_intent_receipts")))
+        other = Conversation(QQ, "900", ChatKind.PRIVATE, owner.subject, owner.subject)
+        self.assertEqual(self.gateway._followup_receipts((principal, other.storage_key), "第一条讲什么"), [])
+        self.assertEqual(self.gateway._followup_receipts(("another-principal", room.storage_key), "第一条讲什么"), [])
+
+    async def test_unsent_native_command_result_is_absent_from_chat_context(self):
+        owner = Account(self.providers[0], "31")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        event = NativeEvent("lark", owner.provider.instance, sender=owner.subject, ident="failed-send",
+                            text="/personal 简短")
+        event.send = AsyncMock(return_value=False)
+        await self.gateway.run(event, AsyncMock())
+        self.assertEqual((await self.event(owner, "刚才改了什么")).get_extra("_ffa_recent_command_receipts"), [])
+
     async def test_websearch_sources_is_scoped_and_defaults_to_visible(self):
         owner = Account(self.providers[0], "31")
         self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
@@ -299,6 +330,26 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         receipt, = followup.get_extra("_ffa_recent_command_receipts")
         self.assertTrue(receipt.startswith("memory search"))
         self.assertNotIn("sleep", receipt)
+        principal = self.ids.principal_id(owner)
+        self.gateway._record_program_receipt(principal, convert(followup).conversation, "最新候选已送达")
+        followup = await self.event(owner, "刚才的记忆搜索结果是什么")
+        hidden_memory, latest = followup.get_extra("_ffa_recent_command_receipts")
+        self.assertIn("memory search", hidden_memory)
+        self.assertIn("最新候选已送达", latest)
+
+    def test_command_guidance_does_not_duplicate_receipts_in_same_model_request(self):
+        from fat_fish.commands.agent_tool import apply_command_intent_context
+
+        event = NativeEvent()
+        receipt = "系统回执：第 1 页已送达"
+        event.set_extra("_ffa_command_intent_receipts", (receipt,))
+        request = SimpleNamespace(system_prompt=receipt)
+        event.set_extra("_ffa_program_receipts_request", request)
+        apply_command_intent_context(event, request)
+        self.assertEqual(request.system_prompt.count(receipt), 1)
+        fresh = SimpleNamespace(system_prompt="")
+        apply_command_intent_context(event, fresh)
+        self.assertIn(receipt, fresh.system_prompt)
 
     async def test_reply_claim_precedes_pace_and_cancel_releases_it(self):
         owner = Account(self.providers[0], "31")
@@ -1779,6 +1830,8 @@ class CommunicationTests(unittest.IsolatedAsyncioTestCase):
         self.provision(person, Role.MEMBER)
         event = NativeEvent()
         target = convert(event).conversation
+        context_delivery = Mock()
+        self.runtime.on_context_delivery = context_delivery
         self.assertTrue(await self.runtime.send(person, target, Outgoing("提醒"), "job", proactive=True))
         self.assertFalse(await self.runtime.send(person, target, Outgoing("提醒"), "job", proactive=True))
         with self.assertRaises(ValueError):
@@ -1786,6 +1839,8 @@ class CommunicationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(PermissionError):
             await self.runtime.send(Account(self.second, "32"), target, Outgoing("泄露"), "deny")
         self.assertEqual(len(self.providers[self.lark].deliveries), 1)
+        principal = self.runtime.permissions.conversation(person, target).principal_id
+        context_delivery.assert_called_once_with(principal, target, Outgoing("提醒"))
 
         async def downstream():
             self.provision(person, Role.BLOCKED)

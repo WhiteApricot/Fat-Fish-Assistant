@@ -22,7 +22,8 @@ class BiliSearchIntentTests(unittest.IsolatedAsyncioTestCase):
             args = fn.await_args.kwargs
             self.assertEqual(json.loads(args["prompt"]), {
                 "已送达搜索页": result, "已核验引用当前搜索结果": True,
-                "同一私聊近期消息": list(chat[-4:]), "当前用户消息": phrase,
+                "搜索回执之后的同会话用户消息": list(chat[-4:]),
+                "搜索回执之后的其他同会话程序回执": [], "当前用户消息": phrase,
             })
             self.assertEqual(args["contexts"], [])
             self.assertIsNone(args["func_tool"])

@@ -55,9 +55,20 @@ class _BiliPageContext:
     task_id: str
     source: MessageEvent
     digest: str
+    delivered_at: float
     page: int
     count: int
-    implicit: bool = True
+    heading: str
+    search_request: str
+    followups: tuple[MessageEvent, ...] = ()
+
+
+@dataclass(frozen=True)
+class _BiliPreviewContext:
+    pending: tuple
+    format: str
+    native_id: str | None
+    text_digests: tuple[str, ...]
 
 
 class _ManagementEvent:
@@ -173,33 +184,40 @@ class PlatformGateway:
         return [receipt for recorded, receipt in self._command_receipts.get(key, ()) if recorded > cutoff]
 
     def _followup_receipts(self, key, text):
-        text = text.casefold()
-        if not re.search(r"刚才|上一条|上一次|此前|之前|刚刚|\blast\b|\bprevious\b|\bjust now\b", text):
-            return []
         receipts = self._recent_commands(key)
-        if not receipts:
-            return []
-        if re.search(r"记忆.*(?:搜索|查询|查找)|(?:搜索|查询|查找).*记忆|\bmemory search\b", text):
-            return [item for item in receipts if item.startswith("memory search：")][-1:]
-        if re.search(r"改了什么|执行了什么|操作回执|指令回执|what (?:did|changed)|command result", text):
-            family = receipts[-1].split("：", 1)[0].split()[0]
-            return [item for item in receipts if item.split("：", 1)[0].split()[0] == family][-2:]
-        return []
+        latest = [index for index, item in enumerate(receipts) if "正文已隐藏]" not in item][-2:]
+        text = text.casefold()
+        if (re.search(r"刚才|上一条|上一次|此前|之前|刚刚|\blast\b|\bprevious\b|\bjust now\b", text)
+                and re.search(r"记忆.*(?:搜索|查询|查找)|(?:搜索|查询|查找).*记忆|\bmemory search\b", text)):
+            memory = [index for index, item in enumerate(receipts) if item.startswith("memory search：")]
+            if memory:
+                # Preserve the redacted memory receipt for this explicit request without replacing the latest safe result.
+                latest = sorted({memory[-1], *latest[-1:]})
+        return [receipts[index] for index in latest]
 
     def _record_command(self, key, words, result):
         name = words[0].removeprefix("/")
-        if name in {"history", "help"}:
+        if name not in ROUTES or name in {"history", "help"}:
             return
         label = name
         if len(words) > 1 and words[1] in ROUTES.get(name, {}):
             label += " " + words[1]
-        if name in {"memory", "groupmemory", "persona", "globalpersona", "privatepersona", "grouppersona"}:
+        if name in {"memory", "groupmemory", "persona", "globalpersona", "privatepersona", "grouppersona"} or (
+                name == "bili" and len(words) > 1 and words[1] == "bind"):
             state = "操作已完成" if result.startswith("已") else "已返回结果"
             result = "[" + state + "，正文已隐藏]"
-        elif contains_secret(result):
-            result = "[已返回回执，敏感内容已隐藏]"
+        self._append_program_receipt(key, label, result)
+
+    def _record_program_receipt(self, principal, room, message):
+        text = message if isinstance(message, str) else getattr(message, "text", None)
+        if isinstance(principal, str) and principal and isinstance(text, str) and text.strip():
+            self._append_program_receipt((principal, room.storage_key), "系统回执", text.removeprefix("【系统】"))
+
+    def _append_program_receipt(self, key, label, result):
+        if sensitive_information(result) or re.search(r"/(?:link|owner)\s+[A-Za-z0-9_-]{40,}", result, re.I):
+            result = "[已返回回执，敏感正文已隐藏]"
         history = self._command_receipts.setdefault(key, deque(maxlen=16))
-        history.append((time.monotonic(), f"{label}：{result[:800]}"))
+        history.append((time.monotonic(), f"{label}：{result[:1600]}"))
         self._command_receipts.move_to_end(key)
         if len(self._command_receipts) > 512:
             self._command_receipts.popitem(last=False)
@@ -405,16 +423,24 @@ class PlatformGateway:
             return
         scope = self._bili_page_scope(message, principal)
         result = snapshot.get("result") or {}
-        if snapshot["state"] != "succeeded" or result.get("status") != "candidates" or not result.get("items"):
+        if result.get("status") == "empty_page":
             self._bili_page_context.pop(scope, None)
+        if snapshot["state"] != "succeeded" or result.get("status") != "candidates" or not result.get("items"):
             return
         from fat_fish.gateway.quote_context import quote_text_digest
 
         text = "【系统】" + self._format_bili_discovery(snapshot)
-        page = result.get("page")
+        page = result.get("page", 1)
+        if type(page) is not int or page < 1:
+            return
+        previous = self._bili_page_context.get(scope)
+        request = previous.search_request if previous is not None and page > 1 else message.text.strip()
+        if sensitive_information(request):
+            request = ""
+        now = time.monotonic()
         self._bili_page_context[scope] = _BiliPageContext(
-            time.monotonic() + 300, task_id, message, quote_text_digest(text),
-            page if type(page) is int else 1, len(result["items"]))
+            expires=now + 300, task_id=task_id, source=message, digest=quote_text_digest(text),
+            delivered_at=now, page=page, count=len(result["items"]), heading=text.splitlines()[0], search_request=request[:200])
         self._bili_page_context.move_to_end(scope)
         if len(self._bili_page_context) > 128:
             self._bili_page_context.popitem(last=False)
@@ -429,17 +455,16 @@ class PlatformGateway:
         if previous.expires <= time.monotonic():
             self._bili_page_context.pop(scope, None)
             return None
-        if not previous.implicit and not message.reply_to:
-            return None
-
-        def stop_implicit():
-            if self._bili_page_context.get(scope) is previous and previous.implicit:
-                self._bili_page_context[scope] = replace(previous, implicit=False)
+        def remember_followup():
+            if self._bili_page_context.get(scope) is previous:
+                self._bili_page_context[scope] = replace(previous, followups=(*previous.followups[-3:], message))
 
         text = message.text.strip()
-        if (event is None or message.media or not text or len(text) > 240 or text.startswith("/")
+        if event is None:
+            return None
+        if (message.media or not text or len(text) > 240 or text.startswith("/")
                 or re.search(r"https?://|www\.", text, re.I)):
-            stop_implicit()
+            remember_followup()
             return None
         slot = runtime.connections.get(message.conversation.provider)
         if slot is None:
@@ -447,18 +472,29 @@ class PlatformGateway:
         if message.reply_to:
             verify = getattr(slot.provider, "verify_private_bot_quote", None)
             if verify is None or await verify(event, message) != (message.reply_to, previous.digest):
-                stop_implicit()
+                remember_followup()
                 return None
         recalled = getattr(slot.provider, "is_recalled", None)
         if recalled is not None and await asyncio.to_thread(recalled, previous.source):
             if self._bili_page_context.get(scope) is previous:
                 self._bili_page_context.pop(scope, None)
             return None
-        chat = await self._bili_search_intent_chat(slot, message, event)
+        recent = previous.followups
+        if recalled is not None:
+            recent = await asyncio.to_thread(lambda: tuple(item for item in recent if not recalled(item)))
+        chat = tuple(
+            re.sub(r"https?://\S+|www\.\S+", "[链接]", item.text.strip(), flags=re.I)[:200]
+            if item.text.strip() else "[附件]" for item in recent if not sensitive_information(item.text)
+        )
+        command_scope = (principal, message.conversation.storage_key)
+        receipts = tuple(receipt for recorded, receipt in self._command_receipts.get(command_scope, ())
+                         if recorded > previous.delivered_at and not receipt.startswith("bili search："))[-2:]
         if not await wants_next_bili_page(
                 self.context, event.unified_msg_origin, text,
-                result={"页码": previous.page, "候选数量": previous.count}, chat=chat, quoted=bool(message.reply_to)):
-            stop_implicit()
+                result={"已送达回执": previous.heading, "搜索请求": previous.search_request,
+                        "页码": previous.page, "候选数量": previous.count},
+                chat=chat, receipts=receipts, quoted=bool(message.reply_to)):
+            remember_followup()
             return None
         if recalled is not None and await asyncio.to_thread(recalled, previous.source):
             if self._bili_page_context.get(scope) is previous:
@@ -614,8 +650,6 @@ class PlatformGateway:
                             text = self._format_bili_discovery(status)
                             delivered = await runtime.send(message.sender, target, Outgoing("【系统】" + text),
                                                            operation, recheck=allowed)
-                        # False means the transport already holds the same operation key.
-                        await asyncio.to_thread(store.finish_discovery_reply, task_id)
                         if delivered:
                             self._remember_bili_page(message, principal, task_id, status)
                             if result.get("status") in {"candidates", "empty_page"}:
@@ -624,6 +658,8 @@ class PlatformGateway:
                                 detail = "候选，未阅读" if result["status"] == "candidates" else "没有候选"
                                 self._record_command((principal, target.storage_key), ("/bili", "search"),
                                                      f"{title}结果已送达（{detail}）。")
+                        # False means the transport already holds the same operation key.
+                        await asyncio.to_thread(store.finish_discovery_reply, task_id)
                         return
                     await asyncio.sleep(1)
         except (LookupError, OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
@@ -1781,14 +1817,12 @@ class PlatformGateway:
 
     def _remember_bili_preview_quote(self, actor, room, event, artifact, receipt):
         native_id = getattr(event, "get_extra", lambda _: None)("_ffa_bili_preview_native_id")
-        if artifact[0] != "text" or not native_id:
-            return
         from fat_fish.gateway.quote_context import quote_text_digest
 
         scope = (actor, room)
-        self._bili_draft_quotes[scope] = (
-            self.pending.peek(actor, room), native_id,
-            (quote_text_digest(receipt), quote_text_digest("【系统】" + receipt)),
+        self._bili_draft_quotes[scope] = _BiliPreviewContext(
+            self.pending.peek(actor, room), artifact[0], native_id,
+            (quote_text_digest(receipt), quote_text_digest("【系统】" + receipt)) if artifact[0] == "text" else (),
         )
         self._bili_draft_quotes.move_to_end(scope)
         if len(self._bili_draft_quotes) > 128:
@@ -1813,26 +1847,32 @@ class PlatformGateway:
     async def _publication_followup(self, slot, message, event, actor, pending, allowed):
         from fat_fish.gateway.pending_publication_intent import PENDING_PUBLICATION_ACTIONS, pending_publication_followup
 
-        if not pending or pending[1] not in PENDING_PUBLICATION_ACTIONS or event.get_extra("_ffa_material"):
-            return None
         text = message.text.strip()
-        if not text or text.startswith("/"):
+        if not text or text.startswith("/") or event.get_extra("_ffa_material"):
             return None
         room = message.conversation.storage_key
+        delivery = self._bili_draft_quotes.get((actor, room))
+        quoted_preview = bool(delivery and delivery.native_id and delivery.native_id == message.reply_to)
+        if not pending or pending[1] not in PENDING_PUBLICATION_ACTIONS:
+            return "changed" if quoted_preview else None
         if self.pending.peek(actor, room) != pending:
             return "changed"
         deleting = pending[1] == "bili-dynamic-revision"
         preparing = pending[1] == "bili-dynamic-preparing"
         verified_quote = False
-        if message.reply_to:
-            quote = self._bili_draft_quotes.get((actor, room))
-            verify = getattr(slot.provider, "verify_private_bot_quote", None)
+        if quoted_preview and delivery.pending == pending:
             try:
-                proof = (await verify(event, message)
-                         if verify and quote and quote[0] == pending and quote[1] == message.reply_to else None)
+                if delivery.format == "text":
+                    verify = getattr(slot.provider, "verify_private_bot_quote", None)
+                    proof = await verify(event, message) if verify else None
+                    verified_quote = bool(proof and proof[0] == message.reply_to and proof[1] in delivery.text_digests)
+                else:
+                    verify = getattr(slot.provider, "verify_private_file_quote", None)
+                    verified_quote = bool(verify and await verify(event, message))
             except (OSError, PermissionError, TypeError, ValueError):
-                proof = None
-            verified_quote = bool(proof and proof[0] == message.reply_to and proof[1] in quote[2])
+                verified_quote = False
+            if not verified_quote:
+                return "unverified_quote"
 
         preview = None
         if not preparing:
@@ -1843,16 +1883,16 @@ class PlatformGateway:
             def preview_context():
                 ledger = PublicationStore(self.path.with_name("ffa-external-operations.db"))
                 draft = ledger.draft(actor[0], operation)
-                if not draft or draft["version"] != version or draft["digest"] != digest:
+                if (not draft or draft["version"] != version or draft["digest"] != digest
+                        or ledger.operation_state(actor[0], operation, version, digest) != "previewed"):
                     return None
                 document = draft["payload"]
+                format = delivery.format if delivery and delivery.pending == pending else None
                 if deleting:
                     from fat_fish.external_platform.dynamic_revision import revision_images
 
                     if document.get("kind") != "bilibili_dynamic_delete":
                         return False
-                    if ledger.operation_state(actor[0], operation, version, digest) != "previewed":
-                        return None
                     target = document.get("target")
                     if not isinstance(target, str) or not re.fullmatch(r"[1-9][0-9]{0,23}", target):
                         return None
@@ -1861,11 +1901,14 @@ class PlatformGateway:
                     scope = {"操作": "删除", "目标链接": f"https://www.bilibili.com/opus/{target}"}
                 else:
                     body, media = document.get("body"), document.get("media")
-                    scope = {}
+                    scope = {"操作": "发布 B 站动态", "受众": "公开"}
+                count = len(media) if isinstance(media, (list, tuple)) else 0
                 return {
                     **scope,
+                    "送达形式": {"pdf": "PDF 附件", "word": "Word 附件", "text": "会话消息"}.get(format, "当前会话"),
+                    "素材类型": "图文" if count else "纯文字，未附图",
                     "正文节选": body[:300] if isinstance(body, str) and not sensitive_information(body) else "",
-                    "附图数量": len(media) if isinstance(media, list) else 0,
+                    "附图数量": count,
                 }
 
             try:
@@ -1891,6 +1934,8 @@ class PlatformGateway:
             return "changed"
         if message.media and action in {"confirm", "cancel"}:
             return "clarify"
+        if quoted_preview and action == "draft" and not verified_quote:
+            return "unverified_quote"
         if (message.reply_to and not verified_quote and action != "draft"
                 and not (action == "edit" and decision.images == "quote" and quote_material and quote_material["原图数"])):
             return "unverified_quote"
@@ -2959,8 +3004,9 @@ class PlatformGateway:
             return receipt
 
         async def deliver(command, receipt):
-            self._record_command(receipt_key, ["/" + command.name, *command.args], receipt)
             delivery = await self._send_command_receipt(event, command, receipt, management=True)
+            if delivery == "submitted":
+                self._record_command(receipt_key, ["/" + command.name, *command.args], receipt)
             event.set_extra("_ffa_management_done", delivery != "not_submitted")
             persona = command.name in {"persona", "globalpersona", "privatepersona", "grouppersona"} or (
                 command.name == "undo" and (not command.args or command.args[0] in {
@@ -3332,6 +3378,7 @@ class PlatformGateway:
                 self.path.with_name("ffa-communication.seen.db"),
                 on_delivery=self.memory_bridge.provider_sent,
                 on_retraction=self.memory_bridge.provider_retracted,
+                on_context_delivery=self._record_program_receipt,
             )
         return self.runtime
 
@@ -3436,8 +3483,12 @@ class PlatformGateway:
                 return (native is not None and receipt.message_id == native[0]
                         and await reader.verify_reply(peer, native[0], body, native[1]))
 
+            async def after_submit(receipt):
+                if isinstance(receipt, NativeReplyReceipt) and receipt.verified:
+                    runtime.record_context_delivery(admission.principal_id, message.conversation, body)
+
             return await runtime.reply(message, admission, "bili-read", submit, check_on_submit=True,
-                                       commit=allowed, verify_receipt=verify, persistent=True)
+                                       commit=allowed, verify_receipt=verify, after_submit=after_submit, persistent=True)
 
         return BiliDmService(instance=address.instance, access=access,
                              inbox=BiliInbox(self.path.with_name("ffa-bilibili-inbox.db")),
@@ -4531,16 +4582,15 @@ class PlatformGateway:
                 if receipt:
                     event.set_extra("_ffa_management_receipt_acked", delivered)
                 text = result.get_plain_text() if hasattr(result, "get_plain_text") else result
-                if isinstance(text, str) and text.startswith("【系统】") and event.get_extra("_ffa_reply_is_command"):
+                if (delivered and not receipt and isinstance(text, str) and text.startswith("【系统】")
+                        and event.get_extra("_ffa_reply_is_command")):
                     words = message.text.strip().split()
                     if words:
                         page = event.get_extra("_ffa_bili_replayed_page")
                         if page is not None:
                             event.set_extra("_ffa_bili_replayed_page", None)
-                            if delivered:
-                                self._remember_bili_page(message, admission.principal_id, page["id"], page)
-                        self._record_command(receipt_key, words, "已返回 B 站候选查询回执。" if page is not None
-                                             else text.removeprefix("【系统】"))
+                            self._remember_bili_page(message, admission.principal_id, page["id"], page)
+                        self._record_command(receipt_key, words, text.removeprefix("【系统】"))
                 if delivered and not (receipt or progress):
                     if not persona:
                         remember_delivered_qq_read()

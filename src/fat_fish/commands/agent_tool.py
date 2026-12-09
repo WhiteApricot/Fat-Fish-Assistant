@@ -194,7 +194,8 @@ class ManagementTurn:
 
 def apply_command_intent_context(event, request):
     """Help the main model resolve references before choosing chat or a command proposal."""
-    recent = event.get_extra("_ffa_command_intent_receipts", ())
+    recent = (() if event.get_extra("_ffa_program_receipts_request") is request else
+              event.get_extra("_ffa_command_intent_receipts", ()))
     receipts = [item[:280] for item in recent[-2:] if isinstance(item, str) and not sensitive_information(item)]
     guidance = (
         "\n判断本轮是命令还是普通对话时，以当前用户的表达为准。"

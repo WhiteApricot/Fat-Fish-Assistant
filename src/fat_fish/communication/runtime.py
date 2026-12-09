@@ -48,7 +48,7 @@ class Connection:
 
 
 class CommunicationRuntime:
-    def __init__(self, identities, dedup_path, *, on_delivery=None, on_retraction=None):
+    def __init__(self, identities, dedup_path, *, on_delivery=None, on_retraction=None, on_context_delivery=None):
         self.identities = identities
         self.permissions = PermissionService(identities)
         self.seen = SeenMessages(dedup_path)
@@ -60,6 +60,7 @@ class CommunicationRuntime:
         self.identity_binding_routes = {}
         self.on_delivery = on_delivery
         self.on_retraction = on_retraction
+        self.on_context_delivery = on_context_delivery
         self._inflight = set()
         self._claim_slots = asyncio.Semaphore(32)
         self._settlement_slots = asyncio.Semaphore(16)
@@ -345,6 +346,12 @@ class CommunicationRuntime:
         finally:
             await self._ledger_retry(self._settlement_slots, self.seen.finish_delivery, scope, ident, state)
         await asyncio.to_thread(self.identities.finish_binding_receipt, ident)
+        if state == "completed" and self.on_context_delivery is not None:
+            slot = self.connections.get(account.provider)
+            principal, role = await asyncio.to_thread(self.identities.resolve_principal, account)
+            if slot is not None and principal and role is not Role.BLOCKED:
+                room = Conversation(account.provider, slot.provider.bot, ChatKind.PRIVATE, account.subject, account.subject)
+                self.record_context_delivery(principal, room, IDENTITY_VERIFIED)
 
     async def recover_replies(self):
         async with self._reply_recovery_lock:
@@ -546,13 +553,22 @@ class CommunicationRuntime:
                 raise
             finally:
                 self._inflight.discard(claimed)
-            self.seen.finish_delivery(scope, operation_id, "submitted")
+            recorded = self.seen.finish_delivery(scope, operation_id, "submitted")
+        if recorded:
+            self.record_context_delivery(admission.principal_id, target, message)
         if self.on_delivery is not None:
             try:
                 await self.on_delivery(self, actor, target, operation_id, proactive=proactive)
             except Exception as exc:
                 logger.warning("FFA delivery evidence skipped (%s)", type(exc).__name__)
         return True
+
+    def record_context_delivery(self, principal, room, message):
+        if self.on_context_delivery is not None:
+            try:
+                self.on_context_delivery(principal, room, message)
+            except Exception as exc:
+                logger.warning("FFA conversation receipt context skipped (%s)", type(exc).__name__)
 
     async def ready_for_push(self, target):
         slot = self.connections.get(target.provider)
