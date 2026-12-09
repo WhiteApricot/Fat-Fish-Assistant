@@ -711,8 +711,11 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
                             media_status = "请给一个具体时间点，例如「给我这条视频第 6 秒的截图」。"
                         else:
                             media_status = await enqueue_media(dict(payload), "screenshot", allowed, timestamp=screenshot_time)
-                        payload["media_request_status"] = media_status
-                        evidence = json.dumps(payload, ensure_ascii=False)
+                        if not allowed():
+                            return "联网权限已变化，本次未能使用联网结果。"
+                        return ("本轮只请求本地截取公开视频画面并发回原私聊，无需另行同意上传样本。"
+                                "只简短转述以下实际状态，不猜测失败原因，不推断已生成或已送达图片。"
+                                "如果已安排，实际结果由系统发回。\n本轮截图状态：" + media_status)
                     elif (account_reads and media_fields and (reads_video_focus or needs_media_fallback)
                             and callable(enqueue_media)
                             and payload.get("status") == "partial" and part_number == 1 and allowed()):

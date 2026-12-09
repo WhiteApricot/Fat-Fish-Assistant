@@ -280,6 +280,9 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(enqueue.await_args.kwargs, media_options)
                 else:
                     enqueue.assert_not_awaited()
+                if intent == "screenshot":
+                    self.assertIn("无需另行同意上传样本", request.system_prompt)
+                    self.assertNotIn('"subtitles":', request.system_prompt)
 
     async def test_retry_uses_model_context_and_keeps_previous_read_scope(self):
         class FunctionTool:
