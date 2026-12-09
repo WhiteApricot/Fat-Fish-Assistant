@@ -303,6 +303,7 @@ class DshEvidenceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await service.choose(scope, "Example", candidates, AsyncMock(return_value=True)),
                              outcome)
         self.assertIn('"duration": "4:32"', service._complete.await_args.args[1])
+        self.assertIn("同样贴合主题时，优先选择标明时长不超过 300 秒", service._complete.await_args.args[1])
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux sandbox tool transport")
     async def test_task_socket_ignores_invalid_requests_rechecks_revoke_and_delivers_once(self):

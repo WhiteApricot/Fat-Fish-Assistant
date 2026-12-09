@@ -9,7 +9,8 @@ import subprocess
 import unicodedata
 
 from fat_fish.integrations.bilibili_read import (
-    _finish_blocking_read, _run_read_process, resolve, whale_public_tool_environment, whale_tool_environment,
+    MAX_PUBLIC_SUBTITLE_TOTAL_SECONDS, _finish_blocking_read, _run_read_process, resolve,
+    whale_public_tool_environment, whale_tool_environment,
 )
 from fat_fish.external_platform.tool_scratch import tool_scratch
 from fat_fish.memory.experience import contains_secret
@@ -104,6 +105,17 @@ def project_candidates(document, page):
                                          "duration": plain(row.get("duration"))})
     return {"status": "candidates" if candidates else "empty_page", "page": page,
             "items": list(candidates.values())[:8], "truncated": len(candidates) > 8}
+
+
+def within_exploration_read_budget(candidate):
+    """Reject only unambiguous durations that exceed the total public subtitle budget."""
+    duration = candidate.get("duration")
+    if not isinstance(duration, str) or not re.fullmatch(r"[0-9]{1,4}:[0-5]?[0-9](?::[0-5]?[0-9])?", duration.strip()):
+        return True
+    seconds = 0
+    for component in duration.strip().split(":"):
+        seconds = seconds * 60 + int(component)
+    return seconds <= MAX_PUBLIC_SUBTITLE_TOTAL_SECONDS
 
 
 async def discover_videos(query, seen):

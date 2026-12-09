@@ -1033,6 +1033,34 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             read.assert_not_awaited()
             feed.assert_not_awaited()
 
+    async def test_exploration_keeps_feed_order_and_only_filters_definitely_oversized_durations(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.external_platform.dsh_evidence import CandidateChoice
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        durations = ["22:01", "13:25", "", "5:3", "15:00", "16:67", "00:15:01"]
+        candidates = [{"url": f"https://www.bilibili.com/video/BV1FAke0000{index}/", "duration": duration}
+                      for index, duration in enumerate(durations)]
+        allowed = candidates[1:6]
+        selection = CandidateChoice(url=allowed[0]["url"])
+        choose = AsyncMock(return_value=selection)
+        handler = SimpleNamespace(summarizer=SimpleNamespace(choose=choose))
+        lease = SimpleNamespace(payload={"exploration": {"topic": "example"}},
+                                checkpoint={"candidates": candidates})
+        authorize = AsyncMock(return_value=True)
+        with patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", new_callable=AsyncMock) as read, \
+                patch("fat_fish.tasks.owner_reads.discover_videos", new_callable=AsyncMock) as feed:
+            result = await OwnerReadTasks._explore_slice(handler, lease, None, authorize)
+            self.assertEqual(result.document, {"selection": selection.url})
+            self.assertEqual(choose.await_args.args[2], allowed)
+            lease.checkpoint = {"candidates": [candidates[0], candidates[-1]]}
+            result = await OwnerReadTasks._explore_slice(handler, lease, None, authorize)
+            self.assertEqual(result.document, {"status": "skipped", "reason": "candidates_exceed_read_budget"})
+            choose.assert_awaited_once()
+            read.assert_not_awaited()
+            feed.assert_not_awaited()
+
 
 
 

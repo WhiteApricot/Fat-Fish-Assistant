@@ -25,6 +25,9 @@ from fat_fish.external_platform.tool_scratch import tool_scratch
 
 
 READ_CAPABILITIES = frozenset({ReadCapability.PUBLIC, ReadCapability.ACCOUNT})
+MAX_PUBLIC_SUBTITLE_PART_SECONDS = 300
+MAX_PUBLIC_SUBTITLE_TOTAL_SECONDS = 900
+MAX_PUBLIC_SUBTITLE_PARTS = 4
 BILI_READ_FAILURES = {
     "bot_auth": "肥鱼助手的 B 站账号尚未登录或登录已失效。请在 DeepSeek Harness 的「Bilibili → 账号」登录 Bot 账号后重试。",
     "bot_mismatch": "肥鱼助手当前登录的 B 站账号与配置的 Bot 账号不一致。请在 DeepSeek Harness 的「Bilibili → 账号」核对。",
@@ -1121,7 +1124,7 @@ def read_public_video_part(reference, part, *, include_incomplete=False):
     cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
     if (not reference.native_id.startswith("BV") or not cli.is_absolute() or cli.name != "bili.mjs"
             or not cli.is_file() or not re.fullmatch(r"[1-9][0-9]{0,23}", part["cid"])
-            or not 0 < part["duration_seconds"] <= (1_000_000 if include_incomplete else 300)):
+            or not 0 < part["duration_seconds"] <= (1_000_000 if include_incomplete else MAX_PUBLIC_SUBTITLE_PART_SECONDS)):
         return {"subtitle_read": "source_unverified"}
     bridge = Path(__file__).parent.parent / "external_platform" / "bili_public_video_subtitles.mjs"
     try:
@@ -1183,8 +1186,8 @@ def read_public_video(reference, read_subtitles=False):
         return evidence
     parts = metadata["parts"]
     total = sum(part["duration_seconds"] for part in parts)
-    if (not 1 <= part_count <= 4 or not 0 < total <= 900
-            or any(not 0 < part["duration_seconds"] <= 300 for part in parts)):
+    if (not 1 <= part_count <= MAX_PUBLIC_SUBTITLE_PARTS or not 0 < total <= MAX_PUBLIC_SUBTITLE_TOTAL_SECONDS
+            or any(not 0 < part["duration_seconds"] <= MAX_PUBLIC_SUBTITLE_PART_SECONDS for part in parts)):
         return {**evidence, "subtitle_read": "over_budget"}
     if (len({part["cid"] for part in parts}) != part_count
             or (part_count == 1 and total != metadata["duration_seconds"])):

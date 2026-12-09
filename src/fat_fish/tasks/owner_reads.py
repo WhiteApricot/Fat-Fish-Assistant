@@ -15,7 +15,7 @@ from fat_fish.external_platform.dsh_evidence import CandidateChoice, permits_sum
 from fat_fish.integrations import bilibili_read
 from fat_fish.external_platform.dsh_sessions import SessionScope
 from fat_fish.external_platform.bili_search import (
-    MAX_SEARCH_PAGE, discover_videos, public_query, related_videos, search_videos,
+    MAX_SEARCH_PAGE, discover_videos, public_query, related_videos, search_videos, within_exploration_read_budget,
 )
 from fat_fish.persona.chat_settings import ChatSettings, feature_enabled
 from fat_fish.tasks.activity_window import due_slot, validate_window
@@ -694,7 +694,9 @@ class OwnerReadTasks:
                 return ReadSlice({"summary_evidence": {**evidence, "origin": "bot_exploration"}}, resume_after=0)
             return ReadSlice(evidence, failed=True)
         if "candidates" in checkpoint:
-            items = checkpoint["candidates"]
+            items = [item for item in checkpoint["candidates"] if within_exploration_read_budget(item)]
+            if not items:
+                return ReadSlice({"status": "skipped", "reason": "candidates_exceed_read_budget"})
             if not callable(getattr(self.summarizer, "choose", None)):
                 return ReadSlice({"status": "unavailable", "reason": "runtime_unavailable"}, failed=True)
             choice = await self.summarizer.choose(scope, plan["topic"], items, authorize)
