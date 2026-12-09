@@ -28,6 +28,9 @@ def _account_reply_stage(checkpoint):
         return "notification_read"
     if "reply_proof" not in checkpoint:
         return "notification_verify"
+    if (checkpoint["reply_proof"].get("candidate", {}).get("trigger") == "verified_mention"
+            and "mention_intent" not in checkpoint):
+        return "mention_classification"
     if "reply_context" not in checkpoint:
         return "public_evidence"
     if "reply_text" not in checkpoint:

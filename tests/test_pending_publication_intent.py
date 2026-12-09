@@ -14,6 +14,10 @@ from test_bili_image_publication import PNG
 from test_communication import NativeEvent, Reply, VerifiedProvider
 
 
+def intent(action, *, images="current", source="none"):
+    return SimpleNamespace(completion_text=json.dumps({"action": action, "images": images, "source": source}))
+
+
 class PendingPublicationIntentTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         private = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -88,7 +92,7 @@ class PendingPublicationIntentTests(unittest.IsolatedAsyncioTestCase):
         )
         current = await self.create_delete_preview()
         ledger = PublicationStore(self.gateway.path.with_name("ffa-external-operations.db"))
-        self.model.return_value = SimpleNamespace(completion_text="confirm")
+        self.model.return_value = intent("confirm")
 
         async def submit(runtime, message, admission, args, event, *, confirmed):
             operation, version, digest = current[2][:3]
@@ -119,8 +123,8 @@ class PendingPublicationIntentTests(unittest.IsolatedAsyncioTestCase):
     async def test_natural_deletion_ambiguity_and_cancellation_do_not_dispatch(self):
         current = await self.create_delete_preview()
         self.model.side_effect = [
-            SimpleNamespace(completion_text="edit"),
-            SimpleNamespace(completion_text="cancel"),
+            intent("edit"),
+            intent("cancel"),
         ]
         with patch.object(self.gateway, "_bili_dynamic_revision_command") as dispatch:
             event, downstream = await self.run_message("现在删了会有什么影响？")
@@ -147,7 +151,7 @@ class PendingPublicationIntentTests(unittest.IsolatedAsyncioTestCase):
                         self.gateway.pending.issue(self.actor, room, "global-admin", (target, Role.ADMIN))
                     else:
                         self.time = current[3]
-                    return SimpleNamespace(completion_text="confirm")
+                    return intent("confirm")
 
                 self.model.side_effect = classify
                 with patch.object(self.gateway, "_bili_dynamic_revision_command") as dispatch:
@@ -173,7 +177,7 @@ class PendingPublicationIntentTests(unittest.IsolatedAsyncioTestCase):
             )),
         )
         self.model.side_effect = [
-            SimpleNamespace(completion_text="edit"), SimpleNamespace(completion_text="这回就轻松聊聊。"),
+            intent("edit"), SimpleNamespace(completion_text="这回就轻松聊聊。"),
         ]
         self.time += 5
         event, downstream = await self.run_message("有点官话，别这么板正。")
@@ -214,11 +218,13 @@ class PendingPublicationIntentTests(unittest.IsolatedAsyncioTestCase):
         self.gateway.pending.issue(actor, scope, "bili-dynamic", (operation, version, digest, None))
         original = self.gateway.pending.peek(actor, scope)
         self.time += 58
-        self.model.return_value = SimpleNamespace(completion_text="chat")
+        self.model.return_value = intent("edit")
         downstream = AsyncMock()
 
-        async def generate(runtime, message, admission, native_event, request, allowed, *, expected_pending):
+        async def generate(runtime, message, admission, native_event, request, allowed, *, expected_pending, image_source, content_source):
             self.assertEqual(request, ("edit", event.message_str))
+            self.assertEqual(image_source, "current")
+            self.assertEqual(content_source, "none")
             self.assertEqual(expected_pending, original)
             self.assertTrue(allowed())
             return await self.gateway._bili_publication_command(
@@ -246,7 +252,7 @@ class PendingPublicationIntentTests(unittest.IsolatedAsyncioTestCase):
     async def test_natural_confirmation_dispatches_exact_preview_once(self):
         original = await self.create_draft()
         store = PublicationStore(self.gateway.path.with_name("ffa-external-operations.db"))
-        self.model.return_value = SimpleNamespace(completion_text="confirm")
+        self.model.return_value = intent("confirm")
 
         async def claim(owner, operation, version, digest, *, authorize):
             self.assertEqual((owner, operation, version, digest), (self.actor[0], *original[2][:3]))
@@ -271,17 +277,72 @@ class PendingPublicationIntentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_natural_cancel_sends_once(self):
         await self.create_draft()
+        self.model.return_value = intent("cancel")
         event, downstream = await self.run_message("取消。")
         downstream.assert_not_awaited()
-        self.model.assert_not_awaited()
+        self.model.assert_awaited_once()
         self.assertTrue(event.stopped)
         self.assertEqual(event.sent, ["【系统】已取消待确认操作。"])
         self.assertIsNone(self.gateway.pending.peek(self.actor, self.room.storage_key))
 
+    async def test_hard_phrasings_do_not_override_model_and_slash_still_cancels(self):
+        original = await self.create_draft()
+        self.model.side_effect = [intent("chat"), intent("chat")]
+        generate = AsyncMock()
+        with patch.object(self.gateway, "_natural_bili_publication", generate), patch.object(
+            self.gateway, "_bind_management", wraps=self.gateway._bind_management,
+        ) as management:
+            for wording in ("内容不对，应该讲刚才那张图", "取消"):
+                event, downstream = await self.run_message(wording)
+                downstream.assert_awaited_once()
+                self.assertFalse(event.stopped)
+                self.assertIsNone(management.call_args.args[-1])
+                self.assertEqual(self.gateway.pending.peek(self.actor, self.room.storage_key), original)
+            event, downstream = await self.run_message("/cancel")
+        generate.assert_not_awaited()
+        self.assertEqual(self.model.await_count, 2)
+        downstream.assert_not_awaited()
+        self.assertIn("已取消", event.sent[0])
+
+    async def test_fresh_natural_publication_uses_verified_context_and_classifier_selected_image_scope(self):
+        self.gateway.context.conversation_manager = SimpleNamespace(
+            get_curr_conversation_id=AsyncMock(return_value="conversation"),
+            get_conversation=AsyncMock(return_value=SimpleNamespace(
+                user_id="office:FriendMessage:32", history=json.dumps([
+                    {"role": "user", "content": "聊的那两张漫画我想发 B 站"},
+                    {"role": "assistant", "content": "可以先写一条动态草稿"},
+                ], ensure_ascii=False),
+            )),
+        )
+        self.gateway._record_command((self.actor[0], self.room.storage_key), ("/bili", "publish"), "刚才已送达预览。")
+        self.model.side_effect = [
+            intent("chat"), intent("clarify"),
+            intent("draft", images="recent"),
+        ]
+        with patch.object(self.gateway, "_natural_bili_publication", AsyncMock(return_value="此处仅模拟生成草稿。")) as draft:
+            _, downstream = await self.run_message("发一条 B 站动态只是个例子，不用真的起草。")
+            downstream.assert_awaited_once()
+            draft.assert_not_awaited()
+            event, downstream = await self.run_message("发一条怎么样？")
+            downstream.assert_not_awaited()
+            self.assertIn("你是想起草", event.sent[0])
+            draft.assert_not_awaited()
+            _, downstream = await self.run_message("拿刚讨论的两张漫画发一条吧")
+            downstream.assert_not_awaited()
+            draft.assert_awaited_once()
+            self.assertEqual(draft.await_args.args[4], ("draft_platform_context", "拿刚讨论的两张漫画发一条吧"))
+            self.assertEqual(draft.await_args.kwargs["image_source"], "recent")
+            self.assertEqual(draft.await_args.kwargs["content_source"], "none")
+        self.assertIsNone(self.gateway.pending.peek(self.actor, self.room.storage_key))
+        evidence = json.loads(self.model.await_args.kwargs["prompt"])
+        self.assertIn("发 B 站", evidence["同一私聊近期消息"][0]["文字"])
+        self.assertIn("送达预览", evidence["同一私聊近期系统回执"][0])
+        self.assertIsNone(self.model.await_args.kwargs["func_tool"])
+
     async def test_unrelated_chat_and_ambiguous_followup_do_not_mutate_preview(self):
         original = await self.create_draft()
         self.model.side_effect = [
-            SimpleNamespace(completion_text="chat"), SimpleNamespace(completion_text="anything else"),
+            intent("chat"), SimpleNamespace(completion_text="anything else"),
         ]
         event, downstream = await self.run_message("把预览按钮挪到左边应该好看些，你觉得呢？")
         downstream.assert_awaited_once()
@@ -310,7 +371,7 @@ class PendingPublicationIntentTests(unittest.IsolatedAsyncioTestCase):
 
         async def replace_preview(**_):
             self.gateway.pending.issue(self.actor, self.room.storage_key, original[1], replacement)
-            return SimpleNamespace(completion_text="confirm")
+            return intent("confirm")
 
         self.model.side_effect = replace_preview
         with patch.object(self.gateway, "_bili_text_publication") as publication:
@@ -326,7 +387,7 @@ class PendingPublicationIntentTests(unittest.IsolatedAsyncioTestCase):
 
         async def expire(**_):
             self.time = original[3]
-            return SimpleNamespace(completion_text="edit")
+            return intent("edit")
 
         self.model.side_effect = expire
         event, downstream = await self.run_message("再短点。")
@@ -350,6 +411,7 @@ class PendingPublicationIntentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(captured, original)
         self.assertEqual(native_id, "42")
         self.provider.verify_private_bot_quote = AsyncMock(return_value=("41", digest))
+        self.model.return_value = intent("cancel")
         event, downstream = await self.run_message("取消", parts=(Reply("41", "900"),))
         downstream.assert_not_awaited()
         self.assertIn("无法核对为当前预览", event.sent[0])

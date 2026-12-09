@@ -204,7 +204,8 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
                 if expected:
                     focused.assert_awaited_once()
                     self.assertEqual(focused.await_args.args[0], expected)
-                    self.assertEqual(event.get_extra("_ffa_qq_card_read_receipt"), (expected, not text.startswith("https://")))
+                    self.assertEqual(event.get_extra("_ffa_qq_card_read_receipt"),
+                                     (expected, not text.startswith("https://"), None))
                     self.assertIn("实际热评", request.system_prompt)
                 else:
                     focused.assert_not_awaited()
@@ -230,24 +231,28 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
 
         url = "https://www.bilibili.com/video/BV11TCgz8EFb"
         cases = (
-            (f"看一下视频画面 {url}", None, "local-frames"),
-            (f"请转写原声 {url}", None, "local-media"),
-            (f"帮我精读这个视频 {url}", None, "local-media"),
-            (f"看一下视频画面 {url}。允许把这条公开视频画面样本发送给外部视觉模型", None, "frames"),
-            (f"请转写原声 {url}。允许发送开头音频样本给外部语音转写", None, "transcribe"),
-            (f"看一下视频画面 {url}。不要上传。允许发送画面样本给外部视觉模型", None, "local-frames"),
-            ("刚才这个视频的画面内容", (url, lambda: True), "local-frames"),
-            ("我想看看这个视频的画面内容", None, None),
+            (f"看一下视频画面 {url}", None, "local-frames", ("evidence", {"frames"}, False)),
+            (f"请转写原声 {url}", None, "local-media", ("evidence", {"audio"}, False)),
+            (f"帮我精读这个视频 {url}", None, "local-media", ("content", set(), True)),
+            (f"看一下视频画面 {url}。允许把这条公开视频画面样本发送给外部视觉模型", None, "frames",
+             ("evidence", {"frames"}, False)),
+            (f"请转写原声 {url}。允许发送开头音频样本给外部语音转写", None, "transcribe",
+             ("evidence", {"audio"}, False)),
+            (f"看一下视频画面 {url}。不要上传。允许发送画面样本给外部视觉模型", None, "local-frames",
+             ("evidence", {"frames"}, False)),
+            ("刚才这个视频的画面内容", (url, lambda: True), "local-frames", ("evidence", {"frames"}, False)),
+            ("我想看看这个视频的画面内容", None, None, None),
         )
         evidence = json.dumps({"status": "partial", "source": {"kind": "video", "url": url},
                                "authentication": "anonymous", "metadata": {"duration_seconds": 16,
                                "parts": [{"number": 1, "cid": "25"}]}})
-        for index, (message, previous, expected) in enumerate(cases):
+        for index, (message, previous, expected, selection) in enumerate(cases):
             with self.subTest(message=message):
                 event = NativeEvent(platform="aiocqhttp", ident=str(index + 200), text=message)
                 event.set_extra("_ffa_message_event", convert(event))
                 event.set_extra("_ffa_platform_admission", SimpleNamespace(principal_id="owner", role=Role.OWNER))
                 event.set_extra("_ffa_qq_previous_card_read", previous)
+                event.set_extra("_ffa_bili_video_intent", selection)
                 queue = AsyncMock(return_value="已安排，完成后在这里回报。")
                 event.set_extra("_ffa_enqueue_bili_chat_media", queue)
                 request = SimpleNamespace(func_tool=None, system_prompt="")

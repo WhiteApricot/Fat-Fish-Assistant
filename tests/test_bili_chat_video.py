@@ -27,15 +27,14 @@ PUBLIC_META = {"source": {"url": TARGET}, "status": "partial",
 
 class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
     def test_explicit_screenshot_extracts_one_time_or_asks_for_it(self):
-        screenshot = bili_chat_video.video_screenshot_request
+        screenshot = bili_chat_video.video_screenshot_timestamp
         for wording in ("发给我第 8 秒的截图", "帮我截一张图，00:08", "给我第八秒的截图", "截取 8 秒处的画面"):
             with self.subTest(wording=wording):
-                self.assertEqual(screenshot(wording), ("screenshot", 8))
-        self.assertEqual(screenshot("请给我 0:08.5 的截图"), ("screenshot", 8.5))
-        self.assertEqual(screenshot("给我截张好笑的图"), ("clarify", None))
-        self.assertEqual(screenshot("发一下 8 到 10 秒的截图"), ("clarify", None))
-        self.assertEqual(screenshot("发一张 8 秒的截图，也发 10 秒的截图"), ("clarify", None))
-        self.assertIsNone(screenshot("不要发 8 秒的截图，只说弹幕"))
+                self.assertEqual(screenshot(wording), 8)
+        self.assertEqual(screenshot("请给我 0:08.5 的截图"), 8.5)
+        self.assertIsNone(screenshot("给我截张好笑的图"))
+        self.assertIsNone(screenshot("发一下 8 到 10 秒的截图"))
+        self.assertIsNone(screenshot("发一张 8 秒的截图，也发 10 秒的截图"))
         self.assertIsNone(screenshot("这个截图里的字是什么"))
 
     def test_requested_fields_and_negations_control_sampling(self):
@@ -43,6 +42,12 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bili_chat_video.video_focus("P2 的弹幕和楼中楼说了什么？"),
                          (frozenset({"danmaku", "thread"}), 2))
         self.assertEqual(bili_chat_video.video_focus("这条评论不错"), (frozenset(), 1))
+
+    def test_video_model_part_must_be_a_supported_integer(self):
+        value = {"intent": "evidence", "fields": ["subtitles"], "local_fallback": False, "part": 2}
+        self.assertEqual(web_search._parse_bili_video_intent(value),
+                         ("evidence", frozenset({"subtitles"}), False, 2))
+        self.assertIsNone(web_search._parse_bili_video_intent({**value, "part": True}))
 
     def test_missing_subtitles_proposes_only_configured_samples_without_claiming_media(self):
         document = {**PUBLIC_META, "metadata": {"parts": [{"number": 1, "duration_seconds": 86}]}}
@@ -137,15 +142,15 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
         module.FunctionTool = FunctionTool
         module.ToolSet = list
         cases = (
-            ("里面发生了什么？", {"status": "unavailable"}, {"subtitles"}, Role.OWNER, "local-media", {}),
-            ("结尾说了什么？", {"status": "sampled", "sample_lines": 4}, {"subtitles"}, Role.OWNER, None, {}),
-            ("这个视频讲了什么？只用字幕。", {}, {"subtitles"}, Role.OWNER, None, {}),
-            ("弹幕在说什么？", {}, {"danmaku"}, Role.OWNER, None, {}),
-            ("里面发生了什么？", {}, {"subtitles"}, Role.MEMBER, None, {}),
-            ("给我这条视频第 5 秒的截图。", {}, {"frames"}, Role.OWNER, "screenshot", {"timestamp": 5}),
-            ("给我这条视频的截图。", {}, {"frames"}, Role.OWNER, None, {}),
+            ("里面发生了什么？", "content", (), {"status": "unavailable"}, {"subtitles"}, Role.OWNER, "local-media", {}),
+            ("结尾说了什么？", "content", (), {"sample_lines": 4}, {"subtitles"}, Role.OWNER, None, {}),
+            ("这个视频讲了什么？只用字幕。", "evidence", ("subtitles",), {}, {"subtitles"}, Role.OWNER, None, {}),
+            ("弹幕在说什么？", "evidence", ("danmaku",), {}, {"danmaku"}, Role.OWNER, None, {}),
+            ("里面发生了什么？", "content", (), {}, {"subtitles"}, Role.MEMBER, None, {}),
+            ("给我这条视频第 5 秒的截图。", "screenshot", (), {}, {"frames"}, Role.OWNER, "screenshot", {"timestamp": 5}),
+            ("给我这条视频的截图。", "screenshot", (), {}, {"frames"}, Role.OWNER, None, {}),
         )
-        for question, track, fields, role, mode, media_options in cases:
+        for question, intent, selected, track, fields, role, mode, media_options in cases:
             with self.subTest(question=question, role=role):
                 text = f"{TARGET} {question}"
                 source = SimpleNamespace(text=text, conversation=SimpleNamespace(
@@ -153,6 +158,7 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
                 ))
                 enqueue = AsyncMock(return_value="已安排本地媒体采样")
                 state = {"_ffa_message_event": source, "_ffa_enqueue_bili_chat_media": enqueue,
+                         "_ffa_bili_video_intent": (intent, frozenset(selected), intent == "content"),
                          "_ffa_platform_admission": SimpleNamespace(principal_id="subject", role=role)}
                 event = SimpleNamespace(message_str=text, get_extra=state.get, set_extra=state.__setitem__)
                 request = SimpleNamespace(func_tool=None, system_prompt="")
@@ -161,8 +167,7 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
                 with patch.dict(sys.modules, {module.__name__: module}), patch.object(
                     web_search, "bind_native_tool"
                 ), patch.object(bili_chat_video, "focused_video_read", focused):
-                    tool = web_search.offer_search(event, request, {}, may_search=lambda: True,
-                                                  resolved_key="", on_read=AsyncMock())
+                    tool = web_search.offer_search(event, request, {}, may_search=lambda: True, resolved_key="")
                     self.assertIsNotNone(tool)
                     await web_search.read_requested_page(event, request, tool)
                 self.assertEqual(focused.await_args.args, (TARGET, frozenset(fields), 1))
@@ -172,6 +177,48 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(enqueue.await_args.kwargs, media_options)
                 else:
                     enqueue.assert_not_awaited()
+
+    async def test_retry_uses_model_context_and_keeps_previous_read_scope(self):
+        class FunctionTool:
+            def __init__(self, name, **options):
+                self.name = name
+
+        module = ModuleType("astrbot.core.agent.tool")
+        module.FunctionTool = FunctionTool
+        module.ToolSet = list
+        text = "再试一次"
+        peer = SimpleNamespace(storage_key="qq", kind=ChatKind.PRIVATE, provider=SimpleNamespace(platform="qq"))
+        source = SimpleNamespace(text=text, conversation=peer)
+        for decision in ("chat", "retry"):
+            with self.subTest(decision=decision):
+                state = {"_ffa_message_event": source, "_ffa_qq_previous_card_read": (TARGET, lambda: True),
+                         "_ffa_qq_previous_read_retry_scope": (False, frozenset({"comments"}), 1, False),
+                         "_ffa_command_intent_receipts": ("最近的操作回执",),
+                         "_ffa_platform_admission": SimpleNamespace(principal_id="owner", role=Role.OWNER)}
+                event = SimpleNamespace(message_str=text, unified_msg_origin="user-origin",
+                                        get_extra=state.get, set_extra=state.__setitem__)
+                request = SimpleNamespace(func_tool=None, system_prompt="", contexts=[
+                    {"role": "user", "content": "请读取该视频的评论区"},
+                    {"role": "assistant", "content": "本轮评论暂不可用"},
+                ])
+                model = SimpleNamespace(text_chat=AsyncMock(return_value=SimpleNamespace(completion_text=json.dumps({
+                    "intent": decision, "fields": ["audio"], "local_fallback": True,
+                }))))
+                context = SimpleNamespace(get_using_provider_async=AsyncMock(return_value=model))
+                focused = AsyncMock(return_value=json.dumps(PUBLIC_META))
+                with patch.dict(sys.modules, {module.__name__: module}), patch.object(
+                    web_search, "bind_native_tool"
+                ), patch.object(bili_chat_video, "focused_video_read", focused):
+                    await web_search.prepare_bili_video_intent(context, event, request)
+                    tool = web_search.offer_search(event, request, {}, may_search=lambda: True, resolved_key="")
+                    await web_search.read_requested_page(event, request, tool)
+                submitted = json.loads(model.text_chat.await_args.kwargs["prompt"])
+                self.assertIn("本轮评论暂不可用", submitted["本会话最近消息"][1]["内容"])
+                self.assertEqual(submitted["最近程序回执"], ["最近的操作回执"])
+                if decision == "retry":
+                    self.assertEqual(focused.await_args.args, (TARGET, frozenset({"comments"}), 1))
+                else:
+                    focused.assert_not_awaited()
 
     async def test_ordinary_platform_guard_uses_exact_user_intent_without_granting_cards(self):
         class FunctionTool:

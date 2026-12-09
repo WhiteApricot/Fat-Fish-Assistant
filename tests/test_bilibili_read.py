@@ -45,6 +45,7 @@ class BilibiliReadTests(unittest.TestCase):
         import tempfile
         from unittest.mock import patch
         from fat_fish.external_platform import bili_media_wsl
+        from fat_fish.external_platform.bili_media import MediaSandboxUnavailable
 
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "video.mp4"
@@ -72,6 +73,28 @@ class BilibiliReadTests(unittest.TestCase):
                 with self.assertRaises(subprocess.TimeoutExpired):
                     bili_media_wsl.decode(source, directory, command)
                 self.assertEqual(stop.call_count, 2)
+                launch.side_effect = None
+                launch.return_value = subprocess.CompletedProcess([], 3, b"", b"")
+                with self.assertRaises(MediaSandboxUnavailable):
+                    bili_media_wsl.decode(source, directory, command)
+                self.assertEqual(stop.call_count, 3)
+
+    def test_screenshot_distinguishes_local_isolation_from_missing_image(self):
+        import asyncio
+        from fat_fish.external_platform.bili_media import MediaSandboxUnavailable, read_video_screenshot
+
+        url = "https://www.bilibili.com/video/BV11TCgz8EFb"
+        with patch("fat_fish.external_platform.bili_media.media_tools_configured", return_value=True), \
+                patch("fat_fish.external_platform.bili_media._capture_screenshot",
+                      side_effect=[MediaSandboxUnavailable("guest refused"), ValueError("invalid JPEG")]):
+            local, local_image = asyncio.run(read_video_screenshot(url, cid="25", duration=16, seconds=6,
+                                                                  workspace=Path(".")))
+            sample, sample_image = asyncio.run(read_video_screenshot(url, cid="25", duration=16, seconds=6,
+                                                                    workspace=Path(".")))
+        self.assertIn("本机隔离抽帧环境", local["reason"])
+        self.assertIn("没能从该视频取得", sample["reason"])
+        self.assertIsNone(local_image)
+        self.assertIsNone(sample_image)
 
     def test_windows_media_configuration_requires_explicit_pins(self):
         import os

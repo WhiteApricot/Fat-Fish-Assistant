@@ -9,7 +9,7 @@ from fat_fish.communication.model import Account, ChatKind, Conversation, Provid
 from fat_fish.core.identity import Role
 from fat_fish.external_platform.bili_plain_text import bili_plain_text
 from fat_fish.gateway.platform_gateway import PlatformGateway
-from fat_fish.gateway.publication_request import publication_request
+from fat_fish.gateway.publication_request import classify_natural_publication, publication_candidate
 
 
 class NaturalPublicationTests(unittest.IsolatedAsyncioTestCase):
@@ -78,21 +78,22 @@ class NaturalPublicationTests(unittest.IsolatedAsyncioTestCase):
             "description": "公开简介", "coverage": "仅有简介", "comments": "do not include these",
         }))
 
-        async def submit(text, event_id):
+        async def submit(action, text, event_id, *, source="none"):
             message = SimpleNamespace(text=text, event_id=event_id, sender=sender, conversation=room, media=())
-            return await gateway._natural_bili_publication(runtime, message, owner, event, publication_request(text),
-                                                           lambda: True)
+            return await gateway._natural_bili_publication(
+                runtime, message, owner, event, (action, text), lambda: True, content_source=source,
+            )
 
         with patch("fat_fish.gateway.platform_gateway.feature_enabled", return_value=True), patch(
                 "fat_fish.integrations.bilibili_read.read_target", new=read):
-            self.assertIsNone(await submit("发一条B站动态，说说你看刚刚的视频的感想", "original-event"))
+            self.assertIsNone(await submit("draft", "发一条B站动态，说说你看刚刚的视频的感想", "original-event", source="referenced"))
             read.assert_awaited_once_with(url, public_only=True)
             request = model.await_args.kwargs
             self.assertEqual(request["contexts"], [])
             self.assertIsNone(request["func_tool"])
             self.assertIn("公开简介", request["prompt"])
             self.assertNotIn("do not include these", request["prompt"])
-            self.assertIsNone(await submit("把这条动态改得更简短", "edit-event"))
+            self.assertIsNone(await submit("edit", "把这条动态改得更简短", "edit-event"))
         self.assertIn("第一版感想", model.await_args.kwargs["prompt"])
         preview = gateway._send_command_receipt.await_args.args[2]
         self.assertIn("第二版更简短", preview)
@@ -100,7 +101,49 @@ class NaturalPublicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("original-event", preview)
         current = gateway.pending.peek((owner.principal_id, sender.storage_key), room.storage_key)
         self.assertEqual(current[2][:2], ("original-event", 2))
-        self.assertIsNone(publication_request("不要发一条动态"))
+
+    async def test_natural_publication_candidates_leave_scope_and_action_to_the_model(self):
+        cases = [
+            ("发一条B站动态，说说你看刚刚的视频的感想", "draft", "current", "referenced"),
+            ("发个 B 站动态，概括 https://www.bilibili.com/video/BV1Q541167Qg 的重点", "draft", "current", "explicit"),
+            ("用这两张图发个可爱的吐槽动态", "draft", "quote", "none"),
+            ("就用这个文案和那两张图，发个B站动态吧", "draft", "recent", "none"),
+            ("不要发一条动态", "chat", "current", "none"),
+            ("用这张图不要发动态", "chat", "current", "none"),
+            ("用这张图发个朋友圈动态", "chat", "current", "none"),
+            ("发一次试试？", "clarify", "current", "none"),
+            ("发一条动态", "confirm", "current", "none"),
+            ("我在讨论发动态", "chat", "recent", "referenced"),
+            ("可以发个 B 站动态", "draft", "current", "arbitrary_url"),
+        ]
+        model = AsyncMock(side_effect=[SimpleNamespace(
+            completion_text=json.dumps({"action": action, "images": images, "source": source}),
+        ) for _, action, images, source in cases])
+        context = SimpleNamespace(get_using_provider_async=AsyncMock(return_value=SimpleNamespace(text_chat=model)))
+        earlier = tuple({"说话方": "主人", "文字": f"会话消息 {index}"} for index in range(5))
+        receipts = ("较早的操作回执", "已确认发给本会话", "已展示预览")
+        proof = {"文字": "已经核验的原文", "原图数": 2}
+        for text, action, images, source in cases:
+            with self.subTest(text=text):
+                self.assertTrue(publication_candidate(text))
+                selected = await classify_natural_publication(
+                    context, "scope", text, chat=earlier, receipts=receipts, quote=proof, images=0,
+                )
+                if action == "confirm" or action == "chat" and images != "current" or source == "arbitrary_url":
+                    action, images, source = "clarify", "current", "none"
+                self.assertEqual((selected.action, selected.images, selected.source), (action, images, source))
+                call = model.await_args.kwargs
+                self.assertEqual(call["contexts"], [])
+                self.assertIsNone(call["func_tool"])
+                self.assertEqual(json.loads(call["prompt"]), {
+                    "当前主人消息": text,
+                    "同一私聊近期消息": list(earlier[-4:]),
+                    "同一私聊近期系统回执": list(receipts[-2:]),
+                    "已核验引用": proof,
+                    "当前消息附图数": 0,
+                })
+        self.assertFalse(publication_candidate("/bili publish draft 明确指令"))
+        self.assertFalse(publication_candidate("在 B 站搜索视频"))
 
     def test_only_a_verified_own_quote_in_current_private_scope_supplies_the_link(self):
         gateway = PlatformGateway(private=Path(self.enterContext(tempfile.TemporaryDirectory())))
@@ -148,7 +191,7 @@ class NaturalPublicationTests(unittest.IsolatedAsyncioTestCase):
         message = SimpleNamespace(text=text, event_id="plain-post", sender=sender, conversation=room, media=())
         with patch("fat_fish.integrations.bilibili_read.read_target", new_callable=AsyncMock) as reader:
             result = await gateway._natural_bili_publication(runtime, message, owner, event,
-                                                            publication_request(text), lambda: True)
+                                                            ("draft", text), lambda: True)
             self.assertIsNone(result)
             reader.assert_not_awaited()
         payload = json.loads(model.await_args.kwargs["prompt"])
@@ -221,13 +264,13 @@ class NaturalPublicationTests(unittest.IsolatedAsyncioTestCase):
         native.is_recalled = lambda item: item == "old-source"
         message = SimpleNamespace(text="", event_id="draft", sender=sender, conversation=room, media=())
         response = await gateway._natural_bili_publication(
-            runtime, message, owner, event, ("draft", "用刚刚的两张漫画写写笑点"), lambda: True)
+            runtime, message, owner, event, ("draft", "用刚刚的两张漫画写写笑点"), lambda: True, image_source="recent")
         self.assertIn("没有这组图的描述", response)
         model.assert_not_awaited()
         photos.observe_delivery(scope, refs, "images", ("current-source",), "这两张漫画一起讲注意力。")
         photos.observe_delivery(scope, refs, "images", ("current-source",), "第二张用注意力解释代词指代。")
         response = await gateway._natural_bili_publication(
-            runtime, message, owner, event, ("draft", "用刚刚的两张漫画写写感想"), lambda: True)
+            runtime, message, owner, event, ("draft", "用刚刚的两张漫画写写感想"), lambda: True, image_source="recent")
         self.assertEqual(response, "preview")
         persona.assert_awaited_once_with(umo=event.unified_msg_origin, platform_name="aiocqhttp",
                                         conversation_persona_id="whale")
@@ -247,12 +290,12 @@ class NaturalPublicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await publication_context(gateway.context, "qq:FriendMessage:another"), ((), None, None))
         native.is_recalled = lambda item: item == "current-source"
         reply = await gateway._natural_bili_publication(
-            runtime, message, owner, event, ("draft", "用刚刚的两张漫画写写笑点"), lambda: True)
+            runtime, message, owner, event, ("draft", "用刚刚的两张漫画写写笑点"), lambda: True, image_source="recent")
         self.assertIn("变化或过期", reply)
         model.assert_awaited_once()
         native.is_recalled = lambda _: False
         await gateway._natural_bili_publication(runtime, message, owner, event,
-            ("draft", "用刚刚的两张漫画配图，只写上文约好的喝水提醒"), lambda: True)
+            ("draft", "用刚刚的两张漫画配图，只写上文约好的喝水提醒"), lambda: True, image_source="recent")
         editorial = json.loads(model.await_args.kwargs["prompt"])
         self.assertIn("今天的约定是按时喝水", json.dumps(editorial["同一私聊近期背景"], ensure_ascii=False))
 
@@ -320,10 +363,10 @@ class NaturalPublicationTests(unittest.IsolatedAsyncioTestCase):
         event = SimpleNamespace(unified_msg_origin="qq:FriendMessage:owner",
                                 get_extra=lambda name: quote if name == "_ffa_publication_quote" else None)
         message = SimpleNamespace(conversation=room, sender=sender, event_id="draft", reply_to="direct", media=())
-        request = publication_request("用这两张图发个可爱的吐槽动态")
+        request = ("draft_platform_context", "用这两张图发个可爱的吐槽动态")
         with patch("fat_fish.gateway.publication_image.publication_images", AsyncMock(return_value=assets)) as fetch:
             receipt = await gateway._natural_bili_publication(
-                SimpleNamespace(), message, owner, event, request, lambda: True)
+                SimpleNamespace(), message, owner, event, request, lambda: True, image_source="quote")
         self.assertEqual(receipt, "preview")
         self.assertEqual(fetch.await_args.args[0], refs)
         self.assertEqual(descriptions, [(255, 0, 0), (0, 0, 255)])
@@ -349,16 +392,17 @@ class NaturalPublicationTests(unittest.IsolatedAsyncioTestCase):
         event = SimpleNamespace(unified_msg_origin="scope",
                                 get_extra=lambda name: quote if name == "_ffa_publication_quote" else None)
         message = SimpleNamespace(event_id="request", conversation=room, sender=sender, reply_to=None, media=())
-        with patch("fat_fish.gateway.platform_gateway.generate_publication", AsyncMock(return_value="草拟文字。")) as model:
-            request = publication_request("用这两张图发个可爱的吐槽动态")
+        with patch("fat_fish.gateway.platform_gateway.generate_publication", AsyncMock(return_value="草拟文字。")) as model, patch(
+            "fat_fish.integrations.bilibili_read.read_target", new_callable=AsyncMock,
+        ) as reader:
+            request = ("draft_platform_context", "用这两张图发个可爱的吐槽动态")
             self.assertIn("要发到 B 站吗", await gateway._natural_bili_publication(
-                SimpleNamespace(), message, owner, event, request, lambda: True))
+                SimpleNamespace(), message, owner, event, request, lambda: True, image_source="recent"))
             model.assert_not_awaited()
             message.reply_to = "quote"
-            request = publication_request("就用这个文案和那两张图，发个B站动态吧")
+            request = ("draft", "就用这个文案和那两张图，发个B站动态吧")
             self.assertEqual("preview", await gateway._natural_bili_publication(
-                SimpleNamespace(), message, owner, event, request, lambda: True))
+                SimpleNamespace(), message, owner, event, request, lambda: True, image_source="recent"))
+            reader.assert_not_awaited()
         self.assertEqual(model.await_args.kwargs["referenced_prose"], "已经商量好的文字。")
         self.assertEqual(gateway._bili_publication_command.await_args.kwargs["recent_images"], refs)
-        self.assertIsNone(publication_request("用这张图不要发动态"))
-        self.assertIsNone(publication_request("用这张图发个朋友圈动态"))

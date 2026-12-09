@@ -27,7 +27,8 @@ from fat_fish.tasks.store import TaskStore
 class OwnerReadTasks:
     def __init__(self, path, runtime, settings, *, summarizer=None, memory_handoff=None, maintenance=None,
                  autonomous_comments=None, autonomous_likes=None, autonomous_favorites=None, vision_provider=None,
-                 dm_revision=None, learn_interests=None, card_indexed=None, card_requester=None):
+                 dm_revision=None, learn_interests=None, card_indexed=None, card_requester=None,
+                 mention_classifier=None):
         from fat_fish.external_platform.bili_media_wsl import read_task_budget
 
         self.store = TaskStore(path)
@@ -38,6 +39,7 @@ class OwnerReadTasks:
         self.learn_interests = learn_interests
         self.card_indexed = card_indexed
         self.card_requester = card_requester
+        self.mention_classifier = mention_classifier
         self.next_account_reply_check = 0
         self.summarizer = summarizer
         self.memory_handoff = memory_handoff
@@ -63,12 +65,16 @@ class OwnerReadTasks:
         if not checkpoint:
             return False
         if "account_reply" in seed:
-            return "reply_proof" in checkpoint and "reply_context" in checkpoint and "reply_text" not in checkpoint
+            if "reply_proof" not in checkpoint or "reply_context" not in checkpoint or "reply_text" in checkpoint:
+                return False
+            candidate = checkpoint["reply_proof"].get("candidate", {})
+            return candidate.get("trigger") != "verified_mention" or "mention_intent" in checkpoint
         if "reply_auto_revision" in seed:
             if "proof" not in checkpoint or "proposal" in checkpoint:
                 return False
             candidate = checkpoint["proof"].get("candidate", {})
-            return candidate.get("trigger") != "verified_mention" or "mention_context" in checkpoint
+            return candidate.get("trigger") != "verified_mention" or (
+                "mention_intent" in checkpoint and "mention_context" in checkpoint)
         if "exploration" in seed and "engagement_evidence" in checkpoint:
             return not checkpoint.get("engagement_proposal")
         return ("summary_evidence" in checkpoint or "suggest_comment" in checkpoint
@@ -530,7 +536,7 @@ class OwnerReadTasks:
 
     async def _account_reply_slice(self, lease, message, session_scope, authorize):
         from fat_fish.external_platform.bili_reply_candidates import (
-            account_reply_notices, mention_read_rejection, read_mention_context, verify_account_notice,
+            account_reply_notices, mention_admission_rejection, read_mention_context, verify_account_notice,
         )
 
         service = self.autonomous_comments
@@ -553,8 +559,8 @@ class OwnerReadTasks:
             if not (authorize() and self.store.authorizes_effect(lease) and service.revision() == revision):
                 return "reply_not_authorized"
             if proof is not None:
-                reason = mention_read_rejection(self.runtime(), self.store.path.with_name("ffa-external-policy.db"),
-                                                os.getenv("FFA_BILI_BOT_UID"), proof)
+                reason = mention_admission_rejection(self.runtime(), self.store.path.with_name("ffa-external-policy.db"),
+                                                     os.getenv("FFA_BILI_BOT_UID"), proof)
                 if reason:
                     return reason
                 if not service.target_allowed(proof["author"]):
@@ -591,10 +597,19 @@ class OwnerReadTasks:
             return next_notice("reply_already_recorded")
         coords = {name: proof[name] for name in ("oid", "comment_type")}
         target = proof["target"]
+        intent = None
+        if candidate.get("trigger") == "verified_mention":
+            intent = self._read_mention_intent(checkpoint.get("mention_intent"), target)
+            if intent is None:
+                intent, reason = await self._classify_reply_mention(message, proof, may_reply)
+                if reason:
+                    return next_notice(reason)
+                updated = {key: value for key, value in checkpoint.items() if key not in {"reply_context", "reply_text"}}
+                return ReadSlice({**updated, "mention_intent": intent}, resume_after=0)
         if "reply_context" not in checkpoint:
             context = None
-            if candidate.get("trigger") == "verified_mention":
-                context = await read_mention_context(target, proof, may_reply, coords=coords, allow_fetch=allowed)
+            if intent is not None:
+                context = await read_mention_context(target, proof, may_reply, intent=intent, coords=coords, allow_fetch=allowed)
                 if not await may_reply():
                     return next_notice("reply_not_authorized")
                 if not context or not context.get("text"):
@@ -615,6 +630,31 @@ class OwnerReadTasks:
         await service.submit_reply(message, seed["principal"], target, coords, proof,
                                    checkpoint["reply_text"], revision, allowed)
         return next_notice()
+
+    @staticmethod
+    def _read_mention_intent(value, target):
+        from fat_fish.external_platform.bili_reply_candidates import mention_intent
+
+        reference = bilibili_read.resolve(target) if isinstance(target, str) else None
+        if reference is not None and isinstance(value, dict) and value.get("action") == "read":
+            return mention_intent(value, reference.kind)
+        return None
+
+    async def _classify_reply_mention(self, message, proof, authorize):
+        if not await authorize():
+            return None, "reply_not_authorized"
+        if not callable(self.mention_classifier):
+            return None, "mention_classification_unavailable"
+        try:
+            value = await self.mention_classifier(message, proof)
+        except (OSError, RuntimeError, TypeError, ValueError):
+            value = None
+        if not await authorize():
+            return None, "reply_not_authorized"
+        if isinstance(value, dict) and set(value) == {"action"} and value["action"] in ("ordinary", "ignore"):
+            return None, "mention_not_read_request"
+        intent = self._read_mention_intent(value, proof["target"])
+        return (intent, None) if intent else (None, "mention_classification_unavailable")
 
     def enqueue_due_exploration(self):
         bot = os.getenv("FFA_BILI_BOT_UID")
@@ -791,7 +831,7 @@ class OwnerReadTasks:
 
     async def _autonomous_reply_slice(self, lease, message, scope, authorize):
         from fat_fish.external_platform.bili_reply_candidates import (
-            mention_read_rejection, read_mention_context, read_reply_candidates,
+            mention_admission_rejection, read_mention_context, read_reply_candidates, verified_public_reply_source,
         )
 
         seed = lease.payload
@@ -804,12 +844,20 @@ class OwnerReadTasks:
         policy_db = self.store.path.with_name("ffa-external-policy.db")
 
         def peer_rejection(proof):
-            return mention_read_rejection(self.runtime(), policy_db, os.getenv("FFA_BILI_BOT_UID"), proof)
+            return mention_admission_rejection(self.runtime(), policy_db, os.getenv("FFA_BILI_BOT_UID"), proof)
+
+        def allowed_target(proof):
+            return (proof["candidate"].get("trigger") != "verified_mention"
+                    or service.target_allowed(proof.get("author")))
 
         def allowed():
-            return (authorize() and self.store.authorizes_effect(lease)
-                    and watch is None
-                    and (active_proof is None or peer_rejection(active_proof) is None))
+            if not (authorize() and self.store.authorizes_effect(lease) and watch is None):
+                return False
+            if active_proof is None:
+                return True
+            target = active_proof.get("target")
+            return (peer_rejection(active_proof) is None
+                    and (target is None or (target == seed["target"] and allowed_target(active_proof))))
 
         async def may_reply():
             return (service is not None and await asyncio.to_thread(allowed) and
@@ -818,26 +866,40 @@ class OwnerReadTasks:
         if not callable(run) or not await may_reply():
             return ReadSlice({"status": "revoked"})
         coords = seed["reply_candidates"]
+        intent = None
+        candidate = active_proof["candidate"] if active_proof is not None else None
+        if candidate is not None and candidate.get("trigger") == "verified_mention":
+            if active_proof.get("target") == seed["target"]:
+                intent = self._read_mention_intent(checkpoint.get("mention_intent"), seed["target"])
+            if intent is None:
+                if active_proof.get("target") is None:
+                    source = await verified_public_reply_source(seed["target"], **coords)
+                    if source is None:
+                        return ReadSlice({"status": "skipped", "reason": "mention_target_unverified"})
+                    active_proof = {**active_proof, **source}
+                intent, reason = await self._classify_reply_mention(message, active_proof, may_reply)
+                if reason:
+                    return ReadSlice({"status": "skipped", "reason": reason})
+                return ReadSlice({"proof": active_proof, "mention_intent": intent}, resume_after=0)
         if "proposal" in checkpoint:
             result = await service.submit_reply(message, seed["principal"], seed["target"], coords,
                                                 checkpoint["proof"], checkpoint["proposal"], revision, allowed)
             return ReadSlice(result)
-        if active_proof is not None:
-            candidate = active_proof["candidate"]
-            if candidate.get("trigger") == "verified_mention":
+        if candidate is not None:
+            if intent is not None:
                 if "mention_context" not in checkpoint:
                     context = await read_mention_context(seed["target"], active_proof, may_reply,
-                                                         coords=coords, allow_fetch=allowed)
+                                                         intent=intent, coords=coords, allow_fetch=allowed)
                     if context is None or not await may_reply():
                         return ReadSlice({"status": "skipped", "reason": "mention_evidence_unavailable"})
                     if not context.get("text"):
                         return ReadSlice({"status": "skipped", **context})
-                    return ReadSlice({"proof": active_proof, "mention_context": context}, resume_after=0)
+                    return ReadSlice({**checkpoint, "mention_context": context}, resume_after=0)
                 candidate = {**candidate, "context": checkpoint["mention_context"]}
             proposal = await run(scope, candidate, may_reply)
             if not proposal or not await may_reply():
                 return ReadSlice({"status": "skipped"})
-            return ReadSlice({"proof": active_proof, "proposal": proposal}, resume_after=0)
+            return ReadSlice({**checkpoint, "proposal": proposal}, resume_after=0)
         if watch is not None and not await asyncio.to_thread(
             self.store.start_reply_watch_poll, lease, watch["bot"], watch["revision"],
         ):
@@ -855,6 +917,17 @@ class OwnerReadTasks:
             if reason := await asyncio.to_thread(peer_rejection, proof):
                 skipped[reason] = skipped.get(reason, 0) + 1
                 continue
+            if candidate.get("trigger") == "verified_mention":
+                source = await verified_public_reply_source(seed["target"], **coords)
+                if not await may_reply():
+                    return ReadSlice({"status": "revoked"})
+                if source is None:
+                    skipped["mention_target_unverified"] = skipped.get("mention_target_unverified", 0) + 1
+                    continue
+                proof = {**proof, **source}
+                if not await asyncio.to_thread(allowed_target, proof):
+                    skipped["reply_not_authorized"] = skipped.get("reply_not_authorized", 0) + 1
+                    continue
             if watch is not None and (candidate["published_at"] <= watch["since"] or
                     not await asyncio.to_thread(self.store.remember_watch_candidate, lease, watch["bot"],
                                                 seed["target"], candidate["comment_id"])):

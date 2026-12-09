@@ -530,7 +530,7 @@ class ImagePublicationCommandTests(unittest.IsolatedAsyncioTestCase):
         from fat_fish.core.identity import Role
         from fat_fish.gateway.platform_gateway import PlatformGateway
         from fat_fish.gateway.publication_image import RecentPublicationImages
-        from fat_fish.gateway.publication_request import publication_request
+        from fat_fish.gateway.publication_request import publication_candidate
 
         folder = self.enterContext(tempfile.TemporaryDirectory())
         gateway = PlatformGateway(private=Path(folder))
@@ -542,8 +542,7 @@ class ImagePublicationCommandTests(unittest.IsolatedAsyncioTestCase):
         room = Conversation(provider, "bot", ChatKind.PRIVATE, "actor", "actor")
         sender = Account(provider, "actor")
         command = "拿这两张图去发个B站动态 配个文说今天又学到新知识了 然后再说一句晚安"
-        self.assertEqual(publication_request("用刚刚我们聊过的两张漫画发个 B 站动态"),
-                         ("draft", "刚刚我们聊过的两张漫画"))
+        self.assertTrue(publication_candidate("用刚刚我们聊过的两张漫画发个 B 站动态"))
         message = SimpleNamespace(conversation=room, sender=sender, event_id="command", media=())
         owner = SimpleNamespace(role=Role.OWNER, principal_id="owner")
         event = SimpleNamespace(get_extra=lambda *_: None, unified_msg_origin="test")
@@ -554,18 +553,18 @@ class ImagePublicationCommandTests(unittest.IsolatedAsyncioTestCase):
         cache.remember(scope, "second-message", (refs[1],))
         cache.remember((actor, "other-room"), "private", ("https://gchat.qpic.cn/other",))
         cache.remember(scope, "second-message", (refs[1],))
-        self.assertEqual(publication_request("发一条 B 站动态，写一句今晚收工的感想。"),
-                         ("draft", "写一句今晚收工的感想"))
+        self.assertTrue(publication_candidate("发一条 B 站动态，写一句今晚收工的感想。"))
+        self.assertFalse(publication_candidate("帮我在 B 站搜一下视频"))
         draft = AsyncMock(return_value="看漫画时记下的一点想法。")
         with patch("fat_fish.gateway.platform_gateway.generate_publication", draft):
             response = await gateway._natural_bili_publication(
-                None, message, owner, event, publication_request(command), lambda: True)
+                None, message, owner, event, ("draft", command), lambda: True, image_source="recent")
             self.assertEqual(response, "preview")
             self.assertEqual(draft.await_args.kwargs["attachments"], 2)
             self.assertEqual(gateway._bili_publication_command.await_args.kwargs["recent_images"], refs)
             now[0] += 901
             response = await gateway._natural_bili_publication(
-                None, message, owner, event, publication_request(command), lambda: True)
+                None, message, owner, event, ("draft", command), lambda: True, image_source="recent")
             self.assertIn("重新发送", response)
             self.assertEqual(draft.await_count, 1)
 

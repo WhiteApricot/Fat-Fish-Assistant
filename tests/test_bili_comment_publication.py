@@ -103,7 +103,7 @@ class ReplyCandidateEvidenceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_verified_native_mention_keeps_read_request_when_no_separator_follows_label(self):
         from fat_fish.external_platform.bili_reply_candidates import (
-            _verified_candidate, mention_requests_context, revalidate_reply_candidate,
+            _verified_candidate, classify_reply_mention, revalidate_reply_candidate,
         )
 
         requested = "你觉得热评里最好笑的是哪条？"
@@ -118,7 +118,6 @@ class ReplyCandidateEvidenceTests(unittest.IsolatedAsyncioTestCase):
                 candidate = await _verified_candidate(publisher, self.intent, self.notice, 100)
                 self.assertEqual(candidate["text"], requested)
                 self.assertTrue(candidate["native_prefix_removed"])
-                self.assertTrue(mention_requests_context(candidate))
                 with patch("fat_fish.external_platform.bili_reply_candidates.time.time", return_value=100):
                     self.assertTrue(await revalidate_reply_candidate(publisher, self.intent, {
                         "candidate": candidate, "notice": self.notice,
@@ -128,34 +127,49 @@ class ReplyCandidateEvidenceTests(unittest.IsolatedAsyncioTestCase):
                                                   mention_names={"42": label, "43": label + "你觉得"})
         candidate = await _verified_candidate(publisher, self.intent, self.notice, 100)
         self.assertNotIn("native_prefix_removed", candidate)
-        self.assertFalse(mention_requests_context(candidate))
+        context = SimpleNamespace(get_using_provider_async=AsyncMock())
+        self.assertIsNone(await classify_reply_mention(context, "verified-owner-origin", {
+            "target": self.intent.target, "candidate": candidate,
+        }))
+        context.get_using_provider_async.assert_not_awaited()
 
-    async def test_mention_picks_one_verified_question_without_opening_generic_mentions(self):
+    async def test_mention_model_selects_only_verified_public_samples(self):
         from dataclasses import asdict
-        from fat_fish.external_platform.bili_reply_candidates import mention_requests_context, read_mention_context
+        from fat_fish.external_platform.bili_reply_candidates import classify_reply_mention, read_mention_context
         from fat_fish.integrations.bilibili_read import resolve
 
         reference = resolve("https://www.bilibili.com/video/BV11TCgz8EFb")
         coords = {"oid": "123", "comment_type": 1}
-        shape = {"trigger": "verified_mention", "truncated": False}
+        candidate = {"trigger": "verified_mention", "truncated": False,
+                     "text": "它底下那句最戳你的是哪条，讲两句？"}
+        proof = {"target": reference.url, "candidate": candidate, **coords,
+                 "notice": {"author": "private-fixture-must-not-enter-model"}, "public_title": "公开标题"}
         target = {"oid": "123", "type": 1}
         document = {"source": asdict(reference), "authentication": "anonymous", "metadata": {"aid": "123"},
                     "comments": {"status": "sampled", "comment_target": target, "authentication": "anonymous",
                                  "items": [{"text": "经过核验的公开热评"}]}}
         focused = AsyncMock(return_value=json.dumps(document, ensure_ascii=False))
+        answer = {"action": "read", "fields": ["comments"], "part": 1}
+        chat = AsyncMock(return_value=SimpleNamespace(completion_text=json.dumps(answer)))
+        core = SimpleNamespace(get_using_provider_async=AsyncMock(return_value=SimpleNamespace(text_chat=chat)))
+        intent = await classify_reply_mention(core, "verified-owner-origin", proof)
+        self.assertEqual(intent, answer)
+        chat_args = chat.await_args.kwargs
+        self.assertEqual(json.loads(chat_args["prompt"]), {
+            "已核验原生提及": candidate["text"], "投稿类型": "video", "公开投稿标题": "公开标题",
+        })
+        self.assertEqual(chat_args["contexts"], [])
+        self.assertIsNone(chat_args["func_tool"])
         with patch("fat_fish.external_platform.bili_reply_candidates.focused_video_read", focused):
-            for text in ("@肥鱼助手 请挑一条你实际读到的公开热评，说说为什么好笑",
-                         "帮我选两句弹幕里最典型的话", "评论区都在讨论什么",
-                         "哪一条热评最好笑呀？", "这视频的热评哪个最好笑？", "你觉得热评里最好笑的是哪条？"):
-                self.assertTrue(mention_requests_context({**shape, "text": text}), text)
-            for text in ("@肥鱼助手 你好", "你最近怎么样", "热评都好有意思啊", "请关掉评论区",
-                         "你叫什么？我刚看了评论区", "这条热评最好笑",
-                         "请挑一条热评然后帮我点赞", "请不要总结这些热评", "列出热评，但不要回复", "评论区 http://example.com"):
-                self.assertFalse(mention_requests_context({**shape, "text": text}), text)
-            proof = {"candidate": {**shape, "text": "你觉得热评里最好笑的是哪条？"}}
-            context = await read_mention_context(reference.url, proof, AsyncMock(return_value=True),
-                                                 coords=coords, allow_fetch=lambda: True)
-        self.assertEqual(context, {"kind": "video", "text": "经过核验的公开热评", "coverage": "public_comment_sample"})
+            for value in ({"action": "ordinary"}, {"action": "publish"}, {**answer, "target": "https://example.com"},
+                          {**answer, "fields": ["comments", "subtitles", "danmaku"]},
+                          {**answer, "fields": ["body", "comments"]}, {**answer, "part": True}):
+                self.assertIsNone(await read_mention_context(reference.url, proof, AsyncMock(return_value=True),
+                                                              intent=value, coords=coords, allow_fetch=lambda: True))
+            focused.assert_not_awaited()
+            evidence = await read_mention_context(reference.url, proof, AsyncMock(return_value=True),
+                                                  intent=intent, coords=coords, allow_fetch=lambda: True)
+        self.assertEqual(evidence, {"kind": "video", "text": "经过核验的公开热评", "coverage": "public_comment_sample"})
         self.assertEqual(focused.await_args.args[1], {"comments"})
         self.assertIs(focused.await_args.kwargs["account_reads"], False)
 
@@ -165,9 +179,10 @@ class ReplyCandidateEvidenceTests(unittest.IsolatedAsyncioTestCase):
         from fat_fish.integrations.bilibili_read import project_subtitle_track, resolve
 
         reference = resolve("https://www.bilibili.com/video/BV11TCgz8EFb")
-        proof = {"candidate": {"trigger": "verified_mention", "truncated": False,
-                               "text": "请根据这条视频实际读到的字幕，解释一下结尾为什么好笑。"}}
         coords = {"oid": "123", "comment_type": 1}
+        proof = {"target": reference.url, **coords, "candidate": {"trigger": "verified_mention", "truncated": False,
+                 "text": "请根据这条视频实际读到的字幕，解释一下结尾为什么好笑。"}}
+        intent = {"action": "read", "fields": ["subtitles"], "part": 1}
         track = project_subtitle_track({"body": [
             {"from": i, "to": i + 1, "content": f"第{i + 1}句"}
             for i in range(10)
@@ -177,7 +192,7 @@ class ReplyCandidateEvidenceTests(unittest.IsolatedAsyncioTestCase):
         focused = AsyncMock(return_value=json.dumps(document))
         with patch("fat_fish.external_platform.bili_reply_candidates.focused_video_read", focused):
             context = await read_mention_context(reference.url, proof, AsyncMock(return_value=True),
-                                                 coords=coords, allow_fetch=lambda: True)
+                                                 intent=intent, coords=coords, allow_fetch=lambda: True)
             self.assertEqual(context["coverage"], "public_subtitle_sample")
             self.assertIn("9.00–10.00 秒：第10句", context["text"])
             self.assertEqual(len(context["text"].splitlines()), 6)
@@ -186,7 +201,7 @@ class ReplyCandidateEvidenceTests(unittest.IsolatedAsyncioTestCase):
             document["subtitles"]["authentication"] = "verified_bot"
             focused.return_value = json.dumps(document)
             unavailable = await read_mention_context(reference.url, proof, AsyncMock(return_value=True),
-                                                     coords=coords, allow_fetch=lambda: True)
+                                                     intent=intent, coords=coords, allow_fetch=lambda: True)
             self.assertEqual(unavailable, {"reason": "mention_evidence_unavailable", "unavailable": ["subtitles"]})
 
 
@@ -225,6 +240,7 @@ class AutonomousReplyDispatchTests(unittest.IsolatedAsyncioTestCase):
                 async def send(proposed, authorize):
                     self.assertEqual((proposed.root, proposed.parent, proposed.body), ("28", "29", draft))
                     await asyncio.to_thread(authorize, "42")
+                    reply["created"] = int(time.time())
                     return "60"
 
                 publisher = SimpleNamespace(account="42", submit=AsyncMock(side_effect=send),

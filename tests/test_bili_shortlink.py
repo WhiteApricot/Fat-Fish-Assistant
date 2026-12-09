@@ -173,6 +173,24 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
         permit[0] = False
         self.assertIsNone(history.begin(scope)[1])
 
+    def test_qq_failed_read_retains_original_scope_for_bounded_same_chat_retry(self):
+        from fat_fish.integrations.qq_bili_card import RecentCardReads
+
+        now = [10]
+        history = RecentCardReads(clock=lambda: now[0])
+        scope = ("principal", "account", "private-room")
+        url = "https://www.bilibili.com/video/BV11TCgz8EFb"
+        read_scope = (False, frozenset({"comments"}), 1, False)
+        turn, _ = history.begin(scope)
+        history.remember(scope, turn, url, ("source",), retry_scope=read_scope)
+        now[0] += 650
+        self.assertIsNone(history.begin(("principal", "account", "other-room"))[1])
+        retry, prior = history.begin(scope)
+        self.assertEqual(prior.retry_scope, read_scope)
+        history.remember(scope, retry, url, ("retry",), prior, retry_scope=read_scope)
+        now[0] += 251
+        self.assertIsNone(history.begin(scope)[1])
+
     async def test_qq_card_then_short_followup_reads_the_same_bv_with_recall_checks(self):
         from fat_fish.communication.model import ChatKind
         from fat_fish.core.identity import Role
@@ -211,7 +229,7 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
             tool = web_search.offer_search(card_event, card_request, {}, may_search=lambda: True, resolved_key="")
             self.assertIsNotNone(tool)
             await web_search.read_requested_page(card_event, card_request, tool)
-            self.assertEqual(card_state["_ffa_qq_card_read_receipt"], (url, False))
+            self.assertEqual(card_state["_ffa_qq_card_read_receipt"], (url, False, None))
             self.assertIn("media_fallback", card_request.system_prompt)
             self.assertNotIn("上次留存的字幕", card_request.system_prompt)
             expand.assert_awaited_once()
@@ -223,7 +241,7 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
             tool = web_search.offer_search(quote, quote_request, {}, may_search=lambda: True, resolved_key="")
             self.assertIsNotNone(tool)
             await web_search.read_requested_page(quote, quote_request, tool)
-            self.assertEqual(quote_state["_ffa_qq_card_read_receipt"], (url, False))
+            self.assertEqual(quote_state["_ffa_qq_card_read_receipt"], (url, False, None))
             self.assertIs(quote_state["_ffa_qq_card_followup_authorized"], linked[1])
             for question in ("求笑点解析", "帮我解释一下这段视频的笑点", "这个梗是什么", "这个笑点在哪？"):
                 with self.subTest(question=question):
@@ -232,7 +250,7 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNotNone(tool)
                     await web_search.read_requested_page(event, request, tool)
                     self.assertEqual(read.await_args.args[0].url, url)
-                    self.assertEqual(state["_ffa_qq_card_read_receipt"], (url, True))
+                    self.assertEqual(state["_ffa_qq_card_read_receipt"], (url, True, None))
                     self.assertIn("只回答这条视频", request.system_prompt)
                     self.assertNotIn("上次留存的字幕", request.system_prompt)
             expand.assert_awaited_once()
@@ -245,7 +263,7 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
                 await web_search.read_requested_page(event, request, tool)
                 focused.assert_awaited_once()
                 self.assertEqual(focused.await_args.args, (url, frozenset({"comments"}), 1))
-                self.assertEqual(state["_ffa_qq_card_read_receipt"], (url, True))
+                self.assertEqual(state["_ffa_qq_card_read_receipt"], (url, True, None))
             comments = json.dumps({"source": {"url": url}, "status": "partial",
                                    "comments": {"status": "sampled", "items": [{"text": "新热评"}]}},
                                   ensure_ascii=False)
@@ -258,7 +276,7 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
                 await web_search.read_requested_page(event, request, tool)
                 self.assertEqual(focused.await_args.args, (url, frozenset({"comments"}), 1))
                 self.assertIn("本轮实际读到当前视频的评论样本 1 条", request.system_prompt)
-                self.assertEqual(state["_ffa_qq_card_read_receipt"], (url, False))
+                self.assertEqual(state["_ffa_qq_card_read_receipt"], (url, False, None))
             for question in ("晚安", "请再搜一下这个梗", "其他视频的评论区最好笑的评论是啥"):
                 event, request, _ = entry(question, _ffa_qq_previous_card_read=linked)
                 self.assertIsNone(web_search.offer_search(event, request, {}, may_search=lambda: True, resolved_key=""))

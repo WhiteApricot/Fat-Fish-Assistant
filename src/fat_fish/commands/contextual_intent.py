@@ -2,9 +2,10 @@
 
 import asyncio
 import json
+import re
 
 
-async def classify_scoped_intent(context, origin, *, data, guidance, choices):
+async def classify_scoped_intent(context, origin, *, data, guidance, choices=(), parse=None):
     if context is None or not origin:
         return None
     try:
@@ -22,6 +23,12 @@ async def classify_scoped_intent(context, origin, *, data, guidance, choices):
     except Exception:
         return None
     answer = getattr(result, "completion_text", None)
+    if parse is not None and isinstance(answer, str) and len(answer) <= 1500:
+        fenced = re.fullmatch(r"```(?:json)?\s+(.*?)\s*```", answer.strip(), re.IGNORECASE | re.DOTALL)
+        try:
+            return parse(json.loads(fenced[1] if fenced else answer))
+        except (TypeError, ValueError):
+            return None
     if isinstance(answer, str) and (choice := answer.strip().casefold()) in choices:
         return choice
     return None

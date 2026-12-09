@@ -36,7 +36,7 @@ from fat_fish.reminders.dispatch import ReminderAccess
 from fat_fish.memory.gateway_runtime import IDENTITY_DATABASE, Mem0GatewayMemory
 from fat_fish.gateway.media_ingress import UnsupportedMedia, prepare_media
 from fat_fish.gateway.publication_request import (
-    generate_publication, needs_previous_source, publication_context, publication_request,
+    explicit_publication_revision, generate_publication, publication_context,
 )
 from fat_fish.integrations.qq_bili_card import RecentCardReads
 from fat_fish.integrations.text_files import release_attachments, upload_attachments
@@ -55,6 +55,8 @@ class _BiliPageContext:
     task_id: str
     source: MessageEvent
     digest: str
+    page: int
+    count: int
     implicit: bool = True
 
 
@@ -276,6 +278,7 @@ class PlatformGateway:
             from fat_fish.external_platform.autonomous_comments import AutonomousComments
             from fat_fish.external_platform.autonomous_favorites import AutonomousFavorites
             from fat_fish.external_platform.autonomous_likes import AutonomousLikes
+            from fat_fish.external_platform.bili_reply_candidates import classify_reply_mention
             from fat_fish.external_platform.dsh_launcher import configured_dsh
             from fat_fish.external_platform.interaction_settings import InteractionSettings
             from fat_fish.persona.persona_reply import public_default_voice
@@ -297,6 +300,13 @@ class PlatformGateway:
                 await asyncio.to_thread(ledger.expire_image_assets)
                 await self.memory_bridge.flush_publication_experiences(operations)
 
+            async def classify_mention(message, proof):
+                room = message.conversation
+                if room.kind is not ChatKind.PRIVATE:
+                    return None
+                origin = f"{room.provider.instance}:FriendMessage:{room.thread}"
+                return await classify_reply_mention(self.context, origin, proof)
+
             operations = self.path.with_name("ffa-external-operations.db")
             interaction_settings = InteractionSettings(self.path.with_name("ffa-external-policy.db"))
             comments = AutonomousComments(operations, interaction_settings)
@@ -313,6 +323,7 @@ class PlatformGateway:
                                                   dm_revision=self._bili_read_dm_revision,
                                                   learn_interests=self.chat_settings.learn_assistant_interests,
                                                   card_indexed=self.memory_bridge.card_indexed,
+                                                  mention_classifier=classify_mention,
                                                   card_requester=lambda rt, msg, actor: self._share_actor(rt, msg, actor).role.value
                                                   in {"owner", "admitted"})
             self.memory_bridge.requested_card = self._external_reads.requested_card
@@ -383,6 +394,12 @@ class PlatformGateway:
     def _bili_page_scope(message, principal):
         return principal, message.sender.storage_key, message.conversation.storage_key
 
+    async def _bili_search_intent_chat(self, slot, message, event):
+        native_filter = getattr(slot.provider, "filter_recalled_history", None)
+        filter_recalled = (lambda rows: native_filter(message.conversation, (), rows)) if native_filter else None
+        chat, _, _ = await publication_context(self.context, event.unified_msg_origin, filter_recalled=filter_recalled)
+        return chat
+
     def _remember_bili_page(self, message, principal, task_id, snapshot):
         if message.conversation.kind is not ChatKind.PRIVATE:
             return
@@ -394,8 +411,10 @@ class PlatformGateway:
         from fat_fish.gateway.quote_context import quote_text_digest
 
         text = "【系统】" + self._format_bili_discovery(snapshot)
+        page = result.get("page")
         self._bili_page_context[scope] = _BiliPageContext(
-            time.monotonic() + 300, task_id, message, quote_text_digest(text))
+            time.monotonic() + 300, task_id, message, quote_text_digest(text),
+            page if type(page) is int else 1, len(result["items"]))
         self._bili_page_context.move_to_end(scope)
         if len(self._bili_page_context) > 128:
             self._bili_page_context.popitem(last=False)
@@ -418,7 +437,7 @@ class PlatformGateway:
                 self._bili_page_context[scope] = replace(previous, implicit=False)
 
         text = message.text.strip()
-        if (message.media or not text or len(text) > 240 or text.startswith("/")
+        if (event is None or message.media or not text or len(text) > 240 or text.startswith("/")
                 or re.search(r"https?://|www\.", text, re.I)):
             stop_implicit()
             return None
@@ -427,15 +446,20 @@ class PlatformGateway:
             return None
         if message.reply_to:
             verify = getattr(slot.provider, "verify_private_bot_quote", None)
-            if verify is None or event is None or await verify(event, message) != (message.reply_to, previous.digest):
+            if verify is None or await verify(event, message) != (message.reply_to, previous.digest):
                 stop_implicit()
                 return None
-        exact = re.fullmatch(r"(?:请)?\s*(?:查|看|翻到|继续)?\s*下一页[。！!？?]?", text)
-        if not exact and (event is None or not await wants_next_bili_page(
-                self.context, event.unified_msg_origin, text, quoted=bool(message.reply_to))):
+        recalled = getattr(slot.provider, "is_recalled", None)
+        if recalled is not None and await asyncio.to_thread(recalled, previous.source):
+            if self._bili_page_context.get(scope) is previous:
+                self._bili_page_context.pop(scope, None)
+            return None
+        chat = await self._bili_search_intent_chat(slot, message, event)
+        if not await wants_next_bili_page(
+                self.context, event.unified_msg_origin, text,
+                result={"页码": previous.page, "候选数量": previous.count}, chat=chat, quoted=bool(message.reply_to)):
             stop_implicit()
             return None
-        recalled = getattr(slot.provider, "is_recalled", None)
         if recalled is not None and await asyncio.to_thread(recalled, previous.source):
             if self._bili_page_context.get(scope) is previous:
                 self._bili_page_context.pop(scope, None)
@@ -1770,28 +1794,37 @@ class PlatformGateway:
         if len(self._bili_draft_quotes) > 128:
             self._bili_draft_quotes.popitem(last=False)
 
-    async def _publication_followup(self, slot, message, event, actor, pending, allowed, *, direct_edit=False):
-        from fat_fish.gateway.pending_publication_intent import (
-            PENDING_PUBLICATION_ACTIONS, exact_publication_followup, pending_publication_followup,
+    async def _publication_intent_context(self, slot, message, event, actor):
+        from fat_fish.gateway.quote_context import PublicationQuote
+
+        native_filter = getattr(slot.provider, "filter_recalled_history", None)
+        filter_recalled = (lambda rows: native_filter(message.conversation, (), rows)) if native_filter else None
+        chat, _, _ = await publication_context(
+            self.context, event.unified_msg_origin, filter_recalled=filter_recalled,
         )
+        receipts = self._recent_commands((actor[0], message.conversation.storage_key))
+        quote = event.get_extra("_ffa_publication_quote")
+        verified = None
+        if isinstance(quote, PublicationQuote) and quote.message_id == message.reply_to and await asyncio.to_thread(quote.allowed):
+            verified = {"文字": quote.text[:300] if not sensitive_information(quote.text) else "",
+                        "原图数": len(quote.images)}
+        return chat, receipts, verified
+
+    async def _publication_followup(self, slot, message, event, actor, pending, allowed):
+        from fat_fish.gateway.pending_publication_intent import PENDING_PUBLICATION_ACTIONS, pending_publication_followup
 
         if not pending or pending[1] not in PENDING_PUBLICATION_ACTIONS or event.get_extra("_ffa_material"):
             return None
         text = message.text.strip()
-        if not text or (text.startswith("/") and not direct_edit):
-            return None
-        action = "edit" if direct_edit and text.startswith("/") else exact_publication_followup(text)
-        if message.media and action != "edit":
-            return None
-        deleting = pending[1] == "bili-dynamic-revision"
-        if action is None and pending[1] != "bili-dynamic" and not deleting:
+        if not text or text.startswith("/"):
             return None
         room = message.conversation.storage_key
         if self.pending.peek(actor, room) != pending:
-            return "changed" if action is not None else None
-        quoted = bool(message.reply_to)
+            return "changed"
+        deleting = pending[1] == "bili-dynamic-revision"
+        preparing = pending[1] == "bili-dynamic-preparing"
         verified_quote = False
-        if quoted:
+        if message.reply_to:
             quote = self._bili_draft_quotes.get((actor, room))
             verify = getattr(slot.provider, "verify_private_bot_quote", None)
             try:
@@ -1800,7 +1833,9 @@ class PlatformGateway:
             except (OSError, PermissionError, TypeError, ValueError):
                 proof = None
             verified_quote = bool(proof and proof[0] == message.reply_to and proof[1] in quote[2])
-        if action is None:
+
+        preview = None
+        if not preparing:
             from fat_fish.external_platform.publication import PublicationStore
 
             operation, version, digest, _ = pending[2]
@@ -1841,28 +1876,28 @@ class PlatformGateway:
                 return "changed"
             if preview is False:
                 return None
-            native_filter = getattr(slot.provider, "filter_recalled_history", None)
-            filter_recalled = (lambda rows: native_filter(message.conversation, (), rows)) if native_filter else None
-            chat, _, _ = await publication_context(
-                self.context, event.unified_msg_origin, filter_recalled=filter_recalled,
-            )
-            if not await asyncio.to_thread(allowed) or self.pending.peek(actor, room) != pending:
-                return "changed"
-            action = await pending_publication_followup(
-                self.context, event.unified_msg_origin, text, preview=preview, chat=chat, quoted=verified_quote,
-                deleting=deleting,
-            )
-            logger.info("FFA Bilibili publication follow-up classified as %s", action)
+        chat, receipts, quote_material = await self._publication_intent_context(slot, message, event, actor)
+        if not await asyncio.to_thread(allowed) or self.pending.peek(actor, room) != pending:
+            return "changed"
+        decision = await pending_publication_followup(
+            self.context, event.unified_msg_origin, text, preview=preview, chat=chat, receipts=receipts,
+            quote=quote_material, quoted=verified_quote, images=len(message.media), deleting=deleting, preparing=preparing,
+        )
+        action = decision.action
+        logger.info("FFA Bilibili publication follow-up classified as %s", action)
         if action == "chat":
-            return "chat"
-        if quoted and not verified_quote:
-            return "unverified_quote"
+            return decision
         if self.pending.peek(actor, room) != pending:
             return "changed"
-        return action
+        if message.media and action in {"confirm", "cancel"}:
+            return "clarify"
+        if (message.reply_to and not verified_quote and action != "draft"
+                and not (action == "edit" and decision.images == "quote" and quote_material and quote_material["原图数"])):
+            return "unverified_quote"
+        return decision
 
     async def _natural_bili_publication(self, runtime, message, admission, event, request, allowed, *,
-                                        expected_pending=None):
+                                        expected_pending=None, image_source="current", content_source="none"):
         from fat_fish.external_platform.image_publication import MAX_PUBLICATION_IMAGES
         from fat_fish.external_platform.publication import PublicationStore
         from fat_fish.gateway.publication_image import (
@@ -1894,21 +1929,18 @@ class PlatformGateway:
         if contextual_platform:
             action = "draft"
         recent = ()
-        wants_recent, count = publication_image_reference(instruction)
-        replaces_image = action == "edit" and re.search(
-            r"(?:附图|配图|图片|照片).{0,5}(?:换成|替换)|(?:换用|改用)(?:刚才|刚刚|之前|上面|这|那).{0,8}(?:图|漫画|照片)",
-            instruction,
-        )
-        if wants_recent and not message.media and (action == "draft" or replaces_image):
+        _, count = publication_image_reference(instruction)
+        if image_source in {"quote", "recent"}:
+            if message.media:
+                return "你同时发了新图，又提到了以前的图片。请说明这条动态要使用哪组图。"
             if count is not None and not 1 <= count <= MAX_PUBLICATION_IMAGES:
                 return f"一次图文草稿最多可附 {MAX_PUBLICATION_IMAGES} 张图片。"
-            if quote is not None and quote.images:
+            if image_source == "quote":
+                if quote is None or not quote.images:
+                    return "未能核实引用消息里的图片，请重新发送要使用的图片。"
                 if len(quote.images) > MAX_PUBLICATION_IMAGES or count is not None and len(quote.images) != count:
                     return "引用的原消息所含图片数量与本次要求不符，请重新发送要使用的图片。"
                 recent = quote.images
-            elif getattr(message, "reply_to", None) and (quote is None or re.search(
-                    r"这(?:一|两|二|三|[123])?\s*张(?:图片|图|照片|漫画)", instruction)):
-                return "未能核实引用消息里的图片，请重新发送要使用的图片。"
             else:
                 recent = self._recent_publication_images.resolve(photo_scope, count)
             if not recent:
@@ -2006,16 +2038,19 @@ class PlatformGateway:
         if visual and fresh_observation is None and observation is None and not described:
             self.pending.consume_latest(actor, room)
             return "可以附上这些图片。目前没有这组图的描述。请在发布要求里加一句「画面描述：……」，我再写具体感想。"
-        links = [url for url in URL.findall(instruction) if claims(url)]
-        if links or (previous is None and needs_previous_source(instruction)):
-            recent_source = self._recent_bili_sources.get((*actor, room))
-            quote_links = [url for url in URL.findall(quote.text) if claims(url)] if quote else []
-            card = event.get_extra("_ffa_verified_qq_quote_card")
-            if not quote_links and card is not None and await asyncio.to_thread(card[1]):
-                quote_links = [card[0]]
-            recent_url = (recent_source[1] if recent_source and time.monotonic() - recent_source[0] < 600
-                          else recent_history_source)
-            sources = links or quote_links or ([recent_url] if recent_url else [])
+        if content_source != "none":
+            if content_source == "explicit":
+                sources = [url for url in URL.findall(instruction) if claims(url)]
+            elif getattr(message, "reply_to", None):
+                sources = [url for url in URL.findall(quote.text) if claims(url)] if quote else []
+                card = event.get_extra("_ffa_verified_qq_quote_card")
+                if not sources and card is not None and await asyncio.to_thread(card[1]):
+                    sources = [card[0]]
+            else:
+                recent_source = self._recent_bili_sources.get((*actor, room))
+                recent_url = (recent_source[1] if recent_source and time.monotonic() - recent_source[0] < 600
+                              else recent_history_source)
+                sources = [recent_url] if recent_url else []
             source = resolve(sources[0]) if len(sources) == 1 else None
             if source is None and len(sources) == 1 and claims(sources[0]):
                 from fat_fish.integrations.bili_shortlink import expand_bilibili_shortlink
@@ -2044,7 +2079,7 @@ class PlatformGateway:
             return "本次发布要求已变化或过期。"
         quoted_prose = referenced_publication_prose(instruction, quote.text if quote else "")
         body = await generate_publication(self.context, event.unified_msg_origin, instruction, evidence=evidence,
-                                          previous=previous["payload"]["body"] if previous and not replaces_image else None,
+                                          previous=previous["payload"]["body"] if previous and not (message.media or recent) else None,
                                           chat=() if visual or quoted_prose else chat, attachments=attachments,
                                           picture_observation=fresh_observation or (observation.text if observation else None),
                                           picture_verified=fresh_observation is not None, referenced_prose=quoted_prose,
@@ -4292,6 +4327,7 @@ class PlatformGateway:
                             and not (is_recalled and any(is_recalled(item) for item in previous_qq_read.inputs)))
 
                 event.set_extra("_ffa_qq_previous_card_read", (previous_qq_read.url, previous_qq_read_allowed))
+                event.set_extra("_ffa_qq_previous_read_retry_scope", previous_qq_read.retry_scope)
 
         def remember_delivered_qq_read():
             if qq_card_scope is None:
@@ -4300,13 +4336,13 @@ class PlatformGateway:
             if receipt is None:
                 return
             event.set_extra("_ffa_qq_card_read_receipt", None)
-            url, followed_previous = receipt
+            url, followed_previous, retry_scope = receipt
             inputs = tuple(item.message for item in turn.items) if turn else (source_message,)
             previous = previous_qq_read if followed_previous else None
             if not followed_previous or previous is not None and previous_qq_read_allowed():
                 verifier = event.get_extra("_ffa_qq_card_followup_authorized") if not followed_previous else None
                 self._qq_card_reads.remember(qq_card_scope, qq_card_turn, url, inputs, previous,
-                                             source_allowed=verifier)
+                                             source_allowed=verifier, retry_scope=retry_scope)
 
         publication_photo_candidate = None
 
@@ -4651,8 +4687,16 @@ class PlatformGateway:
                     return None
             words = message.text.strip().split()
             media = getattr(slot.provider, "prepare_media", None)
-            request = publication_request(message.text)
+            from fat_fish.gateway.pending_publication_intent import PENDING_PUBLICATION_ACTIONS
+            from fat_fish.gateway.publication_request import (
+                PublicationIntent, bili_publication_context, classify_natural_publication, publication_candidate,
+            )
+
+            request = explicit_publication_revision(message.text)
             publication_followup = None
+            image_source = "current"
+            content_source = "none"
+            prepared_publication_quote = False
 
             def author_allowed(subject):
                 if subject == message.conversation.bot:
@@ -4667,15 +4711,39 @@ class PlatformGateway:
             if private and admission.role == Role.OWNER:
                 if message.conversation.provider.platform in {"qq", "lark"}:
                     self._desktop_bili_owner_message = replace(message, text="", media=())
-                from fat_fish.external_platform.bili_search import natural_search_query
+                from fat_fish.gateway.bili_search_intent import classify_new_bili_search, is_new_bili_search_candidate
 
                 actor = (admission.principal_id, message.sender.storage_key)
-                if request is None or request[0] == "edit":
-                    publication_followup = await self._publication_followup(
-                        slot, message, event, actor, pending, allowed, direct_edit=request is not None,
-                    )
+                candidate = publication_candidate(message.text) and not event.get_extra("_ffa_material")
+                if message.reply_to and media is not None and (candidate or pending) and not message.text.lstrip().startswith("/"):
+                    from fat_fish.gateway.publication_image import native_publication_images
+
+                    event.set_extra("_ffa_publication_current_images", native_publication_images(event))
+                    try:
+                        await media(event, message, allowed, author_allowed)
+                        prepared_publication_quote = True
+                    except (UnsupportedMedia, OSError, LookupError):
+                        prepared_publication_quote = False
+                    except (ValueError, PermissionError):
+                        event.stop_event()
+                        completed = True
+                        return None
+                if request is None:
+                    publication_followup = await self._publication_followup(slot, message, event, actor, pending, allowed)
+                if publication_followup is None and candidate and request is None:
+                    chat, receipts, quote_material = await self._publication_intent_context(slot, message, event, actor)
+                    if await asyncio.to_thread(allowed):
+                        publication_followup = await classify_natural_publication(
+                            self.context, event.unified_msg_origin, message.text.strip(), chat=chat, receipts=receipts,
+                            quote=quote_material, images=len(message.media),
+                        )
+                        if self.pending.peek(actor, message.conversation.storage_key) != pending:
+                            publication_followup = "changed"
+                if isinstance(publication_followup, PublicationIntent):
+                    decision = publication_followup
+                    publication_followup = decision.action
+                    image_source, content_source = decision.images, decision.source
                 if publication_followup == "chat":
-                    request = None
                     publication_followup = None
                 if publication_followup in {"confirm", "cancel"}:
                     request = None
@@ -4683,14 +4751,20 @@ class PlatformGateway:
                     event.set_extra("_ffa_confirmation_captured", True)
                     event.set_extra("_ffa_confirmation_at_arrival", pending)
                     event.set_extra("_ffa_reply_is_command", True)
-                elif publication_followup == "edit" and request is None:
-                    request = ("edit", message.text.strip())
+                elif publication_followup in {"draft", "edit"}:
+                    action = publication_followup
+                    if action == "draft" and not bili_publication_context(message.text):
+                        action = "draft_platform_context"
+                    request = (action, message.text.strip())
                 elif publication_followup in {"clarify", "changed", "unverified_quote"}:
                     event.stop_event()
                     event.set_extra("_ffa_reply_is_command", True)
-                    clarification = ("你是要删除刚才预览中的动态吗？也可以发送 /cancel 取消。"
-                                     if pending[1] == "bili-dynamic-revision" else
-                                     "你是要直接发布刚才这版，还是要改稿？也可以发送 /cancel 取消。")
+                    if pending and pending[1] == "bili-dynamic-revision":
+                        clarification = "你是要删除刚才预览中的动态吗？也可以发送 /cancel 取消。"
+                    elif pending and pending[1] in {"bili-dynamic", "bili-dynamic-preparing"}:
+                        clarification = "你是要直接发布刚才这版，还是要改稿？也可以发送 /cancel 取消。"
+                    else:
+                        clarification = "你是想起草一条 B 站动态吗？如果要配图，请说明用哪张，或直接引用图片。"
                     receipt = {
                         "clarify": clarification,
                         "changed": "预览已变化或过期，请重新发起该操作。",
@@ -4714,8 +4788,14 @@ class PlatformGateway:
                         event.set_extra("_ffa_bili_expected_page", expected)
                         event.set_extra("_ffa_reply_is_command", True)
                         words = ["/bili", "results", "next"]
-                    elif not message.media and (query := natural_search_query(message.text)):
-                        words = ["/bili", "search", query]
+                    elif (not message.media and not message.reply_to
+                          and is_new_bili_search_candidate(message.text.strip())
+                          and await asyncio.to_thread(allowed)):
+                        chat = await self._bili_search_intent_chat(slot, message, event)
+                        if query := await classify_new_bili_search(
+                                self.context, event.unified_msg_origin, message.text.strip(), chat=chat,
+                        ):
+                            words = ["/bili", "search", query]
 
             if (private and admission.role == Role.OWNER and message.conversation.provider.platform == "qq"
                     and message.media and all(part.kind == "image" for part in message.media)
@@ -4740,8 +4820,9 @@ class PlatformGateway:
                     if message.reply_to and media is not None and admission.role == Role.OWNER:
                         from fat_fish.gateway.publication_image import native_publication_images
 
-                        event.set_extra("_ffa_publication_current_images", native_publication_images(event))
-                        await media(event, message, allowed, author_allowed)
+                        if not prepared_publication_quote:
+                            event.set_extra("_ffa_publication_current_images", native_publication_images(event))
+                            await media(event, message, allowed, author_allowed)
                         if await asyncio.to_thread(allowed):
                             self._remember_bili_quote(event, message, admission)
                     if request[0] == "edit" and (not pending or pending[1] != "bili-dynamic"):
@@ -4749,6 +4830,7 @@ class PlatformGateway:
                     else:
                         receipt = await self._natural_bili_publication(
                             runtime, message, admission, event, request, allowed, expected_pending=pending,
+                            image_source=image_source, content_source=content_source,
                         )
                 except (OSError, PermissionError, sqlite3.Error, TypeError, ValueError) as exc:
                     logger.warning("FFA publication preview unavailable (%s)", type(exc).__name__)
@@ -4785,7 +4867,8 @@ class PlatformGateway:
                 if timeline is not None:
                     timeline.mark("media_start")
                 if media is not None:
-                    await media(event, message, allowed, author_allowed)
+                    if not prepared_publication_quote:
+                        await media(event, message, allowed, author_allowed)
                     if private and message.reply_to and admission.role == Role.OWNER and await asyncio.to_thread(allowed):
                         self._remember_bili_quote(event, message, admission)
                 if private:
@@ -4849,7 +4932,8 @@ class PlatformGateway:
             await asyncio.to_thread(self.chat_settings.prepare, event, message, admission)
             event.set_extra("_ffa_recent_command_receipts", self._followup_receipts(receipt_key, message.text))
             event.set_extra("_ffa_command_intent_receipts", tuple(self._recent_commands(receipt_key)[-2:]))
-            self._bind_management(runtime, message, admission, event, allowed, explicit_reminder, pending)
+            management_pending = None if pending and pending[1] in PENDING_PUBLICATION_ACTIONS else pending
+            self._bind_management(runtime, message, admission, event, allowed, explicit_reminder, management_pending)
             if qq_card_scope is not None:
                 native_inputs = tuple(item.native for item in turn.items) if turn else (event,)
                 event.set_extra("_ffa_qq_card_links", tuple(dict.fromkeys(

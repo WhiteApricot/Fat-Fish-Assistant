@@ -232,7 +232,8 @@ class BiliDiscoveryDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.tasks.status.assert_not_called()
         self.runtime.send.assert_not_awaited()
 
-    async def test_natural_next_page_requires_same_owner_chat_and_delivered_search(self):
+    @patch("fat_fish.gateway.bili_search_intent.wants_next_bili_page", new_callable=AsyncMock)
+    async def test_natural_next_page_requires_same_owner_chat_and_delivered_search(self, classifier):
         snapshot = {"state": "succeeded", "result": {
             "status": "candidates", "page": 1,
             "items": [{"title": "候选", "url": "https://www.bilibili.com/video/BV1i24P6rEmt"}],
@@ -240,36 +241,43 @@ class BiliDiscoveryDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.tasks.status.side_effect = None
         self.tasks.status.return_value = snapshot
         self.message.text = "下一页"
+        event = SimpleNamespace(unified_msg_origin="qq:private:owner")
+        classifier.return_value = True
 
-        self.assertIsNone(await self.gateway._natural_bili_page(self.runtime, self.message, "principal"))
+        self.assertIsNone(await self.gateway._natural_bili_page(self.runtime, self.message, "principal", event))
         with patch("fat_fish.gateway.platform_gateway.asyncio.sleep", AsyncMock()):
             self.runtime.send.return_value = False
             await self.gateway._deliver_bili_discovery(self.tasks, self.runtime, self.message, "principal", "first")
-            self.assertIsNone(await self.gateway._natural_bili_page(self.runtime, self.message, "principal"))
+            self.assertIsNone(await self.gateway._natural_bili_page(self.runtime, self.message, "principal", event))
+            classifier.assert_not_awaited()
             self.runtime.send.return_value = True
             await self.gateway._deliver_bili_discovery(self.tasks, self.runtime, self.message, "principal", "first")
-        self.assertEqual(await self.gateway._natural_bili_page(self.runtime, self.message, "principal"), "first")
+        self.assertEqual(await self.gateway._natural_bili_page(self.runtime, self.message, "principal", event), "first")
+        classifier.assert_awaited_once()
         self.assertEqual(self.gateway._recent_commands(("principal", self.room.storage_key)),
                          ["bili search：B 站搜索第 1 页结果已送达（候选，未阅读）。"])
         self.message.text = "查下一页"
-        self.assertEqual(await self.gateway._natural_bili_page(self.runtime, self.message, "principal"), "first")
-        self.assertIsNone(await self.gateway._natural_bili_page(self.runtime, self.message, "other-principal"))
+        self.assertEqual(await self.gateway._natural_bili_page(self.runtime, self.message, "principal", event), "first")
+        self.assertIsNone(await self.gateway._natural_bili_page(self.runtime, self.message, "other-principal", event))
         other_room = SimpleNamespace(provider="qq", kind=ChatKind.PRIVATE, storage_key="other-room")
         other = SimpleNamespace(**(vars(self.message) | {"conversation": other_room}))
-        self.assertIsNone(await self.gateway._natural_bili_page(self.runtime, other, "principal"))
-        self.message.text = "请继续写论文"
-        self.assertIsNone(await self.gateway._natural_bili_page(self.runtime, self.message, "principal"))
+        self.assertIsNone(await self.gateway._natural_bili_page(self.runtime, other, "principal", event))
+        classifier.return_value = False
         self.message.text = "下一页"
-        self.assertIsNone(await self.gateway._natural_bili_page(self.runtime, self.message, "principal"))
+        self.assertIsNone(await self.gateway._natural_bili_page(self.runtime, self.message, "principal", event))
+        self.assertEqual(classifier.await_count, 3)
+        self.assertIsNone(await self.gateway._natural_bili_page(self.runtime, self.message, "principal", event))
+        self.assertEqual(classifier.await_count, 3)
 
         self.gateway._remember_bili_page(self.message, "principal", "first", snapshot)
         self.recalled.return_value = True
-        self.assertIsNone(await self.gateway._natural_bili_page(self.runtime, self.message, "principal"))
+        self.assertIsNone(await self.gateway._natural_bili_page(self.runtime, self.message, "principal", event))
         self.recalled.return_value = False
         self.gateway._remember_bili_page(self.message, "principal", "first", snapshot)
         scope = self.gateway._bili_page_scope(self.message, "principal")
         self.gateway._bili_page_context[scope] = replace(self.gateway._bili_page_context[scope], expires=0)
-        self.assertIsNone(await self.gateway._natural_bili_page(self.runtime, self.message, "principal"))
+        self.assertIsNone(await self.gateway._natural_bili_page(self.runtime, self.message, "principal", event))
+        self.assertEqual(classifier.await_count, 3)
 
     async def test_contextual_pagination_accepts_embedded_intent_and_verified_native_quotes(self):
         from fat_fish.gateway.quote_context import quote_text_digest
@@ -281,12 +289,16 @@ class BiliDiscoveryDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.gateway._remember_bili_page(self.message, "principal", "first", snapshot)
         event = SimpleNamespace(unified_msg_origin="qq:private:owner")
         classifier = AsyncMock(return_value=True)
-        with patch("fat_fish.gateway.bili_search_intent.wants_next_bili_page", classifier):
+        chat = ({"说话方": "主人", "文字": "刚才找的漫画还有别的版本吗"},)
+        result = {"页码": 1, "候选数量": 1}
+        with (patch("fat_fish.gateway.bili_search_intent.wants_next_bili_page", classifier),
+              patch("fat_fish.gateway.platform_gateway.publication_context",
+                    AsyncMock(return_value=(chat, None, None)))):
             self.message.text = "都不是我想看的 看下一页"
             self.assertEqual(await self.gateway._natural_bili_page(self.runtime, self.message, "principal", event),
                              "first")
             classifier.assert_awaited_once_with(self.gateway.context, event.unified_msg_origin,
-                                                self.message.text, quoted=False)
+                                                self.message.text, result=result, chat=chat, quoted=False)
             classifier.return_value = False
             self.message.text = "我们换个话题"
             self.assertIsNone(await self.gateway._natural_bili_page(self.runtime, self.message, "principal", event))
@@ -304,7 +316,7 @@ class BiliDiscoveryDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.gateway._natural_bili_page(self.runtime, self.message, "principal", event),
                              "first")
             classifier.assert_awaited_once_with(self.gateway.context, event.unified_msg_origin,
-                                                self.message.text, quoted=True)
+                                                self.message.text, result=result, chat=chat, quoted=True)
 
     async def test_pending_discovery_reopens_after_restart_but_never_replays_transport_claim(self):
         from fat_fish.communication.model import Account, Conversation, MessageEvent, ProviderId

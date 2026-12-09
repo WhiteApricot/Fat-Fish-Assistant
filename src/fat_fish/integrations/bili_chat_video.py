@@ -34,11 +34,6 @@ _ACTION = re.compile(
 _ELLIPTICAL_FOCUS = re.compile(r"最[\u3400-\u9fff]{1,8}的(?:[一两三1-3]?条|部分|片段|一句)?(?:呢|吧)?[！!？?]?$")
 _NEGATED = re.compile(r"不要|不用|无需|不需要|不用看|别|別|不看|不读|跳过|略过|忽略|\b(?:without|ignore)\b", re.I)
 _PART = re.compile(r"(?:第\s*([1-9][0-9]?)\s*[pP]|(?<![a-zA-Z0-9])[pP]\s*([1-9][0-9]?)(?![0-9]))")
-_SCREENSHOT = re.compile(
-    r"截图|截(?:一张|一帧|一|张|个|帧)?\s*(?:图|画面)"
-    r"|截(?:取|一张|一帧|张|个)[^，。！？\n]{0,24}?(?:图|帧|画面)|\bscreenshot\b", re.I,
-)
-_SCREENSHOT_SEND = re.compile(r"发|给|做|生成|提供|帮我|请|\b(?:send|take|show|give)\b", re.I)
 _SCREENSHOT_TIME = re.compile(
     r"(?<![\d:])(?:(?P<clock>[0-9]{1,2}[:：][0-5][0-9])(?:\.[0-9]{1,2})?"
     r"|(?:(?P<minutes>[0-9]{1,2})\s*分\s*)?(?P<seconds>[0-9]{1,3}(?:\.[0-9]{1,2})?)\s*(?:秒|secs?\b|seconds?\b)"
@@ -87,21 +82,12 @@ def video_focus(question):
     return frozenset(fields), int(part[1] or part[2]) if part else 1
 
 
-def video_screenshot_request(question):
-    """Recognize an explicit screenshot request and one reliable time anchor."""
+def video_screenshot_timestamp(question):
+    """Extract one explicit timestamp from an already classified screenshot request."""
     if not isinstance(question, str) or not 0 < len(question) <= 600:
         return None
-    clauses = [clause.strip() for clause in _CLAUSE_BREAK.split(question)]
-    wants_frame = any(
-        not _NEGATED.search(clause[:match.end()])
-        and (_SCREENSHOT_SEND.search(clause) or clause == match.group()
-             or match.group().startswith(("截一", "截张", "截帧", "截个", "截取")))
-        for clause in clauses if (match := _SCREENSHOT.search(clause))
-    )
-    if not wants_frame:
-        return None
     if _SCREENSHOT_RANGE.search(question):
-        return "clarify", None
+        return None
     times = set()
     for match in _SCREENSHOT_TIME.finditer(question):
         if match["clock"]:
@@ -113,13 +99,11 @@ def video_screenshot_request(question):
             else:
                 tens, sep, units = stamp.partition("十")
                 if not sep or tens and tens not in _SCREENSHOT_DIGITS or units and units not in _SCREENSHOT_DIGITS:
-                    return "clarify", None
+                    return None
                 times.add(10 * _SCREENSHOT_DIGITS.get(tens, 1) + _SCREENSHOT_DIGITS.get(units, 0))
         else:
             times.add(60 * int(match["minutes"] or 0) + float(match["seconds"]))
-    if len(times) != 1:
-        return "clarify", None
-    return "screenshot", times.pop()
+    return times.pop() if len(times) == 1 else None
 
 
 def video_evidence_followup(question, fields):

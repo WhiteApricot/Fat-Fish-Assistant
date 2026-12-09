@@ -23,6 +23,10 @@ PUBLIC_MEDIA_DOWNLOAD_SECONDS = 23
 MAX_SCREENSHOT_BYTES = 128 * 1024
 
 
+class MediaSandboxUnavailable(OSError):
+    """The configured local decoder could not run in its required isolation."""
+
+
 def media_tools_configured():
     if sys.platform == "win32":
         from fat_fish.external_platform.bili_media_wsl import configuration
@@ -86,6 +90,8 @@ async def read_video_screenshot(target, *, cid, duration, seconds, workspace):
         return {"status": "unavailable", "reason": "当前视频、时间点或本地抽帧环境不支持截图。"}, None
     try:
         image = await _finish_blocking_read(_capture_screenshot, reference, cid, duration, seconds, workspace)
+    except MediaSandboxUnavailable:
+        return {"status": "unavailable", "reason": "本机隔离抽帧环境暂不可用，截图未生成。"}, None
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return {"status": "unavailable", "reason": "本次没能从该视频取得可发送的截图。"}, None
     return {"status": "screenshot", "source": {"kind": "video", "native_id": reference.native_id,

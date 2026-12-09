@@ -33,10 +33,11 @@ class CardRead:
     inputs: tuple
     expires: float
     source_allowed: Callable[[], bool] | None = None
+    retry_scope: tuple | None = None
 
 
 class RecentCardReads:
-    """Retain only the last delivered read for each admitted QQ private scope."""
+    """Retain the last delivered video answer or retry target within one private scope."""
 
     def __init__(self, *, clock=monotonic):
         self.clock = clock
@@ -53,7 +54,7 @@ class RecentCardReads:
     def current(self, read):
         return self.clock() < read.expires and (read.source_allowed is None or read.source_allowed())
 
-    def remember(self, scope, turn, url, inputs, previous=None, *, source_allowed=None):
+    def remember(self, scope, turn, url, inputs, previous=None, *, source_allowed=None, retry_scope=None):
         reference = resolve(url)
         if (self.entries.get(scope, (None,))[0] is not turn or reference is None
                 or reference.kind != "video" or not inputs):
@@ -61,9 +62,17 @@ class RecentCardReads:
         if previous:
             if reference.url != previous.url or not self.current(previous):
                 return
-            read = previous
+            if previous.retry_scope is not None and retry_scope is None:
+                read = CardRead(reference.url, previous.inputs, min(previous.expires, self.clock() + 120),
+                                previous.source_allowed)
+            elif previous.retry_scope is None and retry_scope is not None:
+                read = CardRead(reference.url, previous.inputs + tuple(inputs), self.clock() + 900,
+                                previous.source_allowed, retry_scope)
+            else:
+                read = previous
         else:
-            read = CardRead(reference.url, tuple(inputs), self.clock() + 120, source_allowed)
+            lifetime = 900 if retry_scope is not None else 120
+            read = CardRead(reference.url, tuple(inputs), self.clock() + lifetime, source_allowed, retry_scope)
         self.entries[scope] = (turn, read)
 
 

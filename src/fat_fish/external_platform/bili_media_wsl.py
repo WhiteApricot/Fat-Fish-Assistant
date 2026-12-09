@@ -6,7 +6,7 @@ import re
 import sys
 from uuid import uuid4
 
-from fat_fish.external_platform.bili_media import PUBLIC_MEDIA_DOWNLOAD_SECONDS
+from fat_fish.external_platform.bili_media import PUBLIC_MEDIA_DOWNLOAD_SECONDS, MediaSandboxUnavailable
 from fat_fish.external_platform.dsh_wsl import MAX_WSL_COLD_START_SECONDS, DshWslTiming, _environment, _wsl, stop_guest
 from fat_fish.external_platform.process_fence import record_guard
 from fat_fish.external_platform.process_priority import ProcessCleanupUnconfirmed
@@ -98,5 +98,5 @@ def decode(source, scratch, commands):
         except (OSError, ValueError) as error:
             raise ProcessCleanupUnconfirmed("Windows media sandbox teardown not confirmed") from error
     if result.returncode:
-        raise OSError("WSL media sandbox refused the sample")
+        raise MediaSandboxUnavailable("WSL media sandbox refused the sample")
     return _extract_chunks(result.stdout, len(commands))
