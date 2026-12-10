@@ -53,6 +53,26 @@ class TaskStoreTests(unittest.TestCase):
             self.assertFalse(admit(1))
             self.assertTrue(store.admit_exploration_day(bot, revision, "2026-12-11", "owner", seed, 90))
 
+    def test_exploration_lanes_have_independent_same_day_reservations_and_switches(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "queue.sqlite3"
+            store = TaskStore(path, clock=lambda: 1)
+            authorize = lambda: True
+            bot, day = "42", "2026-12-10"
+            assistant_plan = {"quota": 1, "videos_per_run": 3}
+            owner_plan = {"quota": 2, "videos_per_run": 5}
+            assistant = store.save_plan(bot, assistant_plan, authorize=authorize)
+            owner = store.save_plan(bot, owner_plan, authorize=authorize, kind="owner")
+            self.assertTrue(store.admit_exploration_day(bot, assistant, day, "scope", {}, 90))
+            self.assertTrue(store.admit_exploration_day(bot, owner, day, "scope", {}, 90, kind="owner"))
+            store.save_plan(bot, None, authorize=authorize)
+            store = TaskStore(path, clock=lambda: 1)
+            self.assertEqual(store.plan(bot)["config"], assistant_plan)
+            self.assertFalse(store.plan(bot)["enabled"])
+            self.assertEqual(store.plan(bot, kind="owner")["config"], owner_plan)
+            self.assertTrue(store.admit_exploration_day(bot, owner, day, "scope", {}, 90, slot=1, kind="owner"))
+            self.assertFalse(store.admit_exploration_day(bot, owner, day, "scope", {}, 90, slot=0, kind="owner"))
+
     def test_exploration_legacy_plan_retains_its_existing_slot_count(self):
         with tempfile.TemporaryDirectory() as root:
             store = TaskStore(Path(root) / "tasks.db", clock=lambda: 1)
@@ -1097,6 +1117,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
         event = MessageEvent(room, Account(provider, "owner"), "batch", 0, "")
         runtime = SimpleNamespace(authorize=lambda _: SimpleNamespace(role=Role.OWNER, principal_id="owner"))
         config = {"global_features": {"webresearch": True}, "external_interests": {
+            "user": {"owner": {"enabled": True, "revision": 7, "topics": {"主人公开视频": {}}}},
             "bot": {"42": {"enabled": True, "revision": 3, "topics": {"公开主题": {}}}},
         }}
         urls = tuple("https://www.bilibili.com/video/" + native
@@ -1402,6 +1423,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
         event = MessageEvent(room, Account(address, "owner"), "push", 0, "")
         runtime = SimpleNamespace(authorize=lambda _: SimpleNamespace(role=Role.OWNER, principal_id="owner"))
         config = {"global_features": {"webresearch": True}, "external_interests": {
+            "user": {"owner": {"enabled": True, "revision": 7, "topics": {"主人兴趣": {}}}},
             "bot": {"42": {"enabled": True, "revision": 1, "topics": {"Public": {}}}},
         }}
         url = "https://www.bilibili.com/video/BV11TCgz8EFb"
@@ -1417,10 +1439,15 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                 tasks = OwnerReadTasks(Path(root) / "tasks.db", lambda: runtime, lambda: config,
                                        summarizer=model, memory_handoff=AsyncMock(return_value=handoff))
                 tasks.recommendations = SimpleNamespace(enqueue_exploration=offer)
+                tasks._learn_from_reading = AsyncMock()
                 task = tasks.submit_exploration(event, "owner", url, deliver_on_complete=enabled)
                 for _ in range(3):
                     self.assertTrue(await tasks.scheduler.executor.run_once())
                 self.assertEqual(tasks.status(event, "owner", task)["result"]["experience"], handoff)
+                if enabled:
+                    tasks._learn_from_reading.assert_not_awaited()
+                elif handoff in {"accepted", "duplicate"}:
+                    tasks._learn_from_reading.assert_awaited_once()
                 if expected:
                     offer.assert_called_once()
                     origin, principal, source_task, completed = offer.call_args.args
@@ -2145,6 +2172,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
         runtime = SimpleNamespace(authorize=lambda _: SimpleNamespace(role=Role.OWNER, principal_id="owner"))
         config = {"global_features": {"webresearch": True}, "external_interests": {
             "bot": {"42": {"enabled": True, "revision": 4, "topics": {"公共主题": {}}}},
+            "user": {"owner": {"enabled": True, "revision": 6, "topics": {"另一主题": {}, "我的住址": {}}}},
         }}
         now = [35]
         args = ("on", "UTC", "00:01", "01:00", "1970-01-03T00:00:00+00:00")
@@ -2164,7 +2192,13 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
 
             first = instance()
             default = first.configure_schedule(event, "owner", args)["config"]
-            self.assertEqual((default["quota"], default["videos_per_run"]), (2, 3))
+            self.assertEqual((default["quota"], default["videos_per_run"]), (1, 3))
+            owner = first.configure_schedule(event, "owner", args, kind="owner")["config"]
+            self.assertEqual((owner["quota"], owner["videos_per_run"]), (2, 3))
+            held = first.configure_schedule(event, "owner", ("off",), kind="owner")
+            self.assertFalse(held["enabled"])
+            self.assertEqual(held["config"], owner)
+            self.assertTrue(first.configure_schedule(event, "owner", ())["enabled"])
             expanded = first.configure_schedule(event, "owner", (*args, "2", "6"))["config"]
             self.assertEqual(expanded["videos_per_run"], 6)
             with self.assertRaises(ValueError):
@@ -2179,6 +2213,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                 manual = submit.call_args.kwargs["exploration"]
                 self.assertEqual(manual["videos_per_run"], 1)
                 self.assertTrue(manual["deliver_on_complete"])
+                self.assertEqual((manual["kind"], manual["topic"]), ("owner", "另一主题"))
                 self.assertNotIn("schedule", manual)
             self.assertFalse(first.enqueue_due_exploration())
             from fat_fish.tasks.activity_window import due_slot

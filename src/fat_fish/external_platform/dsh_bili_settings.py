@@ -24,6 +24,7 @@ _SECTIONS = {
     "chat": {"web-on": (0, 0), "web-off": (0, 0), "commands-on": (0, 0), "commands-off": (0, 0),
              "persona": (1, 1), "persona-reset": (0, 0)},
     "schedule": {"status": (0, 0), "off": (0, 0), "on": (4, 6)},
+    "owner-exploration": {"status": (0, 0), "off": (0, 0), "on": (4, 6)},
     "reply-policy": {"save": (1, 32)},
     "recommend": {"status": (0, 0), "off": (0, 0), "at": (3, 5), "on": (4, 6)},
     "policy": {"status": (0, 0), "off": (0, 0), "at": (5, 6), "on": (6, 6)},
@@ -55,7 +56,7 @@ class SettingsRequest:
                               for c in value) for value in values)):
             raise ValueError("Desktop settings change is outside the supported scope")
         values = [value.strip() for value in values]
-        expiry = {("schedule", "on"): 3, ("recommend", "at"): 2, ("recommend", "on"): 3,
+        expiry = {("schedule", "on"): 3, ("owner-exploration", "on"): 3, ("recommend", "at"): 2, ("recommend", "on"): 3,
                   ("policy", "at"): 2, ("policy", "on"): 1, ("reply-watch", "on"): 3}.get((section, action))
         if expiry is not None and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}", values[expiry]):
             try:
@@ -73,7 +74,12 @@ class SettingsRequest:
             else:
                 command = ("globalpersona", "set", values[0]) if action == "persona" else ("globalpersona", "reset")
         else:
-            base = ("interest", section) if section in {"mine", "bot"} else (section,)
+            if section in {"mine", "bot"}:
+                base = ("interest", section)
+            elif section == "owner-exploration":
+                base = ("schedule", "owner")
+            else:
+                base = (section,)
             command = base if action == "status" and section != "recommend" else (*base, action, *values)
         return cls(ident, section, command)
 
@@ -145,7 +151,7 @@ class BiliSettingsMailbox:
             result["health"] = health
         self._publish("state.json", result)
 
-def desktop_values(*, interests, interaction, exploration, recommendation, daily, watch, now):
+def desktop_values(*, interests, interaction, exploration, recommendation, daily, watch, now, owner_exploration=None):
     """Project stored policies without exposing account identifiers, routing or audit metadata."""
     def window(entry, *, keys=("timezone", "starts", "stops", "expires", "quota"), enabled=True):
         values = (entry or {}).get("config") or {}
@@ -168,22 +174,23 @@ def desktop_values(*, interests, interaction, exploration, recommendation, daily
     recommendation_values = {"channel": "here", "quota": 1, **window(
         recommendation, keys=("timezone", "starts", "stops", "expires", "at", "channel", "quota"),
     )}
-    exploration_config = (exploration or {}).get("config") or {}
-    exploration_values = window(
-        exploration, keys=("timezone", "starts", "stops", "expires"),
-        enabled=bool(exploration and exploration["enabled"]),
-    )
-    rounds = exploration_config.get("quota", 2)
-    if "videos_per_run" not in exploration_config:
-        rounds = exploration_config.get("attempt_quota", rounds)
-    exploration_values.update(quota=rounds, videos_per_run=exploration_config.get("videos_per_run", 3))
+    def exploration_window(entry, default_rounds):
+        config = (entry or {}).get("config") or {}
+        values = window(entry, keys=("timezone", "starts", "stops", "expires"),
+                        enabled=bool(entry and entry["enabled"]))
+        rounds = config.get("quota", default_rounds)
+        if "videos_per_run" not in config:
+            rounds = config.get("attempt_quota", rounds)
+        return {**values, "quota": rounds, "videos_per_run": config.get("videos_per_run", 3)}
+
     return {
         **{name: {"enabled": state.get("enabled") is True, "topics": list(state.get("topics", ())),
                     **({"learning": state.get("learning") is True} if name == "bot" else {})}
            for name, state in interests.items()},
         "interaction": ({"enabled": interaction.enabled, "mode": interaction.mode}
                         if hasattr(interaction, "mode") else {"enabled": interaction}),
-        "schedule": exploration_values,
+        "schedule": exploration_window(exploration, 1),
+        "owner-exploration": exploration_window(owner_exploration, 2),
         "recommend": recommendation_values,
         "policy": daily_values,
         "reply-watch": watch_values,

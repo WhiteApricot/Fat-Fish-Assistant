@@ -129,7 +129,7 @@ class FollowupSettingsTests(unittest.TestCase):
             return desktop_values(interests={}, interaction=False, exploration=entry,
                                   recommendation=None, daily=None, watch=None, now=1)["schedule"]
 
-        self.assertEqual(schedule(None), {"enabled": False, "permanent": False, "quota": 2, "videos_per_run": 3})
+        self.assertEqual(schedule(None), {"enabled": False, "permanent": False, "quota": 1, "videos_per_run": 3})
         config = {"quota": 7, "expires": 100, "bot": "private-fixture", "timezone": "Asia/Taipei"}
         self.assertEqual(schedule({"enabled": True, "config": config}),
                          {"enabled": True, "permanent": False, "quota": 7, "videos_per_run": 3,
@@ -139,6 +139,25 @@ class FollowupSettingsTests(unittest.TestCase):
         self.assertNotIn("attempt_quota", interim)
         current = schedule({"enabled": True, "config": {**config, "videos_per_run": 1}})
         self.assertEqual((current["quota"], current["videos_per_run"]), (7, 1))
+
+    def test_desktop_owner_exploration_is_separate_from_assistant_and_recommendation(self):
+        request = {"id": "1" * 32, "section": "owner-exploration", "created_at": time.time()}
+        values = ["Asia/Taipei", "00:00", "24:00", "2026-12-31T20:30", "4", "2"]
+        owner = SettingsRequest.parse({**request, "action": "on", "values": values})
+        self.assertEqual(owner.command,
+                         ("schedule", "owner", "on", *values[:3], "2026-12-31T20:30:00+08:00", "4", "2"))
+        disabled = SettingsRequest.parse({**request, "action": "off", "values": []})
+        self.assertEqual(disabled.command, ("schedule", "owner", "off"))
+        defaults = desktop_values(interests={}, interaction=False, exploration=None,
+                                  recommendation=None, daily=None, watch=None, now=1)
+        self.assertEqual(defaults["owner-exploration"], {"enabled": False, "permanent": False,
+                                                        "quota": 2, "videos_per_run": 3})
+        saved = desktop_values(interests={}, interaction=False, exploration=None,
+                               owner_exploration={"enabled": False, "config": {"quota": 4, "videos_per_run": 2}},
+                               recommendation={"config": {"expires": 10}}, daily=None, watch=None, now=1)
+        self.assertEqual((saved["schedule"]["quota"], saved["owner-exploration"]["quota"]), (1, 4))
+        self.assertFalse(saved["owner-exploration"]["enabled"])
+        self.assertTrue(saved["recommend"]["enabled"])
 
     def test_danmaku_hotspots_count_full_accessible_snapshot_only_when_requested(self):
         ordinary = {"cid": "5", "xml": "<i>" + "<d p='16,1'>你好</d>" * 52 + "<d p='31,1'>弹幕</d></i>"}

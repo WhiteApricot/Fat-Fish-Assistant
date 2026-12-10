@@ -120,6 +120,28 @@ class TimedRecommendationTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.send.assert_not_awaited()
         self.bridge.recommend_read_experiences.assert_not_awaited()
 
+    async def test_exploration_push_drops_stale_interest_cancelled_schedule_and_pre_split_jobs(self):
+        service = self.configure("here")
+        source = {"status": "complete", "reading_mode": "public_subtitles", "authentication": "anonymous",
+                  "source": {"url": self.target}}
+        revision = self.store.save_plan("42", {"principal": self.recipient}, authorize=lambda: True, kind="owner")
+        for mode in ("changed_interest", "legacy", "schedule_off"):
+            with self.subTest(mode=mode):
+                options = {"exploration_revision": revision} if mode == "schedule_off" else {}
+                self.assertIsNotNone(service.enqueue_exploration(self.source, self.recipient, mode, source, **options))
+                if mode == "changed_interest":
+                    self.tasks.settings()["external_interests"]["user"][self.recipient]["revision"] += 1
+                elif mode == "schedule_off":
+                    self.store.save_plan("42", None, authorize=lambda: True, kind="owner")
+                else:
+                    with self.store.transaction() as db:
+                        db.execute("""UPDATE external_read_task
+                                      SET payload=json_remove(payload,'$.recommendation.owner_interest_revision')
+                                      WHERE state='queued'""")
+                self.assertTrue(await self.tasks.scheduler.executor.run_once())
+        self.runtime.send.assert_not_awaited()
+        self.bridge.recommend_read_experiences.assert_not_awaited()
+
     async def test_timed_recommendation_unknown_bili_route_never_falls_back_or_retries(self):
         selected = []
 

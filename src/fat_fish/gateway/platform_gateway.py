@@ -1059,19 +1059,27 @@ class PlatformGateway:
                     f"肥鱼助手用户最多 {reply['assistant_user_replies_per_7d']} 条。受限作者 " + ("、".join(reply["authors"]) or "无") + "。")
         if args[:1] == ("schedule",):
             tasks = self._start_external_reads()
-            if args[1:2] == ("on",) and not tasks.exploration_configured:
-                return "DeepSeek Harness 的阅读功能尚未就绪，暂时无法开启 B 站定时探索。"
+            owner_exploration = args[1:2] == ("owner",)
+            options = args[2:] if owner_exploration else args[1:]
+            label = "主人兴趣探索" if owner_exploration else "肥鱼助手自主探索"
+            if options[:1] == ("on",) and not tasks.exploration_configured:
+                return "DeepSeek Harness 的阅读功能尚未就绪，暂时无法开启探索。"
             try:
-                plan = await asyncio.to_thread(tasks.configure_schedule, message, admission.principal_id, args[1:])
+                kwargs = {"kind": "owner"} if owner_exploration else {}
+                plan = await asyncio.to_thread(tasks.configure_schedule, message, admission.principal_id, options,
+                                               **kwargs)
             except (ValueError, ZoneInfoNotFoundError):
-                return ("用法：/bili schedule [off|on <IANA 时区> <开始 HH:MM> <结束 HH:MM 或 24:00> "
-                        "<有时区的到期时间或 permanent> [每天探索次数] [每次最多视频数]]")
+                command = "/bili schedule owner" if owner_exploration else "/bili schedule"
+                return (f"用法：{command} [off|on <时区> <开始时间> <结束时间> "
+                        "<到期时间或 permanent> [每天探索次数] [每次最多视频数]]")
+            if options[:1] in {("on",), ("off",)}:
+                tasks.scheduler.notify()
             if not plan or not plan["enabled"]:
-                return "B 站定时探索已关闭。"
+                return f"{label}已关闭。"
             if not tasks.exploration_configured:
-                return "定时探索计划已保存。DeepSeek Harness 的阅读功能就绪后才能开始探索。"
+                return "探索计划已保存。DeepSeek Harness 的阅读功能就绪后才能开始探索。"
             config = plan["config"]
-            return (f"B 站定时探索每日 {config['starts']}–{config['stops']} "
+            return (f"{label}每日 {config['starts']}–{config['stops']} "
                     f"（{config['timezone']}，{format_expiry(config['expires'], ZoneInfo(config['timezone']))}）。"
                     f"每天最多探索 {config['quota']} 次，每次最多探索 {config['videos_per_run']} 个不同视频。"
                     + ("今天已有探索安排。" if plan["latest"] else ""))
@@ -1086,7 +1094,9 @@ class PlatformGateway:
                 task = await asyncio.to_thread(tasks.submit_exploration, message, admission.principal_id, target,
                                                discovery_origin=origin, deliver_on_complete=deliver)
             except ValueError:
-                return "探索需要启用肥鱼助手的自主兴趣和 DeepSeek Harness。可附一个已授权探索的 B 站公开视频或动态链接。"
+                if deliver:
+                    return "探索并推荐需要先启用你的推荐兴趣和 DeepSeek Harness。"
+                return "探索需要先启用肥鱼助手的自主兴趣和 DeepSeek Harness。可附一个公开的 B 站视频或动态链接。"
             auto = self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task,
                                               auto=origin is not None)
             result = ("已安排探索，完成后会在这里告诉你。"
@@ -3761,6 +3771,7 @@ class PlatformGateway:
                        "bot": assistant.get(SHARED_ASSISTANT, assistant.get(bot, {}))},
             interaction=interaction.apply(Admission(authenticated=True, owner=True)),
             exploration=store.plan(bot) if store and bot else None,
+            owner_exploration=store.plan(bot, kind="owner") if store and bot else None,
             recommendation=store.recommendation_plans(principal).get(principal) if store else None,
             daily=publication.daily_policy(principal), watch=store.reply_watch(bot) if store and bot else None,
             now=store.clock() if store else time.time(),
@@ -3922,7 +3933,7 @@ class PlatformGateway:
         }
         status_commands = {
             "interaction": ("interact",), "mine": ("interest", "mine"), "bot": ("interest", "bot"),
-            "schedule": ("schedule",), "recommend": ("recommend", "status"), "policy": ("policy",),
+            "schedule": ("schedule",), "owner-exploration": ("schedule", "owner"), "recommend": ("recommend", "status"), "policy": ("policy",),
             "reply-watch": ("reply-watch",),
         }
         local_sections = {"chat", "bot", "mine", "interaction", "reply-policy", "platform-access"}

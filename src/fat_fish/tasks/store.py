@@ -16,8 +16,17 @@ class ShareQuotaExceeded(PermissionError):
 
 _READINESS_NAMESPACE = "ffa.system.dsh-readiness"
 DEFAULT_EXPLORATION_ROUNDS = 2
+DEFAULT_ASSISTANT_EXPLORATION_ROUNDS = 1
 DEFAULT_EXPLORATION_VIDEOS = 3
 MAX_EXPLORATION_VIDEOS = 6  # The pinned BiliWhale feed returns up to six ranked candidates.
+
+
+def _exploration_plan_key(bot, kind):
+    if kind == "assistant":
+        return bot
+    if kind == "owner":
+        return f"owner:{bot}"
+    raise ValueError("Invalid exploration schedule kind")
 
 
 def _exploration_schedule_config(config):
@@ -382,7 +391,8 @@ class TaskStore:
                 WHERE token=? AND channel=? AND address=? AND state='unknown'
             """, (state, receipt, receipt_time, token, channel, address)).rowcount == 1
 
-    def plan(self, bot):
+    def plan(self, bot, *, kind='assistant'):
+        bot = _exploration_plan_key(bot, kind)
         with closing(sqlite3.connect(self.path, timeout=5)) as db:
             row = db.execute("SELECT revision, enabled, config FROM external_explore_plan WHERE bot=?",
                              (bot,)).fetchone()
@@ -393,22 +403,25 @@ class TaskStore:
         if row is None:
             return None
         config = json.loads(row[2])
-        if row[1]:
+        if config or row[1]:
             config = _exploration_schedule_config(config)
         return {"revision": row[0], "enabled": bool(row[1]), "config": config, "latest": latest}
 
-    def save_plan(self, bot, config, *, authorize):
+    def save_plan(self, bot, config, *, authorize, kind='assistant'):
+        bot = _exploration_plan_key(bot, kind)
         body = json.dumps(config or {}, sort_keys=True, allow_nan=False)
         with self.transaction() as db:
             if not authorize():
                 raise PermissionError("Exploration plan authorization revoked")
             return db.execute("""
                 INSERT INTO external_explore_plan VALUES (?, 1, ?, ?)
-                ON CONFLICT(bot) DO UPDATE SET revision=revision+1, enabled=excluded.enabled, config=excluded.config
+                ON CONFLICT(bot) DO UPDATE SET revision=revision+1, enabled=excluded.enabled,
+                     config=CASE WHEN excluded.enabled THEN excluded.config ELSE external_explore_plan.config END
                 RETURNING revision
             """, (bot, config is not None, body)).fetchone()[0]
 
-    def admit_exploration_day(self, bot, revision, local_day, namespace, payload, expires, *, slot=0):
+    def admit_exploration_day(self, bot, revision, local_day, namespace, payload, expires, *, slot=0, kind='assistant'):
+        bot = _exploration_plan_key(bot, kind)
         now = self.clock()
         if expires <= now:
             return False

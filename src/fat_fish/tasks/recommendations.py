@@ -208,7 +208,8 @@ class ScheduledRecommendations:
                 self.store.submit(self.tasks.namespace(message, recipient), seed["message"], seed,
                                   priority=3, expires=stop)
 
-    def enqueue_exploration(self, message, recipient, task_id, evidence):
+    def enqueue_exploration(self, message, recipient, task_id, evidence, *,
+                            interest_revision=None, exploration_revision=None):
         """Queue the just-read video while its public card is being indexed."""
         target = evidence.get("source", {}).get("url")
         if (evidence.get("status") != "complete" or evidence.get("authentication") != "anonymous"
@@ -223,13 +224,21 @@ class ScheduledRecommendations:
         if (not bot or config["bot"] != bot or config["expires"] <= now
                 or not self.authorized(self.tasks.runtime(), message, recipient)):
             return None
+        from fat_fish.persona.chat_settings import ChatSettings
+
+        current_interest_revision, topics = ChatSettings.external_interest_snapshot(
+            self.tasks.settings(), "user", recipient, purpose="recommendation")
+        if not topics or (interest_revision is not None and interest_revision != current_interest_revision):
+            return None
         day = datetime.fromtimestamp(now, ZoneInfo(config["timezone"])).date().isoformat()
         channel, delivery_room, delivery_sender = self._delivery(config)
         trigger = key("exploration-recommendation", recipient, task_id)
         event = sha256(key("bot-exploration", task_id, target).encode()).hexdigest()
         detail = {"day": day, "revision": plan["revision"], "bot": bot, "quota": config.get("quota", 1),
                   "channel": channel, "room": delivery_room, "sender": delivery_sender,
-                  "required_card": [target, event]}
+                  "required_card": [target, event], "owner_interest_revision": current_interest_revision}
+        if exploration_revision is not None:
+            detail["owner_exploration_revision"] = exploration_revision
         seed = {"room": config["room"], "sender": config["sender"], "message": trigger,
                 "principal": recipient, "recommendation": detail}
         source = self.tasks._source_message(seed)
@@ -265,6 +274,15 @@ class ScheduledRecommendations:
             if required_card is None:
                 actual_day, active, _, active_slot, active_start = self._window(config)
             else:
+                interest_revision, interests = snapshot()
+                if not interests or spec.get("owner_interest_revision") != interest_revision:
+                    return False
+                if "owner_exploration_revision" in spec:
+                    exploration = self.store.plan(bot, kind="owner")
+                    if (not exploration or not exploration["enabled"]
+                            or exploration["revision"] != spec["owner_exploration_revision"]
+                            or exploration["config"].get("principal") != recipient):
+                        return False
                 now = self.store.clock()
                 actual_day = datetime.fromtimestamp(now, ZoneInfo(config["timezone"])).date().isoformat()
                 active, active_slot, active_start = now < config["expires"], 0, None

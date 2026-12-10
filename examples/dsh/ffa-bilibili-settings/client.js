@@ -215,11 +215,7 @@ window.__ModuleLoader__.load({
           h("button",{className:"fb-btn",disabled:busy || !value.trim()},"添加主题")));
     }
 
-    const schedules = [
-      ["schedule","定时探索","在允许时段随机安排探索。"],
-      ["recommend","每日推荐","按你的兴趣，从已经读过的内容中挑选。"],
-      ["policy","自主日总结","从本周期的公开阅读中选一篇谈感想。开启后会按授权自动发布。"],
-    ];
+    const isExploration = section => section === "schedule" || section === "owner-exploration";
 
     function initialSchedule(section, state={}) {
       const zone = state.timezone || localZone;
@@ -227,31 +223,33 @@ window.__ModuleLoader__.load({
       const fallback = timeParts(now + 7 * 86400000, zone);
       const savedExpiry = state.expires && !state.permanent && state.expires * 1000 > now;
       return {zone, permanent:state.permanent===true, mode:section==="recommend"&&state.starts&&!state.at ? "window" : state.mode || "at",
-        start:state.at || state.starts || (section==="schedule" ? "20:30" : "21:00"),
+        start:state.at || state.starts || (isExploration(section) ? "20:30" : "21:00"),
         stop:state.stops ?? "22:00", channel:Object.hasOwn(channelNames,state.channel) ? state.channel : "here", scope:state.scope || "both",
-        allDay:state.starts==="00:00"&&state.stops==="24:00", quota:String(state.quota ?? (section==="schedule"?2:1)),
+        allDay:state.starts==="00:00"&&state.stops==="24:00", quota:String(state.quota ?? (section==="owner-exploration"?2:1)),
         videosPerRun:String(state.videos_per_run ?? 3), interval:String(state.interval || 1),
         ...(savedExpiry ? timeParts(state.expires * 1000, zone) : {...fallback,expiryTime:"23:59"})};
     }
 
-    function Schedule({section,title,hint,state,outcome,busy,legacy,botInterest,submit}) {
+    function Schedule({section,title,hint,state,outcome,busy,legacy,interest,submit}) {
       const [draft,setDraft] = useState(null);
       const [error,setError] = useState("");
       const next = draft || initialSchedule(section,state);
       const change = (key,value) => {setDraft({...next,[key]:value});setError("");};
       const canChooseMode = section==="recommend" || section==="policy";
       const windowed = !canChooseMode || next.mode==="window";
-      const permitsAllDay=windowed&&(section==="schedule"||section==="recommend");
+      const exploration = isExploration(section);
+      const permitsAllDay=windowed&&(exploration||section==="recommend");
       const legacyWindow = legacy && canChooseMode && windowed;
       const missingExpiry = legacy && state?.enabled && !state.expires;
-      const missingBotTopics = section==="schedule" && botInterest &&
-        (!botInterest.enabled || !botInterest.topics?.length);
-      const perRunConfig = section==="schedule" && Object.hasOwn(state || {}, "videos_per_run");
-      const explorationHint = "请先在「设置 → 聊天」启用肥鱼助手的自主兴趣，并添加至少一个主题。";
+      const missingTopics = exploration && interest && (!interest.enabled || !interest.topics?.length);
+      const perRunConfig = exploration && Object.hasOwn(state || {}, "videos_per_run");
+      const explorationHint = section==="schedule"
+        ? "请先在「设置 → 聊天」启用肥鱼助手的自主兴趣，并添加至少一个主题。"
+        : "请先在「Bilibili → 兴趣」开启「推荐给我的内容」，并添加至少一个可公开搜索的主题。";
       const today = timeParts(Date.now(),next.zone).date;
       async function save(event) {
         event.preventDefault(); setError("");
-        if (legacyWindow || missingBotTopics) return;
+        if (legacyWindow || missingTopics) return;
         const now = timeParts(Date.now(),next.zone);
         if (!next.permanent && (!next.date || next.date + "T" + next.expiryTime <= now.date + "T" + now.expiryTime)) {
           setError("请选择未来的授权到期时间。");return;
@@ -259,7 +257,7 @@ window.__ModuleLoader__.load({
         const start = permitsAllDay && next.allDay ? "00:00" : next.start;
         const stop = permitsAllDay && next.allDay ? "24:00" : next.stop || "24:00";
         if (windowed && start >= stop) {setError("结束时间须晚于开始时间。");return;}
-        if (section==="schedule") {
+        if (exploration) {
           const rounds=Number(next.quota), perRun=Number(next.videosPerRun);
           if (!Number.isInteger(rounds) || rounds<1 || rounds>explorationQuotaLimit) {
             setError("每日探索次数须为 1 至 "+explorationQuotaLimit+"。");return;
@@ -282,6 +280,7 @@ window.__ModuleLoader__.load({
         const point = [next.zone,next.start,expiry];
         const actions = {
           schedule:["on",[...window,next.quota,...(perRunConfig?[next.videosPerRun]:[])]],
+          "owner-exploration":["on",[...window,next.quota,next.videosPerRun]],
           recommend:windowed?["on",[...window,next.channel,next.quota]]
                            :["at",[...point,next.channel,...(legacy?[]:[next.quota])]],
           policy:windowed?["on",[next.zone,expiry,next.scope,next.quota,next.start,stop]]
@@ -295,9 +294,9 @@ window.__ModuleLoader__.load({
         outcome?h("p",{className:"fb-note"},outcome):null,
         legacyWindow?h("p",{className:"fb-note"},"现有时段会保留。请更新肥鱼助手后再修改每日时段。"):null,
         missingExpiry?h("p",{className:"fb-note"},"现有到期日暂无法显示。保存更改时请重新选择。"):null,
-        missingBotTopics?h("p",{className:"fb-note"},explorationHint):null,
+        missingTopics?h("p",{className:"fb-note"},explorationHint):null,
         perRunConfig?h("p",{className:"fb-extra"},
-          "每次探索会选不同的视频，合格视频不足时，实际探索数可能少于上限。开启每日推荐后，合格内容读完就会尝试送达。手动探索和推送不占自动额度。"):null,
+          "合格视频不足时，实际阅读数量可能少于上限。手动探索不占定时次数。"):null,
         h("form",{onSubmit:save},
           h("fieldset",{disabled:busy,style:{border:0,margin:0,padding:0,minWidth:0}},
             h("div",{className:"fb-fields"},
@@ -307,7 +306,7 @@ window.__ModuleLoader__.load({
                 value=>change("allDay",value==="all"))):null,
               permitsAllDay&&next.allDay?null:clock(windowed?"开始时间":"每日时间",next.start,value=>change("start",value)),
               windowed&&!(permitsAllDay&&next.allDay)?clock("结束时间",next.stop || "24:00",value=>change("stop",value),true):null,
-              section==="schedule"?label("每日探索次数",h("input",{type:"number",min:1,max:explorationQuotaLimit,step:1,required:true,
+              exploration?label("每日探索次数",h("input",{type:"number",min:1,max:explorationQuotaLimit,step:1,required:true,
                 value:next.quota,onChange:e=>change("quota",e.target.value),style:{width:"80px"}})):null,
               perRunConfig?label("每次最多探索的视频数",h("input",{type:"number",min:1,max:videosPerRunLimit,step:1,
                 required:true,value:next.videosPerRun,onChange:e=>change("videosPerRun",e.target.value),
@@ -337,7 +336,7 @@ window.__ModuleLoader__.load({
                 [zone,zone===localZone?zone+"（本机）":zone]),next.zone,value=>change("zone",value)),true)),
             error?h("p",{className:"fb-note",role:"alert"},error):null,
             h("div",{className:"fb-actions"},
-              h("button",{className:"fb-btn fb-primary",type:"submit",disabled:legacyWindow||missingBotTopics},state?.enabled?"保存更改":"保存并开启"),
+              h("button",{className:"fb-btn fb-primary",type:"submit",disabled:legacyWindow||missingTopics},state?.enabled?"保存更改":"保存并开启"),
               state?.enabled?h("button",{className:"fb-btn",type:"button",onClick:async()=>{
                 if(await submit(section,"off"))setDraft(null);
               }},"关闭"):null,
@@ -696,12 +695,23 @@ window.__ModuleLoader__.load({
         notice,
         h("div",{className:"fb-stack",hidden:tab!=="account"},h(BotLogin),tab==="account"?healthPanel:null),
         h("div",{className:"fb-stack",hidden:tab!=="interests"},
-          h(Interest,{section:"mine",title:"推荐给我的内容",hint:"你喜欢的主题只用于给你选内容。",
+          h(Interest,{section:"mine",title:"推荐给我的内容",hint:"这些主题用来给你挑选推荐。开启按我的兴趣探索后，可公开的主题也会用于在 B 站找视频。",
             state:values?.mine,busy,submit}),
           h("p",{className:"fb-muted"},"肥鱼助手自己的兴趣可以在「聊天」设置。")),
-        h("div",{className:"fb-stack",hidden:tab!=="schedules"},...schedules.map(([section,title,hint])=>
-          h(Schedule,{key:section,section,title,hint,state:values?.[section],busy,legacy,botInterest:values?.bot,submit,
-            outcome:section==="recommend"?recommendationOutcome:undefined}))),
+        h("div",{className:"fb-stack",hidden:tab!=="schedules"},
+          h(Schedule,{section:"schedule",title:"自主探索",hint:"按肥鱼助手自己的兴趣，在允许时段随机探索。",
+            state:values?.schedule,busy,legacy,interest:values?.bot,submit}),
+          h("section",{className:"fb-stack","aria-labelledby":"fb-daily-recommend"},
+            h("h3",{id:"fb-daily-recommend"},"每日推荐"),
+            values?.["owner-exploration"]
+              ? h(Schedule,{section:"owner-exploration",title:"按我的兴趣探索",
+                  hint:"在允许时段按你的兴趣寻找新视频。你可以单独开启或关闭这项探索。",
+                  state:values["owner-exploration"],busy,legacy:false,interest:values?.mine,submit})
+              : values?h("p",{className:"fb-note"},"更新肥鱼助手后，可以在这里独立设置按你的兴趣探索。"):null,
+            h(Schedule,{section:"recommend",title:"推荐送达",hint:"按你的兴趣从已完整阅读的内容中挑选。开启按我的兴趣探索后，符合条件的新视频读完会尝试立即送达。",
+              state:values?.recommend,busy,legacy,submit,outcome:recommendationOutcome})),
+          h(Schedule,{section:"policy",title:"自主日总结",hint:"从本周期的公开阅读中选一篇谈感想。开启后会按授权自动发布。",
+            state:values?.policy,busy,legacy,submit})),
         h("div",{className:"fb-stack",hidden:tab!=="interaction"},
           h(Card,{title:"互动模式",hint:"完全模式会对读完并生成内容卡的公开视频或动态发表评论，并处理评论区回复。受限模式只在机器人自己和指定作者发布的内容下互动。禁用后仍可聊天、阅读和执行日程。"},
             label("互动范围",pick([["off","禁用模式"],["restricted","受限模式"],["full","完全模式"]],

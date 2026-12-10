@@ -22,7 +22,10 @@ from fat_fish.persona.chat_settings import ChatSettings, feature_enabled
 from fat_fish.tasks.activity_window import due_slot, validate_window
 from fat_fish.tasks.executor import ReadExecutor, ReadSlice
 from fat_fish.tasks.scheduler import ReadScheduler
-from fat_fish.tasks.store import DEFAULT_EXPLORATION_ROUNDS, DEFAULT_EXPLORATION_VIDEOS, MAX_EXPLORATION_VIDEOS, TaskStore
+from fat_fish.tasks.store import (
+    DEFAULT_ASSISTANT_EXPLORATION_ROUNDS, DEFAULT_EXPLORATION_ROUNDS, DEFAULT_EXPLORATION_VIDEOS,
+    MAX_EXPLORATION_VIDEOS, TaskStore,
+)
 
 
 class OwnerReadTasks:
@@ -482,11 +485,12 @@ class OwnerReadTasks:
         if not self.authorized(message, principal):
             raise PermissionError("Owner external reading is disabled")
         bot = os.getenv("FFA_BILI_BOT_UID")
-        revision, topics = ChatSettings.external_interest_snapshot(self.settings(), "bot", bot, purpose="exploration")
+        kind = "owner" if deliver_on_complete else "assistant"
+        revision, topics = self._exploration_interests(kind, bot, principal)
         if not bot or not topics or not self.exploration_configured:
-            raise ValueError("Bot exploration needs explicitly enabled topics and DSH")
-        topic = public_query(topics[int(message.event_id[:8], 16) % len(topics)])
-        exploration = {"bot": bot, "revision": revision, "topic": topic}
+            raise ValueError("Exploration needs explicitly enabled topics and DSH")
+        exploration = {"bot": bot, "revision": revision, "kind": kind,
+                       "topic": topics[int(message.event_id[:8], 16) % len(topics)]}
         if deliver_on_complete:
             exploration["deliver_on_complete"] = True
         if target is not None:
@@ -496,7 +500,7 @@ class OwnerReadTasks:
             exploration["seed"] = ref.url
             exploration["videos_per_run"] = 1
         else:
-            plan = self.store.plan(bot)
+            plan = self.store.plan(bot, kind=kind)
             exploration["videos_per_run"] = (
                 plan["config"].get("videos_per_run", DEFAULT_EXPLORATION_VIDEOS) if plan is not None
                 else DEFAULT_EXPLORATION_VIDEOS
@@ -505,7 +509,27 @@ class OwnerReadTasks:
                              discovery_origin=discovery_origin)
 
 
-    def configure_schedule(self, message, principal, args):
+    def _exploration_interests(self, kind, bot, principal):
+        if kind == "owner":
+            revision, topics = ChatSettings.external_interest_snapshot(
+                self.settings(), "user", principal, purpose="recommendation")
+        else:
+            revision, topics = ChatSettings.external_interest_snapshot(
+                self.settings(), "bot", bot, purpose="exploration")
+        from fat_fish.memory.experience import sensitive_information
+
+        # Only discovery keywords admitted as public queries leave the host.
+        public_topics = []
+        for topic in topics:
+            if kind == "owner" and sensitive_information(topic):
+                continue
+            try:
+                public_topics.append(public_query(topic))
+            except ValueError:
+                continue
+        return revision, tuple(public_topics)
+
+    def configure_schedule(self, message, principal, args, *, kind="assistant"):
         bot = os.getenv("FFA_BILI_BOT_UID")
         if not bot:
             raise ValueError("Bot UID required")
@@ -513,10 +537,10 @@ class OwnerReadTasks:
         if not authorize():
             raise PermissionError("Owner exploration schedule is unavailable")
         if not args:
-            return self.store.plan(bot)
+            return self.store.plan(bot, kind=kind)
         if args == ("off",):
-            self.store.save_plan(bot, None, authorize=authorize)
-            return self.store.plan(bot)
+            self.store.save_plan(bot, None, authorize=authorize, kind=kind)
+            return self.store.plan(bot, kind=kind)
         if len(args) not in {5, 6, 7} or args[0] != "on":
             raise ValueError("Invalid exploration schedule")
         if not self.exploration_configured:
@@ -526,7 +550,8 @@ class OwnerReadTasks:
         if any(not re.fullmatch(r"[0-9]{2}:[0-9]{2}", value) for value in (starts, stops)):
             raise ValueError("Invalid schedule window")
         validate_window(starts, stops)
-        quota = int(limit[0]) if limit else DEFAULT_EXPLORATION_ROUNDS
+        default_rounds = DEFAULT_EXPLORATION_ROUNDS if kind == 'owner' else DEFAULT_ASSISTANT_EXPLORATION_ROUNDS
+        quota = int(limit[0]) if limit else default_rounds
         videos_per_run = int(limit[1]) if len(limit) == 2 else DEFAULT_EXPLORATION_VIDEOS
         if not (1 <= quota <= 12 and 1 <= videos_per_run <= MAX_EXPLORATION_VIDEOS):
             raise ValueError("Invalid exploration rounds or videos per round")
@@ -535,17 +560,15 @@ class OwnerReadTasks:
         if window_minutes < quota * 5:
             raise ValueError("Allow at least five minutes per exploration")
         expires = parse_expiry(expiration, self.store.clock())
-        revision, topics = ChatSettings.external_interest_snapshot(self.settings(), "bot", bot, purpose="exploration")
+        revision, topics = self._exploration_interests(kind, bot, principal)
         if not topics:
-            raise ValueError("No active Bot topics")
-        for topic in topics:
-            public_query(topic)
+            raise ValueError("No public exploration topics")
         config = {"room": message.conversation.storage_key, "sender": message.sender.subject,
                   "principal": principal, "topics_revision": revision, "timezone": zone.key,
                   "starts": starts, "stops": stops, "expires": expires, "quota": quota,
                   "videos_per_run": videos_per_run}
-        self.store.save_plan(bot, config, authorize=authorize)
-        return self.store.plan(bot)
+        self.store.save_plan(bot, config, authorize=authorize, kind=kind)
+        return self.store.plan(bot, kind=kind)
 
     def enqueue_due(self):
         self.enqueue_due_exploration()
@@ -746,33 +769,40 @@ class OwnerReadTasks:
         bot = os.getenv("FFA_BILI_BOT_UID")
         if not bot or not self.exploration_configured:
             return False
-        plan = self.store.plan(bot)
+        assistant = self._enqueue_exploration_plan(bot, "assistant")
+        owner = self._enqueue_exploration_plan(bot, "owner")
+        return assistant or owner
+
+    def _enqueue_exploration_plan(self, bot, kind):
+        plan = self.store.plan(bot, kind=kind)
         if plan is None or not plan["enabled"]:
             return False
         now = self.store.clock()
         config = plan["config"]
         local = datetime.fromtimestamp(now, ZoneInfo(config["timezone"]))
-        slot = due_slot(bot, local, config["starts"], config["stops"], config["quota"], now)
+        schedule_key = bot if kind == "assistant" else f"owner:{bot}"
+        slot = due_slot(schedule_key, local, config["starts"], config["stops"], config["quota"], now)
         if slot is None or now >= config["expires"]:
             return False
         index, window_end = slot
-        revision, topics = ChatSettings.external_interest_snapshot(self.settings(), "bot", bot, purpose="exploration")
+        revision, topics = self._exploration_interests(kind, bot, config["principal"])
         if revision != config["topics_revision"] or not topics:
             return False
         date = local.date()
-        topic = public_query(topics[(date.toordinal() + index) % len(topics)])
+        topic = topics[(date.toordinal() + index) % len(topics)]
         seed = {"room": config["room"], "sender": config["sender"], "principal": config["principal"],
-                "message": f"exploration-{bot}-{date}-{index}", "target": None,
+                "message": f"exploration-{schedule_key}-{date}-{index}", "target": None,
                 "platform_account": self._platform_account(),
-                "exploration": {"bot": bot, "revision": revision, "topic": topic, "schedule": plan["revision"],
-                                "videos_per_run": config["videos_per_run"], "deliver_on_complete": True}}
+                "exploration": {"bot": bot, "revision": revision, "kind": kind, "topic": topic,
+                                "schedule": plan["revision"], "videos_per_run": config["videos_per_run"],
+                                "deliver_on_complete": kind == "owner"}}
         message = self._source_message(seed)
         if not self.authorized(message, config["principal"]):
             return False
         return self.store.admit_exploration_day(bot, plan["revision"], date.isoformat(),
                                                 self.namespace(message, config["principal"]), seed,
                                                 min(now + 1800, window_end, config["expires"]),
-                                                slot=index)
+                                                slot=index, kind=kind)
 
     @staticmethod
     def _source_message(seed):
@@ -781,12 +811,15 @@ class OwnerReadTasks:
         room = Conversation(address, bot, ChatKind(kind), peer, thread)
         return MessageEvent(room, Account(address, seed["sender"]), seed["message"], 0, "")
 
-    def _exploration_live(self, plan):
-        revision, topics = ChatSettings.external_interest_snapshot(
-            self.settings(), "bot", plan["bot"], purpose="exploration")
+    def _exploration_live(self, plan, principal):
+        kind = plan.get("kind", "assistant")
+        if kind not in {"owner", "assistant"}:
+            return False
+        revision, topics = self._exploration_interests(kind, plan["bot"], principal)
         if "schedule" in plan:
-            current = self.store.plan(plan["bot"])
-            if not current or not current["enabled"] or current["revision"] != plan["schedule"]:
+            current = self.store.plan(plan["bot"], kind=kind)
+            if (not current or not current["enabled"] or current["revision"] != plan["schedule"]
+                    or current["config"].get("principal") != principal):
                 return False
         return bool(topics and plan["bot"] == os.getenv("FFA_BILI_BOT_UID") and revision == plan["revision"])
 
@@ -1265,7 +1298,7 @@ class OwnerReadTasks:
             return (self._account_current(seed) and self.authorized(message, seed["principal"], require_web="account_reply" not in seed)
                     and (revision is None or self.dm_revision is not None
                          and self.dm_revision(message, seed["principal"]) == revision)
-                    and (not plan or self._exploration_live(plan)))
+                    and (not plan or self._exploration_live(plan, seed["principal"])))
 
         async def can_read():
             return await asyncio.to_thread(read_granted)
@@ -1371,10 +1404,14 @@ class OwnerReadTasks:
                 raise PermissionError("Exploration memory grant changed")
             evidence = {**evidence, "experience": outcome}
             if outcome in {"accepted", "duplicate"}:
-                if plan and plan.get("deliver_on_complete") and self.recommendations is not None:
-                    await asyncio.to_thread(self.recommendations.enqueue_exploration,
-                                            message, seed["principal"], lease.task_id, evidence)
-                await self._learn_from_reading(evidence, read_granted)
+                if plan and plan.get("kind") == "owner":
+                    if plan.get("deliver_on_complete") and self.recommendations is not None:
+                        await asyncio.to_thread(self.recommendations.enqueue_exploration,
+                                                message, seed["principal"], lease.task_id, evidence,
+                                                interest_revision=plan["revision"],
+                                                exploration_revision=plan.get("schedule"))
+                else:
+                    await self._learn_from_reading(evidence, read_granted)
             if evidence.get("authentication") == "anonymous":
                 target = evidence.get("source", {}).get("url")
                 if (outcome in {"accepted", "duplicate"} and target and self.card_indexed is not None

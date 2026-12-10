@@ -104,7 +104,8 @@ class DesktopOwnerRouteTests(unittest.IsolatedAsyncioTestCase):
         from fat_fish.external_platform.authorization_expiry import PERMANENT_EXPIRY
         from fat_fish.gateway.platform_gateway import PlatformGateway
 
-        tasks = SimpleNamespace(exploration_configured=True, configure_schedule=Mock(return_value={
+        tasks = SimpleNamespace(exploration_configured=True, scheduler=SimpleNamespace(notify=Mock()),
+                                configure_schedule=Mock(return_value={
             "revision": 1, "enabled": True, "latest": None,
             "config": {"starts": "00:00", "stops": "24:00", "timezone": "Asia/Taipei",
                        "expires": PERMANENT_EXPIRY, "quota": 2, "videos_per_run": 3},
@@ -121,6 +122,12 @@ class DesktopOwnerRouteTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("永久有效", result)
                 self.assertIn("每天最多探索 2 次，每次最多探索 3 个不同视频", result)
                 tasks.configure_schedule.assert_called_with(message, "owner", args)
+            result = await PlatformGateway._bili_command(gateway, None, message, admission,
+                                                        ("/bili", "schedule", "owner", *save), None)
+            self.assertIn("主人兴趣探索", result)
+            tasks.configure_schedule.assert_called_with(message, "owner", save, kind="owner")
+            self.assertEqual(tasks.scheduler.notify.call_count, 2)
+
 
     async def test_restore_unique_verified_qq_owner_before_any_message(self):
         from types import SimpleNamespace
