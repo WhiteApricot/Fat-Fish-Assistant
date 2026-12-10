@@ -26,14 +26,14 @@ def scheduled_mention_description(offer):
 
     heading, _, synopsis = block.partition("\n")
     prefix = "已读内容推荐 · "
-    if not heading.startswith(prefix):
+    if heading.startswith(prefix):
+        heading = f"《{heading.removeprefix(prefix)}》可能合你胃口。"
+    elif not heading.startswith("你可能会喜欢《"):
         return None
     synopsis = synopsis.removeprefix("内容概括（依据公开字幕）：")
     if len(synopsis) > 130:
         synopsis = synopsis[:129].rstrip() + "…"
-    return recommendation_introduction(synopsis) or recommendation_introduction(
-        f"《{heading.removeprefix(prefix)}》可能合你胃口。"
-    )
+    return recommendation_introduction(synopsis) or recommendation_introduction(heading)
 
 
 class ShareDispatch:

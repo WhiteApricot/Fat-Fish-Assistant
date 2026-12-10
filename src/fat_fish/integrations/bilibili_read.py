@@ -1261,6 +1261,7 @@ def read_public_video(reference, read_subtitles=False, *, subtitle_catalog=False
             or (part_count == 1 and total != metadata["duration_seconds"])):
         return {**evidence, "subtitle_read": "source_unverified"}
     if subtitle_catalog:
+        cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
         result = _read_public_video_track(cli, reference, parts[0], "--catalog")
         if result.returncode == 4:
             return {"subtitle_catalog": "blocked"}
@@ -1333,9 +1334,10 @@ async def read(reference, *, include_comments=False, owner_dynamic=False, public
                         authenticated = {"status": "unavailable"}
                     public_author = result.get("metadata", {}).get("author_id")
                     account_author = authenticated.get("metadata", {}).get("author_id")
-                    if (authenticated.get("body_field") == "desc.text" and account_author
-                            and (not public_author or account_author == public_author)):
+                    if (authenticated.get("body_field") == "desc.text"
+                            and (not public_author or not account_author or account_author == public_author)):
                         result = {**authenticated, "authentication": "verified_bot",
+                                  "status": authenticated["status"] if account_author else "partial",
                                   "authenticated_read_status": "body_available",
                                   "coverage": "已核验 Bot 登录。此正文仅限主人私聊，公共可见性与媒体仍未核验。"}
                     else:

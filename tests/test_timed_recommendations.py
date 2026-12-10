@@ -184,12 +184,13 @@ class TimedRecommendationTests(unittest.IsolatedAsyncioTestCase):
     async def test_qualified_partial_video_uses_same_dedupe_without_reading_card(self):
         service = self.configure("lark")
         candidate = self.partial_candidate()
-        for offset, task in enumerate(("fresh", "again")):
-            self.now += offset * 86400
-            self.assertIsNotNone(service.enqueue_exploration_candidate(
-                self.source, self.recipient, task, candidate, interest_revision=1, exploration_revision=None,
-                message_text="这条动画的转场有人夸得很有意思，感觉你会喜欢。"))
-            self.assertTrue(await self.tasks.scheduler.executor.run_once())
+        options = {"interest_revision": 1, "exploration_revision": None,
+                   "message_text": "这条动画的转场有人夸得很有意思，感觉你会喜欢。"}
+        self.assertIsNotNone(service.enqueue_exploration_candidate(self.source, self.recipient, "fresh", candidate, **options))
+        self.assertTrue(await self.tasks.scheduler.executor.run_once())
+        self.now += 86400
+        self.assertIsNone(service.enqueue_exploration_candidate(self.source, self.recipient, "again", candidate, **options))
+        self.assertFalse(await self.tasks.scheduler.executor.run_once())
         self.runtime.send.assert_awaited_once()
         actor, room, body, _ = self.runtime.send.await_args.args
         self.assertEqual((actor, room), (self.lark_actor, self.lark_room))
@@ -381,7 +382,8 @@ class TimedRecommendationTests(unittest.IsolatedAsyncioTestCase):
             offer = self.store.share_offer(token, recipient, scheduled_channel=channel)
             self.assertEqual(offer["target"], self.target)
             self.assertNotIn("分享这条", offer["delivery_text"])
-            self.assertIn("内容概括（依据公开字幕）", offer["delivery_text"])
+            self.assertIn("真实摘要", offer["delivery_text"])
+            self.assertNotIn("依据公开字幕", offer["delivery_text"])
             self.assertTrue(offer["delivery_text"].endswith(self.target))
             self.assertLessEqual(len(offer["delivery_text"].encode("utf-16-le")), 600)
             self.assertFalse(self.store.claim_share(token, recipient, channel, "receiver"))

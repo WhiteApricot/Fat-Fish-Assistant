@@ -161,7 +161,8 @@ class BiliDiscoveryDeliveryTests(unittest.IsolatedAsyncioTestCase):
         send.assert_not_called()
         await self.gateway._deliver_bili_dm_read(self.runtime, message, "principal", "dm:3", document, lambda: True)
         self.assertEqual(send.await_args.args[1], message)
-        self.assertIn("只读到部分内容", send.await_args.args[3])
+        self.assertIn("一段有出处的摘要。", send.await_args.args[3])
+        self.assertNotIn("只读到部分内容", send.await_args.args[3])
         fence = send.await_args.args[4]
         self.assertTrue(fence())
         self.gateway._bili_read_dm_revision.return_value = 4
@@ -248,7 +249,7 @@ class BiliDiscoveryDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
         with patch("fat_fish.gateway.platform_gateway.asyncio.sleep", AsyncMock(side_effect=finish_ingress)):
             await gateway._deliver_bili_discovery(tasks, runtime, failure, principal, failure_id)
-        self.assertIn("没有读到可用的 B 站内容", output[0][1])
+        self.assertIn("这次没读到这条内容", output[0][1])
         self.assertIn("DeepSeek Harness", output[0][1])
         self.assertNotIn("fixture", output[0][1])
         self.assertIsNone(tasks.store.discovery_reply_origin(failure_id))
