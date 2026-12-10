@@ -6,7 +6,7 @@ Windows 的安装、启动和换机 CMD 通过 `scripts/desktop/Invoke-Desktop.p
 
 `controller.owned_root` 与 `state` 核对受管安装身份和状态。安装、安装修复及换机由安装锁协调。`dependencies` 按包锁和外部源码清单取得依赖并应用具有前后哈希的固定补丁。`instance.initialize` 按锁定发布物创建实例、受管插件选项和原生人格。`seal_release` 和 `verify_release` 核验发布文件清单，`verify_plugins` 检查实例中的受管插件。安装修复先比较源版本、补丁和依赖指纹，再走受管切换流程。环境不匹配时返回问题与退出码。
 
-桌面和命令行通过 `Invoke-FfaManagedProcess` 采用同一套 Windows 参数规则。交互凭据以 JSON 从 stdin 发送，stdout 保留完整结果，stderr 可逐行接收状态，主进程读取真实退出码。桌面安装通过 stderr 的版本 1 安装阶段事件更新五步进度。普通命令行输出可读进度。显式或 PATH 中的解释器与安装引导使用同一套 Python 和 SQLite 检查。 [进程入口](../../scripts/desktop/Invoke-ManagedProcess.ps1) · [解释器检查](../../scripts/build/Test-ManagedPython.ps1) · [安装进度](../../fat_fish_management/install_progress.py)
+桌面和命令行通过 `Invoke-FfaManagedProcess` 采用同一套 Windows 参数规则。交互凭据以 JSON 从 stdin 发送，stdout 保留完整结果，stderr 可逐行接收状态，主进程读取真实退出码。桌面安装通过 stderr 的版本 1 安装阶段事件更新五步进度。普通命令行输出可读进度。从 PATH 自动选择 Python 和安装引导共用解释器探测。显式指定解释器时，检查命令报告 Python 版本，安装由依赖部署流程核对实际环境。 [进程入口](../../scripts/desktop/Invoke-ManagedProcess.ps1) · [解释器检查](../../scripts/build/Test-ManagedPython.ps1) · [安装进度](../../fat_fish_management/install_progress.py)
 
 ## 生命周期
 
@@ -29,3 +29,9 @@ Core 通过原子重命名领取到 `processing.json`，查找当前可用的主
 `migration.export` 在源实例暂停后取得快照，再由包模块生成加密归档。`migration.import_package` 验证归档、锁定依赖及恢复边界，在新位置校验并重建组件。身份及业务回执随允许的快照保留。B 站 Bot 登录、运行工具绝对路径和需要重新授权的活动在目标实例重新登记。导入错误时仍用管理入口恢复源端，确保同一机器人不会在两个实例同时运行。 [Windows 换机](../MIGRATION.md) · [日常运维](../OPERATIONS.md)
 
 常规启动与升级要求当前版本的存储。已有实例若收到旧队列格式的明确诊断，先停机备份，然后用所选发布物的 `fat_fish_management/manage.py convert-queue --instance <目录>` 运行一次离线转换。该命令在实例锁内检查停机与升级状态，在单个事务里保留推荐占额和分享回执。随后启动时校验转换后的布局并登记当前版本。需要从旧记忆引擎完成首次切换的实例使用独立的 `convert-memory --instance <目录> --release <发布目录>` 入口，保留当前账号设置，LivingMemory 从空库开始。 [队列转换](../../fat_fish_management/queue_upgrade.py) · [管理入口](../../fat_fish_management/manage.py)
+
+### 手动发布审计与可选依赖回退
+
+发布前可执行 `python -m fat_fish_management.audit_release --repo <仓库目录> --output <本地报告路径>` 检查当前工作区、暂存区及本地 Git 历史中的凭据格式、私有路径和运行载荷。已有的私有值清单可通过 `--secrets-file` 从本机单独提供。报告记录文件路径和命中类别，保存在本地。
+
+安装过可选依赖且已关闭依赖这些组件的适配器和文档工具后，可执行 `python -m fat_fish_management.rollback_optional_dependencies --root <安装目录> --confirm-optional-features-disabled`。该命令在安装锁内停止实例，移除已验证的可选依赖扩展，核对 Core 必需依赖，并将安装记录切回 Core 配置。随后使用常规入口启动。应用发布版本回退使用 `ffa.py rollback`。
