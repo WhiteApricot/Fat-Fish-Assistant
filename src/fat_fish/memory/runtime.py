@@ -31,14 +31,22 @@ def _key(*values):
 def _recorded_platform(authorization_ref, *, private_only=False):
     try:
         reference = json.loads(authorization_ref)
-        if not isinstance(reference, list) or len(reference) != 2:
+        if not isinstance(reference, list):
             return None
-        room = json.loads(reference[0])
+        bili_evidence = (len(reference) == 5 and not private_only
+                         and reference[0] in ("bot-exploration", "bot-interaction", "owner-bili-evidence")
+                         and all(isinstance(field, str) and field for field in reference)
+                         and reference[1].isascii() and reference[1].isdigit())
+        if not bili_evidence and len(reference) != 2:
+            return None
+        room = json.loads(reference[3] if bili_evidence else reference[0])
     except (TypeError, ValueError):
         return None
     if not isinstance(room, list) or len(room) != 6 or not all(isinstance(value, str) for value in room):
         return None
     platform, _, _, kind, _, _ = room
+    if bili_evidence:
+        return "bilibili" if kind == "private" and platform in {"qq", "lark", "bilibili"} else None
     if private_only and kind != "private":
         return None
     return platform if kind in {"private", "group"} and platform in {"qq", "lark", "bilibili"} else None

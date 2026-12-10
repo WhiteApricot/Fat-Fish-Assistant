@@ -295,6 +295,21 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
         hits = await self.evidence("legacy message")
         self.assertIsNone(next(hit for hit in hits if hit.text == "legacy message").recorded_platform)
 
+    async def test_owner_bili_card_records_bili_even_when_exploration_started_in_qq(self):
+        from dataclasses import replace
+        from fat_fish.communication.model import key
+
+        summary = "private Bilibili reading"
+        url = "https://www.bilibili.com/video/BV1v9sj6qE5x"
+        event = self.content_event("bili-exploration", summary)
+        room = key("qq", "fixture", "bot", "private", "peer", "thread")
+        source = key("owner-bili-evidence", "42", "principal", room, "peer")
+        self.runtime.authorize_source = lambda ref, principal: ref == source and principal == "principal"
+        await self.runtime.submit(replace(event, source_ref=url, authorization_ref=source,
+                                          card=ContentCard("Video", summary, url)))
+        recalled, = await self.evidence(f"Video\n{summary}\n{url}")
+        self.assertEqual(recalled.recorded_platform, "bilibili")
+
     async def test_automatic_recall_rejects_low_and_missing_cosine(self):
         await self.runtime.submit(SourceEvent("one", self.scope, "unrelated", "principal"))
         await self.runtime.submit(SourceEvent("two", self.scope, "related", "principal"))
