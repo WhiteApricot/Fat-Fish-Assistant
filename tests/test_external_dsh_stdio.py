@@ -862,6 +862,43 @@ class DshEvidenceTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("省略工具限制", complete.await_args.args[1])
             self.assertIn("细节和观众留言不能代替整体内容", complete.await_args.args[1])
 
+    async def test_recommendation_renderer_accepts_scoped_subtitles_and_public_visuals(self):
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.external_platform.bili_public_text import BiliPublicText
+        from fat_fish.tasks.recommendations import _fresh_video_candidate
+
+        target = "https://www.bilibili.com/video/BV1FAke00000"
+        evidence = {
+            "source": {"url": target, "kind": "video", "native_id": "BV1FAke00000"},
+            "metadata": {"title": "纸偶小剧场"},
+            "summary": {"status": "generated", "recommendation_eligible": True, "text": "纸偶搭出一座小城。"},
+            "origin": "bot_exploration",
+            "authentication": "verified_bot",
+            "reading_mode": "account_subtitles",
+            "status": "partial",
+        }
+        candidate = _fresh_video_candidate(evidence, allow_private=True)
+        self.assertEqual(candidate["basis"], "部分字幕")
+        writer = BiliPublicText()
+        authorize = AsyncMock(return_value=True)
+        draft = "这条拿纸偶搭了座小城，布景还挺可爱。"
+        with patch.object(writer, "_complete_recommendation", AsyncMock(return_value=draft)) as complete:
+            self.assertIsNone(await writer.suggest_recommendation(None, candidate, authorize))
+            self.assertIsNone(await writer.suggest_recommendation(None, {**candidate, "basis": "标题"}, authorize))
+            complete.assert_not_awaited()
+            self.assertEqual(await writer.suggest_recommendation(None, candidate, authorize, private=True), draft)
+            self.assertEqual(complete.await_args.args[2]["basis"], "部分字幕")
+            self.assertTrue(complete.await_args.kwargs["private"])
+            full_account = _fresh_video_candidate({**evidence, "status": "complete"}, allow_private=True)
+            self.assertEqual(await writer.suggest_recommendation(None, full_account, authorize, private=True), draft)
+            self.assertEqual(complete.await_args.args[2]["basis"], "字幕")
+
+            public = _fresh_video_candidate({**evidence, "authentication": "anonymous",
+                                             "reading_mode": "public_visual_main", "status": "complete"})
+            self.assertEqual(await writer.suggest_recommendation(None, public, authorize), draft)
+            self.assertEqual(complete.await_args.args[2]["basis"], "画面")
+            self.assertFalse(complete.await_args.kwargs["private"])
+
     async def test_recommendation_introduction_requires_bounded_plain_text(self):
         from unittest.mock import AsyncMock, patch
         from fat_fish.external_platform.bili_public_text import BiliPublicText

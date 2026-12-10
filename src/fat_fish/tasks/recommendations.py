@@ -92,7 +92,7 @@ def _fresh_video_candidate(evidence, *, allow_private=False):
     if summary.get("recommendation_title_basis") is True:
         sources.append("标题")
     elif private:
-        sources.append("字幕")
+        sources.append("字幕" if evidence["status"] == "complete" else "部分字幕")
     elif evidence.get("reading_mode") == "public_subtitles" and evidence["status"] == "complete":
         sources.append("公开字幕")
     elif evidence.get("reading_mode") == "public_visual_main" and evidence["status"] == "complete":

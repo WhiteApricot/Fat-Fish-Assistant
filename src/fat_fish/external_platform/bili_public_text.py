@@ -21,7 +21,7 @@ _PUBLIC_VOICE = (
 )
 
 
-_RECOMMENDATION_BASES = {"标题", "公开字幕", "部分字幕", "简介", "评论样本", "弹幕样本"}
+_RECOMMENDATION_BASES = {"标题", "公开字幕", "部分字幕", "简介", "评论样本", "弹幕样本", "画面"}
 _LINK_OR_MENTION = re.compile(
     r"@|[a-z][a-z0-9+.-]*://|\bwww\.|\b(?:[a-z0-9-]+\.)+[a-z]{2,63}\b",
     re.ASCII | re.IGNORECASE,
@@ -97,8 +97,11 @@ class BiliPublicText:
 
     async def suggest_recommendation(self, scope, candidate, authorize, *, private=False, private_evidence=None):
         title, synopsis, basis = (candidate.get(field) for field in ("title", "synopsis", "basis"))
+        account_evidence = candidate.get("private_evidence") is True
+        bases = _RECOMMENDATION_BASES | {"字幕"} if private and account_evidence else _RECOMMENDATION_BASES
         if (not all(isinstance(value, str) and value.strip() for value in (title, synopsis, basis))
-                or not set(basis.split("、")) <= _RECOMMENDATION_BASES):
+                or account_evidence and not private
+                or not set(basis.split("、")) <= bases):
             self.public_logger.info("FFA Bilibili recommendation draft unavailable (invalid_evidence)")
             return None
         target = candidate.get("target")
