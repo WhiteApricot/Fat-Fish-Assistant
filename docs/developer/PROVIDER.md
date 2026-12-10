@@ -155,7 +155,7 @@ B 站自主短评和回复使用 Chat Core 当前配置的聊天模型，并从 
 
 主人用 `/bili schedule on <IANA 时区> <开始 HH:MM> <结束 HH:MM 或 24:00> <带时区到期时间或 permanent> [每天探索次数] [每次最多视频数]` 设置 Bot 兴趣探索。主人兴趣探索使用 `/bili schedule owner on` 和相同参数。各自用 `/bili schedule off`、`/bili schedule owner off` 关闭。两种探索分别计次和复核，Bot 兴趣默认每日 1 轮、主人兴趣默认 2 轮，每轮都默认最多 3 条。每日轮数范围 1 至 12，每轮条数范围 1 至 6。旧计划保留原轮数和每轮上限，归入 Bot 兴趣。调度在允许窗口内安排，不补跑错过的时段。手动探索不占定时额度。有具体链接时只读取该目标。
 
-按主人兴趣的定时探索和显式 `/bili explore push [链接]` 在完整视频证据完成内容卡交接后，可向推荐服务提交即时送达任务。另行启用的推荐订阅控制送达渠道、当日额度和授权。Bot 兴趣的定时探索不触发即时推荐，普通 `/bili explore` 将结果发回原会话。
+按主人兴趣的定时探索和显式 `/bili explore push [链接]` 在完整视频证据完成内容卡交接后，可向推荐服务提交即时送达任务。新版「每日推荐」同时保存主人兴趣探索和即时送达配置，由同一授权控制送达渠道和当日额度。独立推荐订阅仍兼容旧配置。Bot 兴趣的定时探索不触发即时推荐，普通 `/bili explore` 将结果发回原会话。
 
 Linux 宿主可配置 FFA_DSH_READONLY_LAUNCHER 与 FFA_DSH_READONLY_LAUNCHER_SHA256，Core 每次校验启动器并传入实例私有目录内的一次性目录、只读配置和作用域 ID。示例会替换沙箱中的 /tmp，因此工作区的绑定源需位于该临时挂载之外。仅专用 FFA_DSH_MODEL_API_KEY 可进入子进程，平台凭据与宿主环境不继承。无网络探测可用 [dsh-readonly-bwrap.sh](../../examples/config/dsh-readonly-bwrap.sh)。Linux 模型验收可用 [dsh-deepseek-bwrap.py](../../examples/config/dsh-deepseek-bwrap.py)，将该文件可执行地安装在受管目录并用其 SHA256 配置启动器。安装固定 DSH 到 /opt/deepseek-harness，并使 /usr/bin/bwrap 可用。配置专用 FFA_DSH_MODEL_API_KEY 后，可信启动器在沙箱外持有真实密钥，沙箱通过私有 Unix Socket 访问 DeepSeek 官方 Anthropic 兼容接口。模型仅允许 DeepSeek Flash，工具仅允许当前 FFA 证据桥。每个进程最多四次模型请求，单次输入 128 KiB、响应 512 KiB。就绪握手没有模型访问。所有 DSH 调用默认关闭，生产实例先通过短程 SDK、模型与清场冒烟再启用。
 
