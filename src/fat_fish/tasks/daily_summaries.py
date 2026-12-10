@@ -141,7 +141,7 @@ class DailySummaries:
             if (ref and ref.url == entry.source_ref and ref.url not in used and title and synopsis
                     and not sensitive_information(title + "\n" + synopsis) and "@" not in title + synopsis
                     and "://" not in title + synopsis):
-                material = "公开视频字幕" if ref.kind == "video" else "公开正文"
+                material = "公开视频的已核实内容" if ref.kind == "video" else "公开正文"
                 sources.setdefault(ref.url, ({"标题": title, "概括": synopsis, "材料": material}, entry))
         if not sources:
             return ReadSlice({"status": "waiting", "reason": "no_completed_public_evidence"}, resume_after=120)
