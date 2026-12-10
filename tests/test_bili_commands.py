@@ -55,7 +55,9 @@ class BiliHelpAndDesktopTests(unittest.IsolatedAsyncioTestCase):
     async def test_desktop_recommendation_outcome_tracks_committed_business_result(self):
         tasks = SimpleNamespace(store=SimpleNamespace(clock=lambda: BiliScheduleCommandTests.now),
                                 scheduler=SimpleNamespace(notify=Mock()),
-                                configure_daily_recommendation=Mock(side_effect=[ValueError("no topics"), True, False]))
+                                configure_daily_recommendation=Mock(side_effect=[
+                                    ValueError("Allow at least five minutes per exploration"), True, False,
+                                ]))
         gateway = SimpleNamespace(_start_external_reads=lambda: tasks)
         with patch.dict("os.environ", {"FFA_BILI_RUNTIME_DISABLED": "0", "TZ": "UTC"}):
             for action, expected_code in (("on", "invalid_recommendation_policy"), ("on", "applied"), ("off", "applied")):
@@ -64,5 +66,7 @@ class BiliHelpAndDesktopTests(unittest.IsolatedAsyncioTestCase):
                     gateway, None, self.message, self.owner, ("/bili", "daily-recommendation", action), event,
                 )
                 self.assertIn("每日推荐", result)
+                if expected_code == "invalid_recommendation_policy":
+                    self.assertIn("每轮探索至少要留五分钟", result)
                 self.assertEqual(event.code, expected_code)
                 self.assertEqual(event.applied, expected_code == "applied")

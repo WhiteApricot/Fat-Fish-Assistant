@@ -1122,9 +1122,13 @@ class PlatformGateway:
                 options = expand_schedule("daily-recommendation", options, tasks.store.clock())
                 enabled = await asyncio.to_thread(tasks.configure_daily_recommendation, message, admission.principal_id,
                                                   options)
-            except (ValueError, PermissionError, ZoneInfoNotFoundError):
+            except (ValueError, PermissionError, ZoneInfoNotFoundError) as error:
                 if options[:1] == ("on",):
-                    return _settings_reply(event, "每日推荐未开启。请检查你的兴趣、探索时段、授权期限和送达方式。",
+                    reason = {
+                        "Allow at least five minutes per exploration": "每轮探索至少要留五分钟，请把时段拉长一点。",
+                        "No public exploration topics": "请先在「聊天」设置里加一条可以用于 B 站搜索的兴趣。",
+                    }.get(str(error), "请检查兴趣、探索时段、授权期限和送达方式。")
+                    return _settings_reply(event, "每日推荐还没开启。" + reason,
                                            code="invalid_recommendation_policy")
                 return "每日推荐设置未能处理。"
             if options:
