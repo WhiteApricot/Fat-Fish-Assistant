@@ -6,9 +6,17 @@ from typing import Callable
 from fat_fish.persona.persona_settings import PERSONA_ROUTES
 
 
+def platform_name(value):
+    """Translate public command arguments to the stored platform identifiers."""
+    value = value.lower()
+    if value == "bilibili":
+        raise ValueError("Unsupported platform")
+    return {"bili": "bilibili", "飞书": "lark"}.get(value, value)
+
+
 # Allowed argument counts include the subcommand itself.
 ROUTES = {
-    'help': {'': {0}, '*': {1}},
+    'help': {'': {0}, 'bili': {1, 2}, '*': {1}},
     'role': {'': {0}, 'help': {1}, 'list': {1, 2}, 'add': {2, 3}, 'remove': {2, 3},
              'set': {3, 4}, 'grant': {5}, 'moderator-add': {2}, 'moderator-remove': {2}, 'global': {2, 3}, 'undo': {1}},
     'globaladmin': {'list': {1}, 'add': {2}, 'remove': {2}},
@@ -17,6 +25,7 @@ ROUTES = {
     'cancel': {'': {0}},
     'undo': {'': {0}, '*': {1}},
     'new': {'': {0}},
+    'bili': {'': {0}, 'interest': set(range(2, 83)), 'access': {2, 3}, 'interact': {1, 2}, 'policy': {1, 2, 5, 6, 7, 8}, 'publish': set(range(1, 1504)), 'comment': set(range(2, 1006)), 'share': {2, 3, 4}, 'read': {2}, 'explore': {1, 2, 3}, 'recommend': {1, 2, 6}, 'schedule': {1, 2, 6, 7, 8}, 'search': set(range(2, 122)), 'results': {1, 2}, 'related': {2}, 'creator': {2}, 'comments': {3, 4}, 'thread': {4}, 'subtitles': {4}, 'status': {1, 2}, 'cancel': {2}},
     'naturalcommand': {'': {0}, 'on': {1}, 'off': {1}, 'global': {1, 2}},
     'websearch': {'': {0}, 'on': {1}, 'off': {1}, 'global': {1, 2}, 'sources': {1, 2}},
     'memory': {'': {0}, 'help': {1}, 'reset': {1}, 'search': {2}, 'update': {3}, 'delete': {2},
@@ -37,6 +46,11 @@ ROUTES = {
     'grouppersona': {'': {0}, 'help': {1}, 'set': {2}, 'reset': {1}},
     'personal': {'': {0}, 'help': {1}, '简短': {1}, '标准': {1}, '详细': {1}},
 }
+ROUTES["bili"].update({
+    "help": {1}, "policy": set(range(1, 11)), "recommend": set(range(1, 11)),
+    "schedule": set(range(1, 12)), "daily-recommendation": set(range(1, 12)),
+    "comments": {2, 3, 4}, "thread": {3, 4}, "subtitles": {2, 3, 4, 6},
+})
 
 LOOKUP_ACTIONS = {
     "help": {"", "*"}, "history": {"", "all"}, "reminder": {"", "list", "show", "audio"},
@@ -52,6 +66,11 @@ def is_lookup(command):
     if command.name not in ROUTES:
         return False
     if command.args == ("help",) or command.name == "help":
+        return True
+    if command.name == "bili" and ((len(command.args) == 2 and command.args[1] == "help")
+                                   or command.args in {(), ("interact",), ("policy",), ("schedule",),
+                                                     ("recommend", "status"), ("results",)} or command.args[:1] == ("status",)
+                                    or len(command.args) == 2 and command.args[0] in {"access", "interest"}):
         return True
     if command.name == "websearch" and command.args == ("sources",):
         return True

@@ -118,7 +118,7 @@ def owned_root(root,create=False):
     root=external(root)
     marker=root/'.ffa-managed.json'
     if not marker.exists():
-        if not create:raise Fault('read_only','Root is not a managed Fat-Fish-Assistant installation','Use install with a new empty root; external components remain read-only.')
+        if not create:raise Fault('read_only','该目录不是由肥鱼助手管理的安装目录。','请选择新的空目录重新安装。现有外部组件会保持只读。')
         if root.exists() and any(root.iterdir()):raise Fault('read_only','Refusing to adopt a nonempty unmanaged directory')
         root.mkdir(parents=True,exist_ok=True)
         atomic(marker,{'schema_version':SCHEMA,'project':'Fat-Fish-Assistant','deployment_id':uuid.uuid4().hex})
@@ -432,7 +432,7 @@ def prepare_instance_assets(root,record,runtime):
 def guidance(root,record):
     if not record.get('instance'):return ['Run install to initialize an instance, or restore a verified backup.']
     target=instance(root,record);cfg=read(target/'data/cmd_config.json');port=cfg['dashboard']['port']
-    return [f'肥鱼助手 / Fat-Fish-Assistant: start opens only the local service at http://127.0.0.1:{port}.',
+    return [f'肥鱼助手只在本机提供服务，地址为 http://127.0.0.1:{port}.',
             'Dashboard credentials are saved with Windows DPAPI; use the desktop launcher to securely update the saved password after changing it.',
             'Use the official SnowLuma Launcher and WebUI for startup, QR login and reverse WebSocket settings. See docs/QUICK_START.md.',
             'For a new instance, register a communication provider and start Owner setup with /owner in a verified private chat.',
@@ -709,7 +709,7 @@ def configure(root,record,args):
     return {'changed_fields':sorted(data),'secrets_redacted':True,'restart_required':True}
 
 def parser():
-    p=Parser(description='肥鱼助手 / Fat-Fish-Assistant management API v1')
+    p=Parser(description='肥鱼助手管理接口 v1')
     p.add_argument('--root',type=Path,default=default_root());p.add_argument('--json',action='store_true',help='JSON is already the default output contract')
     sub=p.add_subparsers(dest='command',required=True)
     check=sub.add_parser('check');check.add_argument('--network',action='store_true')

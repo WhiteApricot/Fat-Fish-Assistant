@@ -28,6 +28,22 @@ def _key(*values):
     return sha256(json.dumps(values, ensure_ascii=False).encode()).hexdigest()
 
 
+def _recorded_platform(authorization_ref, *, private_only=False):
+    try:
+        reference = json.loads(authorization_ref)
+        if not isinstance(reference, list) or len(reference) != 2:
+            return None
+        room = json.loads(reference[0])
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(room, list) or len(room) != 6 or not all(isinstance(value, str) for value in room):
+        return None
+    platform, _, _, kind, _, _ = room
+    if private_only and kind != "private":
+        return None
+    return platform if kind in {"private", "group"} and platform in {"qq", "lark", "bilibili"} else None
+
+
 @dataclass(frozen=True)
 class Scope:
     tenant: str
@@ -87,6 +103,9 @@ class Evidence:
     card_version: int | None = None
     score: float | None = None
     semantic_score: float | None = None
+    synopsis: str | None = None
+    recorded_platform: str | None = None
+    extraction_platform: str | None = None
 
 
 @dataclass(frozen=True)
@@ -232,7 +251,7 @@ class MemoryRuntime:
     async def _offer(self, event, replaces):
         if self.backend is None or self.stopping:
             return "busy"
-        if (event.schema_version != 1 or event.source_kind not in {"chat", "public_activity", "work", "content_read"}
+        if (event.schema_version != 1 or event.source_kind not in {"chat", "public_activity", "work", "content_read", "content_feedback"}
                 or event.role not in {"user", "confirmed"}
                 or not all((event.event_id, event.principal, event.text.strip()))
                 or len(event.text) > 6000
@@ -242,6 +261,7 @@ class MemoryRuntime:
                 or (event.scope.kind == "private" and event.scope.owner != event.principal)
                 or (event.source_kind == "public_activity" and event.scope.kind != "public")
                 or (event.source_kind == "content_read" and event.scope.kind not in {"private", "group", "public"})
+                or (event.source_kind == "content_feedback" and (event.scope.kind != "private" or event.role != "confirmed"))
                 or (event.source_kind == "work" and event.scope.kind != "work")):
             return "denied"
         if event.card is not None:
@@ -549,7 +569,7 @@ class MemoryRuntime:
                 for point in points for key, value in metadata.items()
             ) or points[0].get("expiration_date") != card["expires"]:
                 raise RuntimeError("Invalid content publication")
-        elif row["replaces"] is not None or row["kind"] == "public_activity":
+        elif row["replaces"] is not None or row["kind"] in {"public_activity", "content_feedback"}:
             result = self.backend.add(messages, scope, operation, infer=False)
         else:
             result = self.backend.add(messages, scope, operation)
@@ -733,13 +753,19 @@ class MemoryRuntime:
                         if (not value or len(value.encode()) > remaining or time.monotonic() >= deadline
                                 or any(word not in value.casefold() for word in keywords)):
                             continue
+                    direct = bool(row["direct"])
+                    extraction_platform = None
+                    if not direct and row["kind"] == "chat" and row["scope_kind"] == "private":
+                        extraction_platform = _recorded_platform(row["authorization_ref"], private_only=True)
                     evidence.append(Evidence(str(item["id"]), value, row["event"], row["kind"], row["occurred"],
-                                             bool(row["direct"]), scope, row["revision"],
+                                             direct, scope, row["revision"],
                                              self._speaker(row) if card is None else None, row["source_ref"],
                                              recipient, purpose if recipient else None,
                                              card["id"] if card else None, card["version"] if card else None,
                                              score if type(score) in (int, float) and math.isfinite(score) else None,
-                                             semantic if finite else None))
+                                             semantic if finite else None,
+                                             recorded_platform=_recorded_platform(row["authorization_ref"])
+                                             if direct else None, extraction_platform=extraction_platform))
                     remaining -= len(value.encode())
                     if len(evidence) >= self.top_k:
                         break
@@ -779,23 +805,131 @@ class MemoryRuntime:
         if not task.cancelled():
             task.exception()
 
+
+    def _public_card_snapshot(self, query, parameters):
+        for delay in (.05, .10, None):
+            try:
+                with self._db() as db:
+                    return db.execute(query, parameters).fetchall()
+            except sqlite3.OperationalError as error:
+                code = getattr(error, "sqlite_errorcode", 0)
+                if delay is None or (code & 0xff) not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+                    raise
+                time.sleep(delay)
+
+    async def recommendable_cards(self, scope, topics, *, excluded_targets=(), required_card=None):
+        """Rank existing public cards locally without exporting recommendation interests."""
+        if not self.ready or not self.allow_cards or scope.kind != "public" or not topics:
+            return ()
+        target, event = required_card or (None, None)
+
+        def read():
+            rows = self._public_card_snapshot("""
+                SELECT c.*, p.memory, j.event, j.occurred, j.authorization_ref, j.principal, s.revision
+                FROM content_card c JOIN publication p USING(operation,scope)
+                JOIN job j USING(operation) JOIN policy s ON s.scope=c.scope
+                WHERE c.scope=? AND p.visible=1 AND s.enabled=1
+                  AND c.url NOT IN (SELECT value FROM json_each(?))
+                  AND (? IS NULL OR (c.url=? AND j.event=?))
+                ORDER BY c.updated DESC LIMIT 100
+            """, (scope.namespace, json.dumps(excluded_targets), target, target, event))
+
+            ranked = []
+            for row in rows:
+                material = (row["title"] + "\n" + row["summary"] + "\n" + row["excerpts"]).casefold()
+                score = sum(topic.casefold() in material for topic in topics[:4])
+                # A completion-triggered recommendation already selected the exact public card for the owner's interest.
+                if (target is not None or score) and self._unexpired(row["expires"]) and self._source_allowed(
+                        row["authorization_ref"], row["principal"]):
+                    ranked.append((score, row))
+            hits = []
+            seen = set()
+            for _, row in sorted(ranked, key=lambda candidate: -candidate[0]):
+                if row["url"] in seen:
+                    continue
+                hit = self._public_card_evidence(scope, row)
+                if hit is not None:
+                    hits.append(hit)
+                    seen.add(row["url"])
+                    if len(hits) >= self.top_k:
+                        break
+            return tuple(hits)
+
+        return await asyncio.to_thread(read)
+
+    def _public_card_evidence(self, scope, row):
+        points = self.backend.scan(scope.namespace, row["operation"])
+        if not any(str(point.get("id")) == row["memory"]
+                   and (point.get("metadata") or {}).get("card_version") == row["version"]
+                   and (point.get("metadata") or {}).get("card_id") == row["id"]
+                   and point.get("expiration_date") == row["expires"] for point in points):
+            return None
+        _, _, synopsis = row["summary"].partition("\n内容概括：")
+        return Evidence(row["memory"], row["title"], row["event"], "content_read", row["occurred"],
+                        True, scope.namespace, row["revision"], source_ref=row["url"],
+                        card_id=row["id"], card_version=row["version"], synopsis=synopsis or None)
+
+    async def indexed_read(self, scope, source_event, url):
+        """Require the active Card and its indexed memory for this exact reading event."""
+        if not self.ready or not self.allow_cards:
+            return False
+
+        def read():
+            rows = self._public_card_snapshot("""
+                SELECT c.*, p.memory, j.event, j.occurred, j.authorization_ref, j.principal, s.revision
+                FROM content_card c JOIN publication p USING(operation,scope)
+                JOIN job j USING(operation) JOIN policy s ON s.scope=c.scope
+                WHERE c.scope=? AND j.event=? AND c.url=? AND j.kind='content_read'
+                  AND p.visible=1 AND s.enabled=1
+            """, (scope.namespace, source_event, url))
+            return any(self._unexpired(row["expires"])
+                       and self._source_allowed(row["authorization_ref"], row["principal"])
+                       and self._public_card_evidence(scope, row) is not None for row in rows)
+
+        return await asyncio.to_thread(read)
+
+    async def daily_read_cards(self, scope, start, end):
+        """Read bounded, indexed public experiences within the given calendar interval."""
+        if (not self.ready or not self.allow_cards or scope.kind != "public"
+                or not 0 <= start < end or end - start > 32 * 86400):
+            return ()
+
+        def read():
+            rows = self._public_card_snapshot("""
+                SELECT c.*, p.memory, j.event, j.occurred, j.authorization_ref, j.principal, s.revision
+                FROM content_card c JOIN publication p USING(operation,scope)
+                JOIN job j USING(operation) JOIN policy s ON s.scope=c.scope
+                WHERE c.scope=? AND p.visible=1 AND s.enabled=1 AND j.principal=?
+                  AND j.kind='content_read' AND j.occurred>=? AND j.occurred<?
+                ORDER BY j.occurred DESC, c.id LIMIT 12
+            """, (scope.namespace, scope.owner, start, end))
+            hits = []
+            for row in rows:
+                if (self._unexpired(row["expires"]) and self._source_allowed(row["authorization_ref"], row["principal"])
+                        and (hit := self._public_card_evidence(scope, row)) is not None):
+                    hits.append(hit)
+            return tuple(hits)
+
+        return await asyncio.to_thread(read)
+
     async def evidence_active(self, evidence):
-        def check():
-            with self._db() as db:
-                for entry in evidence:
-                    if entry.recipient is not None and not self._granted(db, entry.scope, entry.recipient, entry.purpose):
+        return await asyncio.to_thread(self.evidence_active_now, evidence)
+
+    def evidence_active_now(self, evidence):
+        with self._db() as db:
+            for entry in evidence:
+                if entry.recipient is not None and not self._granted(db, entry.scope, entry.recipient, entry.purpose):
+                    return False
+                row = db.execute("""SELECT j.authorization_ref,j.principal,j.kind,p.operation FROM publication p
+                    JOIN policy s USING(scope) JOIN job j USING(operation)
+                    WHERE p.scope=? AND p.memory=? AND p.visible=1 AND s.enabled=1 AND s.revision=?""",
+                    (entry.scope, entry.memory_id, entry.revision)).fetchone()
+                if not row or not self._source_allowed(row["authorization_ref"], row["principal"]):
+                    return False
+                if row["kind"] == "content_read":
+                    if not self.allow_cards:
                         return False
-                    row = db.execute("""SELECT j.authorization_ref,j.principal,j.kind,p.operation FROM publication p
-                        JOIN policy s USING(scope) JOIN job j USING(operation)
-                        WHERE p.scope=? AND p.memory=? AND p.visible=1 AND s.enabled=1 AND s.revision=?""",
-                        (entry.scope, entry.memory_id, entry.revision)).fetchone()
-                    if not row or not self._source_allowed(row["authorization_ref"], row["principal"]):
+                    card = self._card(db, row["operation"])
+                    if not card or (card["id"], card["version"]) != (entry.card_id, entry.card_version):
                         return False
-                    if row["kind"] == "content_read":
-                        if not self.allow_cards:
-                            return False
-                        card = self._card(db, row["operation"])
-                        if not card or (card["id"], card["version"]) != (entry.card_id, entry.card_version):
-                            return False
-                return True
-        return await asyncio.to_thread(check)
+            return True

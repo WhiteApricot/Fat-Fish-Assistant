@@ -2,14 +2,17 @@
 from collections import OrderedDict
 from copy import deepcopy
 import json
-from time import monotonic
+from time import monotonic, time
 from threading import Lock
+import unicodedata
 
 from fat_fish.communication.model import ChatKind
 from fat_fish.core.identity import Role
+from fat_fish.memory.experience import contains_secret
 from fat_fish.persona.persona_settings import PERSONA_HELP, edit_persona, effective_notes
 
 
+SHARED_ASSISTANT = "assistant"
 FEATURES = {"naturalcommand": "自然语言指令", "webresearch": "联网搜索"}
 
 
@@ -45,12 +48,126 @@ class ChatSettings:
             for revisions in config.get("preference_revisions", {}).values():
                 revisions.pop(principal, None)
             config.get("persona_entries", {}).pop("private:" + principal, None)
+            config.get("external_interests", {}).get("user", {}).pop(principal, None)
             if self.path.exists():
                 self.save(config)
             for entries in (self.persona_undo, self.preference_undo):
                 for key in tuple(entries):
                     if key[0] == principal:
                         del entries[key]
+
+
+    def configure_external_interest(self, kind, subject, action, topic, *, source, authorize):
+        """Record explicit preferences in the existing persona configuration."""
+        if kind not in {"user", "bot"} or not subject or action not in {
+                "list", "on", "off", "add", "remove", "learn-on", "learn-off"} or (
+                action.startswith("learn-") and kind != "bot"):
+            raise ValueError("Invalid external interest change")
+        if action in {"add", "remove"}:
+            topic = unicodedata.normalize("NFKC", topic).strip().casefold()
+            if not topic or len(topic.encode()) > 160 or any(ord(ch) < 32 for ch in topic) or contains_secret(topic):
+                raise ValueError("Invalid interest topic")
+        with self.lock:
+            if not authorize():
+                raise PermissionError("Interest scope revoked")
+            config = self.read()
+            scope = config.setdefault("external_interests", {}).setdefault(kind, {})
+            key = SHARED_ASSISTANT if kind == "bot" else subject
+            previous = scope.get(key, scope.get(subject, {"enabled": False, "revision": 0, "topics": {}}))
+            if action == "list":
+                return previous
+            settings = deepcopy(previous)
+            if action == "add":
+                if topic not in settings["topics"] and len(settings["topics"]) >= 50:
+                    raise ValueError("Interest topic limit reached")
+                settings["topics"][topic] = {"source": source, "origin": "explicit"}
+                if topic in settings.get("dismissed", ()):
+                    settings["dismissed"].remove(topic)
+            elif action == "remove":
+                settings["topics"].pop(topic, None)
+                if kind == "bot":
+                    settings["dismissed"] = list(dict.fromkeys((*settings.get("dismissed", ()), topic)))[-100:]
+                    settings.get("observations", {}).pop(topic, None)
+            elif action.startswith("learn-"):
+                settings["learning"] = action == "learn-on"
+            else:
+                settings["enabled"] = action == "on"
+            if settings != previous or key not in scope:
+                settings["revision"] += 1
+                scope[key] = settings
+                self.save(config)
+            return settings
+
+    @staticmethod
+    def external_interest_snapshot(config, kind, subject, *, purpose):
+        if (kind, purpose) not in {("user", "recommendation"), ("bot", "exploration")}:
+            raise PermissionError("External interest purpose mismatch")
+        scope = config.get("external_interests", {}).get(kind, {})
+        settings = scope.get(SHARED_ASSISTANT, scope.get(subject, {})) if kind == "bot" else scope.get(subject, {})
+        topics = tuple(settings.get("topics", {})) if settings.get("enabled") is True else ()
+        return settings.get("revision", 0), topics
+
+    @staticmethod
+    def assistant_learning_enabled(config, legacy_subject):
+        profiles = config.get("external_interests", {}).get("bot", {})
+        profile = profiles.get(SHARED_ASSISTANT, profiles.get(legacy_subject, {}))
+        return profile.get("enabled") is True and profile.get("learning") is True
+
+    def learn_assistant_interests(self, legacy_subject, source, topics, *, authorize):
+        """Promote repeated observations from independent, eligible public content.
+
+        Automatic additions leave the authorization revision unchanged. Explicit
+        owner changes, including disabling learning, invalidate queued snapshots.
+        """
+        from hashlib import sha256
+
+        source = sha256(source.encode()).hexdigest()
+        terms = {unicodedata.normalize("NFKC", term).strip().casefold() for term in topics
+                 if isinstance(term, str) and 2 <= len(term.strip()) <= 36 and not contains_secret(term)
+                 and "://" not in term and not any(ord(char) < 32 for char in term)}
+        if not terms:
+            return
+        with self.lock:
+            if not authorize():
+                return
+            config = self.read()
+            scope = config.get("external_interests", {}).get("bot", {})
+            previous = scope.get(SHARED_ASSISTANT, scope.get(legacy_subject, {}))
+            if previous.get("learning") is not True or previous.get("enabled") is not True:
+                return
+            settings = deepcopy(previous)
+            signals = settings.setdefault("observations", {})
+            pinned = settings.setdefault("topics", {})
+            blocked = settings.setdefault("dismissed", [])
+            observed_at = time()
+            for term in sorted(terms)[:8]:
+                if term in pinned:
+                    if pinned[term].get("origin") == "learned" and pinned[term].get("source") != source:
+                        pinned[term].update(last_seen=observed_at, source=source)
+                    continue
+                if term in blocked:
+                    continue
+                if term not in signals and len(signals) >= 64:
+                    del signals[next(iter(signals))]
+                observations = signals.setdefault(term, [])
+                if source not in observations:
+                    observations.append(source)
+                if len(observations) < 2:
+                    continue
+                learned = {name: data for name, data in pinned.items() if data.get("origin") == "learned"}
+                if len(learned) >= 12 or len(pinned) >= 50:
+                    if not learned:
+                        continue
+                    oldest = min(learned, key=lambda name: learned[name].get("last_seen", 0))
+                    del pinned[oldest]
+                pinned[term] = {"origin": "learned", "last_seen": observed_at, "source": source}
+                del signals[term]
+            if settings != previous and authorize():
+                scope[SHARED_ASSISTANT] = settings
+                self.save(config)
+
+    def external_interest_topics(self, kind, subject, *, purpose):
+        return self.external_interest_snapshot(self.read(), kind, subject, purpose=purpose)[1]
 
     def prepare(self, event, message, admission):
         config = self.read()

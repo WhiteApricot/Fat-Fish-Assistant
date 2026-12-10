@@ -15,20 +15,35 @@ class FatFishHealth(Star):
         self.path=self.root/'private/runtime-health.json' if self.root else None
 
     async def initialize(self):
-        if self.root and (self.root/'instance.json').exists():self.task=asyncio.create_task(self.monitor())
+        if self.root and await asyncio.to_thread((self.root / 'instance.json').is_file):
+            self.task = asyncio.create_task(self.monitor())
+
+    def read_identity(self):
+        identity = self.root / 'private/bot-identity.json'
+        bot_id = json.loads(identity.read_text())['bot_id'] if identity.is_file() else None
+        deployment = json.loads((self.root / 'instance.json').read_text()).get('deployment_id')
+        return bot_id, deployment
+
+    def write_status(self, record):
+        pending = self.path.with_suffix('.pending')
+        pending.write_text(json.dumps(record))
+        pending.replace(self.path)
 
     async def monitor(self):
         failed=False
         while True:
             try:
-                identity=self.root/'private/bot-identity.json'
-                bot_id=json.loads(identity.read_text())['bot_id'] if identity.exists() else None
+                bot_id, deployment = await asyncio.to_thread(self.read_identity)
                 status=await probe(self.context,bot_id)
                 guard=self.context.get_registered_star('fat_fish_guard')
                 status['core_loaded']=bool(guard and guard.activated and guard.star_cls is not None)
-                deployment=json.loads((self.root/'instance.json').read_text()).get('deployment_id')
                 record={'schema':2,'pid':os.getpid(),'time':time.time(),'deployment_id':deployment,**status}
-                pending=self.path.with_suffix('.pending');pending.write_text(json.dumps(record));pending.replace(self.path)
+                writer = asyncio.create_task(asyncio.to_thread(self.write_status, record))
+                try:
+                    await asyncio.shield(writer)
+                except asyncio.CancelledError:
+                    await asyncio.gather(writer, return_exceptions=True)
+                    raise
                 failed=False
             except asyncio.CancelledError:raise
             except Exception as exc:
@@ -40,4 +55,5 @@ class FatFishHealth(Star):
         if self.task:
             self.task.cancel()
             await asyncio.gather(self.task,return_exceptions=True)
-        if self.path:self.path.unlink(missing_ok=True)
+        if self.path:
+            await asyncio.to_thread(self.path.unlink, missing_ok=True)

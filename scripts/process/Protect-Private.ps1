@@ -2,7 +2,7 @@
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=New-Object Text.UTF8Encoding($false)
 $boundary=(Resolve-Path -LiteralPath $Path).Path
-if(-not(Test-Path -LiteralPath (Join-Path $boundary '.fat-fish-assistant-private')) -and -not(Test-Path -LiteralPath (Join-Path $boundary '.feiyu-private-boundary')) -and -not(Test-Path -LiteralPath (Join-Path $boundary 'instance.json'))){throw 'Not a marked Fat-Fish-Assistant private boundary; refusing ACL change'}
+if(-not(Test-Path -LiteralPath (Join-Path $boundary '.fat-fish-assistant-private')) -and -not(Test-Path -LiteralPath (Join-Path $boundary '.feiyu-private-boundary')) -and -not(Test-Path -LiteralPath (Join-Path $boundary 'instance.json'))){throw '该目录缺少肥鱼助手的私有目录标记，权限未更改。'}
 $owner=[Security.Principal.WindowsIdentity]::GetCurrent().User
 $acl=Get-Acl -LiteralPath $boundary
 $before=$acl.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access)

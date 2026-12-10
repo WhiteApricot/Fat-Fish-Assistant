@@ -157,6 +157,14 @@ class SeenMessages:
             if elapsed >= .25:
                 log.warning("Claim Ledger delivery reader lifetime %.3fs", elapsed)
 
+    def delivery_receipt_time(self, scope, ident):
+        with self._database() as db, closing(db.execute("""
+            SELECT d.updated FROM delivery d JOIN delivery_receipt r ON r.id=d.id
+            WHERE d.id=? AND d.state IN ('submitted','uncertain','unknown')
+        """, (self._delivery_id(scope, ident),))) as cursor:
+            row = cursor.fetchone()
+            return row[0] if row else None
+
     def finish_delivery(self, scope, ident, state, *, expected="processing", receipt=None):
         key = self._delivery_id(scope, ident)
         def finish(db):

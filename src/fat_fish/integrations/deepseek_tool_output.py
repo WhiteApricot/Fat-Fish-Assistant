@@ -86,7 +86,8 @@ def enforce_offered_tools(response, offered, event):
     if not calls:
         response.role = "assistant"
         response.result_chain = None
-        response.completion_text = user_feedback(event, "本轮无法使用该工具，请求未执行。")
+        feedback = event.get_extra("_ffa_bili_read_feedback") or "本轮无法使用该工具，请求未执行。"
+        response.completion_text = user_feedback(event, feedback)
     logger.info("FFA ignored %d unoffered native tool names", len(unavailable))
 
 

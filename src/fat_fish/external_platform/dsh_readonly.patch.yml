@@ -1,0 +1,25 @@
+# FFA evidence-only DSH candidate, pinned for dsh 0.2.2-rc.5.
+# Retain SDK transport and persistence. Do not expose default tools to the model.
+- id: persistent-bash
+  disabled: true
+- id: persistent-pwsh
+  disabled: true
+- id: tool-fs
+  disabled: true
+- id: tool-working-directory
+  disabled: true
+- id: mcp-resources
+  disabled: true
+- id: deepseek-llm-api-extensions
+  disabled: true
+# These remote adapters wait for the disabled extension service during SDK boot.
+- id: session-log-deepseek
+  disabled: true
+- id: plugin-package-inventory-deepseek
+  disabled: true
+- id: terminal-bash
+  disabled: true
+- id: terminal-pwsh
+  disabled: true
+- id: pty
+  disabled: true

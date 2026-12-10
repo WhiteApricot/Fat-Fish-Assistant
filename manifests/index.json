@@ -6,6 +6,7 @@
     "source_dependencies": "sources.json",
     "dashboard_assets": "dashboard.json",
     "core_packages": "core.json",
+    "linux_core_artifacts": "linux-core-x86_64.json",
     "chat_packages": "chat.json",
     "source_build_tools": "build.json",
     "python_runtime": "python-runtime.json",

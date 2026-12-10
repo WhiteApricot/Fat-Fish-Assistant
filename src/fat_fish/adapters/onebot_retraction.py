@@ -93,6 +93,19 @@ class OneBotRetractions:
             content = "\n".join(text for part in content if isinstance(text := getattr(part, "text", None), str))
         return hashlib.sha256(content.encode()).hexdigest() if isinstance(content, str) and content else None
 
+    def tracks_history(self, room, inputs, message):
+        digest = self._context_digest(message)
+        if room.kind is not ChatKind.PRIVATE or not digest or not inputs:
+            return False
+        if any(item.conversation != room or signed_id(item.message_id) is None for item in inputs):
+            return False
+        with closing(self.connect()) as db:
+            return all(db.execute(
+                """SELECT 1 FROM qq_retractions WHERE room=? AND sender=? AND message=?
+                   AND tracked=1 AND recalled=0 AND context_digest=?""",
+                (room.storage_key, item.sender.subject, item.message_id, digest),
+            ).fetchone() is not None for item in inputs)
+
     def filter_history(self, room, inputs, messages):
         has_current = bool(messages and messages[-1].role == "user")
         current = messages[-1:] if has_current else []

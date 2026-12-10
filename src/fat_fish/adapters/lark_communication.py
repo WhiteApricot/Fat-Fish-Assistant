@@ -12,8 +12,14 @@ from fat_fish.adapters.astrbot_communication import AstrBotCommunication
 from fat_fish.adapters.lark_forwards import message_type, read_forward
 from fat_fish.adapters.lark_latency import attach_native_ingress, ensure_trace, submitted, trace
 from fat_fish.adapters.lark_retraction import LarkRetractions
-from fat_fish.communication.model import Capability, ChatKind, MessageRetraction, NotSubmitted
+from fat_fish.communication.model import Capability, ChatKind, DeliveryRejected, MessageRetraction, NativeReplyReceipt, NotSubmitted
 from fat_fish.gateway.reply_schedule import WEB_PROGRESS_TYPE
+
+
+def _explicit_rejection(response):
+    code = getattr(response, "code", None)
+    status = getattr(getattr(response, "raw", None), "status_code", None)
+    return type(code) is int and code != 0 and (type(status) is not int or 200 <= status < 500)
 
 
 @contextmanager
@@ -107,7 +113,7 @@ class LarkCommunication(AstrBotCommunication):
         with submitted(event, progress=getattr(result, "type", None) == WEB_PROGRESS_TYPE):
             if chat:
                 return await self._reply_to_private_chat(event, target, result, chat)
-            return await super().reply_native(event, target, result, original_send)
+            return await self._reply_through_sdk(event, target, result)
 
     def _trusted_private_chat(self, event, target, result):
         if (target.kind is not ChatKind.PRIVATE or target.provider != self.address or target.bot != self.bot
@@ -130,19 +136,18 @@ class LarkCommunication(AstrBotCommunication):
     @staticmethod
     async def _reply_to_private_chat(event, target, result, chat):
         from astrbot.core.platform.astr_message_event import AstrMessageEvent
-        from astrbot.core.platform.sources.lark.lark_event import LarkMessageEvent
         from lark_oapi.api.im.v1 import CreateMessageRequest, CreateMessageRequestBody
 
         result = result.derive([part for part in result.chain if type(part).__name__ != "Reply"])
         if not result.chain:
-            return
+            raise NotSubmitted("Lark reply has no sendable content")
         api = event.bot.im.v1.message
 
         async def create(request):
             response = await api.acreate(request)
             # 230002 is an explicit rejection of the chat route. An ambiguous
             # API error or transport failure keeps the existing unknown state.
-            if response.success() or response.code != 230002:
+            if not _explicit_rejection(response) or response.code != 230002:
                 return response
             allowed = event.get_extra("_ffa_platform_authorize")
             if allowed is None or not await asyncio.to_thread(allowed):
@@ -153,9 +158,131 @@ class LarkCommunication(AstrBotCommunication):
                 .msg_type(body.msg_type).uuid(body.uuid).build()
             ).build())
 
-        client = SimpleNamespace(im=SimpleNamespace(v1=SimpleNamespace(message=SimpleNamespace(acreate=create))))
-        await LarkMessageEvent.send_message_chain(result, client, receive_id=chat, receive_id_type="chat_id")
+        receipt = await LarkCommunication._submit_chain(event, result, create=create, receive_id=chat,
+                                                         receive_id_type="chat_id")
         await AstrMessageEvent.send(event, result)
+        return receipt
+
+    async def _reply_through_sdk(self, event, target, result):
+        from astrbot.core.platform.astr_message_event import AstrMessageEvent
+
+        adapter = self.context.platform_instance()
+        if (target.provider != self.address or target.bot != self.bot
+                or getattr(event, "bot", None) is not getattr(adapter, "lark_api", None)
+                or not getattr(event, "bot", None)):
+            raise NotSubmitted("Lark reply route is unavailable")
+        ident = getattr(event.message_obj, "message_id", None)
+        if not isinstance(ident, str) or not re.fullmatch(r"om_[A-Za-z0-9_-]{1,120}", ident):
+            raise NotSubmitted("Lark reply anchor is unavailable")
+        if not getattr(result, "chain", None):
+            raise NotSubmitted("Lark reply has no sendable content")
+        direct = (target.kind in {ChatKind.GROUP, ChatKind.PRIVATE} and target in self.routes
+                  and all(type(part).__name__ in {"Plain", "At"}
+                          or type(part).__name__ == "Reply" and str(part.id) == ident
+                          for part in result.chain))
+        # The verified inbound event owns the reply anchor; Reply components
+        # supply context and are not themselves an outbound message.
+        result = result.derive([part for part in result.chain if type(part).__name__ != "Reply"])
+        route = ({"receive_id": target.peer,
+                  "receive_id_type": "open_id" if target.kind is ChatKind.PRIVATE else "chat_id"}
+                 if direct else {"reply_message_id": ident})
+        receipt = await self._submit_chain(event, result, **route)
+        await AstrMessageEvent.send(event, result)
+        return receipt
+
+    @staticmethod
+    async def _submit_chain(event, result, *, create=None, **route):
+        from astrbot.core.platform.sources.lark.lark_event import LarkMessageEvent
+
+        native = event.bot.im.v1
+        receipts = []
+        uploaded_images = 0
+        expected_images = 0
+        transport_failure = None
+
+        async def check():
+            if transport_failure is not None:
+                raise transport_failure
+            allowed = event.get_extra("_ffa_platform_authorize")
+            if allowed is not None and not await asyncio.to_thread(allowed):
+                if receipts:
+                    raise ConnectionError("Lark authorization changed after partial submission")
+                raise NotSubmitted("Lark reply authorization changed")
+
+        def track(method, *, upload_key=None):
+            async def submit(request):
+                nonlocal uploaded_images, transport_failure
+                try:
+                    await check()
+                    if upload_key is None and uploaded_images != expected_images:
+                        if receipts:
+                            raise ConnectionError("Lark image missing after partial submission")
+                        raise NotSubmitted("Lark reply is missing an image")
+                    response = await method(request)
+                    if not response.success():
+                        if receipts:
+                            raise ConnectionError("Lark rejected a component after partial submission")
+                        if upload_key:
+                            raise NotSubmitted("Lark rejected the attachment upload")
+                        if _explicit_rejection(response):
+                            raise DeliveryRejected("Lark rejected the reply")
+                        raise ConnectionError("Lark reply submission is unconfirmed")
+                    data = getattr(response, "data", None)
+                    if upload_key:
+                        if not getattr(data, upload_key, None):
+                            if receipts:
+                                raise ConnectionError("Lark attachment upload result is unclear after partial submission")
+                            raise NotSubmitted("Lark attachment upload returned no key")
+                        if upload_key == "image_key":
+                            uploaded_images += 1
+                    else:
+                        ident = getattr(data, "message_id", None)
+                        if not isinstance(ident, str) or not re.fullmatch(r"om_[A-Za-z0-9_-]{1,120}", ident):
+                            raise ConnectionError("Lark accepted a reply without a verifiable message ID")
+                        receipts.append(ident)
+                except Exception as exc:
+                    # Some native converters log and swallow SDK exceptions.
+                    # The chain may no longer submit or acknowledge any later component.
+                    transport_failure = exc
+                    raise
+                return response
+            return submit
+
+        message = SimpleNamespace(acreate=track(create or native.message.acreate), areply=track(native.message.areply))
+        resources = {"message": message}
+        for name in ("file", "image"):
+            sdk = getattr(native, name, None)
+            if sdk is not None:
+                resources[name] = SimpleNamespace(acreate=track(sdk.acreate, upload_key=name + "_key"))
+        client = SimpleNamespace(im=SimpleNamespace(v1=SimpleNamespace(**resources)),
+                                 cardkit=getattr(event.bot, "cardkit", None))
+
+        batches = []
+        buffered = []
+        for part in result.chain:
+            if type(part).__name__ in {"File", "Record", "Video"}:
+                if buffered:
+                    batches.append(buffered)
+                    buffered = []
+                batches.append([part])
+            else:
+                buffered.append(part)
+        if buffered:
+            batches.append(buffered)
+        for batch in batches:
+            uploaded_images = 0
+            expected_images = sum(type(part).__name__ == "Image" for part in batch)
+            previous = len(receipts)
+            await LarkMessageEvent.send_message_chain(result.derive(batch), client, **route)
+            if transport_failure is not None:
+                raise transport_failure
+            if len(receipts) == previous:
+                if receipts:
+                    raise ConnectionError("Lark reply chain was only partially submitted")
+                raise NotSubmitted("Lark reply has no confirmed submission")
+        if not receipts:
+            raise NotSubmitted("Lark reply has no confirmed submission")
+        return NativeReplyReceipt(receipts[-1], True)
 
     @staticmethod
     def cache_unmentioned_voice(event, message):
@@ -249,6 +376,10 @@ class LarkCommunication(AstrBotCommunication):
     def recalled_inputs(self, inputs):
         return bool(self.retractions and self.retractions.has_recalled(inputs))
 
+    def publication_image_visible(self, chat, message_id):
+        return (isinstance(chat, str) and chat.startswith("oc_") and isinstance(message_id, str)
+                and message_id.startswith("om_") and not (self.retractions and self.retractions.is_recalled(chat, message_id)))
+
     def convert_retraction(self, notice):
         if not isinstance(notice, MessageRetraction):
             raise ValueError("Expected a correlated native recall")
@@ -267,6 +398,31 @@ class LarkCommunication(AstrBotCommunication):
         if target.kind is ChatKind.GROUP and re.fullmatch(r"oc_[A-Za-z0-9_-]+", target.peer):
             return f"{self.address.instance}:GroupMessage:{target.peer}"
         return None
+
+    async def policy_labels(self, groups, accounts):
+        if not await self.healthy():
+            return {}, {}
+
+        from lark_oapi.api.im.v1 import GetChatRequest
+        from lark_oapi.api.contact.v3 import GetUserRequest
+
+        client = self.context.platform_instance().lark_api
+
+        def collect():
+            found_groups, found_accounts = {}, {}
+            for group in groups[:8]:
+                response = client.im.v1.chat.get(GetChatRequest.builder().chat_id(group).build())
+                if response.success() and getattr(response.data, "name", None):
+                    found_groups[group] = response.data.name
+            for account in accounts[:8]:
+                request = GetUserRequest.builder().user_id(account).user_id_type("open_id").build()
+                response = client.contact.v3.user.get(request)
+                user = getattr(response.data, "user", None)
+                if response.success() and getattr(user, "name", None):
+                    found_accounts[account] = user.name
+            return found_groups, found_accounts
+
+        return await asyncio.to_thread(collect)
 
     async def ready_for_push(self, target):
         return await self.healthy()
@@ -331,8 +487,43 @@ class LarkCommunication(AstrBotCommunication):
 
         if self.context.platform_instance() is not adapter or not await self.healthy() or not allowed():
             raise NotSubmitted("Lark target authorization or adapter revoked")
+        receipt = None
+
+        async def create(request):
+            nonlocal receipt
+            response = await client.im.v1.message.acreate(request)
+            if not response.success():
+                if _explicit_rejection(response):
+                    raise DeliveryRejected("Lark rejected the message")
+                raise ConnectionError("Lark message submission is unconfirmed")
+            message_id = getattr(getattr(response, "data", None), "message_id", None)
+            if isinstance(message_id, str) and re.fullmatch(r"om_[A-Za-z0-9_-]{1,120}", message_id):
+                receipt = NativeReplyReceipt(message_id, True)
+            return response
+
+        transport = SimpleNamespace(im=SimpleNamespace(v1=SimpleNamespace(message=SimpleNamespace(acreate=create))))
         if not await LarkMessageEvent._send_im_message(
-            client, content=json.dumps(content), msg_type=msg_type, receive_id=target.peer,
+            transport, content=json.dumps(content), msg_type=msg_type, receive_id=target.peer,
             receive_id_type="open_id" if target.kind is ChatKind.PRIVATE else "chat_id",
         ):
             raise ConnectionError("Lark media submission failed")
+        if receipt is None:
+            raise ConnectionError("Lark submission returned no verifiable message ID")
+        return receipt
+
+    async def verify_private_file_quote(self, event, message):
+        from fat_fish.adapters.lark_forwards import get_items
+
+        native = getattr(event.message_obj, "raw_message", None)
+        chat = getattr(native, "chat_id", None)
+        parent = message.reply_to
+        if (message.conversation.kind is not ChatKind.PRIVATE or message.conversation.provider != self.address
+                or message.conversation.bot != self.bot or not isinstance(chat, str) or not chat.startswith("oc_")
+                or getattr(native, "chat_type", None) != "p2p" or getattr(native, "message_id", None) != message.message_id
+                or not isinstance(parent, str) or not re.fullmatch(r"om_[A-Za-z0-9_-]{1,120}", parent)
+                or getattr(native, "parent_id", None) != parent):
+            return False
+        rows = await get_items(event.bot.im.v1.message, parent, 3)
+        return any(row.message_id == parent and row.chat_id == chat and row.msg_type == "file"
+                   and getattr(row, "deleted", False) is not True
+                   and getattr(row.sender, "sender_type", None) == "app" for row in rows)

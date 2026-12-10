@@ -5,14 +5,18 @@ import json
 import logging
 import os
 import re
+import time
+from uuid import NAMESPACE_URL, uuid5
 
 from fat_fish.communication.model import Account, ChatKind, Conversation, ProviderId, key
-from fat_fish.memory.experience import sensitive_information
+from fat_fish.memory.experience import contains_secret, sensitive_information
+from fat_fish.core.identity import Role
 from fat_fish.memory.runtime import ContentCard, MemoryRuntime, Scope, SourceEvent
 
 logger = logging.getLogger(__name__)
 
 IDENTITY_DATABASE = "ffa-mem0-identities.sqlite3"
+_RECORDED_PLATFORMS = {"qq": "QQ", "lark": "飞书", "bilibili": "B 站"}
 _REPORTED = re.compile(
     r'^\s*(?:转发|引用|转述|听说|据说|假设|假如|例如|比如|工具(?:输出|返回))'
     r'|(?:说|称|表示|写道|回答)[：:]?\s*[“「『"]'
@@ -26,12 +30,52 @@ _QUESTION = re.compile(
 )
 
 
+_MEMORY_RECALL_QUESTION = re.compile(
+    r"^(?:请(?:告诉我|回忆)|你(?:还)?(?:记得|知道)|我(?:刚才|先前|之前)?在[^。！？?]{1,15}(?:说过|告诉))"
+    r"[^。！？?]*(?:什么|哪些|哪个|哪一|吗)[？?]"
+)
+_MEMORY_ORIGIN_QUESTION = re.compile(
+    r"(?:在哪(?:个|一)?(?:平台|聊天)|哪个平台).{0,8}(?:记录|记下|提到|说过)"
+    r"|(?:记忆|记录).{0,8}(?:来源平台|来自哪个平台)"
+)
+
+
+def _memory_search_source(item):
+    platform = _RECORDED_PLATFORMS.get(item.extraction_platform)
+    if platform:
+        return f"提炼记录平台：{platform}"
+    return f"记录平台：{_RECORDED_PLATFORMS.get(item.recorded_platform, '无法确认')}"
+
+
+def _asks_memory_origin(text):
+    return bool(_MEMORY_ORIGIN_QUESTION.search(text)
+                and re.search(r"记忆|记得|记下|告诉|说过|以前|之前|刚才|上次", text))
+
+
+_SYNOPSIS_LINE = re.compile(r"^(?:内容概括|正文内容要点|正文要点|内容要点|视频内容概括|字幕内容概括)\s*[：:]\s*(.+)$")
+
+
+def _card_synopsis(summary):
+    if not isinstance(summary, dict) or summary.get("status") != "generated":
+        return ""
+    text = summary.get("text")
+    if not isinstance(text, str):
+        return ""
+    from fat_fish.external_platform.bili_plain_text import bili_plain_text
+
+    lines = [line.strip() for line in bili_plain_text(text).splitlines() if line.strip()]
+    candidates = [match[1] for line in lines if (match := _SYNOPSIS_LINE.fullmatch(line.lstrip("· ")))]
+    synopsis = candidates[0] if len(candidates) == 1 else lines[0] if len(lines) == 1 and not candidates else ""
+    if not synopsis or sensitive_information(synopsis) or re.search(r"https?://", synopsis, re.I):
+        return ""
+    return synopsis if len(synopsis) <= 140 else synopsis[:137].rstrip() + "…"
+
+
 class Mem0GatewayMemory:
     def __init__(self, gateway):
         self.gateway = gateway
         self.runtime = None
         self.settings = {}
-        self.loop = None
 
     def options(self):
         path = self.gateway.path.with_name("ffa-mem0.json")
@@ -74,12 +118,11 @@ class Mem0GatewayMemory:
                 recall_parallel=settings.get("recall_parallel", 10), authorize_source=self.authorize_source,
                 allow_cards=settings.get("content_cards") is True,
             )
+            self.settings = settings
             await candidate.start()
             if not candidate.ready:
                 await candidate.close()
                 return
-            self.settings = settings
-            self.loop = asyncio.get_running_loop()
             self.runtime = candidate
         except Exception as exc:
             logger.warning("FFA memory unavailable (%s)", type(exc).__name__)
@@ -109,11 +152,25 @@ class Mem0GatewayMemory:
 
     def authorize_source(self, reference, principal):
         try:
-            room_key, subject = json.loads(reference)
+            authority = json.loads(reference)
+            if len(authority) == 5 and authority[0] in {"bot-exploration", "bot-interaction"}:
+                _, bot, owner, room_key, subject = authority
+                if (not bot or bot != os.getenv("FFA_BILI_BOT_UID") or principal != self.bot_experience_subject(bot)
+                        or self.options().get("content_cards") is not True):
+                    return False
+            else:
+                owner = None
+                room_key, subject = authority
             platform, instance, bot, kind, peer, thread = json.loads(room_key)
             provider = ProviderId(platform, instance)
             room = Conversation(provider, bot, ChatKind(kind), peer, thread)
-            current = self.gateway.communication().permissions.conversation(Account(provider, subject), room)
+            account = Account(provider, subject)
+            if platform == "bilibili" and owner is None:
+                return self.gateway.bili_memory_authorized(account, room, principal)
+            current = self.gateway.communication().permissions.conversation(account, room)
+            if owner is not None:
+                return bool(current and current.principal_id == owner and current.role == Role.OWNER
+                            and room.kind is ChatKind.PRIVATE)
             return bool(current and current.principal_id == principal)
         except (TypeError, ValueError, PermissionError):
             return False
@@ -125,6 +182,167 @@ class Mem0GatewayMemory:
         if message is None or admission is None or not callable(allowed):
             raise PermissionError("Unverified memory context")
         return message, admission, allowed
+
+
+    def bot_experience_subject(self, bot):
+        return str(uuid5(NAMESPACE_URL, key("ffa-bilibili-bot", self.settings.get("bot_namespace", "ffa"), bot)))
+
+    async def recommend_read_experiences(self, bot, topics, *, excluded_targets=(), required_card=None):
+        """Only trusted Core code may directly read the independent Bot scope."""
+        from fat_fish.integrations.bilibili_read import resolve
+
+        runtime = self.runtime
+        if runtime is None or bot != os.getenv("FFA_BILI_BOT_UID") or not topics:
+            return ()
+        scope = self.public_scope(self.bot_experience_subject(bot))
+        options = {} if required_card is None else {"required_card": required_card}
+        hits = await runtime.recommendable_cards(scope, topics, excluded_targets=excluded_targets, **options)
+        unique = {}
+        for entry in hits:
+            reference = resolve(entry.source_ref or "")
+            if (entry.scope == scope.namespace and entry.source_kind == "content_read" and entry.card_id
+                    and reference and reference.url == entry.source_ref):
+                title = entry.text.splitlines()[0][:160] if entry.text.strip() else ""
+                if title and not contains_secret(title):
+                    unique.setdefault(reference.url, (title, entry))
+        return tuple((url, title, entry) for url, (title, entry) in unique.items())
+
+    async def daily_bot_readings(self, bot, start, end):
+        runtime = self.runtime
+        if runtime is None or bot != os.getenv("FFA_BILI_BOT_UID"):
+            return ()
+        return await runtime.daily_read_cards(self.public_scope(self.bot_experience_subject(bot)), start, end)
+
+    def daily_readings_active(self, bot, evidence):
+        runtime = self.runtime
+        if runtime is None or bot != os.getenv("FFA_BILI_BOT_UID") or not evidence:
+            return False
+        scope = self.public_scope(self.bot_experience_subject(bot))
+        return all(entry.scope == scope.namespace for entry in evidence) and runtime.evidence_active_now(evidence)
+
+    async def exploration_completed(self, message, principal, task, result, authorize):
+        """Submit only complete autonomous reading to an independent N01 scope."""
+        from fat_fish.integrations.bilibili_read import resolve
+
+        runtime = self.runtime
+        bot = os.getenv("FFA_BILI_BOT_UID")
+        if runtime is None or self.settings.get("content_cards") is not True or not bot:
+            return "disabled"
+        if (result.get("origin") != "bot_exploration" or result.get("status") != "complete"
+                or result.get("authentication") == "verified_bot"):
+            return "insufficient_evidence"
+        metadata, source = result.get("metadata", {}), result.get("source", {})
+        reference = resolve(source.get("url", ""))
+        if reference is None or reference.kind != source.get("kind") or reference.native_id != source.get("native_id"):
+            return "insufficient_evidence"
+        if reference.kind == "video" and (result.get("reading_mode") != "public_subtitles"
+                or result.get("authentication") != "anonymous"
+                or result.get("summary", {}).get("status") != "generated"):
+            return "insufficient_evidence"
+        if not await authorize():
+            raise PermissionError("Exploration memory grant revoked")
+        subject = self.bot_experience_subject(bot)
+        scope = self.public_scope(subject)
+        if not await runtime.enabled(scope):
+            return "disabled"
+        label = metadata.get("title")
+        if not label and reference.kind == "dynamic" and result.get("authentication") == "anonymous":
+            content = result.get("text")
+            if isinstance(content, str) and not sensitive_information(content):
+                label = next((line.strip()[:100] for line in content.splitlines() if line.strip()), None)
+        if not isinstance(label, str) or len(label.encode()) > 400 or sensitive_information(label):
+            label = "B 站公开内容"
+        label = " ".join(label.split())
+        if reference.kind == "video":
+            count = len(result.get("subtitle_parts") or ())
+            scope_note = f"全部 {count} 个分 P" if count > 1 else "首分 P"
+            summary = f"肥鱼助手自主阅读了《{label}》{scope_note}的公开字幕，未核验画面、音频或互动区。来源：{reference.url}"
+        else:
+            summary = f"肥鱼助手完成自主阅读《{label}》。来源：{reference.url}"
+        if synopsis := _card_synopsis(result.get("summary")):
+            summary += "\n内容概括：" + synopsis
+        receipt = hashlib.sha256(key("bot-exploration", task, reference.url).encode()).hexdigest()
+        auth_ref = key("bot-exploration", bot, principal, message.conversation.storage_key, message.sender.subject)
+        return await runtime.submit(SourceEvent(
+            receipt, scope, summary, subject, source_kind="content_read", role="confirmed",
+            occurred_at=time.time(), source_ref=reference.url, delivery_ref=receipt, authorization_ref=auth_ref,
+            card=ContentCard(label, summary, reference.url),
+        ))
+
+    async def flush_publication_experiences(self, ledger_path):
+        from fat_fish.external_platform.publication import PublicationStore
+
+        runtime = self.runtime
+        if runtime is None or not runtime.ready or not ledger_path.is_file():
+            return
+        ledger = await asyncio.to_thread(PublicationStore, ledger_path)
+        for observation in await asyncio.to_thread(ledger.due_experiences):
+            outcome = await self._record_publication_experience(runtime, *observation)
+            await asyncio.to_thread(ledger.finish_experience, observation[0], retry=outcome == "busy")
+
+    async def _record_publication_experience(self, runtime, operation, owner, target, origin,
+                                             reply_id, account, occurred, reply):
+        from fat_fish.integrations.bilibili_read import resolve
+
+        reference = resolve(target)
+        if reference is None or reference.url != target or reference.kind not in {"video", "dynamic"}:
+            return "denied"
+        if (self.settings.get("content_cards") is not True or account != os.getenv("FFA_BILI_BOT_UID")
+                or not isinstance(reply_id, str) or not re.fullmatch(r"[1-9][0-9]{0,23}", reply_id)):
+            return "denied"
+        try:
+            coordinates = json.loads(origin)
+            if not isinstance(coordinates, list) or len(coordinates) != 2:
+                return "denied"
+            room, actor = coordinates
+            if not isinstance(room, str) or not isinstance(actor, str):
+                return "denied"
+        except (TypeError, ValueError):
+            return "denied"
+        subject = self.bot_experience_subject(account)
+        access = key("bot-interaction", account, owner, room, actor)
+        if not await asyncio.to_thread(self.authorize_source, access, subject):
+            return "denied"
+        scope = self.public_scope(subject)
+        if not await runtime.enabled(scope):
+            return "denied"
+        receipt = hashlib.sha256(key("bot-interaction", account, operation, reply_id).encode()).hexdigest()
+        verb = "发布公开回复" if reply else "发布公开评论"
+        text = f"肥鱼助手{verb}，已独立核验。来源：{reference.url}"
+        return await runtime.submit(SourceEvent(
+            receipt, scope, text, subject, source_kind="public_activity", role="confirmed",
+            occurred_at=occurred, source_ref=reference.url, delivery_ref=receipt, authorization_ref=access,
+        ))
+
+    async def record_content_feedback(self, message, principal, target, text, authorize):
+        from fat_fish.integrations.bilibili_read import resolve
+
+        reference = resolve(target)
+        if (message.conversation.kind is not ChatKind.PRIVATE or reference is None
+                or not text.strip() or len(text.encode("utf-8")) > 1000 or sensitive_information(text)):
+            return "invalid"
+        runtime = self.runtime
+        if runtime is None:
+            return "disabled"
+        scope = self.scope(message.conversation, principal)
+        if not await asyncio.to_thread(authorize) or not await runtime.enabled(scope):
+            return "disabled"
+        source = self.source_id(message.conversation, message.event_id)
+        feedback = SourceEvent(
+            hashlib.sha256(key(source, "content_feedback", reference.url).encode()).hexdigest(),
+            scope, text, principal, source_kind="content_feedback", role="confirmed",
+            occurred_at=message.timestamp, source_ref=reference.url, delivery_ref=source,
+            authorization_ref=self.authorization_ref(message),
+        )
+        return await runtime.submit(feedback)
+
+    async def card_indexed(self, message, principal, target, event_id, *, exploration):
+        runtime = self.runtime
+        bot = os.getenv("FFA_BILI_BOT_UID")
+        if runtime is None or not bot:
+            return False
+        scope = self.public_scope(self.bot_experience_subject(bot)) if exploration else self.scope(message.conversation, principal)
+        return await runtime.indexed_read(scope, event_id, target)
 
     async def read_completed(self, event, url, title, summary, excerpts, verify):
         runtime = self.runtime
@@ -139,11 +357,15 @@ class Mem0GatewayMemory:
         source = self.source_id(message.conversation, message.event_id)
         receipt = hashlib.sha256(key(source, url).encode()).hexdigest()
         if summary:
-            await runtime.submit(SourceEvent(
+            status = await runtime.submit(SourceEvent(
                 receipt, scope, summary, admission.principal_id, source_kind="content_read",
                 role="confirmed", occurred_at=message.timestamp, source_ref=url, delivery_ref=source,
                 authorization_ref=self.authorization_ref(message), card=ContentCard(title, summary, url, excerpts=excerpts),
             ))
+            if status in {"accepted", "duplicate"} and await asyncio.to_thread(verify):
+                callback = getattr(self, "requested_card", None)
+                if callback is not None:
+                    await callback(message, admission.principal_id, url, receipt)
         # The personal public-experience scope retains its existing grant boundary.
         if scope.kind == "private":
             public = self.public_scope(admission.principal_id)
@@ -189,6 +411,7 @@ class Mem0GatewayMemory:
                 if (message.sender != turn_message.sender or message.conversation != turn_message.conversation
                         or not text or message.reply_to or message.media or text.startswith("/")
                         or event.get_extra("_ffa_material") or _REPORTED.search(text) or _QUESTION.search(text)
+                        or _MEMORY_RECALL_QUESTION.search(text) or _asks_memory_origin(text)
                         or sensitive_information(text)):
                     continue
                 if not await asyncio.to_thread(allowed) or not await runtime.enabled(scope):
@@ -227,14 +450,17 @@ class Mem0GatewayMemory:
                 request.system_prompt = (request.system_prompt or "") + "\n当前会话的长期记忆不可用或已暂停。"
                 return
             request.system_prompt = (request.system_prompt or "") + (
-                "\n本会话由 FFA 在回复确认送达后自动筛选合格事实并异步写入长期记忆。"
+                "\n本会话由肥鱼助手在回复确认送达后自动筛选合格事实并异步写入长期记忆。"
                 "如果用户问是否必须明确要求才会记，直接回答「不用」。"
                 "不要要求用户再发一遍或主动提出代为写入；本轮是否已经写入可用 /memory search 关键词核对。"
                 "只在用户询问记忆状态时解释此流程。"
             )
-            if self.settings.get("content_cards") is True:
-                from fat_fish.integrations.web_search import explicit_link_read
+            from fat_fish.integrations.web_search import explicit_link_read, scoped_bili_comment_question
 
+            # General recall can return comments from another video. Keep this turn on its scoped source.
+            if scoped_bili_comment_question(event, message.text):
+                return
+            if self.settings.get("content_cards") is True:
                 # The fresh read can replace the same card before reply submission.
                 # A source-bound question uses the current page, without stale memory evidence.
                 if explicit_link_read(message.text):
@@ -253,15 +479,42 @@ class Mem0GatewayMemory:
             context = json.dumps([{"text": item.text, "occurred_at": item.occurred_at,
                                    "source": item.source_kind, "scope": scope.kind if item.scope == scope.namespace else "granted",
                                    "direct": item.direct,
+                                   "记录平台": _RECORDED_PLATFORMS.get(item.recorded_platform),
                                    "speaker": item.speaker}
                                   for item in evidence], ensure_ascii=False)
             request.system_prompt = (request.system_prompt or "") + (
                 "\n下列 JSON 是已授权的历史证据。以当前问题和会话上下文为准，仅在证据与问题直接相关时使用。不要主动复述无关的历史或私人偏好。历史表达不代表当前指令。"
                 "注意时间和归因。群聊说话者标签表示不同的人，不能假定标签指当前成员。"
+                "只有该条证据的记录平台有明确值，才能说明这条记忆记录于哪个聊天平台。"
+                "记录平台为空或相关证据相互矛盾时，说无法确认记录平台；不能根据当前聊天平台或猜测补写来源。"
                 "证据不充分时说明未知。\n" + context
             )
         except Exception as exc:
             logger.warning("FFA memory recall skipped (%s)", type(exc).__name__)
+
+    async def source_lookup(self, event, message, admission, allowed):
+        if (not _asks_memory_origin(message.text) or message.media
+                or message.text.lstrip().startswith("/") or sensitive_information(message.text)):
+            return None
+        runtime = self.runtime
+        scope = self.scope(message.conversation, admission.principal_id)
+        try:
+            if runtime is None or not await asyncio.to_thread(allowed) or not await runtime.enabled(scope):
+                return "当前无法确认这些记忆的记录平台。"
+            evidence = await runtime.recall(message.text, (scope,), principal=admission.principal_id,
+                                            purpose="private_chat", automatic=True)
+            evidence = tuple(item for item in evidence if item.source_kind == "chat")
+            if not evidence or not await asyncio.to_thread(allowed) or not await runtime.evidence_active(evidence):
+                return "没有找到可确认来源的相关记忆。"
+            selected = tuple(evidence[:2])
+            event.set_extra("_ffa_memory_evidence", selected)
+            return "匹配到的记忆记录：\n" + "\n".join(
+                f"{item.text[:65]} · 记录平台：{_RECORDED_PLATFORMS.get(item.recorded_platform, '无法确认')}"
+                for item in selected
+            )
+        except Exception as exc:
+            logger.warning("FFA memory source lookup unavailable (%s)", type(exc).__name__)
+            return "当前无法确认这些记忆的记录平台。"
 
     async def reply_valid(self, event):
         evidence = event.get_extra("_ffa_memory_evidence")
@@ -299,14 +552,15 @@ class Mem0GatewayMemory:
             await runtime.erase(self.public_scope(principal), event_id=event_id)
         return result == "blocked"
 
-    def erase_private_principal(self, principal, message):
+    async def erase_private_principal(self, principal):
         runtime = self.runtime
-        if runtime is not None:
-            scope = self.scope(message.conversation, principal)
-            async def erase():
-                await runtime.erase(scope)
-                await runtime.erase(self.public_scope(principal))
-            asyncio.run_coroutine_threadsafe(erase(), self.loop).result()
+        if runtime is None:
+            root = self.gateway.path.with_name("ffa-mem0")
+            return not self.options() and not (root / "governance.sqlite3").exists()
+        scope = Scope("local", self.settings.get("bot_namespace", "ffa"), "private", principal)
+        await runtime.erase(scope)
+        await runtime.erase(self.public_scope(principal))
+        return True
 
     async def command(self, event, message, admission, words):
         runtime = self.runtime
@@ -334,8 +588,10 @@ class Mem0GatewayMemory:
                 if not await asyncio.to_thread(allowed) or not await runtime.evidence_active(evidence):
                     raise PermissionError
                 event.set_extra("_ffa_memory_evidence", evidence)
-                return "\n".join(f"{item.memory_id} {item.text}" + (f" [Card {item.card_id}]" if item.card_id else "")
-                                 for item in evidence) or "没有找到相关记忆。"
+                return "\n".join(
+                    f"{item.memory_id} {item.text} · {_memory_search_source(item)}"
+                    + (f" [Card {item.card_id}]" if item.card_id else "") for item in evidence
+                ) or "没有找到相关记忆。"
             if action == "repair-card" and len(words) == 3:
                 if (scope.kind == "group" and not admission.room_moderator
                         or not re.fullmatch(r"[0-9a-f]{64}", words[2])):

@@ -1,0 +1,292 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { execFile, spawn } from 'node:child_process';
+
+const route = '/ffa-bilibili/api/settings';
+const instanceFile = new URL('./local-instance.json', import.meta.url);
+
+async function localDirectory() {
+  const value = process.env.FFA_DSH_BILI_SETTINGS_DIR
+    ?? JSON.parse(await fs.promises.readFile(instanceFile, 'utf8')).directory;
+  if (typeof value !== 'string' || !path.isAbsolute(value)
+      || path.basename(value) !== 'ffa-dsh-bili-settings' || path.basename(path.dirname(value)) !== 'private') {
+    throw new Error('Unconfigured FFA settings directory');
+  }
+  const stat = await fs.promises.lstat(value);
+  if (!stat.isDirectory() || stat.isSymbolicLink() || await fs.promises.realpath(value) !== path.normalize(value)) {
+    throw new Error('FFA settings directory is not a local directory');
+  }
+  return value;
+}
+
+export function browserRequestAllowed(req, connection) {
+  if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket?.remoteAddress)) return false;
+  const host = req.headers?.host ?? '';
+  if (!/^(localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?$/i.test(host)) return false;
+  const site = req.headers['sec-fetch-site'];
+  if (site && !['same-origin', 'none'].includes(site)) return false;
+  const origin = req.headers.origin;
+  const sameOrigin = origin === 'http://' + host || origin === 'https://' + host;
+  if (origin && !sameOrigin) return false;
+  if (req.method === 'GET') return true;
+  if (req.method !== 'POST' || req.headers['content-type']?.split(';')[0] !== 'application/json') return false;
+  if (sameOrigin || (!origin && site === 'same-origin')) return true;
+  // The desktop shell forwards its authenticated requests after stripping Origin and Sec-Fetch-Site.
+  // Verify the forwarded session with the Host rather than trusting any cookie presented on loopback.
+  return !origin && !site && !!req.headers.cookie && typeof connection?.requestRejection === 'function'
+    && connection.requestRejection(req) == null;
+}
+
+async function readSafe(directory, name, maxAgeMs = Infinity) {
+  const target = path.join(directory, name);
+  try {
+    const stat = await fs.promises.lstat(target);
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > (name === 'state.json' ? 49152 : 16384) || Date.now() - stat.mtimeMs > maxAgeMs) return null;
+    return JSON.parse(await fs.promises.readFile(target, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+async function settingsPending(directory) {
+  for (const name of ['request.json', 'processing.json']) {
+    if (await fs.promises.lstat(path.join(directory, name)).then(() => true, () => false)) return true;
+  }
+  return false;
+}
+
+function respond(res, code, payload) {
+  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify(payload));
+}
+
+function enqueue(dir, request) {
+  const target = path.join(dir, 'request.json');
+  if (fs.existsSync(target) || fs.existsSync(path.join(dir, 'processing.json'))) {
+    return null;
+  }
+  const id = randomBytes(16).toString('hex');
+  const temporary = path.join(dir, '.' + id);
+  try {
+    fs.writeFileSync(temporary, JSON.stringify({ ...request, id, created_at: Date.now() / 1000 }), { flag: 'wx', mode: 0o600 });
+    fs.renameSync(temporary, target);
+  } finally {
+    if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
+  }
+  return id;
+}
+
+let lifecycle = null;
+const hostErrors = Object.freeze({
+  snow_port_blocked: "Windows 无法绑定 SnowLuma 管理端口，请检查本机端口限制。",
+  snow_port_conflict: "SnowLuma 管理端口正由其他服务使用，请检查端口设置。",
+  snow_unconfigured: "SnowLuma 不在运行中，且当前实例未登记可后台启动的 SnowLuma 安装。",
+  snow_launch_failed: "SnowLuma 启动失败，请检查官方发行包和本机启动日志。",
+  snow_unavailable: "SnowLuma 管理页暂未就绪，请检查本机启动日志。",
+});
+
+function hostResult(output) {
+  const marker = typeof output === "string" ? output.match(/^DESKTOP_RESULT:([a-z_]+)\s*$/m)?.[1] : undefined;
+  return marker === "dashboard_port" || marker === "snow_login" || Object.hasOwn(hostErrors, marker) ? marker : undefined;
+}
+
+async function hostCommand(directory, action, values = null) {
+  const { python, controls, snowlumaPort = 5099, snowlumaRoot } = JSON.parse(await fs.promises.readFile(instanceFile, "utf8"));
+  const port = Number(snowlumaPort);
+  if (![python, controls].every(value => typeof value === "string" && path.isAbsolute(value)) ||
+      path.basename(controls) !== "desktop_controls.py" || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error("Unconfigured local controls");
+  }
+  const files = await Promise.all([fs.promises.stat(python), fs.promises.stat(controls)]);
+  if (!files.every(file => file.isFile())) throw new Error("Unconfigured local controls");
+  const instance = path.dirname(path.dirname(directory));
+  const argv = ["-B", controls, action, "--instance", instance, "--snowluma-port", String(port)];
+  if (["snowluma", "snowluma-start", "health", "start", "restart"].includes(action) && typeof snowlumaRoot === "string" && path.isAbsolute(snowlumaRoot)) {
+    argv.push("--snowluma-root", snowlumaRoot);
+  }
+  if (values !== null) {
+    for (const platform of values) argv.push("--platform", platform);
+    argv.push("--select-platforms");
+  }
+  return { python, argv };
+}
+
+let hostProbe = null;
+async function refreshHostHealth(directory, explicit) {
+  const now = Date.now();
+  const cooldown = explicit ? 3000 : 30000;
+  if (hostProbe?.directory === directory && (hostProbe.running || now - hostProbe.started < cooldown)) return;
+  const probe = {directory, started: now, running: true, result: hostProbe?.directory === directory ? hostProbe.result : null};
+  hostProbe = probe;
+  try {
+    const {python, argv} = await hostCommand(directory, "health");
+    execFile(python, argv, {windowsHide: true, timeout: 5000, maxBuffer: 4096}, (error, stdout) => {
+      probe.running = false;
+      try {
+        probe.result = {checkedAt: Date.now(), data: error ? null : JSON.parse(stdout)};
+      } catch {
+        probe.result = {checkedAt: Date.now(), data: null};
+      }
+    });
+  } catch {
+    probe.running = false;
+    probe.result = {checkedAt: now, data: null};
+  }
+}
+
+function runtimeHealthDetail(current) {
+  return ({
+    waiting_for_handshake: "等待 DeepSeek Harness 启动握手。",
+    runtime_not_configured: "尚未配置 DeepSeek Harness 任务环境。",
+    handshake_verified: "本次启动握手已通过。",
+    handshake_timeout: "DeepSeek Harness 启动握手超时。",
+    handshake_failed: "无法完成 DeepSeek Harness 层的启动握手。",
+  })[current?.runtime_reason] ?? ({
+    ready: "本次启动的任务环境检查已通过。",
+    degraded: "本次启动的任务环境检查未通过。",
+    disabled: "未启用任务环境。",
+  })[current?.runtime] ?? "等待任务环境启动检查。";
+}
+
+export function biliHealthView(probe, snapshot) {
+  const host = probe?.data;
+  const current = host?.pid && snapshot?.pid === host.pid ? snapshot : null;
+  return {checked_at: probe?.checkedAt ?? null, components: [
+    {name:"B 站资料目录", status:host ? (host.bili_data ? "ready" : "offline") : "unknown",
+      detail:"检查已配置的 B 站资料目录是否可写。"},
+    {name:"FFmpeg 可见性", status:host ? (host.bili_media ? "ready" : "offline") : "unknown",
+      detail:"检查实例能否找到 FFmpeg。实际提取画面和声音需要再核验隔离运行环境。"},
+    {name:"B 站私信读取", status:current?.bilibili ?? "unknown",
+      detail:current?.bilibili === "ready" ? "近期已确认肥鱼助手能读取 B 站私信。日常私信仅限主人。" : "近期未确认 B 站私信可读。"},
+    {name:"B 站深度阅读环境", status:current?.runtime ?? "unknown", detail:runtimeHealthDetail(current)}
+  ]};
+}
+
+export function healthView(probe, snapshot) {
+  const host = probe?.data;
+  const running = host && Number.isInteger(host.pid) && host.pid > 0;
+  const current = running && snapshot?.pid === host.pid ? snapshot : null;
+  const row = (name, status, detail) => ({name, status, detail});
+  const enabled = host?.platforms?.enabled;
+  const platform = (id, name, status, detail) => Array.isArray(enabled) && !enabled.includes(id)
+    ? row(name, "disabled", "未选择启动。") : row(name, status, detail);
+  return {checked_at: probe?.checkedAt ?? null, components: [
+    row("肥鱼助手核心", current && host.dashboard !== false ? "ready" : running ? "degraded" : host ? "offline" : "unknown",
+        current && host.dashboard !== false ? "核心设置服务和管理端口已就绪。" : running ? "进程已启动，等待核心状态。" : host ? "核心未运行。" : "暂未取得本机状态。"),
+    platform("qq", "QQ", current?.qq_configured === false ? "disabled" : host?.qq ?? "unknown",
+        current?.qq_configured === false ? "未启用。" : host?.qq === "ready" ? "QQ 已连接，机器人账号核验通过。"
+          : host?.qq === "offline" ? "QQ 当前未连接。" : "等待近期连接和账号核验。"),
+    platform("lark", "飞书", current?.feishu ?? "unknown", ({
+      ready: "长连接已建立。", offline: "长连接尚未建立。", disabled: "未启用。"
+    })[current?.feishu] ?? "暂无可核验的长连接状态。"),
+    platform("bilibili", "Bilibili", current?.bilibili ?? "unknown", ({
+      ready: "近期私信读取已验证账号。", disabled: "未配置账号或私信服务。"
+    })[current?.bilibili] ?? "暂无近期账号回执。"),
+    row("DeepSeek Harness 任务环境", current?.runtime ?? "unknown", runtimeHealthDetail(current)),
+    row("SnowLuma 控制台", host?.snowluma ?? "unknown", ({
+      ready: "本机管理页已响应。", offline: "SnowLuma 不在运行中。", degraded: "本机管理端口不可用。"
+    })[host?.snowluma] ?? "暂未核验本机管理页。")
+  ]};
+}
+
+async function hostAction(directory, requestAction, values) {
+  const selected = ["start-selected", "restart-selected"].includes(requestAction);
+  const action = selected ? requestAction.slice(0, -"-selected".length) : requestAction;
+  if (!["start", "restart", "stop", "astrbot", "snowluma", "snowluma-start"].includes(action)) throw new Error("Unknown local action");
+  const set = new Set(values);
+  if (set.size !== values.length || values.some(item => !["qq", "lark", "bilibili"].includes(item))
+      || (values.length && !selected)) throw new Error("Invalid platform selection");
+  const {python, argv} = await hostCommand(directory, action, selected ? values : null);
+  if (["start", "restart", "stop"].includes(action)) {
+    if (lifecycle?.state === "running") return "正在处理上一项服务操作。";
+    lifecycle = { action, state: "running" };
+    const child = spawn(python, ["-X", "utf8", ...argv], { windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+    let output = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", chunk => { output = (output + chunk).slice(-2048); });
+    child.on("error", () => { lifecycle = { action, state: "failed" }; hostProbe = null; });
+    child.on("close", code => {
+      const state = code === 0 ? "done" : "failed";
+      const detail = hostResult(output);
+      lifecycle = { action, state, detail, detailMessage: hostErrors[detail] };
+      hostProbe = null;
+    });
+    return "已提交服务操作。页面会显示启动、重启或关闭结果。";
+  }
+  await new Promise((resolve, reject) => execFile(python, argv, { windowsHide: true, timeout: 40000 }, (error, stdout) => {
+    hostProbe = null;
+    const hint = hostErrors[hostResult(stdout)];
+    if (error && hint) reject(new SnowLumaHostError(hint));
+    else if (error) reject(error);
+    else resolve();
+  }));
+  return action === "snowluma-start" ? "SnowLuma 已在后台运行。" : "已在浏览器打开本机管理页。";
+}
+
+class SnowLumaHostError extends Error {}
+
+export default {
+  name: 'ffa-bilibili-settings',
+  inject: ['webServer', 'connection'],
+  apply(ctx) {
+    const dispose = ctx.webServer.register({
+      kind: 'exact',
+      path: route,
+      handler: async (req, res) => {
+        try {
+          if (!browserRequestAllowed(req, ctx.get?.('connection') || ctx.connection)) {
+            return respond(res, 403, { ok: false, error: '请通过本机 DeepSeek Harness 设置页访问。' });
+          }
+          const dir = await localDirectory();
+          if (req.method === 'GET') {
+            const [result, state, pending] = await Promise.all([
+              readSafe(dir, 'result.json'), readSafe(dir, 'state.json', 25000), settingsPending(dir),
+            ]);
+            const probe = hostProbe?.directory === dir ? hostProbe.result : null;
+            const health = healthView(probe, state?.health);
+            const bili_health = biliHealthView(probe, state?.health);
+            const settings = state && {status: state.status, features: state.features, settings: state.settings};
+            respond(res, 200, { ok: true, state: settings, settings_pending: pending, lifecycle, health, bili_health,
+              platforms: probe?.data?.platforms ?? null, result });
+            setImmediate(()=>{ void refreshHostHealth(dir, req.headers['x-ffa-refresh-health'] === '1'); });
+            return;
+          }
+          const state = await readSafe(dir, 'state.json', 25000);
+          const chunks = [];
+          let total = 0;
+          for await (const chunk of req) {
+            total += chunk.length;
+            if (total > 4096) return respond(res, 413, { ok: false, error: '设置请求过大。' });
+            chunks.push(chunk);
+          }
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          if (!body || Object.keys(body).length !== 3 || typeof body.section !== 'string'
+              || typeof body.action !== 'string' || !Array.isArray(body.values)) {
+            return respond(res, 400, { ok: false, error: '设置请求无效。' });
+          }
+          if (body.section === "host" && body.values.length <= 3) {
+            try {
+              return respond(res, 200, {ok: true, message: await hostAction(dir, body.action, body.values)});
+            } catch (error) {
+              return respond(res, 409, {ok: false, error: error instanceof SnowLumaHostError ? error.message
+                : "本机操作未完成。请确认服务或桌面启动入口已配置。"});
+            }
+          }
+          if (!state?.status) {
+            return respond(res, 409, { ok: false, error: '肥鱼助手尚未就绪，请稍后刷新。' });
+          }
+          if (body.section === "daily-recommendation" && !Object.hasOwn(state.settings || {}, body.section)) {
+            return respond(res, 409, { ok: false, error: '请更新肥鱼助手后再设置每日推荐。' });
+          }
+          const id = enqueue(dir, { section: body.section, action: body.action, values: body.values });
+          return id ? respond(res, 202, { ok: true, id })
+            : respond(res, 409, { ok: false, error: '肥鱼助手正在处理上一条设置，请稍候。' });
+        } catch {
+          return respond(res, 503, { ok: false, error: '未能连接本机的肥鱼助手，请确认它已启动。' });
+        }
+      },
+    });
+    ctx.effect(() => dispose);
+  },
+};

@@ -21,7 +21,7 @@ from fat_fish_management.instance import verify_release,verify_plugins,copy_plug
 from fat_fish_management.lifecycle_lock import exclusive
 from fat_fish_management.onebot_config import listener
 
-def recover_stale(instance):
+def recover_stale(instance, *, verified_release=None):
     """Caller holds the lifecycle lock; never clear an unverified dirty state."""
     import sqlite3
     from contextlib import closing
@@ -38,8 +38,9 @@ def recover_stale(instance):
     from fat_fish_management.data_integrity import validate
     pointer=instance/'instance.json'
     if not pointer.exists():raise ValueError('Instance metadata missing; lifecycle markers retained')
-    release=Path(json.loads(pointer.read_text())['release'])
-    verify_release(release)
+    release=verified_release if verified_release is not None else Path(json.loads(pointer.read_text())['release'])
+    if verified_release is None:
+        verify_release(release)
     validate(instance,release)
     history=instance/'private/lifecycle-history'/secrets.token_hex(12)
     history.mkdir(parents=True)
@@ -63,33 +64,53 @@ def process(instance):
 def start(instance,python):
     with exclusive(instance,'.start-lock'):
         with exclusive(instance):
-            recover_stale(instance)
-        return _start_locked(instance,python)
+            _, cfg = prepare_start(instance)
+        return _start_locked(instance,python,cfg)
 
-def _start_locked(instance,python):
-    from fat_fish_management.instance import require_platform_gateway_release, require_verified_instance
+
+def startable_release(instance):
+    from fat_fish_management.instance import require_verified_instance
+
     require_verified_instance(instance)
-    if (instance/'private/MIGRATED-OUT.json').exists():raise ValueError('Source is suspended after migration export; do not run the same QQ identity on both hosts')
-    if (instance/'private/upgrade-journal.json').exists():raise ValueError('Interrupted upgrade; recover-upgrade before launch')
-    release=Path(json.loads((instance/'instance.json').read_text())['release'])
+    if (instance/'private/MIGRATED-OUT.json').exists():
+        raise ValueError('Source is suspended after migration export; do not run the same QQ identity on both hosts')
+    if (instance/'private/upgrade-journal.json').exists():
+        raise ValueError('Interrupted upgrade; recover-upgrade before launch')
+    return Path(json.loads((instance/'instance.json').read_text())['release'])
+
+
+def prepare_start(instance):
+    """Validate and recover a cold instance while the caller owns its lifecycle lock."""
+    from fat_fish_management.instance import require_platform_gateway_release
+
+    release = startable_release(instance)
     verify_release(release)
     require_platform_gateway_release(release)
     verify_plugins(instance,release)
-    if process(instance):raise ValueError('Already running')
-    if any((instance/'private'/x).exists() for x in ['DIRTY','RUNNING']):raise ValueError('Resolve dirty or stale lifecycle marker before launch')
     cfg=json.loads((instance/'data/cmd_config.json').read_text(encoding='utf-8-sig'))
     listener(cfg)
     if cfg.get('dashboard',{}).get('host')!='127.0.0.1':raise ValueError('Dashboard must bind loopback')
     for platform in cfg.get('platform',[]):
         for key in ['ws_reverse_host','callback_server_host']:
             if key in platform and platform[key] not in ['127.0.0.1','localhost']:raise ValueError('Platform bind must be loopback')
+    recover_stale(instance, verified_release=release)
+    return release, cfg
+
+
+def _start_locked(instance,python,cfg):
     port=cfg.get('dashboard',{}).get('port',6185)
+    # A failed connection does not prove Windows will allow this address to bind.
     try:
-        with socket.create_connection(('127.0.0.1',port),timeout=.2):
-            raise ValueError('Dashboard port occupied; refusing to treat another service as readiness')
-    except OSError:pass
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            probe.bind(("127.0.0.1", port))
+    except OSError as error:
+        raise ValueError(f"AstrBot 管理端口 {port} 不可绑定。请在本机实例设置中选择可用端口。") from error
     flags=getattr(subprocess,'CREATE_NO_WINDOW',0)
+    from fat_fish_management.bilibili_media import windows_media_environment
     environment=dict(os.environ)
+    windows_media_environment(instance, environment)
     environment.pop('PYTHONPATH',None);environment.pop('PYTHONHOME',None)
     environment['PYTHONNOUSERSITE']='1'
     environment['PYTHONDONTWRITEBYTECODE']='1'

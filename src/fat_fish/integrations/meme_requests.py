@@ -78,7 +78,7 @@ def expose_requested_catalog(context, event, request, state=None):
         request.system_prompt = (request.system_prompt or '') + '\n本轮表情库中没有可发送的图片，请明确说明，不能声称已发送。'
         return False
     request.system_prompt = (request.system_prompt or '') + (
-        '\n[FFA：本轮用户明确索要表情包]\n'
+        '\n[肥鱼助手：本轮用户明确索要表情包]\n'
         '以下分类已核对确有现成图片，Meme Manager能通过AstrBot发送，'
         '无需你创建或寻找本地文件。请选一个符合本轮用户要求的分类，'
         '在回复末尾独占一行输出 &&分类键&&（分类键必须原样取自下表）。'

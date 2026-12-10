@@ -1,5 +1,6 @@
 """Contract tests for the AstrBot boundary; runtime/model integration is tested separately."""
 import asyncio
+import json
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -89,6 +90,45 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("memorize_long_term_memory", request.system_prompt)
         self.assertIn("自动筛选合格事实", request.system_prompt)
 
+    async def test_memory_attribution_is_independent_of_the_current_chat(self):
+        from dataclasses import replace
+
+        event = self.event("我在哪个平台说的？", platform="qq")
+        message = event.get_extra("_ffa_message_event")
+        scope = self.bridge.scope(message.conversation, "principal")
+        original_recall = self.bridge.runtime.recall
+        legacy, = await original_recall(message.text, (scope,))
+        bili = replace(legacy, memory_id="bili", recorded_platform="bilibili")
+        inferred = replace(legacy, memory_id="inferred", direct=False, extraction_platform="qq")
+
+        async def recall(*args, **kwargs):
+            return [legacy, bili, inferred]
+
+        self.bridge.runtime.recall = recall
+        request = SimpleNamespace(system_prompt="")
+        await self.bridge.augment(event, request)
+        evidence = json.loads(request.system_prompt.splitlines()[-1])
+        self.assertEqual([row["记录平台"] for row in evidence], [None, "B 站", None])
+        self.assertIn("不能根据当前聊天平台", request.system_prompt)
+        response = await self.bridge.command(event, message, event.get_extra("_ffa_platform_admission"),
+                                             ["/memory", "search", "桂花茶"])
+        self.assertIn("记录平台：B 站", response)
+        self.assertIn("记录平台：无法确认", response)
+        self.assertIn("提炼记录平台：QQ", response)
+        question = self.event("请分别说明这些记忆在哪个平台记录。")
+        query = question.get_extra("_ffa_message_event")
+        lookup = await self.bridge.source_lookup(question, query, question.get_extra("_ffa_platform_admission"),
+                                                 lambda: True)
+        self.assertIn("记录平台：无法确认", lookup)
+        self.assertIn("记录平台：B 站", lookup)
+        self.assertNotIn("记录平台：QQ", lookup)
+        unrelated = self.event("这段视频在哪个平台记录？")
+        self.assertIsNone(await self.bridge.source_lookup(unrelated, unrelated.get_extra("_ffa_message_event"),
+                                                        unrelated.get_extra("_ffa_platform_admission"), lambda: True))
+        await self.bridge.sent(self.event("我在 QQ 告诉过你的验收代号是什么？请再说一句。"))
+        await self.bridge.sent(question)
+        self.assertEqual(self.bridge.runtime.events, [])
+
     async def test_revoked_evidence_blocks_later_send(self):
         event = self.event("我喜欢什么")
         request = SimpleNamespace(system_prompt="")
@@ -107,8 +147,164 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(event.get_extra("_ffa_memory_evidence"))
         self.assertTrue(await self.bridge.reply_valid(event))
 
+    async def test_current_bilibili_comments_exclude_general_memory_recall(self):
+        from unittest.mock import AsyncMock
+
+        self.bridge.runtime.recall = AsyncMock(wraps=self.bridge.runtime.recall)
+        cases = (
+            "https://www.bilibili.com/video/BV1QUW46oEHM\n我说的事这个视频的评论区",
+            "再看看呢，评论区都在讨论什么",
+        )
+        for question in cases:
+            with self.subTest(question=question):
+                event = self.event(question)
+                request = SimpleNamespace(system_prompt="当前人格")
+                await self.bridge.augment(event, request)
+                self.assertIn("当前人格", request.system_prompt)
+                self.assertFalse(event.get_extra("_ffa_memory_evidence"))
+        self.bridge.runtime.recall.assert_not_awaited()
+
+        ordinary = self.event("我喜欢喝什么茶")
+        request = SimpleNamespace(system_prompt="")
+        await self.bridge.augment(ordinary, request)
+        self.bridge.runtime.recall.assert_awaited_once()
+        self.assertIn("桂花茶", request.system_prompt)
+
+    async def test_verified_interaction_uses_public_bot_subject_and_current_source(self):
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.core.identity import Role
+
+        message = self.event("公开回复").get_extra("_ffa_message_event")
+        self.bridge.settings["content_cards"] = True
+        current = SimpleNamespace(principal_id="principal", role=Role.OWNER)
+        permissions = SimpleNamespace(conversation=lambda *_: current)
+        self.bridge.gateway.communication = lambda: SimpleNamespace(permissions=permissions)
+        self.bridge.options = lambda: {"content_cards": True}
+        runtime = SimpleNamespace(enabled=AsyncMock(return_value=True), submit=AsyncMock(return_value="accepted"))
+        url = "https://www.bilibili.com/opus/1234"
+        origin = self.bridge.authorization_ref(message)
+        args = runtime, "op", "principal", url, origin, "60", "42", 100, True
+        with patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}):
+            self.assertEqual(await self.bridge._record_publication_experience(*args), "accepted")
+            item = runtime.submit.await_args.args[0]
+            self.assertEqual((item.scope.kind, item.principal, item.source_kind),
+                             ("public", self.bridge.bot_experience_subject("42"), "public_activity"))
+            self.assertEqual(item.source_ref, url)
+            self.assertIsNone(item.card)
+            self.assertIn("公开回复", item.text)
+            current.role = Role.MEMBER
+            self.assertEqual(await self.bridge._record_publication_experience(*args), "denied")
+        runtime.submit.assert_awaited_once()
+
+    async def test_bili_feedback_only_submits_private_explicit_content_evidence(self):
+        message = self.event("这条片子很好").get_extra("_ffa_message_event")
+        group = self.event("这条片子很好", group=True).get_extra("_ffa_message_event")
+        url = "https://www.bilibili.com/video/BV1xx411c7mD?from=test"
+        self.assertEqual(await self.bridge.record_content_feedback(
+            message, "principal", url, message.text, lambda: False), "disabled")
+        self.assertEqual(await self.bridge.record_content_feedback(
+            group, "principal", url, group.text, lambda: True), "invalid")
+        await self.bridge.record_content_feedback(message, "principal", url, message.text, lambda: True)
+        item, = self.bridge.runtime.events
+        self.assertEqual((item.scope.kind, item.scope.owner, item.source_kind), ("private", "principal", "content_feedback"))
+        self.assertEqual(item.source_ref, "https://www.bilibili.com/video/BV1xx411c7mD")
+        self.assertEqual(item.text, message.text)
+        self.assertIsNone(item.card)
+
     async def test_auth_change_skips_capture(self):
         event = self.event("我喜欢桂花茶")
         event.set_extra("_ffa_platform_authorize", lambda: False)
         await self.bridge.sent(event)
         self.assertEqual(self.bridge.runtime.events, [])
+
+    async def test_bot_read_card_has_independent_subject_and_no_user_recall_grant(self):
+        import tempfile
+        from unittest.mock import ANY, AsyncMock, patch
+        from fat_fish.core.identity import Role
+        from fat_fish.memory.runtime import MemoryRuntime
+        from fat_fish.tasks.owner_reads import MIN_EXPLORATION_VIDEO_VIEWS, OwnerReadTasks
+        from test_mem0_runtime import FaultBackend
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}):
+            root = Path(folder)
+            (root / "ffa-mem0.json").write_text('{"enabled":true,"content_cards":true}', encoding="utf-8")
+            current = SimpleNamespace(principal_id="principal", role=Role.OWNER)
+            permissions = SimpleNamespace(conversation=lambda *_: current)
+            self.bridge.gateway.path = root / "instance"
+            self.bridge.gateway.communication = lambda: SimpleNamespace(permissions=permissions)
+            self.bridge.settings = self.bridge.options()
+            self.bridge.runtime = runtime = MemoryRuntime(root / "memory.db", FaultBackend,
+                                                           authorize_source=self.bridge.authorize_source)
+            await runtime.start()
+            try:
+                message = self.event("/bili explore").get_extra("_ffa_message_event")
+                doc = {"origin": "bot_exploration", "status": "complete", "metadata": {"title": "公开素材"},
+                       "reading_mode": "public_subtitles", "authentication": "anonymous",
+                       "summary": {"status": "generated", "text": (
+                           "**公开证据摘要**\n- **来源**：https://www.bilibili.com/video/BV1FAke00000\n"
+                           "**正文内容要点**：**字幕描述**了一段太空漫游。\n- **范围**：未核验画面。"
+                       )},
+                       "source": {"kind": "video", "native_id": "BV1FAke00000",
+                                  "url": "https://www.bilibili.com/video/BV1FAke00000"}}
+
+                async def allowed():
+                    return True
+
+                self.assertEqual(await self.bridge.exploration_completed(message, "principal", "partial",
+                                       {**doc, "status": "partial"}, allowed), "insufficient_evidence")
+                self.assertEqual(await self.bridge.exploration_completed(message, "principal", "no-summary",
+                                       {**doc, "summary": {"status": "unavailable"}}, allowed), "insufficient_evidence")
+                settings = {"global_features": {"webresearch": True}, "external_interests": {
+                    "bot": {"42": {"enabled": True, "revision": 3, "topics": {"公开素材": {}}}},
+                }}
+                provider_read = AsyncMock(return_value=({
+                    key: value for key, value in doc.items() if key not in {"origin", "summary"}
+                }, None))
+                summarize = AsyncMock(return_value=doc["summary"])
+                tasks = OwnerReadTasks(
+                    root / "queue.db", lambda: SimpleNamespace(authorize=lambda _: current), lambda: settings,
+                    summarizer=SimpleNamespace(choose=AsyncMock(), summarize=summarize),
+                    memory_handoff=self.bridge.exploration_completed,
+                )
+                with patch("fat_fish.tasks.owner_reads.read_video_play_count",
+                           AsyncMock(return_value=MIN_EXPLORATION_VIDEO_VIEWS)), patch(
+                    "fat_fish.integrations.bili_chat_video.video_overview", provider_read
+                ):
+                    ident = tasks.submit_exploration(message, "principal", doc["source"]["url"])
+                    for _ in range(3):
+                        self.assertTrue(await tasks.scheduler.executor.run_once())
+                    outcome = tasks.status(message, "principal", ident)
+                self.assertEqual(outcome["result"]["experience"], "accepted")
+                provider_read.assert_awaited_once_with(doc["source"]["url"], account_reads=False, authorize=ANY)
+                summarize.assert_awaited_once()
+                bot = self.bridge.bot_experience_subject("42")
+                bot_scope = self.bridge.public_scope(bot)
+                self.assertNotEqual(bot_scope, self.bridge.public_scope("principal"))
+                for _ in range(100):
+                    hits = await runtime.recall("公开素材", (bot_scope,))
+                    if hits:
+                        break
+                    await asyncio.sleep(.02)
+                self.assertTrue(hits and hits[0].card_id)
+                self.assertIn("公开字幕", hits[0].text)
+                self.assertIn("未核验画面、音频", hits[0].text)
+                completed = hits[0].occurred_at
+                today = await self.bridge.daily_bot_readings("42", completed - 120, completed + 120)
+                previous_day = await self.bridge.daily_bot_readings("42", completed - 240, completed - 120)
+                self.assertEqual([row.card_id for row in today], [hits[0].card_id])
+                self.assertEqual(previous_day, ())
+                fit = await self.bridge.recommend_read_experiences("42", ("公开素材",))
+                self.assertEqual(fit[0][0], doc["source"]["url"])
+                self.assertEqual(fit[0][2].synopsis, "字幕描述了一段太空漫游。")
+                self.assertEqual(await self.bridge.recommend_read_experiences("42", ("其他主题",)), ())
+                self.assertEqual(await self.bridge.recommend_read_experiences(
+                    "42", ("公开素材",), required_card=(fit[0][0], fit[0][2].event_id)), fit)
+                self.assertEqual(await self.bridge.recommend_read_experiences(
+                    "42", ("公开素材",), required_card=(fit[0][0], "previous-reading")), ())
+                user = self.bridge.scope(message.conversation, "principal")
+                self.assertEqual(await runtime.recall("公开素材", (user,), principal="principal",
+                                                      purpose="private_chat"), [])
+                current.role = Role.MEMBER
+                self.assertFalse(await runtime.evidence_active(hits))
+            finally:
+                await runtime.close()

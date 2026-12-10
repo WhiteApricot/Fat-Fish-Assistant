@@ -2,21 +2,25 @@
 import asyncio
 from functools import partial
 import logging
+import json
 import sqlite3
 import time
 from dataclasses import dataclass, field
 from typing import Protocol
 
 from fat_fish.communication.model import (
-    Account, AdapterManifest, Capability, ChatKind, Conversation, NotSubmitted, Outgoing, ProviderId, identifier,
+    Account, AdapterManifest, Capability, ChatKind, Conversation, DeliveryRejected, NativeReplyReceipt,
+    NotSubmitted, Outgoing, ProviderId, SINGLE_INSTANCE_PLATFORMS, identifier,
 )
 from fat_fish.communication.reply_outbox import ReplyOutbox
+from fat_fish.core.identity import PlatformAccountAlreadyLinked, Role
 from fat_fish.gateway.dedup import SeenMessages
 from fat_fish.gateway.claim_checkpoint import ClaimLedgerBusy
 from fat_fish.permissions.service import PermissionService
 
 
 logger = logging.getLogger(__name__)
+IDENTITY_VERIFIED = "账号验证已完成。"
 
 
 class CommunicationProvider(Protocol):
@@ -27,7 +31,7 @@ class CommunicationProvider(Protocol):
     async def start(self): ...
     async def stop(self): ...
     async def healthy(self) -> bool: ...
-    async def send_checked(self, target: Conversation, message: Outgoing, allowed) -> None: ...
+    async def send_checked(self, target: Conversation, message: Outgoing, allowed) -> NativeReplyReceipt | None: ...
 
 
 @dataclass
@@ -44,7 +48,7 @@ class Connection:
 
 
 class CommunicationRuntime:
-    def __init__(self, identities, dedup_path, *, on_delivery=None, on_retraction=None):
+    def __init__(self, identities, dedup_path, *, on_delivery=None, on_retraction=None, on_context_delivery=None):
         self.identities = identities
         self.permissions = PermissionService(identities)
         self.seen = SeenMessages(dedup_path)
@@ -53,8 +57,10 @@ class CommunicationRuntime:
         self._replies_recovered = False
         self._active_native_replies = set()
         self.connections = {}
+        self.identity_binding_routes = {}
         self.on_delivery = on_delivery
         self.on_retraction = on_retraction
+        self.on_context_delivery = on_context_delivery
         self._inflight = set()
         self._claim_slots = asyncio.Semaphore(32)
         self._settlement_slots = asyncio.Semaphore(16)
@@ -78,17 +84,27 @@ class CommunicationRuntime:
                 return True
             if slot.state == "stop_failed":
                 return False
+            if address.platform in SINGLE_INSTANCE_PLATFORMS and any(
+                    other.platform == address.platform and other != address
+                    and connection.state in {"starting", "running", "stop_failed"}
+                    for other, connection in self.connections.items()):
+                logger.warning("Another provider instance is active for platform %s", address.platform)
+                return False
+            slot.state = "starting"
             try:
                 slot.start_attempts += 1
                 await slot.provider.start()
             except (Exception, asyncio.CancelledError) as exc:
-                slot.state = "start_failed"
                 slot.last_error = type(exc).__name__
                 try:
                     await slot.provider.stop()
-                except Exception as cleanup_error:
+                except (Exception, asyncio.CancelledError) as cleanup_error:
                     slot.state = "stop_failed"
                     logger.warning("FFA provider startup cleanup failed (%s)", type(cleanup_error).__name__)
+                    if isinstance(cleanup_error, asyncio.CancelledError):
+                        raise
+                else:
+                    slot.state = "start_failed"
                 if isinstance(exc, asyncio.CancelledError):
                     raise
                 logger.warning("FFA provider start failed (%s)", type(exc).__name__)
@@ -266,6 +282,90 @@ class CommunicationRuntime:
                 return None
             return await submit()
 
+    def scoped_identity_invitation(self, event, admission, target, context, available, eligible, action, *, ttl=300):
+        """Manage an exact-account challenge for a transport that polls specific peers."""
+        current = self.authorize(event)
+        if (event.conversation.kind is not ChatKind.PRIVATE or event.media or event.reply_to
+                or current is None or current.principal_id != admission.principal_id
+                or current.role < Role.MEMBER or target.provider.platform == event.sender.provider.platform
+                or not available()):
+            raise PermissionError("Binding account or route is no longer admitted")
+        actor = event.sender
+        if action == "cancel":
+            return ("已取消此账号的待验证绑定。"
+                    if self.identities.cancel_scoped_invitation(actor, target, context)
+                    else "当前没有这项待验证绑定。"), None
+        previous = self.identities.principal_id(target)
+        if previous == current.principal_id:
+            return "该账号已验证并关联到当前身份。", None
+        if action == "status":
+            return "该账号尚未关联到当前身份。", None
+        if previous is not None or not eligible():
+            return "该账号已有身份或业务授权，请先在原渠道解除关联或请主人撤权。", None
+        try:
+            return None, self.identities.invite(actor, actor, target, context=context, ttl=ttl)
+        except PlatformAccountAlreadyLinked:
+            return f"你已绑定该平台的账号，请先用 /unlink {target.provider.platform} 解除原绑定。", None
+
+    async def confirm_identity_proof(self, account, bot, context, digest, occurred, *, available, acknowledge):
+        """Consume a verified private-transport proof and durably queue its receipt."""
+        slot = self.connections.get(account.provider)
+        if slot is None:
+            raise PermissionError("Identity transport unavailable")
+
+        async with slot.lock:
+            await asyncio.to_thread(
+                self.identities.confirm_scoped_invitation, account, digest, context, occurred,
+                authorize=lambda: slot.enabled and slot.provider.bot == bot and available(),
+                acknowledge=acknowledge)
+
+    async def send_binding_receipts(self, provider, bot, context, *, available, receipt):
+        slot = self.connections.get(provider)
+        if slot is None:
+            return
+        async with slot.lock:
+            if not slot.enabled or slot.provider.bot != bot:
+                return
+            for ident, address in await asyncio.to_thread(self.identities.pending_binding_receipts, context):
+                platform, instance, subject = json.loads(address)
+                account = Account(ProviderId(platform, instance), subject)
+                if account.provider != provider:
+                    continue
+                await self._send_binding_receipt(ident, account, context, available, receipt)
+
+    async def _send_binding_receipt(self, ident, account, context, available, receipt):
+        async def allowed():
+            return (available(account.subject)
+                    and await asyncio.to_thread(self.identities.binding_receipt_allowed, ident, account, context))
+
+        scope = "identity-binding-receipt"
+        claimed = await self._ledger_retry(self._claim_slots, self.seen.begin_delivery, scope, ident)
+        if not claimed:
+            # An earlier process may have submitted the message after claiming it.
+            if await asyncio.to_thread(self.seen.delivery, scope, ident) == "processing":
+                await self._ledger_retry(self._settlement_slots, self.seen.finish_delivery, scope, ident, "unknown")
+            await asyncio.to_thread(self.identities.finish_binding_receipt, ident)
+            return
+        state = "unknown"
+        try:
+            if await allowed():
+                state = "completed" if await receipt(account, "【系统】" + IDENTITY_VERIFIED, allowed) else "unknown"
+            else:
+                state = "terminal"
+        except NotSubmitted:
+            state = "terminal"
+        except (OSError, ValueError):
+            logger.info("Private identity receipt unavailable")
+        finally:
+            await self._ledger_retry(self._settlement_slots, self.seen.finish_delivery, scope, ident, state)
+        await asyncio.to_thread(self.identities.finish_binding_receipt, ident)
+        if state == "completed" and self.on_context_delivery is not None:
+            slot = self.connections.get(account.provider)
+            principal, role = await asyncio.to_thread(self.identities.resolve_principal, account)
+            if slot is not None and principal and role is not Role.BLOCKED:
+                room = Conversation(account.provider, slot.provider.bot, ChatKind.PRIVATE, account.subject, account.subject)
+                self.record_context_delivery(principal, room, IDENTITY_VERIFIED)
+
     async def recover_replies(self):
         async with self._reply_recovery_lock:
             if not self._replies_recovered:
@@ -291,7 +391,7 @@ class CommunicationRuntime:
             await asyncio.to_thread(self.reply_outbox.remove, scope, operation)
 
     async def reply(self, event, admission, sequence, submit, *, check_on_submit=False,
-                    ready=None, commit=None, after_submit=None, persistent=False):
+                    ready=None, commit=None, after_submit=None, verify_receipt=None, persistent=False):
         """Dispatch a native envelope without losing its media or quote information."""
         scope = "reply:" + event.conversation.storage_key
         operation = event.event_id + ":" + str(sequence)
@@ -303,13 +403,14 @@ class CommunicationRuntime:
             self._active_native_replies.add(key)
         try:
             return await self._reply(event, admission, scope, operation, submit, check_on_submit=check_on_submit,
-                                     ready=ready, commit=commit, after_submit=after_submit, persistent=persistent)
+                                     ready=ready, commit=commit, after_submit=after_submit,
+                                     verify_receipt=verify_receipt, persistent=persistent)
         finally:
             if persistent:
                 self._active_native_replies.discard(key)
 
     async def _reply(self, event, admission, scope, operation, submit, *, check_on_submit, ready, commit,
-                     after_submit, persistent):
+                     after_submit, verify_receipt, persistent):
         target = event.conversation
         slot = self.connections[target.provider]
         claim = asyncio.create_task(self._ledger_retry(
@@ -375,6 +476,9 @@ class CommunicationRuntime:
                         submitted = True
                         break
             result = await submit(authorize)
+        except DeliveryRejected:
+            await settle("rejected")
+            raise
         except BaseException:
             if reserved and submitted:
                 await settle("uncertain")
@@ -384,7 +488,9 @@ class CommunicationRuntime:
                 slot.state = "unhealthy"
             raise
         receipt = None
-        if submitted and isinstance(result, dict):
+        if submitted and isinstance(result, NativeReplyReceipt):
+            receipt = result.message_id
+        elif submitted and isinstance(result, dict):
             data = result.get("data", result)
             if isinstance(data, dict):
                 value = data.get("message_id")
@@ -392,14 +498,25 @@ class CommunicationRuntime:
                     receipt = str(value)[:128]
         state = "retryable"
         if submitted:
-            state = ("uncertain" if reserved else "unknown") if result is False else "submitted"
+            unverified = result is False or isinstance(result, NativeReplyReceipt) and not result.verified
+            state = ("uncertain" if reserved else "unknown") if unverified else "submitted"
         await settle(state, receipt=receipt)
+        if (state == "uncertain" and isinstance(result, NativeReplyReceipt) and verify_receipt is not None
+                and await verify_receipt(result)):
+            current = await asyncio.to_thread(self.authorize, event)
+            if current is not None and current.principal_id == admission.principal_id:
+                verified = await self._ledger_retry(
+                    self._settlement_slots, self.seen.finish_delivery, scope, operation, "submitted",
+                    expected="uncertain", receipt=receipt,
+                )
+                if verified:
+                    result = NativeReplyReceipt(receipt, True)
         if after_submit is not None:
             await after_submit(result)
         return result
 
     async def send(self, actor: Account, target: Conversation, message: Outgoing, operation_id, *,
-                   proactive=False, recheck=None):
+                   proactive=False, recheck=None, after_submit=None):
         identifier(operation_id)
         slot = self.connections.get(target.provider)
         if not slot:
@@ -440,9 +557,12 @@ class CommunicationRuntime:
             claimed = scope, operation_id
             self._inflight.add(claimed)
             try:
-                await checked(target, message, before_submit)
+                receipt = await checked(target, message, before_submit)
                 if not authorized:
                     raise RuntimeError("Provider returned without a successful submission check")
+            except DeliveryRejected:
+                self.seen.finish_delivery(scope, operation_id, "rejected")
+                raise
             except NotSubmitted:
                 self.seen.finish_delivery(scope, operation_id, "unknown" if authorized else "retryable")
                 raise
@@ -452,13 +572,26 @@ class CommunicationRuntime:
                 raise
             finally:
                 self._inflight.discard(claimed)
-            self.seen.finish_delivery(scope, operation_id, "submitted")
+            native = receipt if isinstance(receipt, NativeReplyReceipt) and receipt.verified else None
+            recorded = self.seen.finish_delivery(scope, operation_id, "submitted",
+                                                receipt=native.message_id if native else None)
+        if recorded:
+            self.record_context_delivery(admission.principal_id, target, message)
+            if after_submit is not None and native is not None:
+                after_submit(native)
         if self.on_delivery is not None:
             try:
                 await self.on_delivery(self, actor, target, operation_id, proactive=proactive)
             except Exception as exc:
                 logger.warning("FFA delivery evidence skipped (%s)", type(exc).__name__)
         return True
+
+    def record_context_delivery(self, principal, room, message):
+        if self.on_context_delivery is not None:
+            try:
+                self.on_context_delivery(principal, room, message)
+            except Exception as exc:
+                logger.warning("FFA conversation receipt context skipped (%s)", type(exc).__name__)
 
     async def ready_for_push(self, target):
         slot = self.connections.get(target.provider)

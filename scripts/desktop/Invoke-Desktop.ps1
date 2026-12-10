@@ -256,7 +256,7 @@ try{
   Write-Host '迁移向导：1 迁出当前肥鱼助手；2 从迁移包导入（目标不能已有实例）。'
   $choice=ReadInput '请选择 1 或 2'
   if($choice -eq '1'){
-   if((ReadInput '请先通过官方渠道停止 SnowLuma。迁出会停止 FFA 受管服务并暂停源实例。继续请输入 YES') -cne 'YES'){throw '已取消迁出'}
+   if((ReadInput '请先通过官方渠道停止 SnowLuma。迁出会停止肥鱼助手的受管服务并暂停源实例。继续请输入 YES') -cne 'YES'){throw '已取消迁出'}
    $dialog=New-Object Windows.Forms.SaveFileDialog
    $dialog.Filter='肥鱼助手加密迁移包 (*.ffa.zip)|*.ffa.zip';$dialog.FileName='Fat-Fish-Assistant-Migration-'+(Get-Date -Format 'yyyy-MM-dd')+'.ffa.zip'
    try{if($dialog.ShowDialog() -ne 'OK'){throw '已取消保存'};$destination=$dialog.FileName}finally{$dialog.Dispose()}
@@ -294,7 +294,7 @@ try{
  }
  if(-not(Test-Path -LiteralPath (Join-Path $root '.ffa-managed.json'))){throw '未找到已注册安装，请先双击安装脚本。'}
  Launch
- Write-Host '按 Ctrl+C 停止 FFA 受管服务。SnowLuma 请在官方界面单独停止。'
+ Write-Host '按 Ctrl+C 停止肥鱼助手的受管服务。SnowLuma 请在官方界面单独停止。'
  while($true){CheckCancel;Start-Sleep -Milliseconds 100}
 }catch [OperationCanceledException]{
  Write-Host '正在停止全部服务……'

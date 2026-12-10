@@ -1,0 +1,21 @@
+{
+  "name": "ffa-bilibili-settings",
+  "version": "0.1.0",
+  "description": "肥鱼助手的 DeepSeek Harness 桌面端 Bilibili 设置",
+  "type": "module",
+  "main": "./server.mjs",
+  "exports": {
+    ".": "./server.mjs",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [],
+      "platform": "web"
+    }
+  }
+}

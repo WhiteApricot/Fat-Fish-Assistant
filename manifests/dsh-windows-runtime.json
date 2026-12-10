@@ -1,0 +1,8 @@
+{
+  "version": "0.2.2-rc.5",
+  "platform": "windows-x64",
+  "source": "https://www.deepseek.com/zh/download/",
+  "publisher": "Hangzhou DeepSeek Artificial Intelligence Co., Ltd.",
+  "launcher_sha256": "7be9130b68bbf9e19ab30ae7e388fe08a090632b901bd2b0af1099a537263e71",
+  "asar_sha256": "83056cd15d2bd3d42c076362dfb07d2c4b920d579f1c374680dd34bbf2a2877d"
+}

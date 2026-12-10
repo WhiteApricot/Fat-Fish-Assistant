@@ -3,6 +3,7 @@ from unittest.mock import patch
 import json
 from pathlib import Path
 import tempfile
+import sqlite3
 import threading
 import unittest
 
@@ -72,6 +73,91 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
         await self.runtime.close()
         self.temp.cleanup()
 
+    async def test_public_card_snapshot_retries_only_sqlite_locks(self):
+        from contextlib import contextmanager
+
+        scope = Scope("tenant", "bot", "public", "public-bot")
+        runtime = MemoryRuntime(Path(self.temp.name) / "snapshot.sqlite", lambda: self.backend)
+        runtime._init()
+        runtime.backend = self.backend
+        original = runtime._db
+        failures = iter((sqlite3.SQLITE_BUSY_RECOVERY, sqlite3.SQLITE_LOCKED))
+
+        @contextmanager
+        def transient():
+            failure = next(failures, None)
+            if failure is not None:
+                error = sqlite3.OperationalError("injected contention")
+                error.sqlite_errorcode = failure
+                raise error
+            with original() as db:
+                yield db
+
+        with patch.object(runtime, "_db", transient):
+            self.assertEqual(await runtime.daily_read_cards(scope, 1, 2), ())
+        self.assertEqual(await runtime.recommendable_cards(scope, ("topic",)), ())
+
+        @contextmanager
+        def broken():
+            error = sqlite3.OperationalError("storage I/O failed")
+            error.sqlite_errorcode = sqlite3.SQLITE_IOERR
+            raise error
+            yield
+
+        with patch.object(runtime, "_db", broken):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "storage I/O failed"):
+                await runtime.recommendable_cards(scope, ("topic",))
+
+    async def test_recommendation_ranking_skips_delivered_and_unknown_for_exact_recipient(self):
+        from fat_fish.tasks.store import TaskStore
+
+        cards = Scope("tenant", "bot", "public", "public-bot")
+        self.runtime.authorize_source = lambda ref, principal: ref == "verified" and principal == "public-bot"
+        self.runtime.top_k = 2
+        sources = [f"https://www.bilibili.com/opus/{value}" for value in ("101", "102", "103")]
+        topics = ("动画", "科普", "有效")
+        for url, summary in zip(sources, ("动画 科普 有效", "动画 科普", "动画 新鲜")):
+            event = SourceEvent(url, cards, summary, "public-bot", source_kind="content_read",
+                                role="confirmed", source_ref=url, delivery_ref=url,
+                                authorization_ref="verified", card=ContentCard("阅读材料", summary, url))
+            self.assertEqual(await self.runtime.submit(event), "accepted")
+        for _ in range(100):
+            if await self.runtime.recommendable_cards(cards, ("新鲜",)):
+                break
+            await asyncio.sleep(.025)
+        else:
+            self.fail("Public reading card was not committed")
+
+        first = await self.runtime.recommendable_cards(cards, topics)
+        self.assertEqual(tuple(item.source_ref for item in first), tuple(sources[:2]))
+        exact = (sources[2], sources[2])
+        event_topics = ("没有出现在摘要里的相关主题",)
+        self.assertEqual(await self.runtime.recommendable_cards(cards, event_topics), ())
+        matched = await self.runtime.recommendable_cards(cards, event_topics, required_card=exact)
+        self.assertEqual(tuple(item.source_ref for item in matched), (sources[2],))
+        self.assertEqual(await self.runtime.recommendable_cards(
+            cards, event_topics, required_card=(sources[2], "different-event")), ())
+        self.assertEqual(await self.runtime.recommendable_cards(
+            cards, event_topics, required_card=exact, excluded_targets=(sources[2],)), ())
+        store = TaskStore(Path(self.temp.name) / "recommendations.sqlite")
+        token = store.claim_recommendation("first-recipient", sources[0])
+        store.settle_recommendation("first-recipient", sources[0], token, submitted=True)
+        unknown = store.claim_recommendation("first-recipient", sources[1])
+        excluded = store.recommendation_exclusions("first-recipient")
+        self.assertEqual(set(excluded), set(sources[:2]))
+        remaining = await self.runtime.recommendable_cards(cards, topics, excluded_targets=excluded)
+        self.assertEqual(tuple(item.source_ref for item in remaining), (sources[2],))
+        other = await self.runtime.recommendable_cards(
+            cards, topics, excluded_targets=store.recommendation_exclusions("other-recipient"),
+        )
+        self.assertEqual(tuple(item.source_ref for item in other), tuple(sources[:2]))
+
+        store.settle_recommendation("first-recipient", sources[1], unknown, submitted=False)
+        remaining = await self.runtime.recommendable_cards(
+            cards, topics, excluded_targets=store.recommendation_exclusions("first-recipient"),
+        )
+        self.assertEqual(tuple(item.source_ref for item in remaining), tuple(sources[1:]))
+
     async def evidence(self, text):
         for _ in range(100):
             rows = await self.runtime.recall("query", (self.scope,))
@@ -85,6 +171,28 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
         return SourceEvent(event, self.scope, summary, "principal", source_kind="content_read",
                            role="confirmed", source_ref=url, delivery_ref=origin,
                            authorization_ref="verified", card=ContentCard("Article", summary, url, expires))
+
+    async def test_private_feedback_uses_card_source_without_changing_card_anchor(self):
+        self.runtime.authorize_source = lambda ref, principal: ref == "verified" and principal == "principal"
+        origin = self.content_event("read", "已读正文")
+        await self.runtime.submit(origin)
+        existing, = await self.evidence("Article\n已读正文\nhttps://example.org/article")
+        feedback = SourceEvent("review", self.scope, "这篇的案例很清楚", "principal", source_kind="content_feedback",
+                               role="confirmed", source_ref=origin.source_ref, authorization_ref="verified")
+        with patch.object(self.backend, "add", wraps=self.backend.add) as write:
+            self.assertEqual(await self.runtime.submit(feedback), "accepted")
+            combined = await self.evidence(feedback.text)
+        self.assertFalse(write.call_args.kwargs["infer"])
+        new = next(hit for hit in combined if hit.source_kind == "content_feedback")
+        card = next(hit for hit in combined if hit.card_id)
+        self.assertIsNone(new.card_id)
+        self.assertEqual(new.source_ref, card.source_ref)
+        self.assertEqual((card.card_id, card.card_version), (existing.card_id, existing.card_version))
+        await self.runtime.erase(self.scope, event_id=feedback.event_id)
+        refreshed, = await self.evidence("Article\n已读正文\nhttps://example.org/article")
+        self.assertEqual((refreshed.card_id, refreshed.card_version), (card.card_id, card.card_version))
+        self.assertTrue(await self.runtime.evidence_active((refreshed,)))
+        self.assertFalse(await self.runtime.evidence_active((new,)))
 
     async def test_card_waits_for_index_and_retracts_with_source(self):
         self.runtime.authorize_source = lambda ref, principal: True
@@ -139,6 +247,31 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(explicit_link_read("Search for pages related to " + url))
         self.assertFalse(explicit_link_read("Search for more and read " + url))
 
+    async def test_recall_uses_persisted_platform_and_leaves_legacy_origin_unknown(self):
+        from fat_fish.communication.model import key
+
+        source = key(key("bilibili", "fixture", "bot", "private", "peer", "dm"), "peer")
+        self.runtime.authorize_source = lambda ref, principal: ref == source and principal == "principal"
+        await self.runtime.submit(SourceEvent("from-bili", self.scope, "recorded message", "principal",
+                                              authorization_ref=source))
+        recorded, = await self.evidence("recorded message")
+        self.assertEqual(recorded.recorded_platform, "bilibili")
+        with self.runtime._db(True) as db:
+            db.execute("UPDATE publication SET direct=0 WHERE memory=?", (recorded.memory_id,))
+        inferred, = await self.evidence("recorded message")
+        self.assertIsNone(recorded.extraction_platform)
+        self.assertIsNone(inferred.recorded_platform)
+        self.assertEqual(inferred.extraction_platform, "bilibili")
+        self.runtime.authorize_source = lambda *_: True
+        group_source = key(key("qq", "fixture", "bot", "group", "peer", ""), "peer")
+        with self.runtime._db(True) as db:
+            db.execute("UPDATE job SET authorization_ref=? WHERE event=?", (group_source, "from-bili"))
+        group_inferred, = await self.evidence("recorded message")
+        self.assertIsNone(group_inferred.extraction_platform)
+        await self.runtime.submit(SourceEvent("legacy", self.scope, "legacy message", "principal"))
+        hits = await self.evidence("legacy message")
+        self.assertIsNone(next(hit for hit in hits if hit.text == "legacy message").recorded_platform)
+
     async def test_automatic_recall_rejects_low_and_missing_cosine(self):
         await self.runtime.submit(SourceEvent("one", self.scope, "unrelated", "principal"))
         await self.runtime.submit(SourceEvent("two", self.scope, "related", "principal"))
@@ -180,8 +313,9 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
         await self.runtime.erase(self.scope, "second")
         self.assertFalse(await self.runtime.evidence_active(known))
         self.backend.resume.set()
-        await asyncio.sleep(.1)
-        self.assertEqual([item.text for item in await self.runtime.recall("query", (self.scope,))], ["normal"])
+        # Wait for the worker's visibility fence to clear after rollback.
+        restored = await self.evidence("normal")
+        self.assertEqual([item.text for item in restored], ["normal"])
         self.assertEqual(await self.runtime.submit(SourceEvent("second", self.scope, "slow", "principal")), "denied")
 
     async def test_restart_republishes_durable_receipt_without_reextracting(self):

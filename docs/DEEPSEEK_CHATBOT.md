@@ -12,7 +12,7 @@ PDF、Word、PowerPoint、Excel、EPUB 和 MOBI 使用 DeepSeek 官方 `deepseek
 
 ## 语音
 
-QQ 或飞书发送语音条，肥鱼会通过 DeepSeek ASR 转写。单份最多 8 MiB、120 秒。群语音的接续方式见 [飞书接入](LARK.md)。
+QQ 或飞书发送语音条，肥鱼助手会通过 DeepSeek ASR 转写。单份最多 8 MiB、120 秒。群语音的接续方式见 [飞书接入](LARK.md)。
 
 
 联网和转写优先采用当前会话的官方 DeepSeek 凭据，部署时也可配置 `DEEPSEEK_API_KEY`。模型和工具按服务商口径计费。网页可达性受 DeepSeek 服务范围限制，文件解析也受格式和内容质量影响。[DeepSeek 定价](https://api-docs.deepseek.com/quick_start/pricing/) · [文件支持](https://api-docs.deepseek.com/guides/document_parsing/) · [语音转写](https://api-docs.deepseek.com/guides/asr/)

@@ -6,6 +6,7 @@ import math
 
 from fat_fish.agents.registry import Manifest, Risk, Tool, ToolResult
 from fat_fish.communication.model import key
+from fat_fish.integrations.bilibili_read import dynamic_timestamp
 from fat_fish.memory.activity import ActivityKind
 from fat_fish.agents.codec import encode
 
@@ -60,11 +61,16 @@ class BiliWhaleObservations:
                            evidence=evidence)
 
 
-def comment_result(response, *, go, exit_code, target, account, checked_at, verified_reply=None):
+def comment_result(response, *, go, exit_code, target, account, checked_at, message,
+                   root=None, parent=None, verified_reply=None):
     # The host obtains these independently through the command and read-back API.
     if (not go or not isinstance(response, dict) or type(response.get("code")) is not int
             or not isinstance(target, str) or not re.fullmatch(r"BV[A-Za-z0-9]{10}", target)
             or not isinstance(account, str) or not account
+            or not isinstance(message, str) or not message
+            or ((root is None) != (parent is None))
+            or any(value is not None and (not isinstance(value, str) or
+                   not re.fullmatch(r"[1-9][0-9]{0,31}", value)) for value in (root, parent))
             or not isinstance(checked_at, (int, float)) or not math.isfinite(checked_at) or checked_at <= 0):
         raise ValueError("Unverified comment outcome")
     code = response["code"]
@@ -74,8 +80,46 @@ def comment_result(response, *, go, exit_code, target, account, checked_at, veri
         return ToolResult(False, f"视频评论被平台拒绝（{code}）", "bili:" + encode(evidence))
     data = response.get("data")
     reply = data.get("rpid_str", data.get("rpid")) if isinstance(data, dict) else None
+    expected = {"target": target, "account": account, "reply": str(reply),
+                "root": root, "parent": parent, "message": message, "public": True}
     if (exit_code != 0 or not re.fullmatch(r"[1-9][0-9]{0,31}", str(reply))
-            or verified_reply != {"target": target, "account": account, "reply": str(reply)}):
+            or not isinstance(verified_reply, dict) or verified_reply.get("public") is not True
+            or verified_reply != expected):
         raise ValueError("Comment outcome requires matching platform read-back")
-    evidence.update(status="published", reply=str(reply))
+    evidence.update(status="published", reply=str(reply), root=root, parent=parent,
+                    message_sha256=hashlib.sha256(message.encode("utf-8")).hexdigest())
     return ToolResult(True, "已发布视频评论", "bili:" + encode(evidence))
+
+
+def verified_text_dynamic(detail, *, dynamic_id, account, body, anonymous, submitted_at, checked_at):
+    """Verify a public text publication from a separate, anonymous detail response."""
+    if (anonymous is not True or not isinstance(detail, dict) or type(detail.get("code")) is not int
+            or detail["code"] != 0 or not isinstance(body, str) or not body
+            or any(not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]{0,31}", value)
+                   for value in (dynamic_id, account))
+            or any(type(value) not in {int, float} or not math.isfinite(value)
+                   for value in (submitted_at, checked_at)) or not 0 < submitted_at <= checked_at):
+        raise ValueError("Unverified dynamic outcome")
+
+    def mapping(parent, key):
+        value = parent.get(key)
+        return value if isinstance(value, dict) else {}
+
+    item = mapping(mapping(detail, "data"), "item")
+    modules = mapping(item, "modules")
+    author = mapping(modules, "module_author")
+    dynamic = mapping(modules, "module_dynamic")
+    description = mapping(dynamic, "desc")
+    published_at = dynamic_timestamp(author.get("pub_ts"))
+    if (item.get("id_str") != dynamic_id or item.get("type") != "DYNAMIC_TYPE_WORD"
+            or str(author.get("mid")) != account or dynamic.get("major") is not None
+            or dynamic.get("additional") is not None or item.get("orig") is not None
+            or description.get("text") != body or published_at is None
+            or not math.floor(submitted_at) <= published_at <= math.floor(checked_at)):
+        raise ValueError("Dynamic outcome requires matching public read-back")
+    evidence = {"dynamic": dynamic_id, "account": account, "checked_at": checked_at,
+                "published_at": published_at, "body_sha256": hashlib.sha256(body.encode()).hexdigest()}
+    source = detail.get("readback_source")
+    if source in ("public_page_plain_text", "public_page_canonical_links"):
+        evidence["readback_source"] = source
+    return ToolResult(True, "已核验公开文本动态", "bili:" + encode(evidence))

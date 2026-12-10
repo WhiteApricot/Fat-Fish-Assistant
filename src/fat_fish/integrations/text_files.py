@@ -39,12 +39,12 @@ def allowed_url(url):
                    for domain in ("qq.com", "qq.com.cn", "qpic.cn", "gtimg.cn"))
 
 
-async def fetch_bytes(url, limit):
+async def fetch_bytes(url, limit, *, allow_url=allowed_url):
     import aiohttp
 
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10), trust_env=False) as client:
         for _ in range(4):
-            if not allowed_url(url):
+            if not allow_url(url):
                 raise ValueError("File URL is outside the QQ download boundary")
             async with client.get(url, allow_redirects=False) as response:
                 if response.status in {301, 302, 303, 307, 308}:

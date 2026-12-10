@@ -1,6 +1,7 @@
 """Platform-neutral help generated from one catalog for both command spellings."""
 
 from fat_fish.core.identity import Role
+from fat_fish.commands.bili_help import bili_help
 
 
 def render_help(name, actions):
@@ -56,6 +57,7 @@ DESCRIPTIONS = {
     "personal": "查看或调整私聊回复长度", "remind": "创建和管理当前会话的提醒",
     "invite": "生成跨平台绑定邀请码", "link": "绑定到发起邀请的身份", "unlink": "申请解除平台绑定",
     "owner": "验证主人身份",
+    "bili": "查看 B 站探索、推荐、阅读、发布与互动指令",
 }
 
 
@@ -101,9 +103,10 @@ def platform_help(private, admission, args, *, reminders, registry, global_featu
         menus.update({
             "new": (("", "开启新私聊对话"),),
             "personal": (("", "查看当前回复长度"), ("[简短|标准|详细]", "调整私聊回复长度")),
-            "invite": (("", "生成五分钟内有效的跨平台邀请码"),),
+            "invite": (("", "生成五分钟内有效的跨平台邀请码"),
+                       ("bili <B站UID> [status|cancel]", "发起、查询或取消指定 B 站账号的验证")),
             "link": (("[邀请码]", "关联发起邀请的同一用户身份"),),
-            "unlink": (("[平台] [实例] [账号]", "申请解除指定绑定，随后使用 /confirm"),),
+            "unlink": (("<平台>", "申请解除自己的平台绑定，例如 /unlink bili，随后使用 /confirm"),),
             "owner": (("", "发起主人验证"), ("[验证令牌]", "提交本次验证获得的令牌")),
         })
         if admin:
@@ -143,9 +146,12 @@ def platform_help(private, admission, args, *, reminders, registry, global_featu
                                              can_change=private or moderator)
     extensions = registry.help(admission)
     if args:
+        if args[0].lower().removeprefix("/") == "bili" and len(args) <= 2:
+            return bili_help(private, admission.role == Role.OWNER, args[1].lower() if len(args) == 2 else None)
         if len(args) != 1:
             return render_help("help", menus["help"])
         name = args[0].lower().removeprefix("/")
         name = {"reminder": "remind", "webresearch": "websearch", "comfirm": "confirm"}.get(name, name)
         return extensions.get(name) or rendered.get(name) or "当前会话没有此命令帮助。"
-    return "\n".join([*(f"/{name} — {DESCRIPTIONS[name]}" for name in rendered), *extensions.values()])
+    names = (*rendered, "bili") if private else tuple(rendered)
+    return "\n".join([*(f"/{name} — {DESCRIPTIONS[name]}" for name in names), *extensions.values()])

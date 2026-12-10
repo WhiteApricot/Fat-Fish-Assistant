@@ -1,9 +1,12 @@
-"""Windows current-user DPAPI storage for the local AstrBot dashboard only."""
+"""Local AstrBot dashboard credentials protected by the host account."""
 import ctypes
 import json
 import logging
 import os
 import re
+import stat
+import sys
+from tempfile import NamedTemporaryFile
 from ctypes import wintypes
 from pathlib import Path
 
@@ -33,18 +36,68 @@ def _crypt(value, decrypt=False):
         kernel.LocalFree(ctypes.cast(output.data, ctypes.c_void_p))
 
 
+def _linux_password_path(root):
+    if not sys.platform.startswith('linux'):
+        raise RuntimeError('Unsupported dashboard credential host')
+    directory = Path(root) / 'private'
+    boundary = directory.parent
+    for path in (boundary, directory):
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+            raise PermissionError('Dashboard credential directory must belong to the service account')
+    if boundary.stat().st_mode & 0o077:
+        raise PermissionError('Dashboard instance must be private to the service account')
+    return directory / 'dashboard-credential.json'
+
+
+def _save_linux_password(root, value):
+    path = _linux_password_path(root)
+    pending = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, prefix='.dashboard-', delete=False) as stream:
+            pending = Path(stream.name)
+            stream.write(value)
+            stream.flush()
+            os.fsync(stream.fileno())
+        pending.replace(path)
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
+
+
+def _load_linux_password(root):
+    path = _linux_password_path(root)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        raise ValueError('Update the saved AstrBot dashboard password once') from None
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077):
+            raise PermissionError('Dashboard credential file must be private to the service account')
+        return json.load(stream)['password']
+
+
 def save_password(root, password):
     if not isinstance(password, str) or not password:
         raise ValueError('Empty dashboard password')
+    value = json.dumps({'username': 'astrbot', 'password': password}).encode()
+    if os.name != 'nt':
+        _save_linux_password(root, value)
+        return
     path = Path(root)/'private/dashboard-credential.dpapi'
     # DPAPI binds to the Windows account; no machine-wide or plaintext fallback.
-    raw = _crypt(json.dumps({'username': 'astrbot', 'password': password}).encode())
+    raw = _crypt(value)
     pending = path.with_suffix('.pending')
     pending.write_bytes(raw)
     pending.replace(path)
 
 
 def load_password(root):
+    if os.name != 'nt':
+        return _load_linux_password(root)
     root = Path(root)
     path = root/'private/dashboard-credential.dpapi'
     legacy = root/'private/dashboard-password.txt'
@@ -70,10 +123,11 @@ class InitialPasswordFilter(logging.Filter):
         message = record.getMessage()
         match = re.search(r'Initial password:\s*([^\s]+)', message)
         if match:
-            save_password(self.root, match[1])
-            record.msg = message[:match.start(1)]+'[saved with Windows DPAPI]'+message[match.end(1):]
+            password = match[1]
+            record.msg = message[:match.start(1)]+'[saved locally]'+message[match.end(1):]
             record.args = ()
             record._ffa_credential_redacted = True
+            save_password(self.root, password)
         return True
 
 

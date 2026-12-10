@@ -6,6 +6,9 @@ import json
 import math
 
 
+SINGLE_INSTANCE_PLATFORMS = frozenset({"qq", "lark", "bilibili"})
+
+
 def identifier(value):
     if not isinstance(value, str) or not value or len(value) > 256 or any(ord(c) < 32 for c in value):
         raise ValueError("Invalid identifier")
@@ -18,6 +21,10 @@ def key(*fields):
 
 class NotSubmitted(PermissionError):
     """The trusted adapter confirms it stopped before external dispatch."""
+
+
+class DeliveryRejected(PermissionError):
+    """The provider explicitly rejected the delivery and accepted no component."""
 
 
 class ProviderUnavailable(ConnectionError):
@@ -164,6 +171,17 @@ class MessageRetraction:
     @property
     def event_id(self):
         return hashlib.sha256(key(self.conversation.storage_key, self.message_id).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class NativeReplyReceipt:
+    message_id: str
+    verified: bool
+
+    def __post_init__(self):
+        identifier(self.message_id)
+        if type(self.verified) is not bool:
+            raise ValueError("Reply verification must be explicit")
 
 
 @dataclass(frozen=True)

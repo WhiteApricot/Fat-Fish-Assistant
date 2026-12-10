@@ -9,14 +9,15 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from fat_fish.adapters.astrbot_communication import QQ, convert, filter_native_lark_chat_log
+from fat_fish.adapters.astrbot_communication import QQ, convert, filter_native_chat_outline
 from fat_fish.communication.model import (
-    Account, Capability, ChatKind, Conversation, MessageRetraction, NotSubmitted, Outgoing, ProviderId,
+    Account, Capability, ChatKind, Conversation, MessageRetraction, NativeReplyReceipt, NotSubmitted, Outgoing,
+    ProviderId,
 )
 from fat_fish.core.identity import IdentityDirectory, Role
 from fat_fish.gateway.platform_gateway import PlatformGateway
@@ -213,6 +214,43 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         await self.gateway.run(event, downstream)
         return event
 
+    async def test_unlink_by_platform_targets_only_the_signed_in_principal(self):
+        owner = Account(QQ, "31")
+        member = Account(QQ, "32")
+        lark = Account(self.providers[0], "ou_member")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        self.ids.observe(member)
+        self.ids.provision(owner, member, Role.MEMBER)
+        self.ids.confirm(lark, self.ids.invite(member, member, lark))
+
+        owner_attempt = await self.event(owner, "/unlink lark")
+        self.assertIn("没有在这个平台绑定账号", owner_attempt.sent[0])
+        preview = await self.event(member, "/unlink 飞书")
+        self.assertIn("将解绑 飞书 账号 ou_member", preview.sent[0])
+        self.assertNotIn(lark.provider.instance, preview.sent[0])
+        self.assertEqual(self.ids.principal_id(lark), self.ids.principal_id(member))
+
+        receipt = await self.event(member, "/confirm")
+        self.assertIn("已解绑目标账号", receipt.sent[0])
+        self.assertIsNone(self.ids.principal_id(lark))
+        self.assertEqual(self.ids.resolve(member)[1], Role.MEMBER)
+
+    async def test_explicit_unlink_confirmation_cannot_revoke_reassigned_account(self):
+        owner = Account(QQ, "31")
+        member = Account(QQ, "32")
+        lark = Account(self.providers[0], "ou_member")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        self.ids.confirm(lark, self.ids.invite(owner, owner, lark))
+        await self.event(owner, "/unlink lark")
+        self.ids.unlink(owner, lark)
+        self.ids.observe(member)
+        self.ids.provision(owner, member, Role.MEMBER)
+        self.ids.confirm(lark, self.ids.invite(member, member, lark))
+
+        receipt = await self.event(owner, "/confirm")
+        self.assertIn("绑定状态或权限已变化", receipt.sent[0])
+        self.assertEqual(self.ids.principal_id(lark), self.ids.principal_id(member))
+
     async def test_revoked_memory_regenerates_once_without_stale_reply(self):
         from unittest.mock import AsyncMock
 
@@ -278,6 +316,40 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("简短", receipts[0])
         self.assertIn("标准", receipts[1])
 
+    async def test_delivered_program_receipts_reach_plain_chat_within_original_scope(self):
+        from fat_fish.communication.model import Media, Outgoing
+
+        owner = Account(self.providers[0], "31")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        original = await self.event(owner, "请列出候选")
+        room = convert(original).conversation
+        principal = self.ids.principal_id(owner)
+        text = "【系统】B 站搜索第 1 页。\n第一条是探险故事。"
+        self.gateway._record_program_receipt(principal, room, Outgoing(
+            text, media=(Media("file", "private-file-metadata"),),
+        ))
+        self.gateway._record_program_receipt(principal, room, "请使用 /link " + "A" * 43)
+        followup = await self.event(owner, "第一条讲什么")
+        receipt, = followup.get_extra("_ffa_recent_command_receipts")
+        self.assertIn("第一条是探险故事", receipt)
+        timed_receipt, = followup.get_extra("_ffa_timed_program_receipts")
+        self.assertEqual(timed_receipt["回执"], receipt)
+        self.assertGreaterEqual(timed_receipt["距本轮约几秒"], 0)
+        self.assertNotIn("private-file-metadata", receipt)
+        self.assertNotIn("A" * 43, repr(followup.get_extra("_ffa_command_intent_receipts")))
+        other = Conversation(QQ, "900", ChatKind.PRIVATE, owner.subject, owner.subject)
+        self.assertEqual(self.gateway._followup_receipts((principal, other.storage_key), "第一条讲什么"), [])
+        self.assertEqual(self.gateway._followup_receipts(("another-principal", room.storage_key), "第一条讲什么"), [])
+
+    async def test_unsent_native_command_result_is_absent_from_chat_context(self):
+        owner = Account(self.providers[0], "31")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        event = NativeEvent("lark", owner.provider.instance, sender=owner.subject, ident="failed-send",
+                            text="/personal 简短")
+        event.send = AsyncMock(return_value=False)
+        await self.gateway.run(event, AsyncMock())
+        self.assertEqual((await self.event(owner, "刚才改了什么")).get_extra("_ffa_recent_command_receipts"), [])
+
     async def test_websearch_sources_is_scoped_and_defaults_to_visible(self):
         owner = Account(self.providers[0], "31")
         self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
@@ -299,6 +371,26 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         receipt, = followup.get_extra("_ffa_recent_command_receipts")
         self.assertTrue(receipt.startswith("memory search"))
         self.assertNotIn("sleep", receipt)
+        principal = self.ids.principal_id(owner)
+        self.gateway._record_program_receipt(principal, convert(followup).conversation, "最新候选已送达")
+        followup = await self.event(owner, "刚才的记忆搜索结果是什么")
+        hidden_memory, latest = followup.get_extra("_ffa_recent_command_receipts")
+        self.assertIn("memory search", hidden_memory)
+        self.assertIn("最新候选已送达", latest)
+
+    def test_command_guidance_does_not_duplicate_receipts_in_same_model_request(self):
+        from fat_fish.commands.agent_tool import apply_command_intent_context
+
+        event = NativeEvent()
+        receipt = "系统回执：第 1 页已送达"
+        event.set_extra("_ffa_command_intent_receipts", (receipt,))
+        request = SimpleNamespace(system_prompt=receipt)
+        event.set_extra("_ffa_program_receipts_request", request)
+        apply_command_intent_context(event, request)
+        self.assertEqual(request.system_prompt.count(receipt), 1)
+        fresh = SimpleNamespace(system_prompt="")
+        apply_command_intent_context(event, fresh)
+        self.assertIn(receipt, fresh.system_prompt)
 
     async def test_reply_claim_precedes_pace_and_cancel_releases_it(self):
         owner = Account(self.providers[0], "31")
@@ -346,6 +438,8 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
             turn = latest.get_extra("_ffa_chat_turn")
             self.assertEqual(turn.version, 2)
             self.assertEqual(latest.message_str, "第一句\n第二句")
+            self.assertIs(first.get_extra("agent_stop_requested"), True)
+            self.assertFalse(latest.get_extra("agent_stop_requested"))
             self.assertEqual(turn.schedule.deadline, min(turn.items[-1].arrived + turn.schedule.delay, turn.limit))
             await latest.send("合并回复")
 
@@ -376,6 +470,7 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         fresh = coordinator.admit(following, "same-principal")
         self.assertEqual(fresh.version, 1)
         self.assertFalse(turn.superseded)
+        self.assertFalse(event.get_extra("agent_stop_requested"))
 
     async def test_lark_uses_shared_ingress_deadline(self):
         from fat_fish.adapters.lark_communication import LarkCommunication
@@ -875,6 +970,10 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         other = Account(self.providers[0], "49")
         await self.event(other, "你好")
         previous = self.ids.principal_id(other)
+        duplicate = self.ids.issue_platform_link(qq)
+        self.assertIn("你已绑定该平台的账号", (await self.event(other, "/link " + duplicate)).sent[0])
+        self.assertEqual(self.ids.principal_id(other), previous)
+        self.ids.unlink(qq, alice)
         await self.bind(qq, other)
         self.assertEqual(self.ids.principal_id(other), principal)
         with closing(sqlite3.connect(self.ids.path)) as db:
@@ -1593,6 +1692,71 @@ class ProviderRegistryTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(platform_gateway.runtime)
 
 
+class GatewayShutdownTests(unittest.IsolatedAsyncioTestCase):
+    async def test_shutdown_waits_for_identity_cleanup_database_read(self):
+        from threading import Event
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gateway = PlatformGateway(private=Path(tmp))
+            identities = gateway.communication().identities
+            entered = asyncio.Event()
+            release = Event()
+            loop = asyncio.get_running_loop()
+
+            def read_pending():
+                with identities.transaction():
+                    loop.call_soon_threadsafe(entered.set)
+                    if not release.wait(5):
+                        raise TimeoutError("Test did not release the identity database")
+                return ()
+
+            with patch.object(identities, "pending_principal_cleanup", side_effect=read_pending):
+                await gateway.start_configured()
+                await asyncio.wait_for(entered.wait(), timeout=5)
+                stopping = asyncio.create_task(gateway.stop_configured())
+                try:
+                    await asyncio.sleep(0)
+                    await asyncio.sleep(0)
+                    self.assertFalse(gateway._identity_cleanup_runner.cancelled())
+                    self.assertFalse(stopping.done())
+                finally:
+                    release.set()
+                    await asyncio.wait_for(stopping, timeout=5)
+            self.assertIsNone(gateway.runtime)
+
+    async def test_active_native_pipeline_finishes_before_ledger_close(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gateway = PlatformGateway(private=Path(tmp))
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            actions = []
+
+            async def process(event, downstream):
+                entered.set()
+                await release.wait()
+                actions.append("pipeline finished")
+
+            async def stop_providers():
+                actions.append("providers stopped")
+                return True
+
+            gateway._run_event = process
+            gateway.runtime = SimpleNamespace(stop_all=stop_providers, seen=SimpleNamespace(
+                close=lambda: actions.append("ledger closed")))
+            event = NativeEvent()
+            pipeline = asyncio.create_task(gateway.run(event, None))
+            await entered.wait()
+            shutting_down = asyncio.create_task(gateway.stop_configured())
+            await asyncio.sleep(0)
+            late = NativeEvent()
+            await gateway.run(late, None)
+            self.assertTrue(late.get_extra("_ffa_inbox_retry"))
+            self.assertEqual(actions, [])
+            release.set()
+            await asyncio.gather(pipeline, shutting_down)
+            self.assertEqual(actions, ["pipeline finished", "providers stopped", "ledger closed"])
+
+
 class CommunicationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -1676,6 +1840,83 @@ class CommunicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ids.resolve(target), (None, Role.VISITOR))
         self.assertIsNone(self.ids.principal_id(target))
 
+    def test_only_one_linked_account_per_platform_across_invitation_paths(self):
+        first = Account(self.lark, "ou_first")
+        second = Account(ProviderId("lark", "new-instance"), "ou_second")
+        third = Account(self.lark, "ou_third")
+        first_token = self.ids.invite(self.owner, self.owner, first)
+        second_token = self.ids.invite(self.owner, self.owner, second)
+        self.ids.confirm(first, first_token)
+        principal = self.ids.principal_id(self.owner)
+        self.assertEqual(self.ids.platform_accounts(principal, "lark"), (first,))
+
+        with self.assertRaisesRegex(ValueError, "Only one account"):
+            self.ids.confirm(second, second_token)
+        with self.assertRaisesRegex(ValueError, "Only one account"):
+            self.ids.invite(self.owner, self.owner, third)
+        previous = self.ids.observe(second)
+        with self.assertRaisesRegex(ValueError, "Only one account"):
+            self.ids.confirm_platform_link(second, self.ids.issue_platform_link(self.owner))
+        self.assertEqual(self.ids.pending_principal_cleanup(), ())
+        self.assertEqual(self.ids.principal_id(second), previous)
+
+    async def test_platform_link_cleanup_is_transactional_and_recoverable(self):
+        from fat_fish.gateway.platform_gateway import PlatformGateway
+
+        target = Account(self.lark, "ou_retired")
+        previous = self.ids.observe(target)
+        token = self.ids.issue_platform_link(self.owner)
+        with patch.object(self.ids, "_audit", side_effect=RuntimeError("rollback")):
+            with self.assertRaisesRegex(RuntimeError, "rollback"):
+                self.ids.confirm_platform_link(target, token)
+        self.assertEqual(self.ids.principal_id(target), previous)
+        self.assertEqual(self.ids.pending_principal_cleanup(), ())
+        self.assertEqual(self.ids.confirm_platform_link(target, token), previous)
+        self.assertEqual(self.ids.principal_id(target), self.ids.principal_id(self.owner))
+        restarted = IdentityDirectory(self.ids.path)
+        self.assertEqual(restarted.pending_principal_cleanup(), ((previous, 15),))
+
+        gateway = PlatformGateway(private=self.ids.path.parent)
+        gateway.chat_settings.erase_principal = Mock(side_effect=RuntimeError("temporary failure"))
+        gateway.memory_bridge.erase_private_principal = AsyncMock(return_value=False)
+        await gateway._clean_retired_principal(restarted, previous, 15)
+        self.assertEqual(restarted.pending_principal_cleanup(), ((previous, 9),))
+        gateway.chat_settings.erase_principal.side_effect = None
+        gateway.memory_bridge.erase_private_principal.return_value = True
+        await gateway._clean_retired_principal(restarted, previous, 9)
+        self.assertEqual(restarted.pending_principal_cleanup(), ())
+
+    async def test_only_one_running_instance_for_builtin_platform(self):
+        alternate = ProviderId("lark", "alternate")
+        self.runtime.register(VerifiedProvider(alternate))
+        self.assertFalse(await self.runtime.enable(alternate))
+        self.assertTrue(self.runtime.connections[self.lark].enabled)
+        await self.runtime.disable(self.lark)
+        self.assertTrue(await self.runtime.enable(alternate))
+        self.assertTrue(self.runtime.connections[self.second].enabled)
+
+    async def test_failed_start_keeps_platform_reserved_until_cleanup(self):
+        await self.runtime.disable(self.lark)
+        failing = self.providers[self.lark]
+        failing.fail = True
+        cleanup_entered, allow_cleanup = asyncio.Event(), asyncio.Event()
+
+        async def stop():
+            cleanup_entered.set()
+            await allow_cleanup.wait()
+
+        failing.stop = stop
+        alternate = ProviderId("lark", "alternate")
+        self.runtime.register(VerifiedProvider(alternate))
+        start = asyncio.create_task(self.runtime.enable(self.lark))
+        try:
+            await asyncio.wait_for(cleanup_entered.wait(), timeout=1)
+            self.assertFalse(await self.runtime.enable(alternate))
+        finally:
+            allow_cleanup.set()
+            self.assertFalse(await start)
+        self.assertTrue(await self.runtime.enable(alternate))
+
     def test_unlink_revokes_issuing_account_and_preserves_binding_audit(self):
         alias = Account(self.lark, "ou_alias")
         target = Account(self.second, "target")
@@ -1742,6 +1983,8 @@ class CommunicationTests(unittest.IsolatedAsyncioTestCase):
         self.provision(person, Role.MEMBER)
         event = NativeEvent()
         target = convert(event).conversation
+        context_delivery = Mock()
+        self.runtime.on_context_delivery = context_delivery
         self.assertTrue(await self.runtime.send(person, target, Outgoing("提醒"), "job", proactive=True))
         self.assertFalse(await self.runtime.send(person, target, Outgoing("提醒"), "job", proactive=True))
         with self.assertRaises(ValueError):
@@ -1749,6 +1992,8 @@ class CommunicationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(PermissionError):
             await self.runtime.send(Account(self.second, "32"), target, Outgoing("泄露"), "deny")
         self.assertEqual(len(self.providers[self.lark].deliveries), 1)
+        principal = self.runtime.permissions.conversation(person, target).principal_id
+        context_delivery.assert_called_once_with(principal, target, Outgoing("提醒"))
 
         async def downstream():
             self.provision(person, Role.BLOCKED)
@@ -1779,6 +2024,7 @@ class CommunicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.runtime.health(self.lark), "disabled")
 
     async def test_declared_native_provider_only_routes_observed_sessions(self):
+        await self.runtime.disable(self.lark)
         address = ProviderId("lark", "native-lark")
         alice = Account(address, "ou_alice")
         bob = Account(address, "ou_bob")
@@ -1798,8 +2044,15 @@ class CommunicationTests(unittest.IsolatedAsyncioTestCase):
         native.bot_open_id = "900"
         first = NativeEvent(instance=address.instance, sender=alice.subject, thread="pinned-session")
         colliding = NativeEvent(instance=address.instance, sender=bob.subject, thread="pinned-session")
-        await self.deliver(first)
-        await self.deliver(colliding)
+        async def sdk_reply(event, target, result, send):
+            await send(result)
+            return NativeReplyReceipt("om_fixture", True)
+
+        make_reply = AsyncMock(side_effect=sdk_reply)
+        with patch.object(self.runtime.connections[address].provider, "reply_native", make_reply):
+            await self.deliver(first)
+            await self.deliver(colliding)
+        make_reply.assert_awaited_once()
         self.assertEqual(first.sent, ["业务回复"])
         self.assertTrue(colliding.stopped)
         self.assertEqual(colliding.sent, [])
@@ -1807,10 +2060,11 @@ class CommunicationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(PermissionError):
             await self.runtime.send(bob, route, Outgoing("mismatched native target"), "bad-route")
 
-    def test_native_chat_log_filters_lark_outlines(self):
-        record = logging.LogRecord("astrbot", logging.INFO, "event_bus.py", 1, "chat", (), None)
+    def test_native_chat_log_filters_private_payloads_and_keeps_diagnostics(self):
+        record = logging.LogRecord("astrbot", logging.INFO, "event_bus.py", 1, "/link synthetic-token", (), None)
         record.category = "user_chat"
-        record.platform_type = "lark"
-        self.assertFalse(filter_native_lark_chat_log(record))
-        record.platform_type = "aiocqhttp"
-        self.assertTrue(filter_native_lark_chat_log(record))
+        for platform in ("lark", "bilibili", "aiocqhttp", "qq"):
+            record.platform_type = platform
+            self.assertFalse(filter_native_chat_outline(record))
+        record.category = "connection"
+        self.assertTrue(filter_native_chat_outline(record))

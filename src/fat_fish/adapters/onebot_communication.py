@@ -1,8 +1,13 @@
 """SnowLuma and OneBot capabilities exposed to the communication runtime."""
 import asyncio
+import base64
 import logging
+import time
+from collections import OrderedDict
+from pathlib import Path
+from threading import Lock
 
-from fat_fish.communication.model import Capability, ChatKind, MessageRetraction
+from fat_fish.communication.model import Capability, ChatKind, MessageRetraction, NotSubmitted
 from fat_fish.adapters.astrbot_communication import AstrBotCommunication, ONEBOT_NAME, convert
 from fat_fish.adapters.onebot_retraction import OneBotRetractions, qq_id
 
@@ -14,12 +19,14 @@ class OneBotCommunication(AstrBotCommunication):
     native_platform = ONEBOT_NAME
     requires_native_access = True
 
-    capabilities = AstrBotCommunication.capabilities | {Capability.RETRACT}
+    capabilities = AstrBotCommunication.capabilities | {Capability.RETRACT, Capability.MEDIA, Capability.IMAGE}
 
     def __init__(self, address, bot, context):
         super().__init__(address, bot, context)
         self.retractions = (OneBotRetractions(address, bot, context)
                             if context and context.private_dir and context.retract_native else None)
+        self._private_bili_cards = OrderedDict()
+        self._private_bili_cards_lock = Lock()
 
     async def start(self):
         await super().start()
@@ -33,7 +40,18 @@ class OneBotCommunication(AstrBotCommunication):
         await super().stop()
 
     def track_inbound(self, event, message):
-        return not self.retractions or self.retractions.track(message)
+        if self.retractions and not self.retractions.track(message):
+            return False
+        room = message.conversation
+        card_link = event.get_extra("_ffa_qq_bili_card_link")
+        if card_link and room.kind is ChatKind.PRIVATE:
+            key = (room.storage_key, message.sender.subject, message.message_id)
+            with self._private_bili_cards_lock:
+                self._private_bili_cards[key] = (time.monotonic() + 600, card_link)
+                self._private_bili_cards.move_to_end(key)
+                if len(self._private_bili_cards) > 128:
+                    self._private_bili_cards.popitem(last=False)
+        return True
 
     def is_recalled(self, message):
         return bool(self.retractions and self.retractions.is_recalled(
@@ -44,6 +62,9 @@ class OneBotCommunication(AstrBotCommunication):
 
     def filter_recalled_history(self, room, inputs, messages):
         return self.retractions.filter_history(room, inputs, messages) if self.retractions else messages
+
+    def tracks_merged_history(self, room, inputs, message):
+        return bool(self.retractions and self.retractions.tracks_history(room, inputs, message))
 
     async def reconcile_retractions(self, event, message, *, force=False):
         if self.retractions:
@@ -81,6 +102,41 @@ class OneBotCommunication(AstrBotCommunication):
         )
         await AstrMessageEvent.send(event, result)
         return receipt
+
+    async def send_checked(self, target, message, allowed):
+        if not message.media:
+            return await super().send_checked(target, message, allowed)
+        from fat_fish.external_platform.image_publication import MAX_PUBLICATION_IMAGES
+
+        if (target.kind is not ChatKind.PRIVATE or self.outbound_origin(target) is None
+                or qq_id(target.peer) is None or qq_id(self.bot) is None or message.mentions
+                or len(message.media) > MAX_PUBLICATION_IMAGES or not await self.healthy()):
+            raise NotSubmitted("Invalid OneBot private image route")
+        def read_images():
+            images = []
+            for image in message.media:
+                if image.kind != "image" or not image.reference or not Path(image.reference).is_absolute():
+                    raise NotSubmitted("Expected a local OneBot preview image")
+                with Path(image.reference).open("rb") as stream:
+                    data = stream.read(1024 * 1024 + 1)
+                if not 0 < len(data) <= 1024 * 1024:
+                    raise NotSubmitted("OneBot image exceeds delivery size")
+                images.append(data)
+            return images
+
+        images = await asyncio.to_thread(read_images)
+        adapter = self.context.platform_instance()
+        if adapter is None or not allowed():
+            raise NotSubmitted("OneBot image delivery revoked")
+        segments = [{"type": "text", "data": {"text": message.text}}] if message.text else []
+        segments.extend({"type": "image", "data": {"file": "base64://" + base64.b64encode(data).decode("ascii")}}
+                        for data in images)
+        receipt = await asyncio.wait_for(adapter.get_client().call_action(
+            "send_private_msg", user_id=int(target.peer), self_id=int(self.bot), message=segments,
+        ), timeout=12)
+        ident = receipt.get("message_id") if isinstance(receipt, dict) else None
+        if isinstance(ident, bool) or not isinstance(ident, (str, int)) or not str(ident).lstrip("-").isdecimal():
+            raise ConnectionError("OneBot image delivery receipt unavailable")
 
     async def send_friend_notice(self, event, message, text):
         raw = getattr(event.message_obj, "raw_message", None)
@@ -155,6 +211,34 @@ class OneBotCommunication(AstrBotCommunication):
         return (self.bot in getattr(bot, "_wsr_api_clients", {})
                 and bool(getattr(bot, "_wsr_event_clients", ())))
 
+    async def policy_labels(self, groups, accounts):
+        if not await self.healthy():
+            return {}, {}
+        client = self.context.platform_instance().get_client()
+
+        async def names(action, wanted, id_key, *name_keys):
+            if not wanted:
+                return {}
+            rows = await client.call_action(action, self_id=int(self.bot))
+            if not isinstance(rows, list):
+                return {}
+            names = {}
+            for row in rows:
+                if not isinstance(row, dict) or (subject := str(row.get(id_key, ""))) not in wanted:
+                    continue
+                label = next((row[key] for key in name_keys if isinstance(row.get(key), str) and row[key].strip()), "")
+                if label:
+                    names[subject] = label
+            return names
+
+        groups_found, accounts_found = await asyncio.gather(
+            names("get_group_list", set(groups), "group_id", "group_name"),
+            names("get_friend_list", set(accounts), "user_id", "remark", "nickname"),
+            return_exceptions=True,
+        )
+        return (groups_found if isinstance(groups_found, dict) else {},
+                accounts_found if isinstance(accounts_found, dict) else {})
+
     async def group_members(self, event, message):
         from fat_fish.adapters.group_platform import GroupPlatform
 
@@ -197,7 +281,14 @@ class OneBotCommunication(AstrBotCommunication):
                 present = {getattr(part, "url", None) or getattr(part, "file", None) for part in parts}
                 parts.extend(Image(file=ref, url=ref) for ref in dict.fromkeys(images) if ref not in present)
 
-    async def quote_context(self, event, message, author_allowed):
+    async def verify_private_bot_quote(self, event, message):
+        if message.conversation.kind is not ChatKind.PRIVATE:
+            return None
+        event.set_extra("_ffa_verified_bot_quote", None)
+        await self.quote_context(event, message, lambda sender: sender == self.bot, direct_only=True)
+        return event.get_extra("_ffa_verified_bot_quote")
+
+    async def quote_context(self, event, message, author_allowed, *, direct_only=False):
         if not message.reply_to:
             return "", []
         from fat_fish.adapters.qq_quote import resolve_quote_thread
@@ -209,6 +300,12 @@ class OneBotCommunication(AstrBotCommunication):
                 def message_allowed(ident, author):
                     return not self.retractions or not self.retractions.is_recalled(room, author, ident)
 
+                def known_card(ident, author):
+                    with self._private_bili_cards_lock:
+                        card = self._private_bili_cards.get((room.storage_key, author, ident))
+                    return card[1] if card and time.monotonic() < card[0] else None
+
                 return await resolve_quote_thread(event, part, author_allowed=author_allowed,
-                                                  message_allowed=message_allowed)
+                                                  message_allowed=message_allowed, direct_only=direct_only,
+                                                  known_card=known_card)
         return "", []

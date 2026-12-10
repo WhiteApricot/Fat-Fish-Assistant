@@ -1,5 +1,6 @@
 """Persistent identity bindings and scope grants for authenticated adapters."""
 from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from enum import IntEnum
 import hashlib
 import secrets
@@ -24,6 +25,10 @@ class Role(IntEnum):
         return ("已封禁", "访客", "普通成员", "全局管理员", "主人")[self + 1]
 
 
+class PlatformAccountAlreadyLinked(ValueError):
+    pass
+
+
 class IdentityDirectory:
     def __init__(self, path, *, clock=time.time):
         self.path = path
@@ -32,6 +37,7 @@ class IdentityDirectory:
         self._ready = False
         self._native_access = {}
         self._native_access_lock = Lock()
+        self._verified_native_scope = ContextVar("verified_native_scope", default=None)
 
     @contextmanager
     def transaction(self, *, write=False):
@@ -72,6 +78,11 @@ class IdentityDirectory:
             CREATE UNIQUE INDEX IF NOT EXISTS active_identity_binding
                 ON identity_bindings(address) WHERE revoked_at IS NULL;
             CREATE TABLE IF NOT EXISTS retired_accounts (address TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS identity_cleanup_outbox (
+                principal_id TEXT PRIMARY KEY,
+                created_at REAL NOT NULL,
+                remaining INTEGER NOT NULL DEFAULT 15
+            );
             CREATE TABLE IF NOT EXISTS owner_challenges (
                 digest TEXT PRIMARY KEY, address TEXT NOT NULL, expires REAL NOT NULL
             );
@@ -83,6 +94,11 @@ class IdentityDirectory:
                 digest TEXT PRIMARY KEY, address TEXT NOT NULL,
                 person TEXT NOT NULL REFERENCES people(id), issuer TEXT NOT NULL,
                 expires REAL NOT NULL, issuer_address TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS identity_binding_outbox (
+                id TEXT PRIMARY KEY, context TEXT NOT NULL,
+                binding_id TEXT NOT NULL REFERENCES identity_bindings(binding_id) ON DELETE CASCADE,
+                expires REAL NOT NULL
             );
             CREATE TABLE IF NOT EXISTS platform_link_codes (
                 digest TEXT PRIMARY KEY, issuer_address TEXT NOT NULL UNIQUE,
@@ -104,6 +120,11 @@ class IdentityDirectory:
                 PRIMARY KEY(room, address)
             );
         """)
+        invitation_fields = {row[1] for row in db.execute("PRAGMA table_info(invitations)")}
+        if "context" not in invitation_fields:
+            db.execute("ALTER TABLE invitations ADD COLUMN context TEXT")
+        if "issued_at" not in invitation_fields:
+            db.execute("ALTER TABLE invitations ADD COLUMN issued_at REAL")
 
     def require_native_access(self, provider):
         with self._native_access_lock:
@@ -121,7 +142,21 @@ class IdentityDirectory:
             if len(rows) > 8192:
                 rows.pop(next(iter(rows)))
 
+    @contextmanager
+    def verified_native_scope(self, account, room, verify):
+        """Apply a provider's live, recipient-scoped grant during one trusted call."""
+        if account.provider != room.provider or room.kind is not ChatKind.PRIVATE or account.subject != room.peer:
+            raise ValueError("Invalid private native access scope")
+        token = self._verified_native_scope.set((account, room, verify))
+        try:
+            yield
+        finally:
+            self._verified_native_scope.reset(token)
+
     def _native_permission(self, account, room):
+        scope = self._verified_native_scope.get()
+        if scope is not None and (account, room) == scope[:2]:
+            return bool(scope[2]())
         with self._native_access_lock:
             rows = self._native_access.get(room.provider)
             if rows is None:
@@ -305,13 +340,29 @@ class IdentityDirectory:
             self._bind(db, account.storage_key, principal, "provider-first-contact")
             return principal
 
+    @staticmethod
+    def _platform_bindings(db, principal, platform):
+        return db.execute("""SELECT address FROM identity_bindings
+            WHERE principal_id=? AND revoked_at IS NULL AND json_extract(address, '$[0]')=?
+            ORDER BY address""", (principal, platform)).fetchall()
+
+    def platform_accounts(self, principal, platform):
+        with self.transaction() as db:
+            addresses = self._platform_bindings(db, principal, platform)
+        return tuple(Account(ProviderId(name, instance), subject)
+                     for (address,) in addresses for name, instance, subject in [json.loads(address)])
+
     def _bind(self, db, address, person, method, *, issuer=None):
+        if self._platform_bindings(db, person, json.loads(address)[0]):
+            raise PlatformAccountAlreadyLinked("Only one account per platform can be linked")
         now = self.clock()
         db.execute("INSERT OR IGNORE INTO accounts(address) VALUES (?)", (address,))
+        binding = str(uuid4())
         db.execute("""INSERT INTO identity_bindings
             (binding_id,principal_id,address,verification_status,verification_method,
              verified_at,created_at,issued_by) VALUES (?,?,?,'verified',?,?,?,?)""",
-                   (str(uuid4()), person, address, method, now, now, issuer))
+                   (binding, person, address, method, now, now, issuer))
+        return binding
 
     def admit_native_member(self, account, room):
         """Enroll a private contact after current provider membership verification."""
@@ -360,6 +411,40 @@ class IdentityDirectory:
                 return principal, role
             retired = db.execute("SELECT 1 FROM retired_accounts WHERE address=?", (account.storage_key,)).fetchone()
             return (None, Role.BLOCKED if retired else Role.VISITOR)
+
+    def verified_chat_bindings(self, provider, *, minimum_role=Role.MEMBER):
+        with self.transaction() as db:
+            rows = db.execute("""
+                SELECT address, binding_id FROM identity_bindings JOIN people USING(principal_id)
+                WHERE revoked_at IS NULL AND role>=? AND verification_method='adapter-invitation'
+            """, (minimum_role,)).fetchall()
+        return {subject: ident for address, ident in rows
+                for platform, instance, subject in (json.loads(address),)
+                if (platform, instance) == (provider.platform, provider.instance)}
+
+    def verified_bilibili_identity(self, peer, provider=None):
+        """Return the Bilibili binding's current principal, role and active chat linkage."""
+        with self.transaction() as db:
+            address = Account(provider, peer).storage_key if provider is not None else None
+            blocked = db.execute("""
+                SELECT 1 FROM retired_accounts WHERE json_extract(address,'$[0]')='bilibili'
+                    AND json_extract(address,'$[2]')=? AND (? IS NULL OR address=?)
+            """, (peer, address, address)).fetchone()
+            rows = db.execute("""
+                SELECT b.principal_id, p.role, b.verification_method,
+                    EXISTS(SELECT 1 FROM identity_bindings c WHERE c.principal_id=b.principal_id
+                        AND c.revoked_at IS NULL AND json_extract(c.address,'$[0]') IN ('qq','lark'))
+                FROM identity_bindings b JOIN people p USING(principal_id)
+                WHERE b.revoked_at IS NULL AND json_extract(b.address,'$[0]')='bilibili'
+                    AND json_extract(b.address,'$[2]')=? AND (? IS NULL OR b.address=?)
+            """, (peer, address, address)).fetchall()
+        if blocked or any(role == Role.BLOCKED for _, role, _, _ in rows):
+            return None, Role.BLOCKED, False
+        verified = {(principal, Role(role), bool(linked)) for principal, role, method, linked in rows
+                    if method in {"adapter-invitation", "platform-link-code", "provider-owner-setup"}}
+        if len(verified) == 1:
+            return next(iter(verified))
+        return None, Role.BLOCKED if verified else Role.VISITOR, False
 
     def accounts_for(self, principal, provider):
         with self.transaction() as db:
@@ -416,24 +501,38 @@ class IdentityDirectory:
         with self.transaction() as db:
             return db.execute("SELECT max(rowid) FROM identity_audit").fetchone()[0]
 
-    def invite(self, actor, existing, target):
+    def invite(self, actor, existing, target, *, context=None, ttl=300):
         """Authorize an exact target. Give the secret only to the intended recipient."""
+        if type(ttl) is not int or not 1 <= ttl <= 300:
+            raise ValueError("Invalid binding timeout")
         with self.transaction(write=True) as db:
             issuer, authority = self._lookup(db, actor)
-            principal, role = self._lookup(db, existing)
+            principal, role, principal_id = self._lookup_identity(db, existing)
             if issuer is None or principal is None or authority < Role.VISITOR or role < Role.VISITOR or (
                     issuer != principal and authority != Role.OWNER):
                 raise PermissionError("Binding authorization required")
             if self._lookup(db, target)[0] is not None:
                 raise ValueError("Target already has an identity")
+            if self._platform_bindings(db, principal_id, target.provider.platform):
+                raise PlatformAccountAlreadyLinked("Only one account per platform can be linked")
+            now = self.clock()
+            db.execute("DELETE FROM invitations WHERE expires<=?", (now,))
+            if context is not None:
+                active = db.execute(
+                    "SELECT address,issuer_address FROM invitations WHERE context=?", (context,)).fetchall()
+                same = (target.storage_key, actor.storage_key)
+                if (any(row[0] == same[0] or row[1] == same[1] for row in active if tuple(row) != same)
+                        or (len(active) >= 8 and not any(tuple(row) == same for row in active))):
+                    raise ValueError("Scoped binding challenge quota exhausted")
             token = secrets.token_urlsafe(32)
-            db.execute("DELETE FROM invitations WHERE expires <= ? OR (address=? AND issuer_address=?)",
-                       (self.clock(), target.storage_key, actor.storage_key))
-            db.execute("INSERT INTO invitations VALUES (?,?,?,?,?,?)",
-                       (self._digest(token), target.storage_key, principal, issuer, self.clock() + 300,
-                        actor.storage_key))
+            db.execute("DELETE FROM invitations WHERE address=? AND issuer_address=? AND context IS ?",
+                       (target.storage_key, actor.storage_key, context))
+            db.execute("""
+                INSERT INTO invitations(digest,address,person,issuer,expires,issuer_address,context,issued_at)
+                VALUES (?,?,?,?,?,?,?,?)
+            """, (self._digest(token), target.storage_key, principal, issuer, now + ttl, actor.storage_key, context, now))
             self._audit(db, "binding-issued", target.storage_key, actor=actor.storage_key,
-                        principal=self._lookup_identity(db, existing)[2])
+                        principal=principal_id)
             return token
 
     @staticmethod
@@ -453,7 +552,20 @@ class IdentityDirectory:
                        (self._digest(token), source.storage_key, principal, now + 300))
             return token
 
-    def confirm_platform_link(self, target, token, *, erase_previous=None):
+    def pending_principal_cleanup(self):
+        with self.transaction() as db:
+            return tuple(db.execute("SELECT principal_id, remaining FROM identity_cleanup_outbox "
+                                    "ORDER BY created_at, principal_id").fetchall())
+
+    def finish_principal_cleanup(self, principal, step):
+        if step not in {1, 2, 4, 8}:
+            raise ValueError("Invalid identity cleanup stage")
+        with self.transaction(write=True) as db:
+            db.execute("UPDATE identity_cleanup_outbox SET remaining=remaining & ~? WHERE principal_id=?",
+                       (step, principal))
+            db.execute("DELETE FROM identity_cleanup_outbox WHERE principal_id=? AND remaining=0", (principal,))
+
+    def confirm_platform_link(self, target, token):
         with self.transaction(write=True) as db:
             digest = self._digest(token)
             row = db.execute("SELECT issuer_address,principal_id,expires FROM platform_link_codes WHERE digest=?",
@@ -470,13 +582,15 @@ class IdentityDirectory:
             if (current != principal or issuer_role == Role.BLOCKED or target.provider.platform == platform
                     or (previous != principal and target_role in {Role.BLOCKED, Role.OWNER})):
                 raise PermissionError("Binding authorization denied")
+            if previous != principal and self._platform_bindings(db, principal, target.provider.platform):
+                raise PlatformAccountAlreadyLinked("Only one account per platform can be linked")
             if previous is not None and previous != principal:
                 count = db.execute("SELECT count(*) FROM identity_bindings WHERE principal_id=? AND revoked_at IS NULL",
                                    (previous,)).fetchone()[0]
                 if count != 1:
                     raise PermissionError("Target has other active bindings")
-                if erase_previous is not None:
-                    erase_previous(previous)
+                db.execute("INSERT INTO identity_cleanup_outbox(principal_id,created_at) VALUES (?,?)",
+                           (previous, self.clock()))
                 db.execute("DELETE FROM account_members WHERE address=?", (target.storage_key,))
                 db.execute("DELETE FROM invitations WHERE person=? OR issuer=?", (previous, previous))
                 db.execute("DELETE FROM identity_audit WHERE principal_id=?", (previous,))
@@ -493,13 +607,67 @@ class IdentityDirectory:
         with self.transaction(write=True) as db:
             return self._confirm_exact_invitation(db, authenticated_target, self._digest(token))
 
-    def _confirm_exact_invitation(self, db, authenticated_target, digest):
-        row = db.execute("SELECT address, person, issuer, expires, issuer_address FROM invitations WHERE digest=?",
+    def scoped_invitation_peers(self, context):
+        with self.transaction() as db:
+            rows = db.execute("""
+                SELECT code.address FROM invitations code
+                JOIN identity_bindings b ON b.address=code.issuer_address AND b.revoked_at IS NULL
+                JOIN people p ON p.principal_id=b.principal_id
+                WHERE code.context=? AND code.expires>? AND p.id=code.issuer AND p.role>=?
+                ORDER BY code.expires, code.address LIMIT 8
+            """, (context, self.clock(), Role.MEMBER))
+            return tuple(json.loads(row[0])[2] for row in rows)
+
+    def cancel_scoped_invitation(self, issuer, target, context):
+        with self.transaction(write=True) as db:
+            return db.execute("""
+                DELETE FROM invitations WHERE issuer_address=? AND address=? AND context=?
+            """, (issuer.storage_key, target.storage_key, context)).rowcount == 1
+
+    def confirm_scoped_invitation(self, target, digest, context, occurred, *, authorize, acknowledge=False):
+        with self.transaction(write=True) as db:
+            if not authorize():
+                raise PermissionError("Scoped invitation authority changed")
+            return self._confirm_exact_invitation(
+                db, target, digest, context=context, occurred=occurred, acknowledge=acknowledge)
+
+    def pending_binding_receipts(self, context):
+        with self.transaction(write=True) as db:
+            db.execute("DELETE FROM identity_binding_outbox WHERE expires<=?", (self.clock(),))
+            return db.execute("""
+                SELECT o.id, b.address FROM identity_binding_outbox o JOIN identity_bindings b USING(binding_id)
+                WHERE o.context=? ORDER BY o.expires, o.id LIMIT 8
+            """, (context,)).fetchall()
+
+    def binding_receipt_allowed(self, ident, account, context):
+        with self.transaction() as db:
+            return db.execute("""
+                SELECT 1 FROM identity_binding_outbox o JOIN identity_bindings b USING(binding_id)
+                JOIN people target_role ON b.principal_id=target_role.principal_id
+                JOIN identity_bindings sender ON sender.address=b.issued_by AND sender.revoked_at IS NULL
+                JOIN people sender_role ON sender.principal_id=sender_role.principal_id
+                WHERE o.id=? AND o.context=? AND b.address=? AND o.expires>? AND b.revoked_at IS NULL
+                    AND target_role.role>=? AND sender_role.role>=?
+                    AND (sender.principal_id=b.principal_id OR sender_role.role=?)
+            """, (ident, context, account.storage_key, self.clock(), Role.MEMBER, Role.MEMBER, Role.OWNER)
+                              ).fetchone() is not None
+
+    def finish_binding_receipt(self, ident):
+        with self.transaction(write=True) as db:
+            db.execute("DELETE FROM identity_binding_outbox WHERE id=?", (ident,))
+
+    def _confirm_exact_invitation(self, db, authenticated_target, digest, *, context=None, occurred=None,
+                                  acknowledge=False):
+        row = db.execute("SELECT address, person, issuer, expires, issuer_address, context, issued_at FROM invitations WHERE digest=?",
                          (digest,)).fetchone()
-        if row is None or row[0] != authenticated_target.storage_key or row[3] <= self.clock():
+        now = self.clock()
+        if (row is None or row[0] != authenticated_target.storage_key or row[3] <= now or row[5] != context
+                or (context is not None and not (type(occurred) in {int, float}
+                        and (row[6] if row[6] is not None else row[3] - 300) - 1 <= occurred <= now + 5))):
             raise PermissionError("Invalid or expired invitation")
         roles = dict(db.execute("SELECT id,role FROM people WHERE id IN (?,?)", (row[1], row[2])))
-        if roles.get(row[1], Role.BLOCKED) < Role.VISITOR or roles.get(row[2], Role.BLOCKED) < Role.VISITOR:
+        minimum = Role.MEMBER if context is not None else Role.VISITOR
+        if roles.get(row[1], Role.BLOCKED) < minimum or roles.get(row[2], Role.BLOCKED) < minimum:
             raise PermissionError("Binding authorization revoked")
         if not db.execute("""SELECT 1 FROM identity_bindings b JOIN people p USING(principal_id)
             WHERE b.address=? AND p.id=? AND b.revoked_at IS NULL""", (row[4], row[2])).fetchone():
@@ -508,21 +676,25 @@ class IdentityDirectory:
             raise PermissionError("Binding authorization revoked")
         if self._lookup(db, authenticated_target)[0] is not None:
             raise ValueError("Target already has an identity")
-        self._bind(db, row[0], row[1], "adapter-invitation", issuer=row[4])
+        binding = self._bind(db, row[0], row[1], "adapter-invitation", issuer=row[4])
+        if acknowledge:
+            db.execute("INSERT INTO identity_binding_outbox VALUES (?,?,?,?)",
+                       (digest, context, binding, now + 120))
         db.execute("DELETE FROM retired_accounts WHERE address=?", (row[0],))
         db.execute("DELETE FROM invitations WHERE address=?", (row[0],))
         self._audit(db, "binding-confirmed", row[0], actor=row[0],
                     principal=self._lookup_identity(db, authenticated_target)[2])
         return row[1]
 
-    def unlink(self, actor, account):
+    def unlink(self, actor, account, *, expected_principal=None):
         with self.transaction(write=True) as db:
-            principal, _ = self._lookup(db, account)
+            principal, target_role, principal_id = self._lookup_identity(db, account)
             issuer, authority = self._lookup(db, actor)
-            if principal is None or issuer is None or authority < Role.VISITOR or (
-                    issuer != principal and authority != Role.OWNER):
+            if (principal is None or issuer is None or authority < Role.VISITOR
+                    or (expected_principal is not None and principal_id != expected_principal)
+                    or (issuer != principal and authority != Role.OWNER)):
                 raise PermissionError("Unlink authorization required")
-            if self._lookup(db, account)[1] == Role.OWNER:
+            if target_role == Role.OWNER:
                 count = db.execute("""SELECT count(*) FROM identity_bindings JOIN people USING(principal_id)
                     WHERE role=? AND revoked_at IS NULL""", (Role.OWNER,)).fetchone()[0]
                 if count <= 1:
@@ -537,6 +709,8 @@ class IdentityDirectory:
         db.execute("DELETE FROM account_members WHERE address=?", (address,))
         db.execute("INSERT OR IGNORE INTO retired_accounts VALUES (?)", (address,))
         db.execute("DELETE FROM invitations WHERE address=? OR issuer_address=?", (address, address))
+        db.execute("""DELETE FROM identity_binding_outbox WHERE binding_id IN
+                   (SELECT binding_id FROM identity_bindings WHERE address=? OR issued_by=?)""", (address, address))
         if principal:
             self._audit(db, "binding-revoked", address, actor=actor, principal=principal[0])
 
@@ -589,28 +763,30 @@ class IdentityDirectory:
             self._audit(db, "room-grant" if grant else "room-revoke", target.storage_key,
                         actor=actor.storage_key, principal=principal)
 
-    def change_room_admission(self, actor, room, *, grant):
-        if room.kind != ChatKind.GROUP or actor.provider != room.provider:
+    def change_room_admission(self, actor, room, *, grant, desktop_owner=False):
+        if room.kind != ChatKind.GROUP or (actor.provider != room.provider and not desktop_owner):
             raise ValueError("Invalid room")
         with self.transaction(write=True) as db:
             _, role, principal = self._lookup_identity(db, actor)
-            if role < Role.ADMIN:
+            if role < (Role.OWNER if desktop_owner else Role.ADMIN):
                 raise PermissionError("Global administrator authorization required")
             if grant:
                 db.execute("INSERT OR IGNORE INTO rooms VALUES (?,'mention')", (room.storage_key,))
-                db.execute("INSERT OR IGNORE INTO account_members(room,address) VALUES (?,?)",
-                           (room.storage_key, actor.storage_key))
+                if actor.provider == room.provider:
+                    db.execute("INSERT OR IGNORE INTO account_members(room,address) VALUES (?,?)",
+                               (room.storage_key, actor.storage_key))
             else:
                 db.execute("DELETE FROM rooms WHERE address=?", (room.storage_key,))
             self._audit(db, "room-open" if grant else "room-close", room.storage_key,
                         actor=actor.storage_key, principal=principal)
 
-    def rooms_for_admin(self, actor):
+    def rooms_for_admin(self, actor, *, provider=None):
         with self.transaction() as db:
-            if self._lookup(db, actor)[1] < Role.ADMIN:
+            if self._lookup(db, actor)[1] < (Role.OWNER if provider else Role.ADMIN):
                 raise PermissionError("Global administrator authorization required")
+            address = provider or actor.provider
             rooms = [json.loads(address) for (address,) in db.execute("SELECT address FROM rooms ORDER BY address")]
-        return [room[4] for room in rooms if room[:2] == [actor.provider.platform, actor.provider.instance]]
+        return [room[4] for room in rooms if room[:2] == [address.platform, address.instance]]
 
     def access(self, account, room):
         return self.access_identity(account, room)[:3]

@@ -12,9 +12,9 @@ QQ 与飞书使用同一 AstrBot 宿主、PlatformGateway、CommunicationRuntime
 
 受管启动入口在创建平台监听任务前，在同一 asyncio 循环中预加载启用的飞书 SDK。SDK 冷导入可能较慢，预加载避免后续同步导入阻塞已经启动的 OneBot ASGI lifespan。启动时保留固定依赖版本。
 
-Runtime 为每个 Provider 单独维护启动锁、启用状态、错误类型、启动次数和健康检查时间。health_snapshot 返回这些字段，restart_attempts 统计 FFA 接入包装层的重新启动尝试。原生 WebSocket 心跳和重连次数由宿主持有，健康检查时间以检查结果为准。
+Runtime 为每个 Provider 单独维护启动锁、启用状态、错误类型、启动次数和健康检查时间。health_snapshot 返回这些字段，restart_attempts 统计肥鱼助手接入包装层的重新启动尝试。原生 WebSocket 心跳和重连次数由宿主持有，健康检查时间以检查结果为准。
 
-FFA disable/enable 控制对应 Provider 的业务接入闸门和钩子。AstrBot 管理原生连接生命周期。宿主退出会停止两个平台，恢复单个平台的原生连接应通过 AstrBot 对应适配器管理入口或该平台自身重连机制执行。
+肥鱼助手通过 `disable` 和 `enable` 控制对应 Provider 的业务接入闸门和钩子。AstrBot 管理原生连接生命周期。宿主退出会停止两个平台，恢复单个平台的原生连接应通过 AstrBot 对应适配器管理入口或该平台自身重连机制执行。
 
 ## 提醒与主动投递
 
@@ -26,6 +26,8 @@ FFA disable/enable 控制对应 Provider 的业务接入闸门和钩子。AstrBo
 
 人格目录中的 Persona_Master.md 需要通过受管实例初始化流程写入 AstrBot 原生人格数据库，并将默认人格设为 feiyu-v1。只复制人格文件不能完成数据库初始化。诊断时应同时核对文件、数据库 system_prompt 和 PersonaManager 对两个平台会话的实际选择。
 
-## 开发与验收
+## 实现参考
 
-2026-11-18，QQ + 飞书双平台实机验收完成。[当前架构](developer/ARCHITECTURE.md) · [Provider 契约](developer/PROVIDER.md)
+[当前架构](developer/ARCHITECTURE.md) · [Provider 契约](developer/PROVIDER.md)
+
+DeepSeek Harness「聊天」提供 QQ 和飞书的群白名单及全局账号黑名单。平台连接和账号登录仍以各适配器运行证据为准。 [权限指南](PERMISSIONS.md#桌面准入管理)

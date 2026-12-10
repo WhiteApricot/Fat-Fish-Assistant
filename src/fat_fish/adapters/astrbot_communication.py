@@ -10,10 +10,10 @@ ONEBOT_NAME = "aiocqhttp"
 ADAPTER_ID = "astrbot"
 
 
-def filter_native_lark_chat_log(record):
-    """Suppress the native event outline, which includes private commands and IDs."""
+def filter_native_chat_outline(record):
+    """Suppress message outlines at the fixed host's user-chat logging boundary."""
     return not (getattr(record, "category", None) == "user_chat"
-                and getattr(record, "platform_type", None) == "lark")
+                and getattr(record, "platform_type", None) in {ONEBOT_NAME, "qq", "lark", "bilibili"})
 
 
 def provider_id(event):
@@ -74,7 +74,8 @@ def convert(event):
     kind = ChatKind.PRIVATE if event.is_private_chat() else ChatKind.GROUP
     peer = sender.subject if kind is ChatKind.PRIVATE else _id(event.get_group_id())
     native_session = event.get_session_id() if hasattr(event, "get_session_id") else getattr(event, "session_id", peer)
-    conversation = Conversation(provider, _id(event.get_self_id()), kind, peer, _id(native_session or peer))
+    thread = "dm" if provider.platform == "bilibili" and kind is ChatKind.PRIVATE else _id(native_session or peer)
+    conversation = Conversation(provider, _id(event.get_self_id()), kind, peer, thread)
     legacy = event.get_platform_name() == ONEBOT_NAME
     if legacy:
         from fat_fish.integrations.forwards import recover_forward_components
@@ -87,6 +88,10 @@ def convert(event):
             reply = parent
     timestamp = float(getattr(event.message_obj, "timestamp", time.time()))
     text = event.message_str
+    if legacy:
+        from fat_fish.integrations.qq_bili_card import normalize_cards
+
+        text = normalize_cards(event)
     if provider.platform == "lark" and mentions:
         parts = event.get_messages()
         if all(type(part).__name__ in {"Plain", "At"} for part in parts):
@@ -194,7 +199,8 @@ class AstrBotCommunication:
             return
         from fat_fish.adapters.lark_quote import quote_context
 
-        quote = await quote_context(event, message, author_allowed, allowed)
+        quote = await quote_context(event, message, author_allowed, allowed,
+                                    image_visible=getattr(self, "publication_image_visible", None))
         if not allowed():
             raise PermissionError("Quote authorization revoked")
         if not quote:
@@ -232,6 +238,11 @@ class AstrBotCommunication:
             raise NotSubmitted("Target authorization revoked")
         if not await self.context.send_native(origin, chain):
             raise ConnectionError("Native adapter rejected delivery")
+
+    def observed_private_rooms(self, account):
+        if account.provider != self.address:
+            return ()
+        return tuple(room for room in self.routes if room.kind is ChatKind.PRIVATE and room.peer == account.subject)
 
     def outbound_origin(self, target):
         return self.routes.get(target)

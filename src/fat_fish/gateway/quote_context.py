@@ -1,10 +1,26 @@
 """Present explicit quotes separately from nearby conversation history."""
+from dataclasses import dataclass
+from hashlib import sha256
 from html import escape
+from typing import Callable
 
 from fat_fish.memory.experience import sensitive_information
 
 NEIGHBORS = 6
 QUOTE_DEPTH = 4
+
+
+@dataclass(frozen=True)
+class PublicationQuote:
+    message_id: str
+    text: str
+    images: tuple[str, ...]
+    allowed: Callable[[], bool]
+    nearby: tuple[tuple[str, Callable[[], bool]], ...] = ()
+
+
+def quote_text_digest(text):
+    return sha256(text.replace("\r\n", "\n").strip().encode()).hexdigest()
 
 
 def excerpt(text, limit=1200):
