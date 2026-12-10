@@ -792,6 +792,12 @@ class DshEvidenceTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(model_output=model_output), patch.object(
                     writer, "_complete_public", AsyncMock(return_value=model_output), create=True):
                 self.assertEqual(await writer.suggest_recommendation(None, candidate, AsyncMock()), draft)
+        multiline = "定格小剧场里藏了把 G18\r\n接着镜头转到比赛。\n最后一个反转还挺逗"
+        with patch.object(writer, "_complete_public", AsyncMock(return_value=multiline), create=True):
+            self.assertEqual(
+                await writer.suggest_recommendation(None, candidate, AsyncMock()),
+                "定格小剧场里藏了把 G18。接着镜头转到比赛。最后一个反转还挺逗",
+            )
         for model_output, reason in (
             (None, "runtime_no_draft"),
             (json.dumps({"unknown": "内部材料"}), "invalid_draft"),
@@ -854,6 +860,7 @@ class DshEvidenceTests(unittest.IsolatedAsyncioTestCase):
             await writer.suggest_recommendation(None, video, authorize, private=True, private_evidence=extra)
             self.assertEqual(complete.await_args.args[2]["字幕摘录"], excerpt)
             self.assertIn("省略工具限制", complete.await_args.args[1])
+            self.assertIn("细节和观众留言不能代替整体内容", complete.await_args.args[1])
 
     async def test_recommendation_introduction_requires_bounded_plain_text(self):
         from unittest.mock import AsyncMock, patch

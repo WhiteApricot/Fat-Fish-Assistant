@@ -1705,8 +1705,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                     attachment = draft.await_args.kwargs.get("private_evidence")
                     if scenario == "private":
                         lines = attachment["subtitles"].splitlines()
-                        self.assertEqual((len(lines), lines[0], lines[-1]), (12, f"{text}0", f"{text}14"))
-                        self.assertLessEqual(len(attachment["subtitles"]), 700)
+                        self.assertEqual(lines, [f"{text}{index}" for index in range(15)])
                     else:
                         self.assertIsNone(attachment)
                     offer.assert_called_once()

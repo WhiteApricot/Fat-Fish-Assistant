@@ -30,6 +30,8 @@ from fat_fish.tasks.store import (
 
 
 MIN_EXPLORATION_VIDEO_VIEWS = 300
+PRIVATE_RECOMMENDATION_SUBTITLE_CHARS = 2200
+PRIVATE_RECOMMENDATION_SUBTITLE_LINES = 36
 
 
 class ExplorationAlreadyRead(ValueError):
@@ -1286,10 +1288,16 @@ class OwnerReadTasks:
             raw = cue.get("text") if isinstance(cue, dict) else None
             if isinstance(raw, str) and raw.strip() and not sensitive_information(raw):
                 lines.append(" ".join(raw.split())[:100])
-        if len(lines) > 12:
-            lines = [lines[index * (len(lines) - 1) // 11] for index in range(12)]
-        line_budget = min(100, (701 - len(lines)) // len(lines)) if lines else 0
-        excerpt = "\n".join(line[:line_budget] for line in lines) if lines else ""
+        excerpt = "\n".join(lines)
+        if len(lines) > PRIVATE_RECOMMENDATION_SUBTITLE_LINES or len(excerpt) > PRIVATE_RECOMMENDATION_SUBTITLE_CHARS:
+            # Keep every cue for short videos. Sample longer tracks across their timeline,
+            # with adjacent cues so the model can follow each scene's dialogue.
+            groups = 6
+            group_size = min((len(lines) + groups - 1) // groups, PRIVATE_RECOMMENDATION_SUBTITLE_LINES // groups)
+            starts = [index * (len(lines) - group_size) // (groups - 1) for index in range(groups)]
+            indexes = sorted({index for start in starts for index in range(start, start + group_size)})
+            line_budget = min(100, (PRIVATE_RECOMMENDATION_SUBTITLE_CHARS + 1) // len(indexes) - 1)
+            excerpt = "\n".join(lines[index][:line_budget] for index in indexes)
         return ({"subtitles": excerpt, "basis": "肥鱼助手登录后取得的首分 P 字幕片段"} if excerpt else None)
 
     def recoverable_discovery_replies(self):

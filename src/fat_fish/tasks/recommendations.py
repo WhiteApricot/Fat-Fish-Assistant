@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 from fat_fish.external_platform.authorization_expiry import parse_expiry
 from fat_fish.communication.model import Capability, ChatKind, NotSubmitted, Outgoing, key
 from fat_fish.external_platform.bili_dm_reply import whale_private_send_delay
-from fat_fish.external_platform.bili_plain_text import bili_plain_text
+from fat_fish.external_platform.bili_plain_text import bili_join_chat_lines, bili_plain_text
 from fat_fish.external_platform.policy import Channel
 from fat_fish.external_platform.share import ShareDispatch
 from fat_fish.integrations.bilibili_read import resolve
@@ -49,7 +49,7 @@ def _bounded_dm_text(receipt, target, synopsis):
 def _natural_recommendation_text(value):
     if not isinstance(value, str) or len(value) > 1000 or contains_secret(value):
         return ""
-    text = " ".join(bili_plain_text(value).split())
+    text = bili_join_chat_lines(value)
     if re.search(r"(?:https?://|www\.|b23\.tv/)", text, re.I):
         return ""
     if re.match(r"^(?:【系统】|B 站视频推荐|推荐理由|内容概括|覆盖限制|来源[：:])", text):

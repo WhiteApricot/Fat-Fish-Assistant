@@ -32,3 +32,19 @@ def bili_plain_text(text):
         line = _EMPHASIS.sub(r"\2", line)
         lines.append(_ITALIC.sub(r"\2", line))
     return "\n".join(lines).strip()
+
+
+def bili_join_chat_lines(text):
+    """Join chat segments into one message without flattening sentence boundaries."""
+    lines = [" ".join(line.split()) for line in bili_plain_text(text).splitlines() if line.strip()]
+    if not lines:
+        return ""
+    result = [lines[0]]
+    for left, right in zip(lines, lines[1:]):
+        boundary = left.rstrip("”’））》」』】\"'")
+        if boundary.endswith((".", "!", "?", ",", ":", ";")):
+            result.append(" ")
+        elif not boundary.endswith(("。", "！", "？", "，", "、", "；", "：", "…", "～")):
+            result.append("。")
+        result.append(right)
+    return "".join(result)
