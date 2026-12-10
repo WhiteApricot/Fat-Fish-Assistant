@@ -7,7 +7,7 @@ import math
 
 from fat_fish.agents.codec import encode
 from fat_fish.communication.model import NotSubmitted
-from fat_fish.external_platform.bili_comment_post import CommentIntent
+from fat_fish.external_platform.bili_comment_post import CommentIntent, public_comment_point
 
 
 def comment_document(intent, account, *, experience_origin=None):
@@ -115,6 +115,17 @@ class CommentPublication:
             return "unknown"
         try:
             row = await self.publisher.read_public(intent, reply)
+            if (intent.parent is not None and intent.parent != intent.root and isinstance(row, dict)
+                    and isinstance(body := row.get("body"), str) and body.startswith("回复 @")
+                    and body.endswith(intent.body) and body != intent.body
+                    and comment_matches({**row, "body": intent.body}, intent, reply, account, submitted_at,
+                                        self.ledger.clock())):
+                # Bilibili can prepend the addressed username when displaying a nested reply.
+                parent = await self.publisher.read_public(intent, intent.parent)
+                if public_comment_point(parent, intent, intent.parent, intent.root):
+                    name = parent.get("author_name")
+                    if isinstance(name, str) and name and body == f"回复 @{name} :{intent.body}":
+                        row = {**row, "body": intent.body}
         except (OSError, ValueError):
             return "unknown"
         now = self.ledger.clock()
