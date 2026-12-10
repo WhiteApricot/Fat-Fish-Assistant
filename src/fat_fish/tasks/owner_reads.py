@@ -1123,12 +1123,10 @@ class OwnerReadTasks:
                 return ReadSlice({"selection": selection, "no_public_track": True}, resume_after=0)
             return ReadSlice({"selection": selection}, resume_after=0)
         if owner_interest:
-            targets = await asyncio.to_thread(self.store.recommendation_exclusions, lease.payload["principal"])
-            seen = tuple(ref.native_id for target in targets if (ref := bilibili_read.resolve(target))
-                         and ref.kind == "video")
+            result = await search_videos(plan["topic"])
         else:
             seen = await asyncio.to_thread(self.store.completed_exploration_videos, plan["bot"])
-        result = await discover_videos(plan["topic"], seen)
+            result = await discover_videos(plan["topic"], seen)
         if not await authorize():
             raise PermissionError("Exploration grant changed")
         if not result.get("items"):

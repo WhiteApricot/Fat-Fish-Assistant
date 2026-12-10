@@ -1116,7 +1116,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
         event = MessageEvent(room, Account(provider, "owner"), "batch", 0, "")
         runtime = SimpleNamespace(authorize=lambda _: SimpleNamespace(role=Role.OWNER, principal_id="owner"))
         config = {"global_features": {"webresearch": True}, "external_interests": {
-            "user": {"owner": {"enabled": True, "revision": 7, "topics": {"主人公开视频": {}}}},
+            "user": {"owner": {"enabled": True, "revision": 7, "topics": {"定格动画小剧场": {}}}},
             "bot": {"42": {"enabled": True, "revision": 3, "topics": {"公开主题": {}}}},
         }}
         urls = tuple("https://www.bilibili.com/video/" + native
@@ -1125,7 +1125,8 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
         pending = "https://www.bilibili.com/video/BV1FAke00001"
         items = [{"url": url, "title": "合成候选", "duration": "45:00"}
                  for url in (delivered, pending, urls[0], urls[0] + "/", *urls[1:])]
-        discovery = AsyncMock(return_value={"status": "candidates", "items": items})
+        search = AsyncMock(return_value={"status": "candidates", "items": items})
+        discovery = AsyncMock()
         choices = AsyncMock()
         single_choice = AsyncMock()
 
@@ -1135,6 +1136,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                                "source": {"kind": "video", "url": url}, "text": "取证样本"})
 
         with tempfile.TemporaryDirectory() as root, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}), \
+                patch("fat_fish.tasks.owner_reads.search_videos", search), \
                 patch("fat_fish.tasks.owner_reads.discover_videos", discovery), \
                 patch("fat_fish.tasks.owner_reads.bilibili_read._check_bili_cooldown"), \
                 patch("fat_fish.tasks.owner_reads.bilibili_read.probe_public_video_subtitles",
@@ -1161,8 +1163,8 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((result["status"], result["attempted"]), ("batch_complete", 3))
             self.assertEqual([item["status"] for item in result["items"]], ["complete", "partial"])
             self.assertCountEqual([call.args[0] for call in reader.await_args_list], urls)
-            discovery.assert_awaited_once()
-            self.assertCountEqual(discovery.await_args.args[1], ("BV1FAke00000", "BV1FAke00001"))
+            search.assert_awaited_once_with("定格动画小剧场")
+            discovery.assert_not_awaited()
             probe.assert_not_awaited()
             choices.assert_not_awaited()
             single_choice.assert_not_awaited()
