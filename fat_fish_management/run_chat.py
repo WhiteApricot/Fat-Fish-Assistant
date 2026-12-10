@@ -51,7 +51,7 @@ def run_instance(instance, release):
         config = json.loads((instance/'data/cmd_config.json').read_text(encoding='utf-8-sig'))
         if any(row.get('enable') and row.get('type') == 'lark' for row in config.get('platform', [])):
             try:
-                import lark_oapi
+                import lark_oapi  # noqa: F401 - load the SDK on the running host loop
             except ImportError:
                 logging.getLogger(__name__).warning('Lark SDK unavailable during host warmup')
         import main

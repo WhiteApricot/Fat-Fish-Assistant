@@ -7,7 +7,6 @@ if __package__ in (None, ''):
 
 import argparse
 import contextlib
-import getpass
 import hashlib
 import json
 import os
@@ -725,7 +724,7 @@ def parser():
     backup=sub.add_parser('backup');backup.add_argument('--destination',required=True,type=Path)
     restore=sub.add_parser('restore');restore.add_argument('--snapshot',required=True,type=Path);restore.add_argument('--destination',type=Path);restore.add_argument('--erasure-ledger',type=Path)
     upgrade=sub.add_parser('upgrade');upgrade.add_argument('--release',required=True,type=Path)
-    recover=sub.add_parser('recover-upgrade')
+    sub.add_parser('recover-upgrade')
     export=sub.add_parser('migration-export');export.add_argument('--destination',required=True,type=Path)
     migration=sub.add_parser('migration-import');migration.add_argument('--package',required=True,type=Path);migration.add_argument('--confirm-source-offline',action='store_true');migration.add_argument('--cache',type=Path);migration.add_argument('--offline',action='store_true')
     resume=sub.add_parser('resume-source');resume.add_argument('--confirm-target-offline',action='store_true')

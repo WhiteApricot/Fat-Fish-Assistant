@@ -8,7 +8,7 @@ if __package__ in (None, ''):
     from pathlib import Path
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import argparse,json,secrets,shutil
+import argparse,json,secrets
 from pathlib import Path
 from fat_fish_management.lifecycle_lock import exclusive
 from fat_fish_management.onebot_config import listener

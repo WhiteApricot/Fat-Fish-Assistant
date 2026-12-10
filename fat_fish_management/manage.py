@@ -31,8 +31,6 @@ from fat_fish_management.onebot_config import listener
 
 def recover_stale(instance, *, verified_release=None):
     """Caller holds the lifecycle lock; never clear an unverified dirty state."""
-    import sqlite3
-    from contextlib import closing
     if (instance/'private/upgrade-journal.json').exists():
         raise ValueError('Interrupted upgrade; use recover-upgrade before lifecycle recovery')
     marker=instance/'private/RUNNING'

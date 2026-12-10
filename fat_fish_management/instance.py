@@ -16,7 +16,6 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-import zipfile
 from pathlib import Path
 from fat_fish_management.lifecycle_lock import exclusive
 from fat_fish_management.external_restore import external_scratch, suspend_external_authority

@@ -2,7 +2,7 @@
 
 ## 聊天入口
 
-QQ 消息由 SnowLuma 经反向 OneBot WebSocket 送到 AstrBot。飞书消息由 AstrBot 的 Lark 适配器接收。固定版补丁在 AstrBot 消息管线入口调用 `PlatformGateway.run(event, downstream)`。适配器转换原生事件为 `MessageEvent`，带上平台实例、机器人、私聊或群聊、账号、消息 ID、@、引用及媒体。私聊以发件人作对端，群聊使用原生群 ID，线程继续区分会话。[AstrBot 补丁](../../patches/astrbot/changes.json) · [事件转换](../../src/fat_fish/adapters/astrbot_communication.py)
+QQ 消息由 SnowLuma 经反向 OneBot WebSocket 送到 AstrBot。飞书消息由 AstrBot 的 Lark 适配器接收。固定版补丁在 AstrBot 消息管线入口调用 `PlatformGateway.run(event, downstream)`。获准的 B 站主人私信通过独立 Bot 轮询和 `CommunicationRuntime.receive` 进入同一 Core。适配器转换原生事件为 `MessageEvent`，带上平台实例、机器人、私聊或群聊、账号、消息 ID、@、引用及媒体。私聊以发件人作对端，群聊使用原生群 ID，线程继续区分会话。[AstrBot 补丁](../../patches/astrbot/changes.json) · [事件转换](../../src/fat_fish/adapters/astrbot_communication.py)
 
 ## 身份、权限与回复
 
@@ -12,7 +12,8 @@ QQ 消息由 SnowLuma 经反向 OneBot WebSocket 送到 AstrBot。飞书消息�
 4. `ChatTurns` 按会话与账号协调短时间内的多条消息及旧回复取消。显式命令在 `CommandRegistry` 分派，管理写入可要求确认。自然语言管理使用 `ManagementTurn`，在执行时复核权限。
 5. Gateway 准备媒体、引用与记忆。媒体处理受原生能力与授权限制，失败时可发送适用的提示。QQ 私聊的显式引用向聊天模型区分直接引用、引用链中其他消息与实际附图的数量。直接引用当前发言者的小程序时，B 站阅读只接收原生核验后提取的结构化链接。若原生查询只返回文字，则可以从同一会话、发言者和消息编号的近期已准入卡片取回链接。读前和交付结果前复核联网权限、引用者权限和撤回状态。相邻文字仅用于理解语境。普通群消息由 Participation 根据模式、是否被直接呼叫、冷却及决策结果判断是否插话。
 
-QQ 私聊的小程序读取取得同一视频的可用证据并送达普通回复后，在原会话、账号和 Principal 下短暂保留该视频。下一轮明确的短追问可以在两分钟内重新读取同一视频。显式链接和原生引用优先。最新收到的其他问题清空上一条关联。使用该关联前继续核对原消息是否撤回，追问不延长两分钟窗口。
+QQ 私聊的小程序读取取得同一视频的可用证据并送达普通回复后，在原会话、账号和 Principal 下短暂保留该视频的来源指针。下一轮明确的短追问可以在两分钟内重新读取同一视频。显式链接和原生引用优先。最新收到的其他问题清空上一条关联。使用该关联前继续核对原消息是否撤回，追问不延长两分钟窗口。该流程沿用当前聊天会话。已发布卡、公开取证缓存及模型提示词缓存有各自的命中条件。 [B 站阅读与推荐](BILIBILI_READING.md)
+
 6. Gateway 加载 FFA 会话偏好，随后调用 AstrBot 下游。AstrBot 选择基础人格和模型，FFA Guard 在模型请求中加入经当前会话授权的记忆。模型回复提交前再次校验权限及回复是否已被更新的消息取代。普通回复使用 3～5 秒的计划窗口，实际回复还受模型、媒体及发送耗时影响。
 7. 回复通过 Runtime 账本记录提交结果。无法确认是否已发送时保留未知状态。已确认的发送可写入相应的记忆活动。
 

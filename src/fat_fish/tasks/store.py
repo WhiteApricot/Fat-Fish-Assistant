@@ -617,17 +617,6 @@ class TaskStore:
             """, (uuid4().hex, namespace, payload["message"], json.dumps(payload, allow_nan=False), now, now, expires))
             return True
 
-    def start_reply_watch_poll(self, lease, bot, revision):
-        now = self.clock()
-        with self.transaction() as db:
-            return db.execute("""
-                UPDATE external_reply_watch SET last_poll=?
-                WHERE bot=? AND revision=? AND config IS NOT NULL AND EXISTS (
-                    SELECT 1 FROM external_read_task WHERE id=? AND token=? AND state='leased'
-                      AND lease_until>? AND expires>?
-                )
-            """, (now, bot, revision, lease.task_id, lease.token, now, now)).rowcount == 1
-
     def account_reply_poll_delay(self, lease, account, *, interval=300):
         """Atomically reserve an actual account poll or return seconds until it can start."""
         now = self.clock()

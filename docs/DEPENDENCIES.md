@@ -31,7 +31,7 @@ PyPI 优先使用国内镜像匹配固定文件名，失败后回退官方 PyPI�
 ```sh
 python3.12 -m fat_fish_management.linux_install \
   --instance /var/lib/ffa/instance \
-  --release /var/lib/ffa/releases/n02 \
+  --release /var/lib/ffa/releases/initial \
   --venv /opt/ffa/venv \
   --cache /var/cache/ffa
 ```

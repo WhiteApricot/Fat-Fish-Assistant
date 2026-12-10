@@ -5,10 +5,7 @@ if __package__ in (None, ''):
     from pathlib import Path
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from contextlib import closing
-import json
 from pathlib import Path
-import secrets
 import tempfile
 import time
 import socket

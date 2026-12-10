@@ -2,7 +2,7 @@
 
 import asyncio
 from collections import deque
-from datetime import datetime, time as daytime
+from datetime import datetime
 from hashlib import sha256
 import json
 import os
@@ -1493,7 +1493,8 @@ class OwnerReadTasks:
 
         seed = lease.payload
         revision = seed["reply_auto_revision"]
-        watch = seed.get("reply_watch")
+        if seed.get("reply_watch") is not None:
+            return ReadSlice({"status": "revoked"})
         service = self.autonomous_comments
         run = getattr(self._public_writer(message), "suggest_reply", None)
         checkpoint = lease.checkpoint or {}
@@ -1508,7 +1509,7 @@ class OwnerReadTasks:
                     or service.target_allowed(proof.get("author")))
 
         def allowed():
-            if not (authorize() and self.store.authorizes_effect(lease) and watch is None):
+            if not (authorize() and self.store.authorizes_effect(lease)):
                 return False
             if active_proof is None:
                 return True
@@ -1582,10 +1583,6 @@ class OwnerReadTasks:
             if not proposal or not await may_reply():
                 return ReadSlice({"status": "skipped"})
             return ReadSlice(self._draft_checkpoint(checkpoint, proposal=proposal), resume_after=0)
-        if watch is not None and not await asyncio.to_thread(
-            self.store.start_reply_watch_poll, lease, watch["bot"], watch["revision"],
-        ):
-            return ReadSlice({"status": "revoked"})
         if not await may_reply():
             return ReadSlice({"status": "revoked"})
         observed = await read_reply_candidates(seed["target"], **coords, include_proof=True)
@@ -1612,10 +1609,6 @@ class OwnerReadTasks:
                 if not await asyncio.to_thread(allowed_target, proof):
                     skipped["reply_not_authorized"] = skipped.get("reply_not_authorized", 0) + 1
                     continue
-            if watch is not None and (candidate["published_at"] <= watch["since"] or
-                    not await asyncio.to_thread(self.store.remember_watch_candidate, lease, watch["bot"],
-                                                seed["target"], candidate["comment_id"])):
-                continue
             return ReadSlice({"proof": proof}, resume_after=0)
         status = "skipped" if observed["status"] == "sampled" else observed["status"]
         return ReadSlice({"status": status, **({"skipped": skipped} if skipped else {})}, failed=status == "unavailable")

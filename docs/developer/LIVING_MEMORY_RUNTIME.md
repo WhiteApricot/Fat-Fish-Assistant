@@ -2,6 +2,12 @@
 
 FFA 使用固定源码版本的 AstrBot LivingMemory。生产代码通过受控适配器调用长记忆引擎。插件由 AstrBot 管理生命周期，供给 FFA 受管接入所需的提取、写入、索引和召回能力。源代码、许可证与补丁清单随发布物锁定。 [固定来源](../../manifests/sources.json) · [FFA 记忆架构](MEMORY_ARCHITECTURE.md)
 
+## 接口与宿主生命周期
+
+`open_living_memory` 查找已激活的固定版插件，等待 `initializer.ensure_initialized()`，校验实际 Embedding Provider 和配置 ID，并在宿主循环上预热。`LivingMemoryAdapter` 接收来自记忆工作线程的 `add`、`scan`、`search`、`search_keywords` 和 `delete`。调用以 `run_coroutine_threadsafe` 回到 AstrBot 异步循环。适配器为引擎文档保存 `ffa_id`、`ffa_scope_id`、`ffa_operation_id` 与到期字段。普通事实提取会检查模型输出形状和敏感内容，直接写入的卡片投影沿用治理库的来源标识。召回要求作用域匹配以及真实向量索引成员关系。删除只作用于指定作用域内对应的文档和索引记录。
+
+受管补丁跳过插件独立事件采集和 Dashboard 路由注册，避免绕开 FFA 的权限和发布状态。AstrBot 可以列出 LivingMemory 的页面入口，受管部署没有提供其管理路由。对外查询、修改和清理使用 FFA 指令；这样无论来自普通聊天、B 站或网页，都会使用相同的治理记录。 [受管补丁](../../patches/astrbot_plugin_livingmemory/changes.json) · [适配器](../../src/fat_fish/memory/living_memory_adapter.py)
+
 ## 持久作业与范围
 
 成功送达的合格用户发言进入 FFA 治理队列。经过核验的内容卡、反馈和公开经历使用来源事件键直接写入。生活偏好和普通聊天事实由获准的后台模型调用提取。提取可参考同一作用域、同一说话者当前可见且仍获授权的少量已知事实，以抑制重复。该上下文仅用于提取。FFA 在写入前保存稳定操作 ID，并在收到引擎记录后核对 scope、来源和卡片版本。发布状态决定证据可见性。
@@ -20,4 +26,8 @@ Bilibili 以核验后的目标地址精确定位已发布卡。公开互动只�
 
 适配器聚焦于插件与 FFA 之间的生命周期、认证作用域、稳定 ID、索引读写和恢复接口。平台准入、外部操作、命令、卡片及发布治理属于 FFA。受管模式关闭插件原生事件采集、主动注入与其他独立读写入口，停用额外的图谱、原子、衰减、自动清理及合并策略。停机备份由 FFA 统一管理。只在固定版本缺少可复用接口时维护必要的小型上游补丁。升级需复核补丁、Provider、SQLite/FAISS 和跨重启回归。
 
-使用固定宿主和实际引擎验证同摘要不同来源、权限隔离、删除与重启对账。合成向量和模型输出可用于重复故障测试。小样本真实 Provider 验证结合实例许可单独执行。 [启用、切换与恢复](../MEMORY_OPERATIONS.md)
+使用固定宿主和实际引擎验证同摘要不同来源、权限隔离、删除与重启对账。合成向量和模型输出可用于重复故障测试。小样本真实 Provider 验证结合实例许可单独执行。 [启用与恢复](../MEMORY_OPERATIONS.md)
+
+## 配置与数据库
+
+受管样例以 `migration_settings.sqlite_journal_mode=wal` 启动插件，避开固定版 LivingMemory 在 Windows 上自动探测 `.wal_probe.db` 时遇到的文件锁问题。如果存储不适合 WAL，停止宿主后，在 `data/config/astrbot_plugin_livingmemory_config.json` 将该值设为 `delete`，重启并通过插件日志和 `/memory status` 查看状态。插件数据库和 FFA 治理数据库的日志模式分别配置。备份验证同一停机点的治理库、插件文档及索引，并使用匹配的发行描述符恢复。 [插件配置样例](../../examples/config/plugins/astrbot_plugin_livingmemory_config.json) · [SQLite 持久性与恢复](SQLITE_CLAIM_PERFORMANCE.md)

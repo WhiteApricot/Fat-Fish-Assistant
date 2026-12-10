@@ -5,12 +5,10 @@ if __package__ in (None, ''):
     from pathlib import Path
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import io
 import json
 import os
 from pathlib import PurePosixPath
 import zipfile
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 MAGIC=b'FFA-MIGRATION-1\0'

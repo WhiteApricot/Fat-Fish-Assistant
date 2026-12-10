@@ -32,7 +32,7 @@ def audit(repo,known_values=(),include_git=True):
         if not path.is_file() or any(x in {'.git','__pycache__'} for x in path.relative_to(repo).parts) or path.suffix=='.pyc':continue
         if path.is_symlink():findings.append({'path':path.relative_to(repo).as_posix(),'kind':'symlink','source':'working-tree'});continue
         scan(path.relative_to(repo).as_posix(),path.read_bytes(),'working-tree')
-    commits=[];trees=set();index_tree=None
+    commits=[];trees=set()
     if include_git and (repo/'.git').exists():
         def git(*args):return subprocess.check_output(['git','-C',str(repo),*args],stderr=subprocess.DEVNULL)
         try:commits=git('rev-list','--all').decode().split()

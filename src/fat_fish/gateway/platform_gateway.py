@@ -34,7 +34,7 @@ from fat_fish.commands.agent_tool import ManagementTurn
 from fat_fish.commands.bili_help import bili_help
 from fat_fish.commands.bili_schedule import delivery_channel, expand_schedule
 from fat_fish.commands.command_help import platform_help
-from fat_fish.commands.registry import ROUTES, Command, CommandRegistry, is_lookup, platform_name
+from fat_fish.commands.registry import Command, CommandRegistry, is_lookup, platform_name
 from fat_fish.reminders.dispatch import ReminderAccess
 from fat_fish.memory.gateway_runtime import IDENTITY_DATABASE, GatewayMemory
 from fat_fish.gateway.media_ingress import UnsupportedMedia, prepare_media
@@ -3046,7 +3046,7 @@ class PlatformGateway:
             return None
 
     def _bili_daily_policy(self, runtime, message, principal, args, *, result_event=None):
-        from datetime import datetime, time as daytime, timedelta, timezone
+        from datetime import datetime, time as daytime, timedelta
         from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
         from fat_fish.external_platform.publication import PublicationStore
 
@@ -3079,7 +3079,7 @@ class PlatformGateway:
             stop = end.strftime("%H:%M") if end.date() == starts.date() else ""
             args = ("on", args[1], args[3], args[4], quota, args[2], stop)
         if args == ("off",):
-            revision = ledger.configure_daily(principal, authorize_owner=is_owner)
+            ledger.configure_daily(principal, authorize_owner=is_owner)
             return _settings_reply(result_event, "B 站自主日总结授权已关闭。", applied=True)
         if len(args) in {4, 5, 6, 7} and args[0] == "on":
             modes = {"summary": ("summary",), "highlight": ("highlight",), "both": ("summary", "highlight")}

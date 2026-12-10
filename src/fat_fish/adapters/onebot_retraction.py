@@ -8,7 +8,7 @@ import sqlite3
 from threading import Lock
 import time
 
-from fat_fish.communication.model import Account, ChatKind, Conversation, MessageRetraction, key
+from fat_fish.communication.model import Account, ChatKind, Conversation, MessageRetraction
 from fat_fish.core.sqlite_batch import SQLiteWriteBatch
 
 

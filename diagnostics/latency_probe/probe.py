@@ -1,6 +1,6 @@
 """TEMPORARY. Explicitly loaded by the local latency launcher only."""
 import asyncio
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from functools import wraps
