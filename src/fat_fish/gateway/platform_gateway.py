@@ -467,7 +467,15 @@ class PlatformGateway:
                 relevant = sum((item.get("summary") or {}).get("recommendation_eligible") is True for item in items)
                 if not relevant:
                     return "本轮探索结束，没有找到能确认符合你兴趣的候选。"
-                return f"本轮探索找到 {relevant} 条符合你兴趣的候选。推荐请在你设置的渠道查看。"
+                lines = [f"本轮探索找到 {relevant} 条符合你兴趣的候选。"]
+                for item in items:
+                    preview = safe_text(item.get("recommendation_preview"), 130)
+                    title = safe_text((item.get("metadata") or {}).get("title"), 80)
+                    if preview:
+                        lines.append(f"《{title}》\n{preview}" if title else preview)
+                if len(lines) == 1:
+                    lines.append("推荐请在你设置的渠道查看。")
+                return "\n\n".join(lines)
             complete = sum(item.get("status") == "complete" for item in items)
             partial = sum(item.get("status") == "partial" for item in items)
             attempted = result.get("attempted", 0)
@@ -519,6 +527,14 @@ class PlatformGateway:
                   "present": "已在收藏夹中", "absent": "不在收藏夹中",
                   "track_unavailable": "没有可用的字幕轨道", "empty_window": "该时间段没有字幕"}
         title = safe_text((result.get("metadata") or {}).get("title"), 100)
+        if exploration and (preview := safe_text(result.get("recommendation_preview"), 130)):
+            lines = ["本轮探索已为这条视频准备推荐。" + (f"《{title}》" if title else ""), preview]
+            from fat_fish.integrations.bilibili_read import resolve
+
+            source = (result.get("source") or {}).get("url")
+            if isinstance(source, str) and (reference := resolve(source)) and reference.url == source:
+                lines.append(source)
+            return "\n".join(lines)
         lines = [f"{subject}{labels.get(kind, '已完成')}。" + (f"《{title}》" if title else "")]
         if kind == "tracks_listed":
             codes = [item for item in result.get("available_languages", ())[:24]
@@ -1381,7 +1397,7 @@ class PlatformGateway:
         from fat_fish.external_platform.bili_dm_reply import WhalePrivatePublisher
         from fat_fish.external_platform.bili_poller import WhalePrivateReader
         from fat_fish.external_platform.policy import Channel, Role as ExternalRole
-        from fat_fish.external_platform.share import ShareDispatch
+        from fat_fish.external_platform.share import ShareDispatch, scheduled_mention_description
         from fat_fish.integrations.bilibili_read import resolve
         from fat_fish.memory.runtime import Evidence
         from fat_fish.tasks.store import ShareQuotaExceeded, TaskStore
@@ -1552,7 +1568,10 @@ class PlatformGateway:
                           else metadata.get("comment_target") or {})
                 if contains_secret(name) or detail.get("source", {}).get("url") != ref.url:
                     raise ValueError("Unverified public mention target")
-                intent = CommentIntent(ref.url, coords.get("oid"), coords.get("type"), f"@{name} 分享链接：{ref.url}")
+                text = scheduled_mention_description(offer) if scheduled else f"分享链接：{ref.url}"
+                if not text:
+                    return "这条推荐暂时没有可用于公开评论的介绍。"
+                intent = CommentIntent(ref.url, coords.get("oid"), coords.get("type"), f"@{name} {text}")
             except (OSError, ValueError):
                 return "无法核实实际接收者昵称或内容的评论坐标。"
             try:

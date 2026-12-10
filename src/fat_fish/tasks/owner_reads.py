@@ -1716,12 +1716,19 @@ class OwnerReadTasks:
                             return ReadSlice({**checkpoint, "recommendation_draft": draft,
                                               "private_persona_plan_revision": delivery["revision"] if private and draft else None},
                                              resume_after=0)
-                    await asyncio.to_thread(self.recommendations.enqueue_exploration_candidate,
+                    draft = checkpoint.get("recommendation_draft") or checkpoint.get("prepared_recommendation_intro")
+                    queued = await asyncio.to_thread(self.recommendations.enqueue_exploration_candidate,
                                             message, seed["principal"], lease.task_id, evidence,
                                             interest_revision=plan["revision"], exploration_revision=plan.get("schedule"),
-                                            message_text=(checkpoint.get("recommendation_draft")
-                                                          or checkpoint.get("prepared_recommendation_intro")),
+                                            message_text=draft,
                                             private_persona_plan_revision=checkpoint.get("private_persona_plan_revision"))
+                    if queued and evidence.get("status") == "partial" and await can_read():
+                        from fat_fish.tasks.recommendations import _natural_recommendation_text
+
+                        if preview := _natural_recommendation_text(draft):
+                            # This result is visible only in the originating owner's task scope.
+                            # Keep it out of the public evidence used by memory and engagement.
+                            return ReadSlice({**evidence, "recommendation_preview": preview})
             else:
                 result = checkpoint["summary_evidence"]
                 if not permits_summary_evidence(result):

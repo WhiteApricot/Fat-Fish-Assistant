@@ -1695,7 +1695,8 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                         self.assertTrue(await tasks.scheduler.executor.run_once())
                 self.assertEqual(reader.await_count, 1 if scenario == "public" else 2)
                 self.assertNotIn(text, repr(summary.await_args.args[1]))
-                self.assertNotIn(text, repr(tasks.status(event, "owner", task)))
+                status = tasks.status(event, "owner", task)
+                self.assertNotIn(text, repr(status))
                 if scenario == "revoked":
                     draft.assert_not_awaited()
                     offer.assert_not_called()
@@ -1710,6 +1711,12 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIsNone(attachment)
                     offer.assert_called_once()
                     self.assertNotIn(text, repr(offer.call_args.args[3]))
+                    self.assertEqual(status["result"]["recommendation_preview"], offer.call_args.kwargs["message_text"])
+                    from fat_fish.gateway.platform_gateway import PlatformGateway
+
+                    receipt = PlatformGateway._format_bili_task_status(status)
+                    self.assertIn(draft.return_value, receipt)
+                    self.assertNotIn("公开简介。", receipt)
 
     async def test_private_recommendation_reuses_focused_subtitles_for_verified_part(self):
         from unittest.mock import AsyncMock, patch

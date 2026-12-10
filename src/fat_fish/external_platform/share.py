@@ -12,6 +12,28 @@ from fat_fish.external_platform.comment_publication import comment_matches
 from fat_fish.external_platform.policy import Channel, Destination, resolve_share
 
 
+def scheduled_mention_description(offer):
+    """Use the channel-bound recommendation text without its delivery link."""
+    from fat_fish.external_platform.bili_public_text import recommendation_introduction
+
+    block, _, link = offer.get("delivery_text", "").rpartition("\n")
+    if link != offer["target"]:
+        return None
+    if offer["evidence"].get("fresh_video") is True:
+        return recommendation_introduction(block)
+
+    heading, _, synopsis = block.partition("\n")
+    prefix = "已读内容推荐 · "
+    if not heading.startswith(prefix):
+        return None
+    synopsis = synopsis.removeprefix("内容概括（依据公开字幕）：")
+    if len(synopsis) > 130:
+        synopsis = synopsis[:129].rstrip() + "…"
+    return recommendation_introduction(synopsis) or recommendation_introduction(
+        f"《{heading.removeprefix(prefix)}》可能合你胃口。"
+    )
+
+
 class ShareDispatch:
     def __init__(self, runtime, store):
         self.runtime = runtime
