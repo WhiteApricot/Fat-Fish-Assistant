@@ -441,6 +441,64 @@ class DshEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, {"status": "generated", "text": "摘要"})
 
 
+    async def test_recommendation_quality_is_separate_from_summary_and_read_status(self):
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.external_platform.dsh_evidence import DshEvidenceSummarizer
+
+        service = DshEvidenceSummarizer(None, model="fixture")
+        authorize = AsyncMock(return_value=True)
+        material = {
+            "source": {"kind": "video"}, "authentication": "anonymous", "status": "partial",
+            "reading_mode": "public_context_sample",
+            "comments": {"status": "available", "items": [{"text": "逐帧捏出了星轨。"}]},
+            "local_media": {"status": "available", "frame_seconds": [2, 8]},
+        }
+        summary = "内容概括：有观众提到作者用逐帧定格表现星轨。"
+        for status, response, expected in (
+            ("partial", "推荐判断：合格\n" + summary, True),
+            ("complete", "推荐判断：不推荐\n" + summary, False),
+            ("partial", "推荐判断：也许合格\n" + summary, False),
+            ("partial", summary, False),
+        ):
+            with self.subTest(status=status, response=response):
+                evidence = {**material, "status": status}
+                completion = AsyncMock(return_value=response)
+                with patch.object(service, "_complete", completion):
+                    result = await service.summarize(None, evidence, authorize,
+                                                     assess_recommendation=True, recommendation_topic="定格动画")
+                self.assertEqual(result, {"status": "generated", "text": summary, "recommendation_eligible": expected})
+                self.assertEqual(evidence["status"], status)
+                completion.assert_awaited_once()
+                prompt = completion.await_args.args[1]
+                self.assertIn("没有口播或可用字幕并不影响推荐资格", prompt)
+                self.assertIn("不能声称看过画面", prompt)
+                self.assertIn('"定格动画"', prompt)
+
+    async def test_recommendation_assessment_is_opt_in_and_requires_public_content(self):
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.external_platform.dsh_evidence import DshEvidenceSummarizer
+
+        service = DshEvidenceSummarizer(None, model="fixture")
+        authorize = AsyncMock(return_value=True)
+        material = {"source": {"kind": "video"}, "authentication": "anonymous", "status": "partial",
+                    "metadata": {"title": "星轨"}, "local_media": {"frame_seconds": [2, 8]}}
+        summary = "内容概括：视频标题为星轨。"
+        completion = AsyncMock(return_value=summary)
+        with patch.object(service, "_complete", completion):
+            for document, assess in (
+                (material, True),
+                ({**material, "description": "定格动画展示星轨的画法。"}, False),
+                ({**material, "source": {"kind": "dynamic"}, "text": "展览记录。"}, True),
+            ):
+                result = await service.summarize(None, document, authorize, assess_recommendation=assess)
+                self.assertEqual(result, {"status": "generated", "text": summary})
+                self.assertNotIn("推荐判断", completion.await_args.args[1])
+            result = await service.summarize(None, {**material, "authentication": "verified_bot"},
+                                             authorize, assess_recommendation=True)
+            self.assertEqual(result, {"status": "unavailable", "reason": "public_evidence_unverified"})
+            self.assertEqual(completion.await_count, 3)
+
+
     async def test_public_interaction_uses_only_default_persona_and_bound_context(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, Mock, patch

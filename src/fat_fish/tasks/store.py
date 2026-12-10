@@ -265,6 +265,9 @@ class TaskStore:
     def stage_scheduled_share(self, recipient, target, token, channel, evidence, *, delivery_text):
         if channel not in {"bilibili_dm", "bilibili_mention"}:
             raise ValueError("Invalid scheduled sharing channel")
+        if "fresh_video" in evidence and (set(evidence) != {"bot", "fresh_video"}
+                or evidence["fresh_video"] is not True):
+            raise ValueError("Invalid fresh recommendation origin")
         if (not isinstance(delivery_text, str) or not 0 < len(delivery_text.encode()) <= 1200
                 or len(delivery_text.encode("utf-16-le")) > 600):
             raise ValueError("Invalid scheduled recommendation text")
@@ -312,7 +315,7 @@ class TaskStore:
                 JOIN external_recommendation AS rec USING(token,recipient)
                 LEFT JOIN external_share_operation AS operation ON operation.token=offer.token
                 WHERE offer.recipient=? AND offer.expires>? AND (
-                  rec.state='submitted' OR (
+                  (rec.state='submitted' AND coalesce(json_extract(offer.evidence,'$.fresh_video'), 0)=0) OR (
                     rec.state='unknown' AND json_extract(offer.evidence,'$.scheduled_channel')=?
                   )
                 ) AND (? IS NULL OR (operation.channel=? AND operation.state='unknown'))
@@ -328,7 +331,7 @@ class TaskStore:
                 SELECT target,evidence,expires FROM external_share_offer AS offer
                 JOIN external_recommendation AS rec USING(token,recipient)
                 WHERE offer.token=? AND offer.recipient=? AND expires>? AND (
-                  (rec.state='submitted' AND ? IS NULL) OR (
+                  (rec.state='submitted' AND ? IS NULL AND coalesce(json_extract(offer.evidence,'$.fresh_video'), 0)=0) OR (
                     rec.state='unknown' AND json_extract(offer.evidence,'$.scheduled_channel')=?
                   )
                 )
@@ -347,7 +350,7 @@ class TaskStore:
             if not db.execute("""
                 SELECT 1 FROM external_share_offer AS offer JOIN external_recommendation AS rec USING(token,recipient)
                 WHERE offer.token=? AND offer.recipient=? AND expires>? AND (
-                  (rec.state='submitted' AND ?=0) OR (
+                  (rec.state='submitted' AND ?=0 AND coalesce(json_extract(offer.evidence,'$.fresh_video'), 0)=0) OR (
                     rec.state='unknown' AND ?=1 AND json_extract(offer.evidence,'$.scheduled_channel')=?
                   )
                 )
@@ -389,7 +392,7 @@ class TaskStore:
                 JOIN external_share_offer AS offer USING(token)
                 JOIN external_recommendation AS rec USING(token,recipient)
                 WHERE op.token=? AND offer.recipient=? AND offer.expires>? AND (
-                  (rec.state='submitted' AND ?=0) OR (
+                  (rec.state='submitted' AND ?=0 AND coalesce(json_extract(offer.evidence,'$.fresh_video'), 0)=0) OR (
                     rec.state='unknown' AND ?=1 AND
                     json_extract(offer.evidence,'$.scheduled_channel')='bilibili_mention'
                   )

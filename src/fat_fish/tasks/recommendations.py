@@ -1,4 +1,4 @@
-"""Recipient-bound recommendations from existing Bot reading cards."""
+"""Recipient-bound recommendations from public video evidence and reading cards."""
 import asyncio
 from datetime import datetime, time
 from hashlib import sha256
@@ -8,9 +8,11 @@ from zoneinfo import ZoneInfo
 
 from fat_fish.external_platform.authorization_expiry import parse_expiry
 from fat_fish.communication.model import Capability, ChatKind, NotSubmitted, Outgoing, key
+from fat_fish.external_platform.bili_plain_text import bili_plain_text
 from fat_fish.external_platform.policy import Channel
 from fat_fish.external_platform.share import ShareDispatch
 from fat_fish.integrations.bilibili_read import resolve
+from fat_fish.memory.experience import contains_secret
 from fat_fish.tasks.executor import ReadSlice
 
 
@@ -26,7 +28,7 @@ def recommendation_evidence(bot, evidence):
             "revision": evidence.revision, "card_id": evidence.card_id, "card_version": evidence.card_version}
 
 
-def _bounded_dm_text(receipt, target, synopsis):
+def _bounded_dm_text(receipt, target, synopsis, *, basis="公开字幕"):
     def clip(text, units):
         encoded = " ".join(text.split()).encode("utf-16-le", errors="ignore")
         if len(encoded) <= 2 * units:
@@ -35,13 +37,69 @@ def _bounded_dm_text(receipt, target, synopsis):
 
     lines = [clip(receipt.partition("\n")[0], 95)]
     if synopsis:
-        lines.append(clip("内容概括（依据公开字幕）：" + synopsis, 145))
+        lines.append(clip(f"内容概括（依据{basis}）：" + synopsis, 145))
     return "\n".join((*lines, target))
 
 
 def _canonical_video(target):
     reference = resolve(target)
     return reference is not None and reference.kind == "video" and reference.url == target
+
+
+def _fresh_video_candidate(evidence):
+    source, metadata, summary = (evidence.get(field) for field in ("source", "metadata", "summary"))
+    if (evidence.get("authentication") != "anonymous" or evidence.get("origin") != "bot_exploration"
+            or evidence.get("status") not in {"partial", "complete"}
+            or not all(isinstance(item, dict) for item in (source, metadata, summary))
+            or summary.get("status") != "generated" or summary.get("recommendation_eligible") is not True):
+        return None
+    target = source.get("url")
+    reference = resolve(target) if isinstance(target, str) else None
+    if (not reference or reference.url != target or reference.kind != "video"
+            or source.get("kind") != "video" or source.get("native_id") != reference.native_id):
+        return None
+    title, synopsis = metadata.get("title"), summary.get("text")
+    if not all(isinstance(text, str) and text.strip() and not contains_secret(text) for text in (title, synopsis)):
+        return None
+    sources = []
+    if evidence.get("reading_mode") == "public_subtitles" and evidence["status"] == "complete":
+        sources.append("公开字幕")
+    else:
+        if evidence.get("text"):
+            sources.append("部分字幕")
+        if evidence.get("description"):
+            sources.append("简介")
+        for field, name in (("comments", "评论样本"), ("danmaku", "弹幕样本")):
+            sample = evidence.get(field)
+            if isinstance(sample, dict) and sample.get("items"):
+                sources.append(name)
+    if not sources:
+        return None
+    return {"target": target, "title": " ".join(title.split())[:100],
+            "synopsis": " ".join(bili_plain_text(synopsis).split())[:360],
+            "basis": "、".join(sources)}
+
+
+async def _deliver_fresh_video(store, recipient, candidate, authorize, deliver, *, day, quota):
+    target = candidate["target"]
+    if target in await asyncio.to_thread(store.recommendation_exclusions, recipient):
+        return "already_recommended"
+    if not await asyncio.to_thread(authorize):
+        raise PermissionError("Recommendation grant changed")
+    token = await asyncio.to_thread(store.claim_recommendation, recipient, target, day, quota=quota)
+    if token is None:
+        return "quota_reserved"
+
+    async def allowed():
+        return await asyncio.to_thread(authorize)
+
+    receipt = (f"B 站视频推荐 · {candidate['title']}\n"
+               f"内容概括（依据{candidate['basis']}）：{candidate['synopsis']}\n{target}")
+    status = await deliver(receipt, token, allowed, None, None) if await allowed() else "not_submitted"
+    if status in {"submitted", "not_submitted"}:
+        await asyncio.to_thread(store.settle_recommendation, recipient, target, token,
+                                submitted=status == "submitted")
+    return status
 
 
 async def deliver_recommendation(store, memory, recipient, bot, topics, authorize, deliver, *, day=None,
@@ -229,6 +287,21 @@ class ScheduledRecommendations:
                 or evidence.get("reading_mode") != "public_subtitles"
                 or not isinstance(target, str) or not _canonical_video(target)):
             return None
+        event = sha256(key("bot-exploration", task_id, target).encode()).hexdigest()
+        return self._enqueue_exploration(message, recipient, task_id, {"required_card": [target, event]},
+                                         interest_revision=interest_revision, exploration_revision=exploration_revision)
+
+    def enqueue_exploration_candidate(self, message, recipient, task_id, evidence, *,
+                                      interest_revision, exploration_revision):
+        """Queue an explicitly qualified video without marking a partial reading as complete."""
+        candidate = _fresh_video_candidate(evidence)
+        if candidate is None or interest_revision is None or not candidate["synopsis"]:
+            return None
+        return self._enqueue_exploration(message, recipient, task_id, {"fresh_video": candidate},
+                                         interest_revision=interest_revision, exploration_revision=exploration_revision)
+
+    def _enqueue_exploration(self, message, recipient, task_id, source_detail, *,
+                             interest_revision, exploration_revision):
         plan = self.store.recommendation_plans(recipient).get(recipient)
         if plan is None:
             return None
@@ -253,10 +326,9 @@ class ScheduledRecommendations:
         day = datetime.fromtimestamp(now, ZoneInfo(config["timezone"])).date().isoformat()
         channel, delivery_room, delivery_sender = self._delivery(config)
         trigger = key("exploration-recommendation", recipient, task_id)
-        event = sha256(key("bot-exploration", task_id, target).encode()).hexdigest()
         detail = {"day": day, "revision": plan["revision"], "bot": bot, "quota": config.get("quota", 1),
                   "channel": channel, "room": delivery_room, "sender": delivery_sender,
-                  "required_card": [target, event], "owner_interest_revision": current_interest_revision}
+                  "owner_interest_revision": current_interest_revision, **source_detail}
         if exploration_revision is not None:
             detail["owner_exploration_revision"] = exploration_revision
         seed = {"room": config["room"], "sender": config["sender"], "message": trigger,
@@ -277,6 +349,9 @@ class ScheduledRecommendations:
         channel = spec.get("channel", "here")
         quota, slot_start = spec.get("quota", 1), spec.get("slot_start")
         required_card = tuple(spec["required_card"]) if "required_card" in spec else None
+        candidate = spec.get("fresh_video")
+        if candidate is not None and (required_card is not None or not _canonical_video(candidate["target"])):
+            return ReadSlice({"status": "revoked"})
         delivery = self.tasks._source_message({
             "room": spec.get("room", seed["room"]), "sender": spec.get("sender", seed["sender"]),
             "message": seed["message"],
@@ -291,7 +366,7 @@ class ScheduledRecommendations:
             if plan is None or plan["revision"] != spec["revision"] or os.getenv("FFA_BILI_BOT_UID") != bot:
                 return False
             config = plan["config"]
-            if required_card is None:
+            if required_card is None and candidate is None:
                 if config.get("trigger") == "exploration":
                     return False
                 actual_day, active, _, active_slot, active_start = self._window(config)
@@ -380,17 +455,23 @@ class ScheduledRecommendations:
             operation = "bili-recommendation:" + token
 
             def recheck():
-                return authorize() and memory.evidence_active_now((evidence,))
+                return authorize() and (candidate is not None or memory.evidence_active_now((evidence,)))
 
             if external:
-                target = evidence.source_ref
+                if candidate is not None:
+                    target = candidate["target"]
+                    text = _bounded_dm_text(receipt, target, candidate["synopsis"], basis=candidate["basis"])
+                    origin = {"bot": bot, "fresh_video": True}
+                else:
+                    target = evidence.source_ref
+                    text = _bounded_dm_text(receipt, target, getattr(evidence, "synopsis", ""))
+                    origin = recommendation_evidence(bot, evidence)
                 if not target or not await allowed():
                     return "not_submitted"
                 try:
-                    text = _bounded_dm_text(receipt, target, getattr(evidence, "synopsis", ""))
                     staged = await asyncio.to_thread(
                         self.store.stage_scheduled_share, recipient, target, token, channel,
-                        recommendation_evidence(bot, evidence), delivery_text=text,
+                        origin, delivery_text=text,
                     )
                 except ValueError:
                     return "not_submitted"
@@ -421,10 +502,14 @@ class ScheduledRecommendations:
             return "submitted" if sent else "unknown"
 
         try:
-            status = await deliver_recommendation(self.store, self.memory, recipient, bot, topics, authorize, deliver,
-                                                  day=day, quota=quota, slot_start=slot_start,
-                                                  target_allowed=_canonical_video if external else None,
-                                                  required_card=required_card)
+            if candidate is not None:
+                status = await _deliver_fresh_video(self.store, recipient, candidate, authorize, deliver,
+                                                    day=day, quota=quota)
+            else:
+                status = await deliver_recommendation(self.store, self.memory, recipient, bot, topics, authorize,
+                                                      deliver, day=day, quota=quota, slot_start=slot_start,
+                                                      target_allowed=_canonical_video if external else None,
+                                                      required_card=required_card)
         except PermissionError:
             return ReadSlice({"status": "revoked"})
         if delivery_reason is None:

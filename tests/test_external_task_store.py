@@ -1410,7 +1410,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("experience", tasks.status(event, "owner", partial)["result"])
             memory.assert_awaited_once()
 
-    async def test_exploration_queues_recommendation_only_after_eligible_card_handoff(self):
+    async def test_owner_exploration_recommends_qualified_video_independently_of_complete_reading(self):
         import json
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, Mock, patch
@@ -1427,32 +1427,45 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             "bot": {"42": {"enabled": True, "revision": 1, "topics": {"Public": {}}}},
         }}
         url = "https://www.bilibili.com/video/BV11TCgz8EFb"
-        evidence = {"source": {"url": url, "kind": "video"}, "status": "complete",
-                    "reading_mode": "public_subtitles", "authentication": "anonymous", "text": "Subtitle"}
-        for enabled, handoff, expected in ((False, "accepted", False), (True, "accepted", True),
-                                           (True, "duplicate", True), (True, "disabled", False)):
-            with self.subTest(enabled=enabled, handoff=handoff), tempfile.TemporaryDirectory() as root, patch.dict(
-                "os.environ", {"FFA_BILI_BOT_UID": "42"},
-            ), patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", AsyncMock(return_value=json.dumps(evidence))):
-                model = SimpleNamespace(choose=AsyncMock(), summarize=AsyncMock(return_value={"status": "generated"}))
+        cases = ((False, "complete", True), (True, "complete", True), (True, "complete", False),
+                 (True, "partial", True), (True, "partial", False))
+        for enabled, coverage, eligible in cases:
+            evidence = {"source": {"url": url, "kind": "video", "native_id": "BV11TCgz8EFb"},
+                        "status": coverage, "authentication": "anonymous",
+                        "reading_mode": "public_subtitles" if coverage == "complete" else "public_context_sample",
+                        "text": "Public sample"}
+            with self.subTest(enabled=enabled, coverage=coverage, eligible=eligible), \
+                    tempfile.TemporaryDirectory() as root, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}), \
+                    patch("fat_fish.tasks.owner_reads.bilibili_read.read_target",
+                          AsyncMock(return_value=json.dumps(evidence))):
+                model = SimpleNamespace(choose=AsyncMock(), summarize=AsyncMock(return_value={
+                    "status": "generated", "recommendation_eligible": eligible,
+                }))
+                memory = AsyncMock(return_value="accepted")
                 offer = Mock(return_value=None)
                 tasks = OwnerReadTasks(Path(root) / "tasks.db", lambda: runtime, lambda: config,
-                                       summarizer=model, memory_handoff=AsyncMock(return_value=handoff))
-                tasks.recommendations = SimpleNamespace(enqueue_exploration=offer)
+                                       summarizer=model, memory_handoff=memory)
+                tasks.recommendations = SimpleNamespace(enqueue_exploration_candidate=offer)
                 tasks._learn_from_reading = AsyncMock()
                 task = tasks.submit_exploration(event, "owner", url, deliver_on_complete=enabled)
-                for _ in range(3):
+                expected = enabled and eligible
+                for _ in range(2 + expected + (coverage == "complete")):
                     self.assertTrue(await tasks.scheduler.executor.run_once())
-                self.assertEqual(tasks.status(event, "owner", task)["result"]["experience"], handoff)
-                if enabled:
-                    tasks._learn_from_reading.assert_not_awaited()
-                elif handoff in {"accepted", "duplicate"}:
-                    tasks._learn_from_reading.assert_awaited_once()
+                result = tasks.status(event, "owner", task)["result"]
+                self.assertEqual(result["status"], coverage)
+                self.assertEqual(model.summarize.call_args.kwargs.get("assess_recommendation", False), enabled)
+                if coverage == "complete":
+                    self.assertEqual(result["experience"], "accepted")
+                    memory.assert_awaited_once()
+                else:
+                    self.assertNotIn("experience", result)
+                    memory.assert_not_awaited()
                 if expected:
                     offer.assert_called_once()
                     origin, principal, source_task, completed = offer.call_args.args
                     self.assertEqual((origin.conversation, principal, source_task), (room, "owner", task))
                     self.assertEqual(completed["source"]["url"], url)
+                    self.assertEqual(completed["status"], coverage)
                 else:
                     offer.assert_not_called()
 

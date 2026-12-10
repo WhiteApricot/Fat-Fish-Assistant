@@ -1116,7 +1116,7 @@ class PlatformGateway:
             result = ("已安排探索，完成后会在这里告诉你。"
                       if auto else "已安排探索，可发送 /bili status 查看进度。")
             if deliver:
-                result += "完整读完后，会按已开启的推荐设置尝试推送。"
+                result += "找到质量合格、符合兴趣的视频后，会按已开启的设置尝试推荐。"
             return result
         if len(args) >= 2 and args[0] == "search":
             tasks = self._start_external_reads()
@@ -1402,24 +1402,33 @@ class PlatformGateway:
         if offer is None:
             return "没有发给当前身份的有效推送回执。"
         ref = resolve(offer["target"])
-        memory = self.memory_bridge.runtime
         bot = os.getenv("FFA_BILI_BOT_UID")
         origin = offer["evidence"]
-        if not ref or ref.url != offer["target"] or not memory or not bot or origin.get("bot") != bot:
+        if not ref or ref.url != offer["target"] or not bot or origin.get("bot") != bot:
             return "该推送缺少仍然有效的公开来源。"
-        scope = self.memory_bridge.public_scope(self.memory_bridge.bot_experience_subject(bot))
-        try:
-            evidence = Evidence(origin["memory_id"], "", origin["event_id"], "content_read", None, True,
-                                scope.namespace, origin["revision"], source_ref=ref.url,
-                                card_id=origin["card_id"], card_version=origin["card_version"])
-        except (KeyError, TypeError):
-            return "该推送缺少 有效卡片来源。"
+        fresh_video = origin.get("fresh_video") is True
+        if fresh_video:
+            if (ref.kind != "video" or not ref.native_id.startswith("BV") or not scheduled_channel
+                    or channel not in {Channel.BILIBILI_DM, Channel.BILIBILI_MENTION}
+                    or not (reconcile or (scheduled and callable(extra_authorize)))):
+                return "该推送仅用于既定的自动送达或只读核验。"
+        else:
+            memory = self.memory_bridge.runtime
+            if memory is None:
+                return "该推送缺少仍然有效的公开来源。"
+            scope = self.memory_bridge.public_scope(self.memory_bridge.bot_experience_subject(bot))
+            try:
+                evidence = Evidence(origin["memory_id"], "", origin["event_id"], "content_read", None, True,
+                                    scope.namespace, origin["revision"], source_ref=ref.url,
+                                    card_id=origin["card_id"], card_version=origin["card_version"])
+            except (KeyError, TypeError):
+                return "该推送缺少有效卡片来源。"
 
         def authorize():
             return (os.getenv("FFA_BILI_BOT_UID") == bot
                     and self._share_actor(runtime, message, principal).role is not ExternalRole.VISITOR
                     and current_offer() == offer and (extra_authorize is None or extra_authorize())
-                    and memory.evidence_active_now((evidence,)))
+                    and (fresh_video or memory.evidence_active_now((evidence,))))
 
         if not await asyncio.to_thread(authorize):
             return "当前推送授权已撤销、来源失效或已过期。"

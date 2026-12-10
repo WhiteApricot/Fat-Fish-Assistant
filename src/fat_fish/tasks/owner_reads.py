@@ -1451,13 +1451,7 @@ class OwnerReadTasks:
                 raise PermissionError("Exploration memory grant changed")
             evidence = {**evidence, "experience": outcome}
             if outcome in {"accepted", "duplicate"}:
-                if plan and plan.get("kind") == "owner":
-                    if plan.get("deliver_on_complete") and self.recommendations is not None:
-                        await asyncio.to_thread(self.recommendations.enqueue_exploration,
-                                                message, seed["principal"], lease.task_id, evidence,
-                                                interest_revision=plan["revision"],
-                                                exploration_revision=plan.get("schedule"))
-                else:
+                if not plan or plan.get("kind") != "owner":
                     await self._learn_from_reading(evidence, read_granted)
             if evidence.get("authentication") == "anonymous":
                 target = evidence.get("source", {}).get("url")
@@ -1488,19 +1482,35 @@ class OwnerReadTasks:
                     if revision is not None:
                         return ReadSlice({"suggest_comment": evidence, "revision": revision}, resume_after=0)
             return ReadSlice(evidence)
-        if lease.checkpoint and "summary_evidence" in lease.checkpoint:
-            result = lease.checkpoint["summary_evidence"]
-            if not permits_summary_evidence(result):
-                return ReadSlice({**result, "summary": {"status": "unavailable", "reason": "public_evidence_unverified"}})
-            scope = SessionScope(session_scope.instance, session_scope.principal, session_scope.conversation,
-                                 lease.task_id + ":summary") if plan else session_scope
-            summary = (await self.summarizer.summarize(scope, result, can_read)
-                       if self.summarizer is not None else {"status": "unavailable", "reason": "runtime_disabled"})
-            if not await can_read():
-                raise PermissionError("Owner external read grant changed")
-            evidence = {**result, "summary": summary}
+        if "summary_evidence" in checkpoint or "recommendation_evidence" in checkpoint:
+            if "recommendation_evidence" in checkpoint:
+                evidence = checkpoint["recommendation_evidence"]
+                if (plan and plan.get("kind") == "owner" and plan.get("deliver_on_complete")
+                        and self.recommendations is not None
+                        and await asyncio.to_thread(self.store.authorizes_effect, lease)):
+                    await asyncio.to_thread(self.recommendations.enqueue_exploration_candidate,
+                                            message, seed["principal"], lease.task_id, evidence,
+                                            interest_revision=plan["revision"], exploration_revision=plan.get("schedule"))
+            else:
+                result = checkpoint["summary_evidence"]
+                if not permits_summary_evidence(result):
+                    return ReadSlice({**result, "summary": {"status": "unavailable", "reason": "public_evidence_unverified"}})
+                scope = SessionScope(session_scope.instance, session_scope.principal, session_scope.conversation,
+                                     lease.task_id + ":summary") if plan else session_scope
+                assess = (plan and plan.get("kind") == "owner" and plan.get("deliver_on_complete")
+                          and self.recommendations is not None and (result.get("source") or {}).get("kind") == "video")
+                options = ({"assess_recommendation": True,
+                            "recommendation_topic": None if plan.get("seed") else plan.get("topic")} if assess else {})
+                summary = (await self.summarizer.summarize(scope, result, can_read, **options)
+                           if self.summarizer is not None else {"status": "unavailable", "reason": "runtime_disabled"})
+                if not await can_read():
+                    raise PermissionError("Owner external read grant changed")
+                evidence = {**result, "summary": summary}
+                if assess and summary.get("recommendation_eligible") is True:
+                    return ReadSlice({"recommendation_evidence": evidence}, resume_after=0)
             if (plan and evidence.get("status") == "complete"
-                    and (result.get("reading_mode") != "public_subtitles" or summary.get("status") == "generated")
+                    and (evidence.get("reading_mode") != "public_subtitles"
+                         or evidence["summary"].get("status") == "generated")
                     and any(service is not None for service in
                             (self.memory_handoff, self.autonomous_comments, self.autonomous_likes, self.autonomous_favorites))):
                 return ReadSlice({"experience_evidence": evidence}, resume_after=0)

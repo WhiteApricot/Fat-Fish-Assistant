@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import ANY, AsyncMock
+from unittest.mock import ANY, AsyncMock, patch
 
 from fat_fish.external_platform.bili_comment_post import CommentIntent
 from fat_fish.external_platform.policy import Admission
@@ -12,6 +12,66 @@ from fat_fish.tasks.store import TaskStore
 
 
 class ShareReconciliationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_fresh_video_uses_scheduled_dm_without_a_memory_card(self):
+        from fat_fish.gateway.platform_gateway import PlatformGateway
+
+        path = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        gateway = PlatformGateway(private=path)
+        store = TaskStore(path / "ffa-external-reads.db")
+        principal, peer = "recipient", "77"
+        channel = "bilibili_dm"
+        url = "https://www.bilibili.com/video/BV11TCgz8EFb"
+        body = "这条值得看看。依据：视频简介和弹幕。 " + url
+        token = store.claim_recommendation(principal, url)
+        self.assertTrue(store.stage_scheduled_share(principal, url, token, channel,
+                                                    {"bot": "42", "fresh_video": True}, delivery_text=body))
+        self.assertIsNone(store.share_offer(token, principal))
+        self.assertIsNone(store.share_offer(token, principal, scheduled_channel="bilibili_mention"))
+        runtime = SimpleNamespace(authorize=lambda _: SimpleNamespace(principal_id=principal, role=3))
+        admission = runtime.authorize(None)
+        account = SimpleNamespace(subject=peer)
+        actor = Admission(authenticated=True, owner=True)
+        cli = path / "bili.mjs"
+        cli.touch()
+
+        async def send(recipient, message, allow):
+            self.assertEqual((recipient, message), (peer, body))
+            self.assertTrue(await allow())
+            return "12345", 100
+
+        publisher = SimpleNamespace(reply=AsyncMock(side_effect=send))
+        reader = SimpleNamespace(refresh_relationship=AsyncMock(return_value=True),
+                                 verify_reply=AsyncMock(return_value=False))
+        access = SimpleNamespace(dm_revision=lambda _: 1, resolve=lambda *_, **__: {
+            "verified_mutual": True, "may_contact": True,
+        })
+        with patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42", "FFA_BILI_ENABLE_PRIVATE_CHAT": "1",
+                                      "FFA_BILI_WHALE_CLI": str(cli)}), \
+                patch.object(gateway, "_refresh_share_actor", AsyncMock(return_value=actor)), \
+                patch.object(gateway, "_share_actor", return_value=actor), \
+                patch.object(gateway, "_share_bili_account", return_value=account), \
+                patch("fat_fish.external_platform.bili_access.BiliAccessStore", return_value=access), \
+                patch("fat_fish.external_platform.bili_poller.WhalePrivateReader", return_value=reader), \
+                patch("fat_fish.external_platform.bili_dm_reply.WhalePrivatePublisher", return_value=publisher):
+            args = runtime, None, admission, token, channel
+            self.assertIn("仅用于", await gateway._bili_share(*args, scheduled=True))
+            self.assertIn("已撤销", await gateway._bili_share(*args, scheduled=True, extra_authorize=lambda: False))
+            publisher.reply.assert_not_awaited()
+            self.assertEqual(await gateway._bili_share(*args, scheduled=True, extra_authorize=lambda: True), "unknown")
+            self.assertEqual(await gateway._bili_share(*args, scheduled=True, extra_authorize=lambda: True), "unknown")
+            self.assertIsNone(store.latest_share_token(principal))
+            self.assertEqual(store.latest_share_token(principal, pending_dm=True), token)
+
+            reader.verify_reply.return_value = True
+            self.assertIn("已通过", await gateway._bili_share(*args, reconcile=True))
+            reader.verify_reply.assert_awaited_with(peer, "12345", body, 100)
+            publisher.reply.assert_awaited_once()
+            self.assertIsNone(store.latest_share_token(principal, pending_dm=True))
+        store.settle_recommendation(principal, url, token, submitted=True)
+        self.assertIsNone(store.share_offer(token, principal))
+        self.assertIsNone(store.latest_share_token(principal))
+        self.assertFalse(store.claim_share(token, principal, "qq", "another-channel"))
+
     async def test_mention_readback_requires_original_author_peer_body_and_time_after_restart(self):
         temp = self.enterContext(tempfile.TemporaryDirectory())
         path = Path(temp) / "tasks.sqlite"

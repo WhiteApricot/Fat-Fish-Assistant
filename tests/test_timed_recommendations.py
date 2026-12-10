@@ -156,6 +156,67 @@ class TimedRecommendationTests(unittest.IsolatedAsyncioTestCase):
                          (self.target, self.proof.event_id))
         self.assertTrue(self.store.recommendation_day_reserved(self.recipient, "2026-12-08"))
 
+    def partial_candidate(self):
+        return {"status": "partial", "authentication": "anonymous", "origin": "bot_exploration",
+                "reading_mode": "public_context_sample",
+                "source": {"kind": "video", "native_id": "BV11TCgz8EFb", "url": self.target},
+                "metadata": {"title": "无配音的动画短片"}, "description": "介绍动画的制作技法",
+                "comments": {"items": [{"text": "转场很有创意"}]},
+                "summary": {"status": "generated", "text": "作者展示了动画的转场做法。",
+                            "recommendation_eligible": True}}
+
+    async def test_qualified_partial_video_uses_same_dedupe_without_reading_card(self):
+        service = self.configure("lark")
+        candidate = self.partial_candidate()
+        for offset, task in enumerate(("fresh", "again")):
+            self.now += offset * 86400
+            self.assertIsNotNone(service.enqueue_exploration_candidate(
+                self.source, self.recipient, task, candidate, interest_revision=1, exploration_revision=None))
+            self.assertTrue(await self.tasks.scheduler.executor.run_once())
+        self.runtime.send.assert_awaited_once()
+        actor, room, body, _ = self.runtime.send.await_args.args
+        self.assertEqual((actor, room), (self.lark_actor, self.lark_room))
+        self.assertIn("内容概括（依据简介、评论样本）", body.text)
+        self.assertIn(self.target, body.text)
+        self.assertNotIn("已读", body.text)
+        self.bridge.recommend_read_experiences.assert_not_awaited()
+        self.assertIsNone(self.store.latest_share_token(self.recipient))
+
+    async def test_fresh_candidate_validates_provenance_quality_and_interest_revision(self):
+        service = self.configure("here")
+        candidate = self.partial_candidate()
+        for invalid in ({**candidate, "authentication": "verified_bot"},
+                        {**candidate, "summary": {**candidate["summary"], "recommendation_eligible": False}},
+                        {**candidate, "source": {**candidate["source"], "native_id": "BV19RkDzdERE"}},
+                        {**candidate, "description": "", "comments": {"items": []}}):
+            self.assertIsNone(service.enqueue_exploration_candidate(
+                self.source, self.recipient, "invalid", invalid, interest_revision=1, exploration_revision=None))
+        self.assertIsNotNone(service.enqueue_exploration_candidate(
+            self.source, self.recipient, "accepted", candidate, interest_revision=1, exploration_revision=None))
+        self.tasks.settings()["external_interests"]["user"][self.recipient]["revision"] += 1
+        self.assertTrue(await self.tasks.scheduler.executor.run_once())
+        self.runtime.send.assert_not_awaited()
+
+    async def test_fresh_candidate_stages_bili_dm_without_inventing_a_reading_card(self):
+        async def dispatch(runtime, message, recipient, token, channel, *, authorize):
+            self.assertTrue(authorize())
+            offer = self.store.share_offer(token, recipient, scheduled_channel=channel)
+            self.assertEqual(offer["evidence"], {"bot": "42", "fresh_video": True, "scheduled_channel": channel})
+            self.assertEqual(offer["target"], self.target)
+            self.assertIn("内容概括（依据简介、评论样本）", offer["delivery_text"])
+            self.assertTrue(self.store.claim_share(token, recipient, channel, "receiver", scheduled=True))
+            return "unknown"
+
+        publisher = AsyncMock(side_effect=dispatch)
+        service = self.configure("bilibili_dm", dispatch=publisher)
+        self.assertIsNotNone(service.enqueue_exploration_candidate(
+            self.source, self.recipient, "fresh-bili", self.partial_candidate(),
+            interest_revision=1, exploration_revision=None))
+        self.assertTrue(await self.tasks.scheduler.executor.run_once())
+        publisher.assert_awaited_once()
+        self.runtime.send.assert_not_awaited()
+        self.assertIn(self.target, self.store.recommendation_exclusions(self.recipient))
+
     async def test_exploration_push_respects_plan_revocation(self):
         service = self.configure("here")
         source = {"status": "complete", "reading_mode": "public_subtitles", "authentication": "anonymous",
