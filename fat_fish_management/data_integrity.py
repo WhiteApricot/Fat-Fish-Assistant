@@ -1,4 +1,4 @@
-"""Verify a cold Mem0 instance without opening its writer."""
+"""Verify a stopped instance without opening its writer."""
 from contextlib import closing
 import sqlite3
 
@@ -23,5 +23,5 @@ def validate(root, release):
 
     for directory in (root / "private", root / "data"):
         if any(legacy_data(path.relative_to(root).as_posix()) for path in directory.rglob("*")):
-            raise ValueError("Legacy memory or identity data requires a fresh Mem0 instance")
+            raise ValueError("Legacy memory or identity data must be retired before launch or backup")
     return {"sqlite": sqlite_checks(root)}

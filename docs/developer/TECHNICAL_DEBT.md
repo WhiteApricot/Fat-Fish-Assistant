@@ -7,4 +7,4 @@
 | P2 | `Fat-Fish-Assistant.ps1`、`scripts/build/Bootstrap-Python.ps1` 对 PATH 解释器、显式解释器和已引导解释器采用不同预检。SQLite 能力的发现时点随路径和动作变化。 | 固定版本、持久性模式和失败退出需联合验证。在下次 Windows 运行时维护中，集中维护动作所需的能力检查。 |
 | P1 | `.github/workflows/core-tests.yml` 跑离线 Python 回归，缺少完整 Windows 桌面入口验收。 | 真实引导、提权和换机需要隔离环境。Windows 管理专项启动时先覆盖含空格、Unicode、引号的路径和参数，再覆盖取消、异常退出、安装续跑、迁移失败及源端恢复。 |
 | P2 | `docs/LARK.md`、`docs/OPERATIONS.md`、`docs/MEMORY.md`。配置示例、回滚命令和记忆状态入口已补充。飞书控制台取值画面、回滚失败分支和新实例启用记忆的实测结果仍待补齐。 | 需要独立飞书应用、具有旧发布的 Windows 实例和可用的记忆依赖。下一轮对应平台或运维验收时，用真实操作结果补充文档。 |
-| P2 | `fat_fish_management/audit_release.py`、`fat_fish_management/rollback_optional_dependencies.py`、`diagnostics/measure_mem0_recall.py`。工具均有手动用途，仓库 CI 未调度。独立回退还会停服并修改依赖和安装记录。 | 外部调用和维护责任尚待确认。下一次发布治理或 Mem0 升级时核对使用者、输入范围和验收门槛，决定登记支持、接入检查或另行退役。 |
+| P2 | `fat_fish_management/audit_release.py`、`fat_fish_management/rollback_optional_dependencies.py`。工具均有手动用途，仓库 CI 未调度。独立回退还会停服并修改依赖和安装记录。 | 外部调用和维护责任尚待确认。下一次发布治理时核对使用者、输入范围和验收门槛，决定登记支持、接入检查或另行退役。 |

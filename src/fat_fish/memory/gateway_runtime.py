@@ -15,7 +15,10 @@ from fat_fish.memory.runtime import ContentCard, MemoryRuntime, Scope, SourceEve
 
 logger = logging.getLogger(__name__)
 
-IDENTITY_DATABASE = "ffa-mem0-identities.sqlite3"
+IDENTITY_DATABASE = "ffa-identities-v2.sqlite3"
+MEMORY_CONFIG = "ffa-living-memory.json"
+MEMORY_DIRECTORY = "ffa-living-memory"
+MEMORY_DATABASE = "governance.sqlite3"
 _RECORDED_PLATFORMS = {"qq": "QQ", "lark": "飞书", "bilibili": "B 站"}
 _REPORTED = re.compile(
     r'^\s*(?:转发|引用|转述|听说|据说|假设|假如|例如|比如|工具(?:输出|返回))'
@@ -71,14 +74,14 @@ def _card_synopsis(summary):
     return synopsis if len(synopsis) <= 140 else synopsis[:137].rstrip() + "…"
 
 
-class Mem0GatewayMemory:
+class GatewayMemory:
     def __init__(self, gateway):
         self.gateway = gateway
         self.runtime = None
         self.settings = {}
 
     def options(self):
-        path = self.gateway.path.with_name("ffa-mem0.json")
+        path = self.gateway.path.with_name(MEMORY_CONFIG)
         try:
             settings = json.loads(path.read_text(encoding="utf-8-sig"))
         except FileNotFoundError:
@@ -95,28 +98,19 @@ class Mem0GatewayMemory:
             settings = self.options()
             if not settings:
                 return
-            root = self.gateway.path.with_name("ffa-mem0")
-            key_file = self.gateway.path.with_name("deepseek-key.txt")
+            from fat_fish.memory.living_memory_adapter import open_living_memory
 
-            def factory():
-                from fat_fish.memory.mem0_adapter import Mem0Adapter
+            root = self.gateway.path.with_name(MEMORY_DIRECTORY)
 
-                api_key = os.environ.get("DEEPSEEK_API_KEY")
-                if not api_key:
-                    api_key = key_file.read_text(encoding="utf-8-sig").strip()
-                backend = Mem0Adapter(root, api_key=api_key, model=settings.get("model", "deepseek-flash"))
-                try:
-                    backend.search("本地检索预热", "__ffa_startup_probe__", 1)
-                except BaseException:
-                    backend.close()
-                    raise
-                return backend
+            async def factory():
+                return await open_living_memory(self.gateway.context, settings, root,
+                                                before_close=self._drain_engine)
 
             candidate = MemoryRuntime(
-                root / "governance.sqlite3", factory, top_k=settings.get("top_k", 5),
+                root / MEMORY_DATABASE, factory, top_k=settings.get("top_k", 5),
                 scope_limit=settings.get("scope_limit", 3), token_budget=settings.get("token_budget", 600),
                 recall_parallel=settings.get("recall_parallel", 10), authorize_source=self.authorize_source,
-                allow_cards=settings.get("content_cards") is True,
+                allow_cards=settings.get("content_cards") is True, cutover_at=settings.get("cutover_at"),
             )
             self.settings = settings
             await candidate.start()
@@ -124,6 +118,11 @@ class Mem0GatewayMemory:
                 await candidate.close()
                 return
             self.runtime = candidate
+            logger.info("FFA LivingMemory ready")
+        except asyncio.CancelledError:
+            if candidate is not None:
+                await candidate.close()
+            raise
         except Exception as exc:
             logger.warning("FFA memory unavailable (%s)", type(exc).__name__)
             if candidate is not None:
@@ -133,6 +132,10 @@ class Mem0GatewayMemory:
         runtime, self.runtime = self.runtime, None
         if runtime is not None:
             await runtime.close()
+
+    async def _drain_engine(self):
+        await self.gateway.stop_configured()
+        await self.close()
 
     def scope(self, room, principal):
         private = room.kind is ChatKind.PRIVATE
@@ -555,8 +558,8 @@ class Mem0GatewayMemory:
     async def erase_private_principal(self, principal):
         runtime = self.runtime
         if runtime is None:
-            root = self.gateway.path.with_name("ffa-mem0")
-            return not self.options() and not (root / "governance.sqlite3").exists()
+            root = self.gateway.path.with_name(MEMORY_DIRECTORY)
+            return not self.options() and not (root / MEMORY_DATABASE).exists()
         scope = Scope("local", self.settings.get("bot_namespace", "ffa"), "private", principal)
         await runtime.erase(scope)
         await runtime.erase(self.public_scope(principal))

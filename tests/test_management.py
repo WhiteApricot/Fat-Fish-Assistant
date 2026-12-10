@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -53,6 +54,76 @@ class ManagementTest(unittest.TestCase):
         with self.assertRaises(c.Fault):
             c.selection('work')
 
+    def test_memory_cutover_keeps_control_state_without_copying_old_memories(self):
+        from contextlib import closing
+
+        from fat_fish.core.identity import IdentityDirectory
+        from fat_fish.communication.model import Account, ProviderId
+        from fat_fish_management.data_integrity import validate
+        from fat_fish_management.memory_cutover import complete_memory_cutover, discard_retired_memory
+        from fat_fish.tasks.store import TaskStore
+
+        private = self.instance / "private"
+        original = IdentityDirectory(private / "ffa-mem0-identities.sqlite3")
+        owner = Account(ProviderId("qq", "test"), "42")
+        original.confirm_owner_challenge(owner, original.issue_owner_challenge(owner))
+        principal = original.principal_id(owner)
+        c.atomic(private / "ffa-mem0.json", {"enabled": True, "content_cards": True, "retired": "old"})
+        legacy = private / "ffa-mem0"
+        legacy.mkdir()
+        with closing(sqlite3.connect(legacy / "governance.sqlite3")) as db, db:
+            db.execute("CREATE TABLE policy (scope TEXT, enabled INTEGER, revision INTEGER)")
+            db.execute("INSERT INTO policy VALUES ('configured-scope', 0, 99)")
+            db.execute("CREATE TABLE job (body TEXT)")
+            db.execute("INSERT INTO job VALUES ('discard this old memory')")
+        store = TaskStore(private / "ffa-external-reads.db")
+        target = "https://www.bilibili.com/opus/1234"
+        offer = store.claim_recommendation(principal, target)
+        store.settle_recommendation(principal, target, offer, submitted=True, share_evidence={
+            "bot": "42", "memory_id": "old-memory", "event_id": "old-event", "revision": 99,
+            "card_id": "old-card", "card_version": 1,
+        })
+        epoch = 1_800_000_000
+        complete_memory_cutover(self.instance, epoch)
+        complete_memory_cutover(self.instance, epoch)
+        self.assertEqual(IdentityDirectory(private / "ffa-identities-v2.sqlite3").principal_id(owner), principal)
+        self.assertEqual(json.loads((private / "ffa-living-memory.json").read_text(encoding="utf-8")),
+                         {"enabled": True, "content_cards": True, "cutover_at": epoch})
+        with closing(sqlite3.connect(private / "ffa-living-memory/governance.sqlite3")) as db:
+            self.assertEqual(db.execute("SELECT scope,enabled,revision FROM policy").fetchall(),
+                             [("configured-scope", 0, 0)])
+            for table in ("job", "publication", "content_card", "tombstone"):
+                self.assertEqual(db.execute(f"SELECT COUNT(*) FROM {table}").fetchone(), (0,))
+        self.assertEqual(store.share_offer(offer, principal)["evidence"], {"bot": "42", "retired_card": True})
+        self.assertIn(target, store.recommendation_exclusions(principal))
+        self.assertFalse(legacy.exists())
+        self.assertFalse((private / "ffa-mem0.json").exists())
+        self.assertFalse((private / "ffa-mem0-identities.sqlite3").exists())
+
+        plugin_db = self.instance / "data/plugin_data/astrbot_plugin_livingmemory/memory.db"
+        plugin_db.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(plugin_db)) as db, db:
+            db.execute("CREATE TABLE documents (id INTEGER PRIMARY KEY)")
+        self.assertIn(plugin_db.relative_to(self.instance).as_posix(), validate(self.instance, None)["sqlite"])
+
+        discard_retired_memory(self.instance)
+        self.assertFalse((self.instance / ".memory-retirement").exists())
+
+    def test_completed_memory_cutover_disallows_old_release_activation(self):
+        from fat_fish_management.manage import activate
+
+        retired = self.root / "retired-release"
+        retired.mkdir()
+        c.atomic(retired / "release.json", {"schema": 1, "vendor": []})
+        pointer = self.instance / "instance.json"
+        current = {"schema": 1, "release": str(self.root / "active-release"), "memory_engine": "living_memory"}
+        c.atomic(pointer, current)
+        with patch("fat_fish_management.manage.process", return_value=None), \
+                patch("fat_fish_management.manage.verify_release"):
+            with self.assertRaisesRegex(ValueError, "Cannot activate a retired memory backend"):
+                activate(self.instance, retired)
+        self.assertEqual(json.loads(pointer.read_text(encoding="utf-8")), current)
+
     def test_snapshot_excludes_latency_probe_and_its_outputs(self):
         from fat_fish_management.instance import backup
 
@@ -93,7 +164,7 @@ class ManagementTest(unittest.TestCase):
         c.atomic(private / "instance-identity.json", {"schema": 2, "mode": "verified"})
         from fat_fish.communication.model import Account, ProviderId
 
-        identities = IdentityDirectory(private / "ffa-mem0-identities.sqlite3")
+        identities = IdentityDirectory(private / "ffa-identities-v2.sqlite3")
         issuer = Account(ProviderId("qq", "fixture"), "10")
         identities.confirm_owner_challenge(issuer, identities.issue_owner_challenge(issuer))
         target_account = Account(ProviderId("bilibili", "fixture"), "456")
@@ -177,7 +248,7 @@ class ManagementTest(unittest.TestCase):
         self.assertEqual(runtime["FFA_BILI_ENABLE_PRIVATE_CHAT"], "0")
         self.assertNotIn("FFA_BILI_WHALE_PROFILE_DIR", runtime)
         copied_queue = TaskStore(restored / queue.path.name)
-        copied_identities = IdentityDirectory(restored / "ffa-mem0-identities.sqlite3")
+        copied_identities = IdentityDirectory(restored / "ffa-identities-v2.sqlite3")
         self.assertFalse(copied_identities.scoped_invitation_peers("fixture-bot"))
         self.assertTrue(identities.pending_binding_receipts("fixture-receipt"))
         self.assertFalse(copied_identities.pending_binding_receipts("fixture-receipt"))
@@ -280,6 +351,7 @@ class ManagementTest(unittest.TestCase):
         target = self.root / 'verified'
         release = self.root / 'release'
         (release / 'plugins').mkdir(parents=True)
+        c.atomic(release / 'release.json', {'vendor': []})
         (release / 'payload-manifest.json').write_text('[]')
         ffmpeg = SimpleNamespace(get_ffmpeg_exe=lambda: 'fixture')
         with patch.dict(sys.modules, {'imageio_ffmpeg': ffmpeg}), patch(
@@ -307,7 +379,7 @@ class ManagementTest(unittest.TestCase):
         self.assertIn("private/" + IDENTITY_DATABASE, validate(target, release)["sqlite"])
         legacy = private / "ffa-identities.sqlite3"
         legacy.touch()
-        with self.assertRaisesRegex(ValueError, "fresh Mem0 instance"):
+        with self.assertRaisesRegex(ValueError, "Legacy memory or identity data"):
             validate(target, release)
         legacy.unlink()
         registry = ProviderRegistry(private / 'ffa-communication.json')

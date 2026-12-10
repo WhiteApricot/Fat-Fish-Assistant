@@ -1,5 +1,8 @@
 """Read-only reconciliation of public Bilibili share comments."""
 import json
+import time
+from dataclasses import asdict
+from hashlib import sha256
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -13,6 +16,77 @@ from fat_fish.tasks.store import TaskStore
 
 
 class ShareReconciliationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_retired_card_cannot_send_and_only_reconciles_exact_native_proof(self):
+        from fat_fish.gateway.platform_gateway import PlatformGateway
+
+        path = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        gateway = PlatformGateway(private=path)
+        store = TaskStore(path / "ffa-external-reads.db")
+        admission = SimpleNamespace(principal_id="recipient")
+        actor = Admission(authenticated=True, owner=True)
+        peer = "77"
+        account = SimpleNamespace(subject=peer)
+        cli = path / "bili.mjs"
+        cli.touch()
+        retired = {"bot": "42", "retired_card": True}
+        url = "https://www.bilibili.com/video/BV11TCgz8EFb"
+        ordinary = store.claim_recommendation(admission.principal_id, url)
+        store.settle_recommendation(admission.principal_id, url, ordinary, submitted=True, share_evidence=retired)
+        access = SimpleNamespace(dm_revision=lambda _: 1, resolve=lambda *_, **__: {
+            "verified_mutual": True, "may_contact": True,
+        })
+        reader = SimpleNamespace(refresh_relationship=AsyncMock(return_value=True), verify_reply=AsyncMock(return_value=False))
+        dm = SimpleNamespace(reply=AsyncMock())
+        mention = SimpleNamespace(account="42", submit=AsyncMock(), read_public=AsyncMock())
+        with patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42", "FFA_BILI_ENABLE_PRIVATE_CHAT": "1",
+                                       "FFA_BILI_WHALE_CLI": str(cli)}), \
+                patch.object(gateway, "_refresh_share_actor", AsyncMock(return_value=actor)), \
+                patch.object(gateway, "_share_actor", return_value=actor), \
+                patch.object(gateway, "_share_bili_account", return_value=account), \
+                patch("fat_fish.external_platform.bili_access.BiliAccessStore", return_value=access), \
+                patch("fat_fish.external_platform.bili_poller.WhalePrivateReader", return_value=reader), \
+                patch("fat_fish.external_platform.bili_dm_reply.WhalePrivatePublisher", return_value=dm), \
+                patch("fat_fish.external_platform.bili_comment_post.WhaleCommentPublisher", return_value=mention), \
+                patch.object(ShareDispatch, "messaging", new_callable=AsyncMock) as messaging:
+            for channel in ("qq", "lark", "bilibili_dm", "bilibili_mention"):
+                self.assertIn("来源失效", await gateway._bili_share(None, None, admission, ordinary, channel))
+
+            for channel, ident in (("bilibili_dm", "12345"), ("bilibili_mention", "67890")):
+                target = "https://www.bilibili.com/opus/" + ident
+                token = store.claim_recommendation(admission.principal_id, target)
+                draft = "已读内容推荐 · 探索记录\n" + target
+                self.assertTrue(store.stage_scheduled_share(admission.principal_id, target, token, channel,
+                                                            retired, delivery_text=draft))
+                args = None, None, admission, token, channel
+                self.assertIn("来源失效", await gateway._bili_share(*args, scheduled=True, extra_authorize=lambda: True))
+                self.assertIsNone(store.share_state(token, channel, peer))
+
+                intent = CommentIntent(target, "5678", 11, "@接收者 探索记录")
+                version = json.dumps({"account": "42", "peer": peer, **asdict(intent)},
+                                     sort_keys=True, ensure_ascii=False)
+                self.assertTrue(store.claim_share(token, admission.principal_id, channel, peer, scheduled=True,
+                                                 digest=sha256(version.encode()).hexdigest(), mention_intent=version))
+                stamped = int(time.time())
+                self.assertTrue(store.finish_share(token, channel, peer, "unknown", receipt=ident,
+                                                  receipt_time=stamped))
+                if channel == "bilibili_dm":
+                    self.assertIn("待核对", await gateway._bili_share(*args, reconcile=True))
+                    reader.verify_reply.return_value = True
+                    self.assertIn("已通过", await gateway._bili_share(*args, reconcile=True))
+                    reader.verify_reply.assert_awaited_with(peer, ident, draft, stamped)
+                else:
+                    proof = {"oid": "5678", "type": 11, "reply": ident, "root": "0", "parent": "0", "author": "42",
+                             "body": intent.body, "visibility": 0, "created": stamped, "mentions": [peer]}
+                    mention.read_public.return_value = {**proof, "mentions": ["88"]}
+                    self.assertIn("仍待核对", await gateway._bili_share(*args, reconcile=True))
+                    mention.read_public.return_value = proof
+                    self.assertIn("已独立回读核验", await gateway._bili_share(*args, reconcile=True))
+                    mention.read_public.assert_awaited_with(intent, ident)
+                self.assertEqual(store.share_state(token, channel, peer), "submitted")
+            messaging.assert_not_awaited()
+            dm.reply.assert_not_awaited()
+            mention.submit.assert_not_awaited()
+
     def test_scheduled_mention_only_admits_public_recommendation_description(self):
         target = "https://www.bilibili.com/video/BV11TCgz8EFb"
         evidence = {"fresh_video": True}

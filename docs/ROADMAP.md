@@ -19,7 +19,7 @@
 
 ### FFA-N01 · 记忆系统改造
 
-目前以 [Mem0 架构](developer/MEMORY_ARCHITECTURE.md)为准。默认在私聊回复送达后异步筛选可记忆内容；跨平台共享以账号绑定和授权为边界。旧的结构化记忆探索保留在历史分支，未纳入正式运行架构。
+目前以 [LivingMemory 接入架构](developer/MEMORY_ARCHITECTURE.md)为准。默认在私聊回复送达后异步筛选可记忆内容；跨平台共享以账号绑定和授权为边界。旧的结构化记忆探索保留在历史分支，未纳入正式运行架构。
 
 ### FFA-N02 · Bilibili 接入
 

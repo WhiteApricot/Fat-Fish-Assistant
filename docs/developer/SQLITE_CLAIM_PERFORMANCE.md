@@ -23,7 +23,7 @@ Balanced 保留 Claim Ledger 的后台 Checkpoint，并由同一进程中的协�
 | 身份映射、权限与记忆任务 | `core/identity.py`、`memory/runtime.py` 的独立 SQLite 短连接 |
 | QQ、Lark 撤回映射及提醒 | `adapters/onebot_retraction.py`、`adapters/lark_retraction.py`、`reminders/reminders.py` |
 | AstrBot 核心存储、知识库、FAISS 文档索引及跟踪 | 原生 SQLAlchemy / aiosqlite、同步迁移、trace store |
-| Mem0 历史和 Qdrant 本地集合 | SDK 的 sqlite3（`history.sqlite3` 和集合内的 `storage.sqlite`） |
+| FFA 记忆治理与 LivingMemory | 治理库与插件各持有自己的 SQLite 数据。备份同时核对插件索引及重建所需配置。 |
 | 运维检查和备份文件 | `fat_fish_management/data_integrity.py`、`controller.py`、`instance.py`，由独立命令打开 |
 
 `fat_fish_management/run_chat.py` 在导入 AstrBot 前安装

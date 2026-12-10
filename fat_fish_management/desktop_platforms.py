@@ -15,8 +15,7 @@ def _runtime_settings(instance):
         return {}
     values = json.loads(path.read_text(encoding="utf-8-sig"))
     if (not isinstance(values, dict) or len(values) > 64 or any(
-        not (key in {"FASTEMBED_CACHE_PATH", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"}
-             or key.startswith(("FFA_BILI_", "FFA_DSH_BILI_")) and
+        not (key.startswith(("FFA_BILI_", "FFA_DSH_BILI_")) and
              not any(word in key for word in ("TOKEN", "PASSWORD", "COOKIE", "SECRET", "_KEY")))
         or not isinstance(value, str) or not value or len(value) > 1000 or "\x00" in value
         for key, value in values.items()

@@ -36,7 +36,7 @@ from fat_fish.commands.bili_schedule import delivery_channel, expand_schedule
 from fat_fish.commands.command_help import platform_help
 from fat_fish.commands.registry import ROUTES, Command, CommandRegistry, is_lookup, platform_name
 from fat_fish.reminders.dispatch import ReminderAccess
-from fat_fish.memory.gateway_runtime import IDENTITY_DATABASE, Mem0GatewayMemory
+from fat_fish.memory.gateway_runtime import IDENTITY_DATABASE, GatewayMemory
 from fat_fish.gateway.media_ingress import UnsupportedMedia, prepare_media
 from fat_fish.gateway.publication_request import (
     explicit_publication_revision, generate_publication, publication_context,
@@ -121,7 +121,7 @@ class PlatformGateway:
         self.reminders = None
         self._identity_cleanup_runner = None
         self._identity_cleanup_wake = asyncio.Event()
-        self.memory_bridge = Mem0GatewayMemory(self)
+        self.memory_bridge = GatewayMemory(self)
         self.chat_settings = ChatSettings(self.path.with_name("ffa-chat-settings.json"))
         self.runtime = None
         self.registry = ProviderRegistry(self.path.with_name("ffa-communication.json"))
@@ -1478,12 +1478,17 @@ class PlatformGateway:
         if not ref or ref.url != offer["target"] or not bot or origin.get("bot") != bot:
             return "该推送缺少仍然有效的公开来源。"
         fresh_video = origin.get("fresh_video") is True
+        retired_card = origin.get("retired_card") is True
+        retired_card_reconcile = (retired_card and reconcile and not scheduled
+                                  and channel in {Channel.BILIBILI_DM, Channel.BILIBILI_MENTION})
+        if retired_card and not retired_card_reconcile:
+            return "当前推送授权已撤销、来源失效或已过期。"
         if fresh_video:
             if (ref.kind != "video" or not ref.native_id.startswith("BV") or not scheduled_channel
                     or channel not in {Channel.BILIBILI_DM, Channel.BILIBILI_MENTION}
                     or not (reconcile or (scheduled and callable(extra_authorize)))):
                 return "该推送仅用于既定的自动送达或只读核验。"
-        else:
+        elif not retired_card_reconcile:
             memory = self.memory_bridge.runtime
             if memory is None:
                 return "该推送缺少仍然有效的公开来源。"
@@ -1499,7 +1504,7 @@ class PlatformGateway:
             return (os.getenv("FFA_BILI_BOT_UID") == bot
                     and self._share_actor(runtime, message, principal).role is not ExternalRole.VISITOR
                     and current_offer() == offer and (extra_authorize is None or extra_authorize())
-                    and (fresh_video or memory.evidence_active_now((evidence,))))
+                    and (fresh_video or retired_card_reconcile or memory.evidence_active_now((evidence,))))
 
         if not await asyncio.to_thread(authorize):
             return "当前推送授权已撤销、来源失效或已过期。"

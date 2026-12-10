@@ -366,7 +366,8 @@ def install(root,args):
                     invoke(root,chat_python(root,record),'manage.py','upgrade','--instance',instance(root,record),'--release',release)
             record['release']=rel(root,release)
             record['components']['astrbot']={'installed':True,'version':load('sources.json')[0]['commit'],'path':rel(root,release/'astrbot'),'ownership':'managed','depends':['python']}
-            record['components']['plugins']={'installed':bool(plugins),'version':{x['name']:x['commit'] for x in load('sources.json') if x['name'] in plugins},'path':rel(root,release/'plugins'),'ownership':'managed','depends':['astrbot']}
+            packaged_plugins = {'astrbot_plugin_livingmemory', *plugins}
+            record['components']['plugins']={'installed':True,'version':{x['name']:x['commit'] for x in load('sources.json') if x['name'] in packaged_plugins},'path':rel(root,release/'plugins'),'ownership':'managed','depends':['astrbot']}
             save()
         progress('4/5','optional external assets')
         specs={x['id']:x for x in load('assets.json')}
@@ -649,7 +650,7 @@ def config_view(root,record):
     from fat_fish_management.instance import require_verified_instance
     target=instance(root,record);cfg=read(target/'data/cmd_config.json')
     require_verified_instance(target)
-    identity_db = (target / 'private/ffa-mem0-identities.sqlite3').resolve().as_uri() + '?mode=ro'
+    identity_db = (target / 'private/ffa-identities-v2.sqlite3').resolve().as_uri() + '?mode=ro'
     with closing(sqlite3.connect(identity_db, uri=True)) as db:
         approved_groups = db.execute('SELECT COUNT(*) FROM rooms').fetchone()[0]
     return {'project':'Fat-Fish-Assistant','dashboard':{'host':cfg['dashboard']['host'],'port':cfg['dashboard']['port']},'identity_valid':True,

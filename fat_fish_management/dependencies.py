@@ -261,7 +261,7 @@ def build_release(destination,cache,plugins=None,offline=False,progress=None,*,r
     plugins=DEFAULT_PLUGINS if plugins is None else plugins
     if set(plugins)-set(DEFAULT_PLUGINS):raise ValueError('Unknown plugin selection')
     stage=destination.with_name(destination.name+'.staging-'+secrets.token_hex(5))
-    selected=[x for x in load('sources.json') if x['name'] in ['astrbot','selfreply-decision',*plugins]]
+    selected=[x for x in load('sources.json') if x['name'] in ['astrbot','selfreply-decision','astrbot_plugin_livingmemory',*plugins]]
     dashboard=load('dashboard.json')
     reusable_files=[]
     reusable_targets=set()

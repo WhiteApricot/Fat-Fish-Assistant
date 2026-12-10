@@ -7,6 +7,7 @@ if __package__ in (None, ''):
 
 import argparse
 import json
+import math
 import os
 import socket
 import shutil
@@ -19,6 +20,13 @@ from pathlib import Path
 import psutil
 from fat_fish_management.instance import verify_release,verify_plugins,copy_plugin_resources
 from fat_fish_management.lifecycle_lock import exclusive
+from fat_fish_management.memory_cutover import (
+    RETIREMENT,
+    complete_memory_cutover,
+    configure_plugin,
+    discard_retired_memory,
+    release_uses_living_memory,
+)
 from fat_fish_management.onebot_config import listener
 
 def recover_stale(instance, *, verified_release=None):
@@ -76,7 +84,11 @@ def startable_release(instance):
         raise ValueError('Source is suspended after migration export; do not run the same QQ identity on both hosts')
     if (instance/'private/upgrade-journal.json').exists():
         raise ValueError('Interrupted upgrade; recover-upgrade before launch')
-    return Path(json.loads((instance/'instance.json').read_text())['release'])
+    state = json.loads((instance/'instance.json').read_text())
+    release = Path(state['release'])
+    if state.get('memory_engine') == 'living_memory' and not release_uses_living_memory(release):
+        raise ValueError('Cannot start a retired memory backend')
+    return release
 
 
 def prepare_start(instance):
@@ -148,6 +160,11 @@ def _activate_locked(instance,release,fail=False,crash=False):
     metadata=json.loads((release/'release.json').read_text())
     if metadata['schema']!=1:raise ValueError('Unsupported release schema')
     pointer=instance/'instance.json';before=pointer.read_bytes()
+    previous = json.loads(before)
+    uses_living_memory = release_uses_living_memory(release)
+    if previous.get('memory_engine') == 'living_memory' and not uses_living_memory:
+        raise ValueError('Cannot activate a retired memory backend')
+    cutover = uses_living_memory and previous.get('memory_engine') != 'living_memory'
     journal=instance/'private/upgrade-journal.json'
     if journal.exists():raise ValueError('Interrupted upgrade requires recovery')
     suffix=secrets.token_hex(6)
@@ -156,13 +173,16 @@ def _activate_locked(instance,release,fail=False,crash=False):
     current_plugins=instance/'data/plugins'
     shutil.copytree(release/'plugins',stage)
     copy_plugin_resources(current_plugins,stage,Path(json.loads(before)['release']))
-    journal.write_text(json.dumps({'previous':json.loads(before),'requested':str(release),'transaction':suffix}))
+    record = {'previous': previous, 'requested': str(release), 'transaction': suffix}
+    journal.write_text(json.dumps(record))
     current_plugins.rename(previous_plugins)
     try:stage.rename(current_plugins)
     except Exception:
         previous_plugins.rename(current_plugins)
         raise
-    candidate=json.loads(before);candidate['release']=str(release)
+    candidate = {**previous, 'release': str(release)}
+    if uses_living_memory:
+        candidate['memory_engine'] = 'living_memory'
     temp=pointer.with_suffix('.pending')
     try:
         temp.write_text(json.dumps(candidate));temp.replace(pointer)
@@ -178,7 +198,18 @@ def _activate_locked(instance,release,fail=False,crash=False):
         previous_plugins.rename(current_plugins)
         journal.rename(instance/'private'/('upgrade-reverted-'+suffix+'.json'))
         raise
-    (instance/'private/previous-release.json').write_bytes(before)
+    if cutover:
+        # Past this durable marker recovery goes forward only.
+        record['memory_cutover_at'] = math.ceil(time.time())
+        staged_journal = journal.with_suffix('.pending')
+        staged_journal.write_text(json.dumps(record))
+        staged_journal.replace(journal)
+        _finish_memory_upgrade(instance, record)
+        (instance/'private/previous-release.json').unlink(missing_ok=True)
+    else:
+        if uses_living_memory:
+            configure_plugin(instance)
+        (instance/'private/previous-release.json').write_bytes(before)
     journal.rename(instance/'private'/('upgrade-completed-'+suffix+'.json'))
 
 def recover_upgrade(instance):
@@ -186,6 +217,16 @@ def recover_upgrade(instance):
         if process(instance) or (instance/'private/RUNNING').exists():raise ValueError('Writer must be stopped before recovery')
         journal=instance/'private/upgrade-journal.json'
         record=json.loads(journal.read_text())
+        if 'memory_cutover_at' in record:
+            requested = Path(record['requested'])
+            verify_release(requested)
+            if not release_uses_living_memory(requested):
+                raise ValueError('A memory cutover requires a LivingMemory release')
+            verify_plugins(instance, requested)
+            _finish_memory_upgrade(instance, record)
+            (instance/'private/previous-release.json').unlink(missing_ok=True)
+            journal.rename(instance/'private'/('upgrade-completed-'+record['transaction']+'.json'))
+            return
         previous=Path(record['previous']['release']);verify_release(previous)
         suffix=secrets.token_hex(6);plugins=instance/'data/plugins'
         staged=instance/('.plugin-recovery-'+suffix)
@@ -200,9 +241,28 @@ def recover_upgrade(instance):
         verify_plugins(instance,previous)
         journal.rename(instance/'private'/('upgrade-recovered-'+suffix+'.json'))
 
+
+def _finish_memory_upgrade(instance, record):
+    complete_memory_cutover(instance, record['memory_cutover_at'])
+    plugin_backup = instance / ('.plugin-rollback-' + record['transaction'])
+    if plugin_backup.exists():
+        plugin_backup.rename(instance / RETIREMENT / 'previous-plugins')
+
+
+def retire_memory(instance):
+    with exclusive(instance):
+        if process(instance) or any((instance / 'private' / name).exists()
+                                    for name in ('RUNNING', 'DIRTY', 'upgrade-journal.json')):
+            raise ValueError('Stop cleanly before discarding retired memory')
+        release = startable_release(instance)
+        verify_release(release)
+        if not release_uses_living_memory(release):
+            raise ValueError('Complete the LivingMemory cutover before discarding retired memory')
+        discard_retired_memory(instance)
+
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('command',choices=['start','stop','status','upgrade','rollback','recover-upgrade','recover-lifecycle'])
+    p.add_argument('command',choices=['start','stop','status','upgrade','rollback','recover-upgrade','recover-lifecycle','retire-memory'])
     p.add_argument('--instance',required=True,type=Path)
     p.add_argument('--python',type=Path,default=Path(sys.executable))
     p.add_argument('--release',type=Path)
@@ -217,4 +277,5 @@ if __name__=='__main__':
     elif a.command=='status':print(json.dumps({'running':process(root) is not None,'dirty':(root/'private/DIRTY').exists(),'clean_stop':(root/'private/STOPPED').exists()}))
     elif a.command=='upgrade':activate(root,a.release.resolve(),a.simulate_failure,a.simulate_crash)
     elif a.command=='recover-upgrade':recover_upgrade(root)
+    elif a.command=='retire-memory':retire_memory(root)
     else:activate(root,Path(json.loads((root/'private/previous-release.json').read_text())['release']))

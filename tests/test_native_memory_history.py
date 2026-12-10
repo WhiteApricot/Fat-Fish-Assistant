@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 
-import test_mem0_gateway
+import test_memory_gateway
 from fat_fish.memory.runtime import Evidence
 
 try:
@@ -66,7 +66,7 @@ class NativeMemoryHistoryTests(unittest.IsolatedAsyncioTestCase):
     async def test_memory_context_is_ephemeral_and_native_history_survives_restart(self):
         for mode in ("none", "ordinary", "card", "multiple", "read_failure", "write_failure"):
             with self.subTest(mode=mode), TemporaryDirectory() as directory:
-                fixture = test_mem0_gateway.GatewayMemoryTests()
+                fixture = test_memory_gateway.GatewayMemoryTests()
                 fixture.setUp()
                 bridge = fixture.bridge
                 first = "舞萌里最难的谱面是什么"

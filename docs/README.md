@@ -12,10 +12,10 @@
 
 ## 开发者文档
 
-- [当前架构与数据边界](developer/ARCHITECTURE.md)、[消息处理、权限与投递](developer/MESSAGE_FLOW.md)、[当前记忆系统](developer/MEMORY_ARCHITECTURE.md)、[Mem0 运行接口](developer/MEM0_RUNTIME.md)。
+- [当前架构与数据边界](developer/ARCHITECTURE.md)、[消息处理、权限与投递](developer/MESSAGE_FLOW.md)、[当前记忆系统](developer/MEMORY_ARCHITECTURE.md)、[LivingMemory 运行接口](developer/LIVING_MEMORY_RUNTIME.md)。
 - [Provider 契约与生命周期](developer/PROVIDER.md)、[接口与扩展入口](developer/EXTENDING_FFA.md)、[插件兼容性](developer/PLUGINS.md)。
 - [SQLite 持久性与恢复](developer/SQLITE_CLAIM_PERFORMANCE.md)、[开发流程](developer/DEVELOPMENT.md)、[文档与工程治理规范](developer/DOCUMENTATION_GUIDELINES.md)、[技术债](developer/TECHNICAL_DEBT.md)。
-- [QQ 与飞书运行机制](DUAL_PLATFORM.md)、[Mem0 启用与回滚](MEM0_OPERATIONS.md)、[工程阶段与依赖](ROADMAP.md)。
+- [QQ 与飞书运行机制](DUAL_PLATFORM.md)、[长期记忆启用与恢复](MEMORY_OPERATIONS.md)、[工程阶段与依赖](ROADMAP.md)。
 
 ## DeepSeek Harness 桌面设置
 

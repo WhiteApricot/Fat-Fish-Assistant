@@ -1,0 +1,28 @@
+{
+  "provider_settings": {
+    "llm_provider_id": "fat-fish-chat",
+    "embedding_provider_id": "feiyu-local-embedding"
+  },
+  "external_api": {
+    "enabled": false
+  },
+  "migration_settings": {
+    "sqlite_journal_mode": "wal"
+  },
+  "importance_decay": {
+    "decay_rate": 0
+  },
+  "forgetting_agent": {
+    "auto_cleanup_enabled": false
+  },
+  "memory_consolidation": {
+    "enabled": false
+  },
+  "graph_memory": {
+    "enabled": false,
+    "atom_enabled": false
+  },
+  "backup_settings": {
+    "enabled": false
+  }
+}

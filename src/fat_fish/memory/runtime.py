@@ -1,11 +1,12 @@
-"""Durable publication boundary for a single Mem0 owner."""
+"""Durable FFA publication boundary for the LivingMemory engine."""
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from hashlib import sha256
+from inspect import iscoroutinefunction
 import json
 import logging
 import math
@@ -14,13 +15,12 @@ import sqlite3
 from threading import Lock
 import time
 from datetime import date, datetime, timezone
-from typing import Protocol
 
 from fat_fish.memory.backend import MemoryBackend
 
 log = logging.getLogger(__name__)
 
-# Raw Qdrant cosine, calibrated separately from the Mem0 hybrid ranking score.
+# Require an actual semantic score even when the engine returns hybrid candidates.
 AUTO_RECALL_MIN_COSINE = 0.45
 
 
@@ -108,31 +108,10 @@ class Evidence:
     extraction_platform: str | None = None
 
 
-@dataclass(frozen=True)
-class ImportBatch:
-    import_id: str
-    source: str
-    schema_version: int
-    records: tuple[SourceEvent, ...]
-    cursor: str | None = None
-
-
-@dataclass(frozen=True)
-class ImportReceipt:
-    accepted: int
-    rejected: tuple[tuple[str, str], ...]
-    next_cursor: str | None
-
-
-class MemoryImport(Protocol):
-    """Future importers validate provenance/authorization before committing a batch."""
-
-    def validate(self, batch: ImportBatch, destination: Scope) -> ImportReceipt: ...
-    def submit(self, batch: ImportBatch, destination: Scope) -> ImportReceipt: ...
-    def status(self, import_id: str) -> ImportReceipt: ...
-
-
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS control_setup (
+    id INTEGER PRIMARY KEY CHECK(id=1)
+);
 CREATE TABLE IF NOT EXISTS policy (
     scope TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1,
     revision INTEGER NOT NULL DEFAULT 0, clean INTEGER NOT NULL DEFAULT 1,
@@ -144,7 +123,7 @@ CREATE TABLE IF NOT EXISTS job (
     occurred REAL, source_ref TEXT, delivery_ref TEXT, authorization_ref TEXT,
     body TEXT NOT NULL, digest TEXT NOT NULL, revision INTEGER NOT NULL,
     state TEXT NOT NULL DEFAULT 'pending', attempt INTEGER NOT NULL DEFAULT 0,
-    available REAL NOT NULL DEFAULT 0, checkpoint TEXT, receipt TEXT, replaces TEXT,
+    available REAL NOT NULL DEFAULT 0, receipt TEXT, replaces TEXT,
     UNIQUE(scope,event)
 );
 CREATE INDEX IF NOT EXISTS job_schedule ON job(state,available);
@@ -172,12 +151,34 @@ CREATE TABLE IF NOT EXISTS tombstone (
 """
 
 
+def initialize_governance(path, *, scope_policies=None, scope_grants=()):
+    """Create the new ledger and optionally initialize its current permission controls once."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path, timeout=.2)) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.executescript(_SCHEMA)
+        if scope_policies is not None:
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                if not db.execute("INSERT OR IGNORE INTO control_setup VALUES (1)").rowcount:
+                    return
+                db.executemany("INSERT INTO policy(scope,enabled) VALUES (?,?)", scope_policies)
+                db.executemany("INSERT INTO scope_grant(scope,recipient,purpose,actor,tenant,bot) "
+                               "VALUES (?,?,?,?,?,?)", scope_grants)
+
+
 class MemoryRuntime:
-    def __init__(self, path, backend_factory: Callable[[], MemoryBackend], *, recall_timeout=.25, top_k=5,
+    def __init__(self, path, backend_factory: Callable[[], MemoryBackend | Awaitable[MemoryBackend]], *,
+                 recall_timeout=.25, top_k=5,
                  scope_limit=3, token_budget=600, queue_limit=256, recall_parallel=10,
-                 authorize_source: Callable[[str, str], bool] | None = None, allow_cards=True):
+                 authorize_source: Callable[[str, str], bool] | None = None, allow_cards=True,
+                 cutover_at: float | None = None):
         if min(top_k, scope_limit, token_budget, queue_limit, recall_parallel) < 1 or recall_timeout <= 0:
             raise ValueError("Invalid memory runtime limits")
+        if cutover_at is not None and (type(cutover_at) not in (int, float) or not math.isfinite(cutover_at)
+                                       or cutover_at <= 0):
+            raise ValueError("Invalid memory cutover timestamp")
         self.path = Path(path)
         self.factory = backend_factory
         self.recall_timeout = recall_timeout
@@ -188,6 +189,7 @@ class MemoryRuntime:
         self.recall_parallel = recall_parallel
         self.authorize_source = authorize_source
         self.allow_cards = allow_cards
+        self.cutover_at = cutover_at
         self.backend: MemoryBackend | None = None
         self.worker = None
         self.readers = set()
@@ -206,15 +208,15 @@ class MemoryRuntime:
                 yield db
 
     def _init(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self._db() as db:
-            db.execute("PRAGMA journal_mode=WAL")
-            db.executescript(_SCHEMA)
+        initialize_governance(self.path)
 
     async def start(self):
         if self.worker is not None:
             return
-        self.backend = await asyncio.to_thread(self.factory)
+        if iscoroutinefunction(self.factory):
+            self.backend = await self.factory()
+        else:
+            self.backend = await asyncio.to_thread(self.factory)
         try:
             await asyncio.to_thread(self._init)
         except BaseException:
@@ -251,6 +253,10 @@ class MemoryRuntime:
     async def _offer(self, event, replaces):
         if self.backend is None or self.stopping:
             return "busy"
+        if self.cutover_at is not None and (type(event.occurred_at) not in (int, float)
+                                            or not math.isfinite(event.occurred_at)
+                                            or event.occurred_at < self.cutover_at):
+            return "denied"
         if (event.schema_version != 1 or event.source_kind not in {"chat", "public_activity", "work", "content_read", "content_feedback"}
                 or event.role not in {"user", "confirmed"}
                 or not all((event.event_id, event.principal, event.text.strip()))
@@ -308,10 +314,10 @@ class MemoryRuntime:
                 return "denied"
             if db.execute("SELECT count(*) FROM job WHERE state IN ('pending','applying','receipt')").fetchone()[0] >= self.queue_limit:
                 return "busy"
-            operation = _key(scope, event.event_id)
+            operation = _key(scope, event.event_id, self.cutover_at)
             if event.card is not None:
                 card = event.card
-                card_id = _key(scope, "web", card.url)
+                card_id = _key(scope, "web", card.url, self.cutover_at)
                 excerpts = json.dumps(card.excerpts, ensure_ascii=False)
                 previous = db.execute("SELECT * FROM content_card WHERE id=?", (card_id,)).fetchone()
                 if previous:
@@ -441,10 +447,10 @@ class MemoryRuntime:
                 ORDER BY rowid LIMIT 1""", (time.time(), self.allow_cards)).fetchone()
             return ("write", row) if row else (None, None)
 
-    def _persist(self, row, checkpoint):
+    def _persist(self, row):
         with self._db(True) as db:
-            db.execute("UPDATE job SET checkpoint=?,state='applying',attempt=attempt+1 WHERE operation=?",
-                       (json.dumps(checkpoint), row["operation"]))
+            db.execute("UPDATE job SET state='applying',attempt=attempt+1 WHERE operation=?",
+                       (row["operation"],))
 
     @staticmethod
     def _ids(points):
@@ -504,7 +510,7 @@ class MemoryRuntime:
                            (row["scope"],))
             db.executemany("INSERT INTO publication(scope,memory,operation,direct) VALUES (?,?,?,?)",
                            [(row["scope"], memory, row["operation"], int(memory in direct)) for memory in ids])
-            db.execute("UPDATE job SET state='committed',checkpoint=NULL,receipt=NULL,body='' WHERE operation=?",
+            db.execute("UPDATE job SET state='committed',receipt=NULL,body='' WHERE operation=?",
                        (row["operation"],))
             return True
 
@@ -537,6 +543,30 @@ class MemoryRuntime:
             db.execute("UPDATE policy SET clean=0,retry_at=0 WHERE scope=?", (scope,))
         return True
 
+    def _known_facts(self, row):
+        scope, principal = row["scope"], row["principal"]
+        visible = """SELECT p.memory,j.authorization_ref FROM publication p JOIN job j USING(operation)
+                     WHERE p.scope=? AND j.principal=? AND j.kind='chat' AND p.visible=1"""
+        with self._db() as db:
+            if not db.execute(visible + " LIMIT 1", (scope, principal)).fetchone():
+                return []
+        try:
+            matches = self.backend.search(row["body"], scope, 10)
+        except TimeoutError:
+            return []
+        facts = []
+        remaining = 1800
+        with self._db() as db:
+            for match in matches:
+                source = db.execute(visible + " AND p.memory=?",
+                                    (scope, principal, str(match["id"]))).fetchone()
+                fact = match.get("memory")
+                if (source and fact and len(fact) <= remaining
+                        and self._source_allowed(source["authorization_ref"], principal)):
+                    facts.append(fact)
+                    remaining -= len(fact)
+        return facts
+
     def _write(self, row):
         scope, operation = row["scope"], row["operation"]
         if not self._allowed(row):
@@ -545,14 +575,11 @@ class MemoryRuntime:
             return
         if self._quarantine_revoked_sources(scope):
             return
-        checkpoint = self.backend.checkpoint(scope)
-        self._persist(row, checkpoint)
+        self._persist(row)
         if not self._allowed(row):
             return
         body = row["body"]
         speaker = self._speaker(row)
-        if speaker:
-            body = json.dumps({"speaker": speaker, "statement": body}, ensure_ascii=False)
         messages = [{"role": "user", "content": body}]
         if row["kind"] == "content_read":
             with self._db() as db:
@@ -563,19 +590,24 @@ class MemoryRuntime:
             result = self.backend.add([{"role": "user", "content": card["summary"]}],
                                       scope, operation, infer=False, metadata=metadata,
                                       expiration_date=card["expires"])
-            points = self.backend.scan(scope, operation)
-            if len(points) != 1 or any(
-                point.get("metadata", {}).get(key) != value
-                for point in points for key, value in metadata.items()
-            ) or points[0].get("expiration_date") != card["expires"]:
-                raise RuntimeError("Invalid content publication")
         elif row["replaces"] is not None or row["kind"] in {"public_activity", "content_feedback"}:
             result = self.backend.add(messages, scope, operation, infer=False)
         else:
-            result = self.backend.add(messages, scope, operation)
+            metadata = {"ffa_speaker": speaker} if speaker else {}
+            known_facts = self._known_facts(row)
+            if not self._allowed(row):
+                return
+            if known_facts:
+                metadata["ffa_known_facts"] = known_facts
+            result = self.backend.add(messages, scope, operation, metadata=metadata or None)
         ids = self._ids(result)
-        if ids != self._ids(self.backend.scan(scope, operation)):
+        points = self.backend.scan(scope, operation)
+        if ids != self._ids(points) or any(not point.get("indexed", True) for point in points):
             raise RuntimeError("Incomplete memory operation")
+        if row["kind"] == "content_read" and (len(points) != 1 or any(
+                points[0].get("metadata", {}).get(key) != value for key, value in metadata.items()
+        ) or points[0].get("expiration_date") != card["expires"]):
+            raise RuntimeError("Invalid content publication")
         direct = {str(item["id"]) for item in result if item.get("memory") and item["memory"] in row["body"]}
         if row["replaces"] is not None:
             if len(ids) != 1:
@@ -589,15 +621,19 @@ class MemoryRuntime:
     def _recover(self, row):
         scope, operation = row["scope"], row["operation"]
         allowed = self._allowed(row)
+        points = self.backend.scan(scope, operation)
         if row["state"] == "receipt" and allowed:
             ids, direct = json.loads(row["receipt"])
-            if set(ids) == self._ids(self.backend.scan(scope, operation)):
+            if set(ids) == self._ids(points) and all(point.get("indexed", True) for point in points):
                 if self._publish(row, ids, direct):
                     return
-        self.backend.rollback(scope, operation, json.loads(row["checkpoint"]) if self._allowed(row) else [])
+        for point in points:
+            self.backend.delete(str(point["id"]), scope)
+        if self.backend.scan(scope, operation):
+            raise RuntimeError("Incomplete memory operation cleanup")
         retry = row["attempt"] < 3 and self._allowed(row)
         with self._db(True) as db:
-            db.execute("""UPDATE job SET state=?,available=?,checkpoint=NULL,receipt=NULL,
+            db.execute("""UPDATE job SET state=?,available=?,receipt=NULL,
                         body=CASE WHEN ? THEN body ELSE '' END WHERE operation=?""",
                        ("pending" if retry else "failed", time.time() + row["attempt"], retry, operation))
 
@@ -607,8 +643,8 @@ class MemoryRuntime:
             hidden = db.execute("SELECT memory FROM publication WHERE scope=? AND visible=0", (scope,)).fetchall()
         existing = self._ids(self.backend.scan(scope))
         for item in hidden:
-            if item["memory"] in existing:
-                self.backend.delete(item["memory"], scope)
+            if item["memory"] in existing and not self.backend.delete(item["memory"], scope):
+                raise RuntimeError("Incomplete memory deletion")
         self.backend.clear_context(scope)
         with self._db(True) as db:
             db.executemany("DELETE FROM publication WHERE scope=? AND memory=? AND visible=0",
@@ -645,7 +681,8 @@ class MemoryRuntime:
         if published and len(points) == 1:
             point = points[0]
             metadata = point.get("metadata") or {}
-            if (str(point["id"]) == published["memory"] and metadata.get("card_id") == card_id
+            if (point.get("indexed", True) and str(point["id"]) == published["memory"]
+                    and metadata.get("card_id") == card_id
                     and metadata.get("card_version") == card["version"]
                     and point.get("expiration_date") == card["expires"]):
                 return
@@ -710,7 +747,8 @@ class MemoryRuntime:
             policy = self._policy(scope)
             if not policy or not policy["enabled"]:
                 continue
-            points = self.backend.search(query, scope, self.top_k)
+            search = self.backend.search_keywords if keywords else self.backend.search
+            points = search(query, scope, self.top_k)
             recipient = None if scope in direct_scopes else principal
             with self._db() as db:
                 if recipient is not None and not self._granted(db, scope, recipient, purpose):
@@ -859,7 +897,7 @@ class MemoryRuntime:
 
     def _public_card_evidence(self, scope, row):
         points = self.backend.scan(scope.namespace, row["operation"])
-        if not any(str(point.get("id")) == row["memory"]
+        if not any(point.get("indexed", True) and str(point.get("id")) == row["memory"]
                    and (point.get("metadata") or {}).get("card_version") == row["version"]
                    and (point.get("metadata") or {}).get("card_id") == row["id"]
                    and point.get("expiration_date") == row["expires"] for point in points):

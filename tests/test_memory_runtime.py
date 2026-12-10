@@ -13,19 +13,14 @@ from fat_fish.memory.runtime import ContentCard, MemoryRuntime, Scope, SourceEve
 class FaultBackend:
     def __init__(self):
         self.points = {}
-        self.messages = {}
         self.failed_once = False
         self.extracting = threading.Event()
         self.resume = threading.Event()
         self.calls = []
 
-    def checkpoint(self, namespace):
-        return list(self.messages.get(namespace, []))
-
     def add(self, messages, namespace, operation_id, *, infer=True, metadata=None, expiration_date=None):
         text = messages[0]["content"]
         self.calls.append(operation_id)
-        self.messages.setdefault(namespace, []).append(text)
         point = {"id": operation_id, "memory": text}
         if metadata is not None:
             point.update(metadata=metadata, expiration_date=expiration_date)
@@ -46,15 +41,18 @@ class FaultBackend:
     def search(self, query, namespace, limit):
         return self.scan(namespace)[:limit]
 
-    def delete(self, memory_id, namespace):
-        del self.points[memory_id]
+    def search_keywords(self, query, namespace, limit):
+        return self.search(query, namespace, limit)
 
-    def rollback(self, namespace, operation_id, checkpoint):
-        self.points.pop(operation_id, None)
-        self.messages[namespace] = checkpoint
+    def delete(self, memory_id, namespace):
+        row = self.points.get(memory_id)
+        if row is None or row[0] != namespace:
+            return False
+        del self.points[memory_id]
+        return True
 
     def clear_context(self, namespace):
-        self.messages[namespace] = []
+        pass
 
     def close(self):
         pass
@@ -72,6 +70,31 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.backend.resume.set()
         await self.runtime.close()
         self.temp.cleanup()
+
+    async def test_cutover_rejects_old_and_undated_sources_across_restart(self):
+        path = Path(self.temp.name) / "cutover.sqlite"
+        cutover = 1_800_000_000.0
+        runtime = MemoryRuntime(path, lambda: self.backend, cutover_at=cutover)
+        await runtime.start()
+        try:
+            old = SourceEvent("old", self.scope, "Old reading", "principal", occurred_at=cutover - 1)
+            undated = SourceEvent("undated", self.scope, "Unknown date", "principal")
+            current = SourceEvent("new", self.scope, "New reading", "principal", occurred_at=cutover)
+            self.assertEqual(await runtime.submit(old), "denied")
+            self.assertEqual(await runtime.submit(undated), "denied")
+            self.assertEqual(await runtime.submit(current), "accepted")
+        finally:
+            await runtime.close()
+        runtime = MemoryRuntime(path, lambda: self.backend, cutover_at=cutover)
+        await runtime.start()
+        try:
+            self.assertEqual(await runtime.submit(old), "denied")
+            self.assertEqual(await runtime.submit(current), "duplicate")
+            with runtime._db() as db:
+                events = db.execute("SELECT event FROM job").fetchall()
+            self.assertEqual([row["event"] for row in events], ["new"])
+        finally:
+            await runtime.close()
 
     async def test_public_card_snapshot_retries_only_sqlite_locks(self):
         from contextlib import contextmanager
@@ -289,10 +312,41 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
         text = "已阅读公开网页：IANA 保留域名"
         self.assertEqual(await self.runtime.submit(
             SourceEvent("keyword", self.scope, text, "principal")), "accepted")
+        await self.runtime.submit(SourceEvent("partially-matched", self.scope, "IANA 坐标", "principal"))
+        await self.evidence("IANA 坐标")
         await self.evidence(text)
         matches = await self.runtime.recall("iana 域名", (self.scope,), require_keywords=True)
         self.assertEqual([item.text for item in matches], [text])
         self.assertEqual(await self.runtime.recall("聪明", (self.scope,), require_keywords=True), [])
+
+    def test_extraction_context_contains_only_authorized_same_speaker_and_scope(self):
+        scope = Scope("tenant", "bot", "group", "original-room")
+        elsewhere = Scope("tenant", "bot", "group", "other-room")
+        revoked = set()
+        backend = FaultBackend()
+        runtime = MemoryRuntime(Path(self.temp.name) / "context.sqlite", lambda: backend,
+                                authorize_source=lambda source, principal: source not in revoked)
+        runtime._init()
+        runtime.backend = backend
+        with runtime._db(True) as db:
+            db.executemany("INSERT INTO policy(scope,enabled) VALUES (?,1)", [(scope.namespace,), (elsewhere.namespace,)])
+
+        def publish(event):
+            self.assertEqual(runtime._submit(event), "accepted")
+            action, row = runtime._next()
+            self.assertEqual(action, "write")
+            runtime._write(row)
+
+        publish(SourceEvent("known", scope, "same speaker fact", "principal", authorization_ref="known"))
+        publish(SourceEvent("speaker", scope, "other speaker fact", "other", authorization_ref="speaker"))
+        publish(SourceEvent("crossed", elsewhere, "other room fact", "principal", authorization_ref="crossed"))
+        publish(SourceEvent("revoked", scope, "revoked fact", "principal", authorization_ref="revoked"))
+        revoked.add("revoked")
+        self.assertEqual(runtime._submit(SourceEvent("next", scope, "a new fact", "principal", authorization_ref="next")),
+                         "accepted")
+        action, row = runtime._next()
+        self.assertEqual(action, "write")
+        self.assertEqual(runtime._known_facts(row), ["same speaker fact"])
 
     async def test_partial_recovery_and_event_idempotency(self):
         event = SourceEvent("event", self.scope, "partial", "principal")
@@ -301,7 +355,7 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
         await self.evidence("partial")
         self.assertEqual(len(self.backend.calls), 2)
         self.assertEqual(len(set(self.backend.calls)), 1)
-        self.assertEqual(self.backend.messages[self.scope.namespace], ["partial"])
+        self.assertEqual([point["memory"] for point in self.backend.scan(self.scope.namespace)], ["partial"])
 
     async def test_slow_add_does_not_block_recall_and_erase_fences_late_write(self):
         await self.runtime.submit(SourceEvent("first", self.scope, "normal", "principal"))
@@ -313,7 +367,7 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
         await self.runtime.erase(self.scope, "second")
         self.assertFalse(await self.runtime.evidence_active(known))
         self.backend.resume.set()
-        # Wait for the worker's visibility fence to clear after rollback.
+        # Wait for the worker's visibility fence to clear after compensation.
         restored = await self.evidence("normal")
         self.assertEqual([item.text for item in restored], ["normal"])
         self.assertEqual(await self.runtime.submit(SourceEvent("second", self.scope, "slow", "principal")), "denied")
@@ -323,7 +377,7 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
         event = SourceEvent("receipted", self.scope, "durable", "principal")
         self.assertEqual(self.runtime._submit(event), "accepted")
         _, row = self.runtime._next()
-        self.runtime._persist(row, [])
+        self.runtime._persist(row)
         operation = row["operation"]
         self.backend.add([{"role": "user", "content": "durable"}], self.scope.namespace, operation)
         with self.runtime._db(True) as db:
@@ -397,7 +451,7 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_groups_opt_in_and_untrusted_roles_are_rejected(self):
         group = Scope("tenant", "bot", "group", "group")
-        event = SourceEvent("group-event", group, "group memory", "principal")
+        event = SourceEvent("group-event", group, "same words", "principal")
         self.assertFalse(await self.runtime.enabled(group))
         self.assertEqual(await self.runtime.submit(event), "denied")
         await self.runtime.set_enabled(group, True)
@@ -416,7 +470,9 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(rows), 2)
         self.assertNotEqual(rows[0].speaker, rows[1].speaker)
         for row in rows:
-            self.assertEqual(json.loads(row.text)["speaker"], row.speaker)
+            self.assertEqual(row.text, "same words")
+        points = self.backend.scan(group.namespace)
+        self.assertEqual({point["metadata"]["ffa_speaker"] for point in points}, {row.speaker for row in rows})
         self.assertEqual(await self.runtime.recall("query", (self.scope,)), [])
 
 

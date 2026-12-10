@@ -6,7 +6,7 @@ from pathlib import Path
 from fat_fish.communication.model import Account, ChatKind, Conversation, ProviderId
 from fat_fish.communication.registry import ProviderRegistry
 from fat_fish.core.identity import IdentityDirectory, Role
-from fat_fish.memory.gateway_runtime import IDENTITY_DATABASE
+from fat_fish.memory.gateway_runtime import IDENTITY_DATABASE, MEMORY_DATABASE, MEMORY_DIRECTORY
 
 
 def account(values):
@@ -38,7 +38,7 @@ def main():
         bridge = PlatformGateway(private=path).memory_bridge
         options = bridge.options()
         print(json.dumps({"configured": bool(options),
-                          "governance_exists": (path / "ffa-mem0/governance.sqlite3").is_file()}))
+                          "governance_exists": (path / MEMORY_DIRECTORY / MEMORY_DATABASE).is_file()}))
         return
     if args.command == "owner-providers":
         registry = ProviderRegistry(path / "ffa-communication.json")

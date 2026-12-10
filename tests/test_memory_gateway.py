@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 
 from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
-from fat_fish.memory.gateway_runtime import Mem0GatewayMemory
+from fat_fish.memory.gateway_runtime import GatewayMemory
 from fat_fish.memory.runtime import Evidence
 
 
@@ -45,7 +45,7 @@ class Runtime:
 
 class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.bridge = Mem0GatewayMemory(SimpleNamespace(path=Path("unused")))
+        self.bridge = GatewayMemory(SimpleNamespace(path=Path("unused")))
         self.bridge.runtime = Runtime()
 
     def event(self, text, *, platform="qq", group=False, reply_to=None):
@@ -223,11 +223,11 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
         from fat_fish.core.identity import Role
         from fat_fish.memory.runtime import MemoryRuntime
         from fat_fish.tasks.owner_reads import MIN_EXPLORATION_VIDEO_VIEWS, OwnerReadTasks
-        from test_mem0_runtime import FaultBackend
+        from test_memory_runtime import FaultBackend
 
         with tempfile.TemporaryDirectory() as folder, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}):
             root = Path(folder)
-            (root / "ffa-mem0.json").write_text('{"enabled":true,"content_cards":true}', encoding="utf-8")
+            (root / "ffa-living-memory.json").write_text('{"enabled":true,"content_cards":true}', encoding="utf-8")
             current = SimpleNamespace(principal_id="principal", role=Role.OWNER)
             permissions = SimpleNamespace(conversation=lambda *_: current)
             self.bridge.gateway.path = root / "instance"

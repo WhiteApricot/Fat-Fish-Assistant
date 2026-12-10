@@ -25,4 +25,4 @@
 
 安装、迁移、Windows 入口验收及独立工具的待办见[技术债](TECHNICAL_DEBT.md)。
 
-通用诊断入口包括 `diagnostics/latency_probe/README.md` 所述的飞书耗时探针（仅源码检出）、仓库中的 SQLite 与 Mem0 检查工具。发行业务启动与诊断的依赖互相独立。
+通用诊断入口包括 `diagnostics/latency_probe/README.md` 所述的飞书耗时探针（仅源码检出）、仓库中的 SQLite 和长期记忆回归。发行业务启动与诊断的依赖互相独立。
