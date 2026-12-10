@@ -2,10 +2,46 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from fat_fish.communication.model import key
 from fat_fish.tasks.store import TaskStore
 
 
 class TaskStoreTests(unittest.TestCase):
+    def test_exploration_excludes_scoped_reads_and_only_active_or_successful_reservations(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "tasks.db"
+            store = TaskStore(path, clock=lambda: 1)
+            target = "https://www.bilibili.com/video/BV11TCgz8EFb"
+            dynamic = "https://www.bilibili.com/opus/1278682442032480294"
+            chat_video = "https://www.bilibili.com/video/BV1BBpozAEDB"
+            regular = {"target": dynamic, "principal": "owner", "platform_account": key("bilibili", "42")}
+            store.submit("private", "ordinary-read", regular, priority=2, expires=90)
+            self.assertTrue(store.finish(store.claim(5), state="succeeded", document={
+                "status": "partial", "source": {"url": dynamic},
+            }))
+            store.remember_exploration_read("42", "owner", chat_video)
+            store = TaskStore(path, clock=lambda: 1)
+            self.assertEqual(store.exploration_seen_sources("42", "owner", (target, dynamic, chat_video)),
+                             {dynamic, chat_video})
+            self.assertFalse(store.exploration_source_seen("43", "owner", dynamic))
+            self.assertFalse(store.exploration_source_seen("42", "other", dynamic))
+
+            plan = {"exploration": {"bot": "42"}}
+            first = store.submit("owner", "first", plan, priority=2, expires=90)
+            first_lease = store.claim(5)
+            self.assertTrue(store.reserve_exploration_source("42", target, first, principal="owner"))
+            self.assertFalse(store.exploration_source_seen("42", "owner", target, task=first))
+            self.assertTrue(store.exploration_source_seen("42", "owner", target))
+            self.assertTrue(store.finish(first_lease, state="succeeded", document={"status": "skipped"}))
+            self.assertFalse(store.exploration_source_seen("42", "owner", target))
+
+            second = store.submit("owner", "second", plan, priority=2, expires=90)
+            self.assertTrue(store.reserve_exploration_source("42", target, second, principal="owner"))
+            self.assertTrue(store.finish(store.claim(5), state="succeeded", document={
+                "status": "partial", "source": {"url": target},
+            }))
+            self.assertTrue(store.exploration_source_seen("42", "other", target))
+
     def test_exploration_batch_reuses_durable_children_and_cancels_with_parent(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "tasks.db"
@@ -723,6 +759,13 @@ class ReadSchedulerTests(unittest.IsolatedAsyncioTestCase):
 
 
 class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from unittest.mock import patch
+
+        probe = patch("fat_fish.tasks.owner_reads.read_video_play_count", return_value=300)
+        probe.start()
+        self.addCleanup(probe.stop)
+
     async def test_scoped_result_and_revocation(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch
@@ -1280,6 +1323,9 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["summary"]["status"], "generated")
             read.assert_awaited_once_with(url.rstrip('/'), public_only=True, read_subtitles=True)
 
+            search.return_value = {"status": "candidates", "items": [
+                {"url": "https://www.bilibili.com/video/BV1xx411c7mD/", "title": "另一条公开视频"},
+            ]}
             revoked = tasks.submit_exploration(replace(event, message_id="9"), "owner")
             self.assertTrue(await tasks.scheduler.executor.run_once())
             config["external_interests"]["bot"]["42"]["revision"] += 1
@@ -1480,11 +1526,52 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             read.assert_awaited_once_with(url, include_comments=True, public_only=True)
             memory.assert_awaited_once()
             read.return_value = '{"status":"partial","authentication":"anonymous"}'
-            partial = tasks.submit_exploration(replace(event, message_id="partial"), "owner", url)
+            partial = tasks.submit_exploration(replace(event, message_id="partial"), "owner",
+                                               "https://www.bilibili.com/opus/1235")
             for _ in range(2):
                 self.assertTrue(await tasks.scheduler.executor.run_once())
             self.assertNotIn("experience", tasks.status(event, "owner", partial)["result"])
             memory.assert_awaited_once()
+
+    async def test_exploration_preflight_excludes_seen_and_low_views_before_deep_read(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
+        from fat_fish.core.identity import Role
+        from fat_fish.tasks.owner_reads import ExplorationAlreadyRead, OwnerReadTasks
+
+        account = ProviderId("qq", "fixture")
+        event = MessageEvent(Conversation(account, "bot", ChatKind.PRIVATE, "owner", "default"),
+                             Account(account, "owner"), "explore-seed", 0, "")
+        runtime = SimpleNamespace(authorize=lambda _: SimpleNamespace(role=Role.OWNER, principal_id="owner"))
+        settings = {"global_features": {"webresearch": True}, "external_interests": {
+            "bot": {"42": {"enabled": True, "revision": 1, "topics": {"Public": {}}}},
+        }}
+        seen = "https://www.bilibili.com/video/BV11TCgz8EFb"
+        low = "https://www.bilibili.com/video/BV1xx411c7mD"
+        fresh = "https://www.bilibili.com/video/BV1BBpozAEDB"
+        with tempfile.TemporaryDirectory() as root, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}):
+            tasks = OwnerReadTasks(Path(root) / "queue.db", lambda: runtime, lambda: settings,
+                                   summarizer=SimpleNamespace(choose=AsyncMock()))
+            tasks.store.remember_exploration_read("42", "owner", seen)
+            with self.assertRaises(ExplorationAlreadyRead):
+                tasks.submit_exploration(event, "owner", seen + "/?t=1")
+
+            eligible = await tasks._filter_exploration_candidates(
+                SimpleNamespace(payload={"principal": "owner", "exploration": {"bot": "42"}}),
+                [{"url": seen, "views": 800}, {"url": low, "views": 299}, {"url": fresh, "views": 300}],
+            )
+            self.assertEqual([item["url"] for item in eligible], [fresh])
+
+            with patch("fat_fish.tasks.owner_reads.read_video_play_count", return_value=299) as count, patch(
+                    "fat_fish.integrations.bili_chat_video.video_overview") as deep_read:
+                task = tasks.submit_exploration(event, "owner", low)
+                self.assertTrue(await tasks.scheduler.executor.run_once())
+                count.assert_awaited_once_with(low)
+                deep_read.assert_not_awaited()
+            self.assertEqual(tasks.status(event, "owner", task)["result"]["reason"], "video_views_too_low")
+            self.assertTrue(tasks.submit_exploration(replace(event, message_id="new"), "owner", low))
 
     async def test_owner_exploration_recommends_qualified_video_independently_of_complete_reading(self):
         import json
@@ -1756,8 +1843,10 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(tasks.status(message, "owner-id", job)["result"]["interaction"]["state"], "revoked")
             proposed.assert_not_awaited()
             submit.assert_not_awaited()
-            fresh = tasks.submit_exploration(replace(message, message_id="fresh-autonomy"), "owner-id", url)
-            with patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", AsyncMock(return_value=result)):
+            other = "https://www.bilibili.com/opus/1235"
+            updated = result.replace(url, other).replace('"native_id": "1234"', '"native_id": "1235"')
+            fresh = tasks.submit_exploration(replace(message, message_id="fresh-autonomy"), "owner-id", other)
+            with patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", AsyncMock(return_value=updated)):
                 for _ in range(4):
                     self.assertTrue(await tasks.scheduler.executor.run_once())
                 proposed.assert_awaited_once()
@@ -2286,9 +2375,13 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             comment.assert_not_awaited()
 
             revision[0] = 9
-            second = tasks.submit_exploration(replace(event, message_id="action-1"), "owner", url)
-            for _ in range(5):
-                self.assertTrue(await tasks.scheduler.executor.run_once())
+            other = "https://www.bilibili.com/opus/1235"
+            read = json.loads(json.dumps(evidence).replace(url, other))
+            read["source"]["native_id"] = "1235"
+            second = tasks.submit_exploration(replace(event, message_id="action-1"), "owner", other)
+            with patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", return_value=json.dumps(read)):
+                for _ in range(5):
+                    self.assertTrue(await tasks.scheduler.executor.run_once())
             self.assertEqual(tasks.status(event, "owner", second)["result"]["interaction"],
                              {"action": "like", "state": "succeeded"})
             like.assert_awaited_once()

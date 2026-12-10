@@ -17,7 +17,7 @@ from fat_fish.integrations import bilibili_read
 from fat_fish.external_platform.dsh_sessions import SessionScope
 from fat_fish.external_platform.bili_search import (
     MAX_SEARCH_PAGE, RETRYABLE_SEARCH_ERRORS, discover_videos, public_query, related_videos, search_videos,
-    within_exploration_read_budget,
+    read_video_play_count, within_exploration_read_budget,
 )
 from fat_fish.persona.chat_settings import ChatSettings, feature_enabled
 from fat_fish.tasks.activity_window import due_slot, validate_window
@@ -27,6 +27,13 @@ from fat_fish.tasks.store import (
     DEFAULT_ASSISTANT_EXPLORATION_ROUNDS, DEFAULT_EXPLORATION_ROUNDS, DEFAULT_EXPLORATION_VIDEOS,
     MAX_EXPLORATION_VIDEOS, TaskStore,
 )
+
+
+MIN_EXPLORATION_VIDEO_VIEWS = 300
+
+
+class ExplorationAlreadyRead(ValueError):
+    """The selected content already has a reading or an exploration in progress."""
 
 
 class OwnerReadTasks:
@@ -500,6 +507,8 @@ class OwnerReadTasks:
             ref = bilibili_read.resolve(target)
             if ref is None or ref.kind not in {"dynamic", "video"}:
                 raise ValueError("Unsupported public exploration seed")
+            if self.store.exploration_source_seen(bot, principal, ref.url):
+                raise ExplorationAlreadyRead
             exploration["seed"] = ref.url
             exploration["videos_per_run"] = 1
         else:
@@ -1073,12 +1082,27 @@ class OwnerReadTasks:
                     await asyncio.to_thread(bilibili_read._check_bili_cooldown)
                 except bilibili_read.BiliTrafficPaused:
                     return ReadSlice({"status": "paused", "reason": "B 站暂时限制了读取。"})
+            principal = lease.payload.get("principal")
+            if await asyncio.to_thread(self.store.exploration_source_seen, plan["bot"], principal,
+                                       reference.url, task=lease.task_id):
+                return ReadSlice({"status": "skipped", "reason": "source_already_explored"})
             if owner_interest:
-                seen = await asyncio.to_thread(self.store.recommendation_exclusions, lease.payload["principal"])
+                seen = await asyncio.to_thread(self.store.recommendation_exclusions, principal)
                 if reference.url in seen:
                     return ReadSlice({"status": "skipped", "reason": "already_recommended"})
-            elif not plan.get("seed") and not await asyncio.to_thread(
-                self.store.reserve_exploration_source, plan["bot"], reference.url, lease.task_id
+            if reference.kind == "video":
+                try:
+                    views = await read_video_play_count(reference.url)
+                except bilibili_read.BiliTrafficPaused:
+                    return ReadSlice({"status": "paused", "reason": "exploration_platform_restricted"})
+                if not await authorize():
+                    raise PermissionError("Exploration grant changed")
+                if views is None:
+                    return ReadSlice({"status": "skipped", "reason": "video_views_unavailable"})
+                if views < MIN_EXPLORATION_VIDEO_VIEWS:
+                    return ReadSlice({"status": "skipped", "reason": "video_views_too_low"})
+            if not await asyncio.to_thread(
+                self.store.reserve_exploration_source, plan["bot"], reference.url, lease.task_id, principal=principal
             ):
                 return ReadSlice({"status": "skipped", "reason": "source_already_explored"})
             no_public_track = checkpoint.get("no_public_track") or plan.get("no_public_track")
@@ -1170,7 +1194,23 @@ class OwnerReadTasks:
             raise PermissionError("Exploration grant changed")
         if not result.get("items"):
             return ReadSlice(result, failed=result.get("status") == "unavailable")
-        return ReadSlice({"candidates": result["items"]}, resume_after=0)
+        items = await self._filter_exploration_candidates(lease, result["items"])
+        if not items:
+            return ReadSlice({"status": "skipped", "reason": "no_new_candidate"})
+        return ReadSlice({"candidates": items}, resume_after=0)
+
+    async def _filter_exploration_candidates(self, lease, items):
+        bot = lease.payload["exploration"]["bot"]
+        principal = lease.payload.get("principal")
+        candidates = [
+            (item, reference.url)
+            for item in items
+            if (type(views := item.get("views")) is not int or views >= MIN_EXPLORATION_VIDEO_VIEWS)
+            and (reference := bilibili_read.resolve(item["url"]))
+        ]
+        seen = await asyncio.to_thread(self.store.exploration_seen_sources, bot, principal,
+                                       tuple(url for _, url in candidates))
+        return [item for item, url in candidates if url not in seen]
 
     async def _owner_candidate_slice(self, lease, checkpoint, authorize):
         plan = lease.payload["exploration"]
@@ -1192,7 +1232,10 @@ class OwnerReadTasks:
                     return ReadSlice({"topic_candidates": lanes}, resume_after=0)
         seen = await asyncio.to_thread(self.store.recommendation_exclusions, lease.payload["principal"])
         candidates = {}
-        remaining = deque((topic, iter(items)) for topic, items in lanes)
+        remaining = deque()
+        for topic, items in lanes:
+            eligible = await self._filter_exploration_candidates(lease, items)
+            remaining.append((topic, iter(eligible)))
         while remaining and len(candidates) < limit:
             topic, items = remaining.popleft()
             for item in items:

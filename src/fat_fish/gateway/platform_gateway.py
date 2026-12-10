@@ -494,9 +494,11 @@ class PlatformGateway:
             "subtitle_catalog_blocked": "B 站暂时限制了字幕读取。",
             "subtitle_catalog_unavailable": "暂时无法核实公开字幕。",
             "exploration_evidence_unavailable": "没有取得足够的公开视频资料。",
-            "source_already_explored": "这一条已探索过。",
+            "source_already_explored": "这条内容已经读过，或正在探索。",
+            "video_views_too_low": "这条视频播放量不足 300，暂不纳入探索。仍可直接问我视频讲了什么。",
+            "video_views_unavailable": "暂时无法核实这条视频的播放量。仍可直接请求阅读。",
             "already_recommended": "这条视频已推荐过，或正在核对送达结果。",
-            "no_new_candidate": "没有找到尚未推荐、且可以核实来源的视频。",
+            "no_new_candidate": "没有找到符合本轮条件的新视频。探索会跳过已读视频和播放量不足 300 的视频。",
             "no_suitable_candidate": "没有找到合适的公开内容。",
             "invalid_choice": "没有找到可核验的候选。",
             "runtime_unavailable": "DeepSeek Harness 的阅读功能暂不可用。",
@@ -1108,6 +1110,8 @@ class PlatformGateway:
                     f"每天最多探索 {config['quota']} 次，每次最多探索 {config['videos_per_run']} 个不同视频。"
                     + ("今天已有探索安排。" if plan["latest"] else ""))
         if args[:1] == ("explore",) and (len(args) <= 2 or len(args) == 3 and args[1] == "push"):
+            from fat_fish.tasks.owner_reads import ExplorationAlreadyRead
+
             tasks = self._start_external_reads()
             origin = (self._capture_discovery_origin(runtime, message)
                       if message.conversation.provider.platform in {"qq", "lark"} else None)
@@ -1117,6 +1121,8 @@ class PlatformGateway:
                 target = targets[0] if targets else None
                 task = await asyncio.to_thread(tasks.submit_exploration, message, admission.principal_id, target,
                                                discovery_origin=origin, deliver_on_complete=deliver)
+            except ExplorationAlreadyRead:
+                return "这条内容已经读过，或正在探索。要回顾的话，可以直接问我。"
             except ValueError:
                 if deliver:
                     return "探索并推荐需要先启用你的推荐兴趣和 DeepSeek Harness。"
@@ -5228,6 +5234,10 @@ class PlatformGateway:
             if private and admission.role == Role.OWNER:
                 event.set_extra("_ffa_remember_bili_source", lambda url: self._remember_bili_source(
                     message, admission.principal_id, url))
+                if self._external_reads is not None and (bot := os.getenv("FFA_BILI_BOT_UID")):
+                    event.set_extra("_ffa_record_bili_read", lambda url: asyncio.to_thread(
+                        self._external_reads.store.remember_exploration_read, bot, admission.principal_id, url,
+                    ))
                 event.set_extra("_ffa_enqueue_bili_chat_media", lambda evidence, mode, verify, **options:
                     self._enqueue_bili_chat_media(runtime, message, admission.principal_id, evidence, mode, verify, **options))
             try:

@@ -9,6 +9,8 @@ import sqlite3
 import time
 from uuid import uuid4
 
+from fat_fish.communication.model import key
+
 
 class ShareQuotaExceeded(PermissionError):
     """The public share budget is fully reserved or already used."""
@@ -64,6 +66,11 @@ class TaskStore:
                     UNIQUE(namespace, dedupe)
                 )
             """)
+            db.execute("""
+                CREATE INDEX IF NOT EXISTS external_read_source
+                ON external_read_task(json_extract(result,'$.source.url'))
+                WHERE state='succeeded' AND json_extract(result,'$.status') IN ('partial','complete')
+            """)
 
             db.execute("""
                 CREATE TABLE IF NOT EXISTS external_discovery_delivery (
@@ -105,6 +112,10 @@ class TaskStore:
             """)
             db.execute("""CREATE TABLE IF NOT EXISTS external_explore_seen (
                 bot TEXT NOT NULL, url TEXT NOT NULL, task TEXT NOT NULL, PRIMARY KEY(bot,url)
+            )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS external_explore_read (
+                bot TEXT NOT NULL, principal TEXT NOT NULL, url TEXT NOT NULL,
+                PRIMARY KEY(bot,principal,url)
             )""")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS external_account_reply_poll (
@@ -472,16 +483,57 @@ class TaskStore:
             """, (uuid4().hex, namespace, f"explore-day:{bot}:{day_slot}", body, now, now, expires))
             return True
 
-    def reserve_exploration_source(self, bot, url, task):
+    def remember_exploration_read(self, bot, principal, url):
+        from fat_fish.integrations.bilibili_read import resolve
+
+        reference = resolve(url) if isinstance(url, str) else None
+        if not bot or not principal or reference is None or reference.url != url or reference.kind not in {"video", "dynamic"}:
+            raise ValueError("Invalid exploration read history")
         with self.transaction() as db:
-            old = db.execute("SELECT task FROM external_explore_seen WHERE bot=? AND url=?", (bot, url)).fetchone()
-            if old:
-                return old[0] == task
-            if db.execute("""SELECT 1 FROM external_read_task WHERE
-                json_extract(payload,'$.exploration.bot')=? AND state='succeeded'
-                AND json_extract(result,'$.source.url')=? LIMIT 1""", (bot, url)).fetchone():
+            db.execute("INSERT OR IGNORE INTO external_explore_read VALUES (?,?,?)", (bot, principal, url))
+
+    def _seen_exploration_sources(self, db, bot, principal, urls, task=None):
+        if not urls:
+            return set()
+        values = ",".join("(?)" for _ in urls)
+        rows = db.execute(f"""
+            WITH candidate(url) AS (VALUES {values})
+            SELECT candidate.url FROM candidate
+            JOIN external_explore_seen seen ON seen.url=candidate.url AND seen.bot=?
+            JOIN external_read_task r ON r.id=seen.task
+            WHERE seen.task IS NOT ?
+              AND (r.state IN ('leased','cancelling') OR (r.state='queued' AND r.expires>?)
+                   OR (r.state='succeeded' AND json_extract(r.result,'$.status') IN ('partial','complete')))
+            UNION
+            SELECT candidate.url FROM candidate
+            JOIN external_explore_read r ON r.url=candidate.url AND r.bot=? AND r.principal=?
+            UNION
+            SELECT candidate.url FROM candidate
+            JOIN external_read_task r ON json_extract(r.result,'$.source.url')=candidate.url
+            WHERE r.id IS NOT ? AND r.state='succeeded' AND json_extract(r.result,'$.status') IN ('partial','complete')
+              AND (json_extract(r.payload,'$.exploration.bot')=?
+                   OR (json_extract(r.payload,'$.exploration') IS NULL
+                       AND json_extract(r.payload,'$.principal')=?
+                       AND json_extract(r.payload,'$.platform_account')=?))
+        """, (*urls, bot, task, self.clock(), bot, principal, task, bot, principal, key("bilibili", bot)))
+        return {row[0] for row in rows}
+
+    def exploration_seen_sources(self, bot, principal, urls):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            return self._seen_exploration_sources(db, bot, principal, tuple(dict.fromkeys(urls)))
+
+    def exploration_source_seen(self, bot, principal, url, *, task=None):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            return bool(self._seen_exploration_sources(db, bot, principal, (url,), task))
+
+    def reserve_exploration_source(self, bot, url, task, *, principal=None):
+        with self.transaction() as db:
+            if self._seen_exploration_sources(db, bot, principal, (url,), task):
                 return False
-            db.execute("INSERT INTO external_explore_seen VALUES (?,?,?)", (bot, url, task))
+            db.execute("""
+                INSERT INTO external_explore_seen VALUES (?,?,?)
+                ON CONFLICT(bot,url) DO UPDATE SET task=excluded.task
+            """, (bot, url, task))
             return True
 
     def reply_watch(self, bot):
@@ -689,9 +741,12 @@ class TaskStore:
                 AND json_extract(result, '$.source.kind')='video'
                 ORDER BY created DESC LIMIT 128
             """, (bot,))
-            reserved = db.execute("""SELECT substr(url, length('https://www.bilibili.com/video/')+1)
-                FROM external_explore_seen WHERE bot=? AND url LIKE 'https://www.bilibili.com/video/BV%'
-                ORDER BY rowid DESC LIMIT 4096""", (bot,))
+            reserved = db.execute("""SELECT substr(s.url, length('https://www.bilibili.com/video/')+1)
+                FROM external_explore_seen s JOIN external_read_task r ON r.id=s.task
+                WHERE s.bot=? AND s.url LIKE 'https://www.bilibili.com/video/BV%'
+                AND (r.state IN ('leased','cancelling') OR (r.state='queued' AND r.expires>?)
+                     OR (r.state='succeeded' AND json_extract(r.result,'$.status') IN ('partial','complete')))
+                ORDER BY s.rowid DESC LIMIT 4096""", (bot, self.clock()))
             return tuple(dict.fromkeys(value for value, in (*rows, *reserved)
                         if isinstance(value, str) and re.fullmatch(r"BV[0-9A-Za-z]{10}", value)))
 

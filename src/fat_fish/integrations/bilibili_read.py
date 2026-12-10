@@ -1183,7 +1183,7 @@ async def read_public_video_subtitle_part(reference, part, *, include_incomplete
     return await _finish_blocking_read(read_public_video_part, reference, part)
 
 
-def read_public_video(reference, read_subtitles=False, *, subtitle_catalog=False):
+def read_public_video(reference, read_subtitles=False, *, subtitle_catalog=False, play_count_only=False):
     cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
     if not reference.native_id.startswith("BV") or not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
         return _video_failure("tool_unavailable")
@@ -1196,6 +1196,13 @@ def read_public_video(reference, read_subtitles=False, *, subtitle_catalog=False
     if result.returncode or not 0 < len(result.stdout) <= 400_000:
         return _video_failure("read_unavailable")
     document = json.loads(result.stdout)
+    if play_count_only:
+        data = document.get("data") if isinstance(document, dict) and document.get("code") == 0 else None
+        if isinstance(data, dict) and data.get("bvid") == reference.native_id:
+            views = data.get("views")
+            if type(views) is int and views >= 0:
+                return {"views": views}
+        return _video_failure("read_unavailable")
     metadata = video_metadata(reference, document, None)
     if metadata is None:
         return {"status": "unavailable", "reason": "匿名视频与请求标识不匹配"}

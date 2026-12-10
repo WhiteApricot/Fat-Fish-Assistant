@@ -34,11 +34,12 @@ try {
   const video = response?.data
   if (response?.code !== 0 || video?.bvid !== bvid || !Array.isArray(video.pages)) process.exit(3)
   // Keep the platform response inside this process and omit media links entirely.
-  const { title, owner, pubdate, aid, duration, pages, desc } = video
+  const { title, owner, pubdate, aid, duration, pages, desc, stat } = video
   process.stdout.write(JSON.stringify({ code: 0, data: {
     bvid, title: typeof title === 'string' ? title.slice(0, 400) : null,
     owner: { name: typeof owner?.name === 'string' ? owner.name.slice(0, 400) : null, mid: owner?.mid },
     pubdate, aid, duration, part_count: pages.length,
+    views: Number.isSafeInteger(stat?.view) && stat.view >= 0 ? stat.view : null,
     pages: pages.slice(0, 100).map(row => ({
       page: row?.page, cid: row?.cid, duration: row?.duration,
       part: typeof row?.part === 'string' ? row.part.slice(0, 240) : null,

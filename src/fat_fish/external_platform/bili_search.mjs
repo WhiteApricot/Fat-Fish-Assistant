@@ -52,6 +52,7 @@ async function search() {
     return { rows: rows.slice(0, 30).filter(row => row?.type === 'video').map(row => ({
       type: row.type, bvid: row.bvid, title: String(row.title ?? '').slice(0, 500),
       author: String(row.author ?? '').slice(0, 160), duration: row.duration,
+      views: Number.isSafeInteger(row.play) && row.play >= 0 ? row.play : null,
     })) }
   } catch {
     return { error: 'tool_unavailable' }

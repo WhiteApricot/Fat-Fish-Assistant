@@ -44,7 +44,8 @@ globalThis.fetch = async (target, options = {}) => {
     .filter(row => row?.type === 'video' && String(row.mid) !== uid && /^BV[0-9A-Za-z]{10}$/.test(row.bvid ?? ''))
     .map(row => {
       const metadata = { type: 'video', bvid: row.bvid, title: clean(row.title),
-        author: clean(row.author), duration: clean(row.duration) }
+        author: clean(row.author), duration: clean(row.duration),
+        views: Number.isSafeInteger(row.play) && row.play >= 0 ? row.play : null }
       rows.set(row.bvid, metadata)
       return { ...metadata, play: Number(row.play) || 0, danmaku: Number(row.danmaku) || 0 }
     })

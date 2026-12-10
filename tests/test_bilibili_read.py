@@ -528,7 +528,7 @@ globalThis.fetch = async (address, options) => {
 
         reference = resolve("https://www.bilibili.com/video/BV1xx411c7mD")
         video = {"bvid": reference.native_id, "title": "公开标题", "owner": {"name": "公开作者", "mid": 42},
-                 "aid": 80, "duration": 16, "pubdate": 12000, "part_count": 1,
+                 "aid": 80, "duration": 16, "pubdate": 12000, "part_count": 1, "views": 300,
                  "pages": [{"page": 1, "cid": 99, "duration": 16, "part": "首分 P"}], "desc": "公开简介"}
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -551,6 +551,9 @@ globalThis.fetch = async (address, options) => {
                 self.assertEqual(invoke.call_args.args[0][-2:], [str(root), reference.native_id])
                 self.assertEqual(invoke.call_args.kwargs["env"]["HOME"], str(anonymous))
                 self.assertNotIn("DEEPSEEK_API_KEY", invoke.call_args.kwargs["env"])
+                invoke.reset_mock()
+                self.assertEqual(read_public_video(reference, play_count_only=True), {"views": 300})
+                invoke.assert_called_once()
                 subtitle = SimpleNamespace(returncode=0, stdout=json.dumps({
                     "bvid": reference.native_id, "cid": "99", "language": "ai-zh",
                     "body": [{"from": 0, "to": 15, "content": "公开字幕样本"}],
@@ -574,6 +577,7 @@ globalThis.fetch = async (address, options) => {
                 video["bvid"] = "BV1FAke00000"
                 result.stdout = json.dumps({"code": 0, "data": video})
                 self.assertEqual(read_public_video(reference)["status"], "unavailable")
+                self.assertEqual(read_public_video(reference, play_count_only=True)["status"], "unavailable")
 
     def test_anonymous_subtitles_require_exact_source_and_actual_coverage(self):
         from fat_fish.integrations.bilibili_read import project_public_video_reading
@@ -919,12 +923,14 @@ globalThis.fetch = async (address, options) => {
         from fat_fish.external_platform.bili_search import project_candidates, public_query
 
         row = {"type": "video", "bvid": "BV1FAke00000", "title": '<em>样本</em> &amp; 标题',
-               "author": "UP", "duration": "0:16", "description": "untrusted"}
+               "author": "UP", "duration": "0:16", "description": "untrusted", "views": 299}
         data = {"page": 1, "rows": [row, row, {**row, "type": "user"}, {**row, "bvid": "invalid"}]}
         result = project_candidates(data, 1)
         self.assertEqual(result["status"], "candidates")
         self.assertEqual(result["items"], [{"kind": "video", "url": "https://www.bilibili.com/video/BV1FAke00000/",
-                                            "title": "样本 & 标题", "author": "UP", "duration": "0:16"}])
+                                            "title": "样本 & 标题", "author": "UP", "duration": "0:16", "views": 299}])
+        invalid_views = project_candidates({"page": 1, "rows": [{**row, "views": True}]}, 1)
+        self.assertNotIn("views", invalid_views["items"][0])
         self.assertIsNone(project_candidates(data, 2))
         with self.assertRaises(ValueError):
             public_query("https://www.bilibili.com/video/BV1FAke00000/")

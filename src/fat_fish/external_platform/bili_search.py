@@ -9,7 +9,8 @@ import subprocess
 import unicodedata
 
 from fat_fish.integrations.bilibili_read import (
-    MAX_PUBLIC_SUBTITLE_TOTAL_SECONDS, _finish_blocking_read, _run_read_process, resolve,
+    BiliTrafficPaused, MAX_PUBLIC_SUBTITLE_TOTAL_SECONDS, _check_bili_cooldown, _finish_blocking_read,
+    _run_read_process, read_public_video, resolve,
     whale_public_tool_environment, whale_tool_environment,
 )
 from fat_fish.external_platform.tool_scratch import tool_scratch
@@ -108,9 +109,11 @@ def project_candidates(document, page):
             continue
         title = plain(row.get("title"))
         if title:
+            views = row.get("views")
             candidates.setdefault(bvid, {"kind": "video", "url": f"https://www.bilibili.com/video/{bvid}/",
                                          "title": title, "author": plain(row.get("author")),
-                                         "duration": plain(row.get("duration"))})
+                                         "duration": plain(row.get("duration")),
+                                         **({"views": views} if type(views) is int and views >= 0 else {})})
     return {"status": "candidates" if candidates else "empty_page", "page": page,
             "items": list(candidates.values())[:8], "truncated": len(candidates) > 8}
 
@@ -172,6 +175,27 @@ async def discover_videos(query, seen):
     except (OSError, ValueError, subprocess.TimeoutExpired):
         result = None
     return result or {"status": "unavailable", "reason": "暂时无法找到合适的内容或确认 B 站登录状态。"}
+
+
+async def read_video_play_count(target):
+    """Read the canonical video counter without opening subtitles or interaction endpoints."""
+    reference = resolve(target)
+    if reference is None or reference.kind != "video":
+        return None
+
+    def read():
+        _check_bili_cooldown()
+        try:
+            result = read_public_video(reference, play_count_only=True)
+        except BiliTrafficPaused:
+            raise
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return None
+        if result.get("failure_code") == "rate_limited":
+            raise BiliTrafficPaused("Bilibili video metadata is temporarily restricted")
+        return result.get("views")
+
+    return await _finish_blocking_read(read)
 
 
 async def search_videos(query, page=1):

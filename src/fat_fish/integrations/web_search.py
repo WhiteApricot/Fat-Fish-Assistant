@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import sqlite3
 import logging
 import re
 import time
@@ -250,6 +251,19 @@ def _has_bili_subtitle_evidence(payload):
         return True
     track = payload.get("subtitles")
     return isinstance(track, dict) and bool(track.get("sample_lines") or track.get("sample"))
+
+
+def _has_bili_read_content(payload):
+    if payload.get("status") == "complete" or _has_bili_subtitle_evidence(payload):
+        return True
+    for name in ("text", "description"):
+        value = payload.get(name)
+        if isinstance(value, dict):
+            value = value.get("text")
+        if isinstance(value, str) and value.strip():
+            return True
+    return any(isinstance(sample := payload.get(name), dict) and sample.get("items")
+               for name in ("comments", "danmaku"))
 
 
 def explicit_link_read(text):
@@ -770,6 +784,15 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
                         logger.warning("FFA Bilibili content receipt handoff failed (%s)", type(exc).__name__)
                 if not allowed():
                     return "联网权限已变化，本次未能使用联网结果。"
+                record_read = event.get_extra("_ffa_record_bili_read")
+                if (verified_bili and callable(record_read) and reference.kind in {"video", "dynamic"}
+                        and payload.get("status") in {"partial", "complete"} and _has_bili_read_content(payload)):
+                    try:
+                        await record_read(reference.url)
+                    except (OSError, sqlite3.Error) as exc:
+                        logger.warning("Bilibili exploration history write failed (%s)", type(exc).__name__)
+                    if not allowed():
+                        return "联网权限已变化，本次未能使用联网结果。"
                 if verified_bili:
                     if feedback := _bili_read_feedback(payload, evidence_focus):
                         event.set_extra("_ffa_bili_read_feedback", feedback)
