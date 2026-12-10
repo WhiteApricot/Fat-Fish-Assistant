@@ -4223,7 +4223,8 @@ class PlatformGateway:
     async def stop_configured(self):
         self._stopping = True
         if self._identity_cleanup_runner is not None:
-            self._identity_cleanup_runner.cancel()
+            # An SQLite operation already running in a worker thread survives task cancellation.
+            self._identity_cleanup_wake.set()
             await asyncio.gather(self._identity_cleanup_runner, return_exceptions=True)
             self._identity_cleanup_runner = None
         if self._desktop_bili_settings_runner is not None:
@@ -4299,9 +4300,13 @@ class PlatformGateway:
             try:
                 identities = self.communication().identities
                 for principal, remaining in await asyncio.to_thread(identities.pending_principal_cleanup):
+                    if self._stopping:
+                        return
                     await self._clean_retired_principal(identities, principal, remaining)
             except (OSError, ValueError, sqlite3.Error) as exc:
                 logger.warning("Retired identity cleanup unavailable (%s)", type(exc).__name__)
+            if self._stopping:
+                return
             try:
                 await asyncio.wait_for(self._identity_cleanup_wake.wait(), timeout=15)
             except TimeoutError:
@@ -4328,6 +4333,8 @@ class PlatformGateway:
 
         for bit, clean in ((1, settings), (2, scheduled_searches), (4, reminders),
                            (8, lambda: self.memory_bridge.erase_private_principal(principal))):
+            if self._stopping:
+                return
             if remaining & bit:
                 try:
                     if await clean():

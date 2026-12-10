@@ -1693,6 +1693,37 @@ class ProviderRegistryTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GatewayShutdownTests(unittest.IsolatedAsyncioTestCase):
+    async def test_shutdown_waits_for_identity_cleanup_database_read(self):
+        from threading import Event
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gateway = PlatformGateway(private=Path(tmp))
+            identities = gateway.communication().identities
+            entered = asyncio.Event()
+            release = Event()
+            loop = asyncio.get_running_loop()
+
+            def read_pending():
+                with identities.transaction():
+                    loop.call_soon_threadsafe(entered.set)
+                    if not release.wait(5):
+                        raise TimeoutError("Test did not release the identity database")
+                return ()
+
+            with patch.object(identities, "pending_principal_cleanup", side_effect=read_pending):
+                await gateway.start_configured()
+                await asyncio.wait_for(entered.wait(), timeout=5)
+                stopping = asyncio.create_task(gateway.stop_configured())
+                try:
+                    await asyncio.sleep(0)
+                    await asyncio.sleep(0)
+                    self.assertFalse(gateway._identity_cleanup_runner.cancelled())
+                    self.assertFalse(stopping.done())
+                finally:
+                    release.set()
+                    await asyncio.wait_for(stopping, timeout=5)
+            self.assertIsNone(gateway.runtime)
+
     async def test_active_native_pipeline_finishes_before_ledger_close(self):
         with tempfile.TemporaryDirectory() as tmp:
             gateway = PlatformGateway(private=Path(tmp))
