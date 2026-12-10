@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from fat_fish_management.instance import seal_release
-from fat_fish_management.manage import activate, recover_upgrade, retire_memory, startable_release
+from fat_fish_management.manage import activate, convert_legacy_memory, recover_upgrade, retire_memory, startable_release
 from fat_fish_management.memory_cutover import RETIREMENT, complete_memory_cutover
 
 
@@ -75,9 +75,11 @@ class MemoryCutoverTest(unittest.TestCase):
                 complete_memory_cutover(path, epoch)
                 raise OSError("simulated interruption")
 
+            with self.assertRaisesRegex(ValueError, "Convert the stopped instance"):
+                activate(instance, current)
             with patch("fat_fish_management.manage.complete_memory_cutover", fail_after_cutover):
                 with self.assertRaisesRegex(OSError, "simulated interruption"):
-                    activate(instance, current)
+                    convert_legacy_memory(instance, current)
             with self.assertRaisesRegex(ValueError, "Interrupted upgrade"):
                 startable_release(instance)
 

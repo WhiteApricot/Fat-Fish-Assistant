@@ -11,6 +11,7 @@ import tempfile
 from fat_fish.external_platform.image_publication import image_description, normalize_image
 from fat_fish.external_platform.tool_scratch import tool_scratch
 from fat_fish.integrations import bilibili_read
+from fat_fish.integrations.bili_evidence import BiliEvidence, matches_source
 from fat_fish.memory.experience import sensitive_information
 
 
@@ -254,9 +255,7 @@ async def _check_video_read(allowed=None, authorize=None):
 
 
 def _matches_video(document, reference):
-    source = document.get("source") if isinstance(document, dict) else None
-    return (isinstance(source, dict) and source.get("url") == reference.url
-            and source.get("kind") == "video" and source.get("native_id") == reference.native_id)
+    return reference.kind == "video" and isinstance(document, dict) and matches_source(document, reference)
 
 
 def _read_throttled(result):
@@ -270,7 +269,8 @@ def _public_video_document(document, reference):
     return dict(document)
 
 
-async def video_overview(target, *, account_reads, allowed=None, authorize=None, public=None, extended=False):
+async def video_overview(target, *, account_reads, allowed=None, authorize=None, public=None,
+                         extended=False) -> tuple[BiliEvidence, BiliEvidence]:
     """Read the anonymous overview first and retain it separately from account-only evidence."""
     await _check_video_read(allowed, authorize)
     reference = bilibili_read.resolve(target)

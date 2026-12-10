@@ -84,7 +84,7 @@ class NaturalPublicationTests(unittest.IsolatedAsyncioTestCase):
                 runtime, message, owner, event, (action, text), lambda: True, content_source=source,
             )
 
-        with patch("fat_fish.gateway.platform_gateway.feature_enabled", return_value=True), patch(
+        with patch("fat_fish.gateway.bili_publication.feature_enabled", return_value=True), patch(
                 "fat_fish.integrations.bilibili_read.read_target", new=read):
             self.assertIsNone(await submit("draft", "发一条B站动态，说说你看刚刚的视频的感想", "original-event", source="referenced"))
             read.assert_awaited_once_with(url, public_only=True)
@@ -420,7 +420,7 @@ class NaturalPublicationTests(unittest.IsolatedAsyncioTestCase):
         event = SimpleNamespace(unified_msg_origin="scope",
                                 get_extra=lambda name: quote if name == "_ffa_publication_quote" else None)
         message = SimpleNamespace(event_id="request", conversation=room, sender=sender, reply_to=None, media=())
-        with patch("fat_fish.gateway.platform_gateway.generate_publication", AsyncMock(return_value="草拟文字。")) as model, patch(
+        with patch("fat_fish.gateway.bili_publication.generate_publication", AsyncMock(return_value="草拟文字。")) as model, patch(
             "fat_fish.integrations.bilibili_read.read_target", new_callable=AsyncMock,
         ) as reader:
             request = ("draft_platform_context", "用这两张图发个可爱的吐槽动态")

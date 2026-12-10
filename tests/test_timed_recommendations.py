@@ -498,7 +498,7 @@ class TimedRecommendationTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.send.assert_awaited_once()
         self.assertTrue(self.store.recommendation_day_reserved(self.recipient, day))
 
-    def test_daily_quota_schema_migrates_existing_reservations(self):
+    def test_daily_quota_schema_requires_explicit_conversion_and_preserves_existing_reservations(self):
         from contextlib import closing
 
         path = self.root / "legacy.db"
@@ -510,6 +510,10 @@ class TimedRecommendationTests(unittest.IsolatedAsyncioTestCase):
             )""")
             db.execute("INSERT INTO external_recommendation_day VALUES (?, ?, ?, ?)",
                        (self.recipient, day, "legacy", self.now - 60))
+        with self.assertRaisesRegex(ValueError, "explicit offline conversion"):
+            TaskStore(path, clock=lambda: self.now)
+        from fat_fish_management.queue_upgrade import convert_task_database
+        convert_task_database(path)
         store = TaskStore(path, clock=lambda: self.now)
         self.assertTrue(store.recommendation_day_reserved(self.recipient, day))
         self.assertFalse(store.recommendation_day_reserved(self.recipient, day, quota=2))

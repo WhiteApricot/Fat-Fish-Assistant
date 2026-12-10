@@ -103,6 +103,7 @@ class AutomaticTopLevelTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.store.claim_share(self.token, "recipient", "bilibili_mention", "77",
                                               digest=sha256(intent.encode()).hexdigest(), mention_intent=intent,
                                               scheduled=True))
+        self.ledger.prepare_automatic_comments(self.store.path)
         self.assertEqual(await self.send_review(self.publisher()), "not_submitted")
         self.assertEqual(self.sent, [])
         with self.store.transaction() as db:
@@ -116,6 +117,7 @@ class AutomaticTopLevelTests(unittest.IsolatedAsyncioTestCase):
             "recipient", "old-review", comment_document(self.review, "42"), revision=1,
             authorize=lambda: True,
         ))
+        self.ledger.prepare_automatic_comments(self.store.path)
         self.assertEqual(await self.send_mention(self.publisher()), "not_submitted")
         self.assertEqual(self.sent, [])
 

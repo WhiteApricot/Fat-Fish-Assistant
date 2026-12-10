@@ -26,7 +26,7 @@ class DesktopSettingsTests(unittest.TestCase):
         self.box.finish(request, True, "设置已更新")
         self.assertEqual(json.loads((self.root / "result.json").read_bytes())["id"], "a" * 32)
         self.assertFalse(self.box.processing.exists())
-        for forbidden in (("publish", "send", []), ("access", "grant-dm", ["x"]), ("mine", "add", ["a\n/send"])):
+        for forbidden in (("publish", "send", []), ("access", "grant-dm", ["x"]), ("mine", "add", ["a\n/send"]), ("reply-watch", "off", [])):
             with self.subTest(forbidden=forbidden), self.assertRaises(ValueError):
                 SettingsRequest.parse(self.request(*forbidden))
 
@@ -58,7 +58,6 @@ class DesktopSettingsTests(unittest.TestCase):
             interaction=False, exploration={"enabled": True, "config": scope},
             recommendation={"config": {**scope, "at": "08:20", "channel": "bilibili_dm"}},
             daily={"enabled": True, "schedule": {**scope, "mode": "at"}, "expires": 2000, "timezone": "Europe/Paris"},
-            watch={"config": {**scope, "targets": [{"target": "https://www.bilibili.com/opus/123", "oid": "internal"}]}},
             now=1000,
         )
         self.assertEqual(value["mine"], {"enabled": False, "topics": ["漫画"]})
@@ -66,7 +65,7 @@ class DesktopSettingsTests(unittest.TestCase):
         self.assertEqual(value["recommend"]["channel"], "bilibili_dm")
         self.assertEqual(value["recommend"]["quota"], 1)
         self.assertEqual(value["policy"]["mode"], "at")
-        self.assertEqual(value["reply-watch"]["targets"], ["https://www.bilibili.com/opus/123"])
+        self.assertNotIn("reply-watch", value)
         self.assertNotIn("internal", json.dumps(value))
 
     def test_command_queued_for_an_offline_instance_expires_without_replay(self):

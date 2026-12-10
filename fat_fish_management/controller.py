@@ -24,6 +24,7 @@ import tempfile
 from pathlib import Path
 
 from src.fat_fish.model_config import DEFAULT_CHAT_MODEL
+from fat_fish_management.install_progress import progress
 from fat_fish_management.dependencies import PROJECT,acquire,build_release,clean_environment,digest,external,install_environment,load,profile_fingerprint,run_logged,unpack,verify_environment_versions,link_or_copy,RELEASE_LAYOUT,extend_core_environment
 
 from fat_fish_management import snowluma, windows
@@ -98,11 +99,6 @@ def atomic(path,data):
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
     temp=path.with_name(path.name+'.pending-'+secrets.token_hex(4))
     temp.write_text(json.dumps(data,ensure_ascii=False,indent=2)+'\n',encoding='utf-8');temp.replace(path)
-
-def progress(step,item):
-    labels={'download':'下载','cache-hit':'复用已校验缓存','build-from-pinned-source':'构建固定版本','install-locked-packages':'安装锁定依赖'}
-    details={'preflight and pinned component plan':'检查环境和固定版本计划','independent Python environments':'准备独立 Python 环境','verified upstream sources and compatibility patches':'校验外部源码及既有兼容补丁','optional external assets':'准备已选外部组件','independent instance initialization':'初始化独立实例'}
-    print(f'[Fat-Fish-Assistant] {labels.get(step,step)}: {details.get(item,item)}',file=sys.stderr,flush=True)
 
 def available_loopback_port(preferred):
     with socket.socket() as listener:

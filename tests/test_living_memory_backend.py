@@ -54,7 +54,7 @@ class LivingMemoryBackendTests(unittest.IsolatedAsyncioTestCase):
             entry = SimpleNamespace(star_cls=plugin, version="2.16.2", activated=True)
             context = SimpleNamespace(get_registered_star=lambda _: entry,
                                       get_provider_by_id=lambda key: provider if key == "fixture" else None)
-            backend = await open_living_memory(context, {}, root)
+            backend = await open_living_memory(context)
             self.assertTrue(plugin._init_started)
             cleanup.callback(backend.close)
             yield backend, processor

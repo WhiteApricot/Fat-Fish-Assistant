@@ -1,5 +1,6 @@
 """FFA's intent-selected, permission-gated native DeepSeek web tool."""
 import asyncio
+from dataclasses import dataclass
 import hashlib
 import json
 import sqlite3
@@ -454,28 +455,33 @@ def platform_read_gateway():
     return _PLATFORM_READ_GATEWAY
 
 
-def offer_search(event, request, settings, *, enabled=True, may_search, resolved_key=None, on_read=None):
-    from astrbot.core.agent.tool import FunctionTool, ToolSet
-    from fat_fish.integrations.bili_chat_video import (
-        VIDEO_DESCRIPTION_PROVENANCE, _attach_cover, focused_video_read, media_fallback_for_unsubtitled_video,
-        video_overview, video_screenshot_timestamp,
-    )
+@dataclass(frozen=True)
+class ChatReadingPlan:
+    urls: tuple[str, ...]
+    explicit_read: bool
+    question: str
+    focus: frozenset[str]
+    part_number: int
+    has_current_link: object
+    intent: str | None
+    screenshot_time: float | None
+    details: frozenset[str]
+    auto_media: bool
+    asks_video_content: bool
+    source_permission: object
+    follows_card: bool
+    reads_quoted_card: bool
+    gateway: object
+    public_only: bool
+    has_platform_link: bool
+    route: object
+    reads_content_question: bool
+    reads_video_focus: bool
 
-    if request.func_tool:
-        for name in (WEB_SEARCH_TOOL, READ_URL_TOOL):
-            request.func_tool.remove_tool(name)
-    admitted = event.get_extra("_ffa_platform_admission")
-    if not enabled or admitted is None:
-        request.system_prompt = (request.system_prompt or "") + (
-            "\n本轮联网搜索和阅读网页不可用。若用户明确要求联网，请告知当前无法联网。")
-        return
-    source = event.get_extra("_ffa_message_event")
-    current_text = source.text if source else event.message_str
-    account_reads = (source is not None and getattr(source.conversation, "kind", None) is ChatKind.PRIVATE
-                     and getattr(admitted, "role", None) is Role.OWNER)
-    if (event.get_extra("_ffa_search_blocked") or event.get_extra("_ffa_material")
-            or "[FFA_FILE_MATERIAL]" in event.message_str or contains_secret(event.message_str)):
-        return
+
+def prepare_chat_reading(event, source, current_text, account_reads):
+    from fat_fish.integrations.bili_chat_video import video_screenshot_timestamp
+
     current_urls = (url.rstrip(".,;!?") for url in URL.findall(current_text))
     urls = tuple(dict.fromkeys(url for url in current_urls if public_url(url)))[:10]
     explicit_read = explicit_link_read(current_text)
@@ -531,10 +537,9 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
             if retry:
                 asks_video_content, focus, part_number, auto_media = retry_scope
     if qq_private and not has_current_link and not urls and focus and card_followup and not getattr(source, "media", ()):
-        request.system_prompt = (request.system_prompt or "") + (
+        return None, (
             "\n本轮无法核验用户问的是哪条 B 站视频。请简短说明需要提供链接或引用原来的视频卡片。"
             "不要猜测视频或引用其他视频的资料。")
-        return
 
     gateway = platform_read_gateway()
     public_only = not account_reads
@@ -546,6 +551,57 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
     reads_video_focus = (bool(focus) and route is not None
                          and (selection is not None or not _SEARCH_INTENT.search(question))
                          and (route.reference is None or route.reference.kind == "video"))
+    return ChatReadingPlan(urls, explicit_read, question, focus, part_number, has_current_link, intent, screenshot_time,
+                           details, auto_media, asks_video_content, source_permission, follows_card, reads_quoted_card, gateway, public_only, has_platform_link, route, reads_content_question, reads_video_focus), None
+
+
+def offer_search(event, request, settings, *, enabled=True, may_search, resolved_key=None, on_read=None):
+    from astrbot.core.agent.tool import FunctionTool, ToolSet
+    from fat_fish.integrations.bili_chat_video import (
+        VIDEO_DESCRIPTION_PROVENANCE, _attach_cover, focused_video_read, media_fallback_for_unsubtitled_video,
+        video_overview,
+    )
+
+    if request.func_tool:
+        for name in (WEB_SEARCH_TOOL, READ_URL_TOOL):
+            request.func_tool.remove_tool(name)
+    admitted = event.get_extra("_ffa_platform_admission")
+    if not enabled or admitted is None:
+        request.system_prompt = (request.system_prompt or "") + (
+            "\n本轮联网搜索和阅读网页不可用。若用户明确要求联网，请告知当前无法联网。")
+        return
+    source = event.get_extra("_ffa_message_event")
+    current_text = source.text if source else event.message_str
+    account_reads = (source is not None and getattr(source.conversation, "kind", None) is ChatKind.PRIVATE
+                     and getattr(admitted, "role", None) is Role.OWNER)
+    if (event.get_extra("_ffa_search_blocked") or event.get_extra("_ffa_material")
+            or "[FFA_FILE_MATERIAL]" in event.message_str or contains_secret(event.message_str)):
+        return
+    plan, issue = prepare_chat_reading(event, source, current_text, account_reads)
+    if plan is None:
+        request.system_prompt = (request.system_prompt or "") + issue
+        return
+    qq_private = _qq_private(source)
+    urls = plan.urls
+    explicit_read = plan.explicit_read
+    question = plan.question
+    focus = plan.focus
+    part_number = plan.part_number
+    has_current_link = plan.has_current_link
+    intent = plan.intent
+    screenshot_time = plan.screenshot_time
+    details = plan.details
+    auto_media = plan.auto_media
+    asks_video_content = plan.asks_video_content
+    source_permission = plan.source_permission
+    follows_card = plan.follows_card
+    reads_quoted_card = plan.reads_quoted_card
+    gateway = plan.gateway
+    public_only = plan.public_only
+    has_platform_link = plan.has_platform_link
+    route = plan.route
+    reads_content_question = plan.reads_content_question
+    reads_video_focus = plan.reads_video_focus
     key = application_key(settings) if resolved_key is None else resolved_key
     if not key and not has_platform_link:
         request.system_prompt = (request.system_prompt or "") + "\n本轮缺少联网凭据，不可声称已经联网。"

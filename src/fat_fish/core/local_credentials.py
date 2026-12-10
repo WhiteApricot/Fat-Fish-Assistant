@@ -100,14 +100,8 @@ def load_password(root):
         return _load_linux_password(root)
     root = Path(root)
     path = root/'private/dashboard-credential.dpapi'
-    legacy = root/'private/dashboard-password.txt'
     if path.exists():
         return json.loads(_crypt(path.read_bytes(), True))['password']
-    if legacy.exists():
-        password = legacy.read_text(encoding='utf-8-sig').strip()
-        save_password(root, password)
-        legacy.unlink()  # Only after a successful atomic encrypted write.
-        return password
     raise ValueError('Update the saved AstrBot dashboard password once')
 
 

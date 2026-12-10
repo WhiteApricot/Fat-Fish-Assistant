@@ -10,6 +10,7 @@ import time
 from uuid import uuid4
 
 from fat_fish.communication.model import key
+from fat_fish.tasks.queue_schema import RECOMMENDATION_SLOTS, SCHEMA_VERSION, SHARE_OPERATIONS, require_queue_layout
 
 
 class ShareQuotaExceeded(PermissionError):
@@ -17,6 +18,7 @@ class ShareQuotaExceeded(PermissionError):
 
 
 _READINESS_NAMESPACE = "ffa.system.dsh-readiness"
+
 DEFAULT_EXPLORATION_ROUNDS = 2
 DEFAULT_ASSISTANT_EXPLORATION_ROUNDS = 1
 DEFAULT_EXPLORATION_VIDEOS = 3
@@ -32,10 +34,7 @@ def _exploration_plan_key(bot, kind):
 
 
 def _exploration_schedule_config(config):
-    historical_attempts = config.pop("attempt_quota", None)
-    if "videos_per_run" not in config and historical_attempts is not None:
-        config["quota"] = historical_attempts
-    config.setdefault("quota", 1)  # Earliest plans had a fixed single daily round.
+    config.setdefault("quota", 1)
     config.setdefault("videos_per_run", DEFAULT_EXPLORATION_VIDEOS)
     return config
 
@@ -57,6 +56,9 @@ class TaskStore:
         self.path = path
         self.clock = clock
         with self.transaction() as db:
+            if require_queue_layout(db) == SCHEMA_VERSION:
+                self._settle_verified_recommendation_shares(db)
+                return
             db.execute("""
                 CREATE TABLE IF NOT EXISTS external_read_task (
                     id TEXT PRIMARY KEY, namespace TEXT NOT NULL, dedupe TEXT NOT NULL,
@@ -128,19 +130,6 @@ class TaskStore:
             """)
 
             db.execute("""
-                CREATE TABLE IF NOT EXISTS external_reply_watch (
-                    bot TEXT PRIMARY KEY, revision INTEGER NOT NULL, config TEXT,
-                    last_poll REAL, offset INTEGER NOT NULL
-                )
-            """)
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS external_reply_watch_seen (
-                    bot TEXT NOT NULL, target TEXT NOT NULL, native_id TEXT NOT NULL,
-                    task TEXT NOT NULL, expires REAL NOT NULL,
-                    PRIMARY KEY(bot, target, native_id)
-                )
-            """)
-            db.execute("""
                 CREATE TABLE IF NOT EXISTS external_recommendation (
                     recipient TEXT NOT NULL, target TEXT NOT NULL, token TEXT NOT NULL,
                     state TEXT NOT NULL, PRIMARY KEY(recipient, target)
@@ -151,21 +140,7 @@ class TaskStore:
                     recipient TEXT PRIMARY KEY, revision INTEGER NOT NULL, config TEXT
                 )
             """)
-            legacy_recommendation_day = any(
-                row["name"] == "token" and row["pk"] == 0
-                for row in db.execute("PRAGMA table_info(external_recommendation_day)")
-            )
-            if legacy_recommendation_day:
-                db.execute("ALTER TABLE external_recommendation_day RENAME TO external_recommendation_day_legacy")
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS external_recommendation_day (
-                    recipient TEXT NOT NULL, local_day TEXT NOT NULL, token TEXT NOT NULL, reserved REAL NOT NULL,
-                    PRIMARY KEY(recipient, local_day, token)
-                )
-            """)
-            if legacy_recommendation_day:
-                db.execute("INSERT INTO external_recommendation_day SELECT * FROM external_recommendation_day_legacy")
-                db.execute("DROP TABLE external_recommendation_day_legacy")
+            db.execute(RECOMMENDATION_SLOTS)
 
             db.execute("""
                 CREATE TABLE IF NOT EXISTS external_share_offer (
@@ -173,19 +148,8 @@ class TaskStore:
                     expires REAL NOT NULL
                 )
             """)
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS external_share_operation (
-                    token TEXT PRIMARY KEY, channel TEXT NOT NULL, address TEXT NOT NULL,
-                    state TEXT NOT NULL, created REAL NOT NULL, receipt TEXT
-                )
-            """)
-            columns = {row["name"] for row in db.execute("PRAGMA table_info(external_share_operation)")}
-            if "digest" not in columns:
-                db.execute("ALTER TABLE external_share_operation ADD COLUMN digest TEXT")
-            if "receipt_time" not in columns:
-                db.execute("ALTER TABLE external_share_operation ADD COLUMN receipt_time INTEGER")
-            if "mention_intent" not in columns:
-                db.execute("ALTER TABLE external_share_operation ADD COLUMN mention_intent TEXT")
+            db.execute(SHARE_OPERATIONS)
+            db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             self._settle_verified_recommendation_shares(db)
 
 
@@ -576,47 +540,6 @@ class TaskStore:
             """, (task, url, bot, self.clock() - 1800)).fetchone()
         return json.loads(row[0]) if row else {}
 
-    def reply_watch(self, bot):
-        with closing(sqlite3.connect(self.path, timeout=5)) as db:
-            row = db.execute("SELECT revision,config,offset FROM external_reply_watch WHERE bot=?", (bot,)).fetchone()
-        if row is None:
-            return None
-        revision, config, offset = row
-        return {"revision": revision, "config": json.loads(config) if config else None, "offset": offset}
-
-    def save_reply_watch(self, bot, config, *, authorize):
-        body = json.dumps(config, allow_nan=False) if config is not None else None
-        with self.transaction() as db:
-            if not authorize():
-                raise PermissionError("Reply watch authorization changed")
-            db.execute("""
-                INSERT INTO external_reply_watch VALUES (?, 1, ?, NULL, 0)
-                ON CONFLICT(bot) DO UPDATE SET revision=revision+1,config=excluded.config,offset=0
-            """, (bot, body))
-
-    def admit_reply_watch(self, bot, revision, offset, namespace, payload, expires):
-        now = self.clock()
-        if now >= expires:
-            return False
-        with self.transaction() as db:
-            if db.execute("""
-                SELECT 1 FROM external_read_task
-                WHERE state IN ('queued','leased','cancelling') AND expires>?
-                  AND json_extract(payload, '$.reply_watch.bot')=? LIMIT 1
-            """, (now, bot)).fetchone():
-                return False
-            if not db.execute("""
-                UPDATE external_reply_watch SET last_poll=?,offset=offset+1
-                WHERE bot=? AND revision=? AND offset=? AND config IS NOT NULL
-                  AND (last_poll IS NULL OR last_poll<=?)
-            """, (now, bot, revision, offset, now - 900)).rowcount:
-                return False
-            db.execute("""
-                INSERT INTO external_read_task(id,namespace,dedupe,payload,priority,created,ready,expires,state)
-                VALUES (?, ?, ?, ?, 3, ?, ?, ?, 'queued')
-            """, (uuid4().hex, namespace, payload["message"], json.dumps(payload, allow_nan=False), now, now, expires))
-            return True
-
     def account_reply_poll_delay(self, lease, account, *, interval=300):
         """Atomically reserve an actual account poll or return seconds until it can start."""
         now = self.clock()
@@ -634,22 +557,6 @@ class TaskStore:
                 ON CONFLICT(account) DO UPDATE SET started=excluded.started
             """, (account, now))
             return 0
-
-    def remember_watch_candidate(self, lease, bot, target, native_id):
-        now = self.clock()
-        with self.transaction() as db:
-            if not db.execute("""
-                SELECT 1 FROM external_read_task WHERE id=? AND token=? AND state='leased'
-                AND lease_until>? AND expires>?
-            """, (lease.task_id, lease.token, now, now)).fetchone():
-                return False
-            db.execute("DELETE FROM external_reply_watch_seen WHERE expires<=?", (now,))
-            db.execute("INSERT OR IGNORE INTO external_reply_watch_seen VALUES (?, ?, ?, ?, ?)",
-                       (bot, target, native_id, lease.task_id, now + 86_400))
-            row = db.execute("""
-                SELECT task FROM external_reply_watch_seen WHERE bot=? AND target=? AND native_id=?
-            """, (bot, target, native_id)).fetchone()
-            return row["task"] == lease.task_id
 
     @contextmanager
     def transaction(self):

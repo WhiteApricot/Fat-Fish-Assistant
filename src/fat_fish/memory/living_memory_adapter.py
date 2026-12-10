@@ -1,6 +1,7 @@
 """Use the managed AstrBot LivingMemory plugin as FFA's only memory engine."""
 
 import asyncio
+from contextlib import contextmanager
 import json
 import logging
 import math
@@ -24,7 +25,7 @@ EXTRACTION_PROMPT = (
 )
 
 
-async def open_living_memory(context, settings, root, *, before_close=None):
+async def open_living_memory(context, *, before_close=None):
     """Attach to the official plugin after AstrBot activates it on this event loop."""
     if context is None:
         raise RuntimeError("AstrBot context is required for LivingMemory")
@@ -204,16 +205,22 @@ class LivingMemoryAdapter:
             return []
         return self._run(self._search_keywords, query, namespace, limit, timeout=.24)
 
-    async def _search_keywords(self, query, namespace, limit):
+    @contextmanager
+    def _session_scope(self, namespace):
         access = self.memory_scope.AdapterAccess(namespace, (namespace,))
         token = self.memory_scope.current_adapter_access.set(access)
         try:
-            hits = await self.engine.bm25_retriever.search(query[:2000], limit * 4, session_id=namespace)
+            yield
+        finally:
+            self.memory_scope.current_adapter_access.reset(token)
+
+    async def _search_keywords(self, query, namespace, limit):
+        try:
+            with self._session_scope(namespace):
+                hits = await self.engine.bm25_retriever.search(query[:2000], limit * 4, session_id=namespace)
         except Exception as exc:
             log.debug("LivingMemory lexical candidates unavailable (%s)", type(exc).__name__)
             hits = []
-        finally:
-            self.memory_scope.current_adapter_access.reset(token)
         candidates = {}
         for hit in hits:
             record = self._record({"text": hit.content, "metadata": hit.metadata}, namespace)
@@ -241,14 +248,12 @@ class LivingMemoryAdapter:
         embedding_token = self.vector_search.query_embeddings.set({(id(provider), query): vector})
         # A restricted adapter makes the official helper apply an exact, scoped FAISS
         # ID selector even when unrelated scopes dominate global nearest results.
-        access = self.memory_scope.AdapterAccess(namespace, (namespace,))
-        scope_token = self.memory_scope.current_adapter_access.set(access)
         try:
-            hits = await self.vector_search.retrieve_vectors(self.engine.faiss_db, query, limit, {
-                "session_id": namespace, "ffa_scope_id": namespace,
-            })
+            with self._session_scope(namespace):
+                hits = await self.vector_search.retrieve_vectors(self.engine.faiss_db, query, limit, {
+                    "session_id": namespace, "ffa_scope_id": namespace,
+                })
         finally:
-            self.memory_scope.current_adapter_access.reset(scope_token)
             self.vector_search.query_embeddings.reset(embedding_token)
         results = []
         for hit in hits:

@@ -5,52 +5,32 @@ Add-Type -AssemblyName System.Windows.Forms
 $project=Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 $registry=Join-Path $env:LOCALAPPDATA 'Fat-Fish-Assistant-launcher\installation.txt'
 . (Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'scripts/desktop/Initialize-DesktopInteraction.ps1')
+. (Join-Path $project 'scripts/desktop/Invoke-ManagedProcess.ps1')
 function ShowProgress([string]$Line){
  if($script:desktopLog){Add-Content -LiteralPath $script:desktopLog -Value $Line -Encoding UTF8}
  if($Line -match '^\[Fat-Fish-Assistant\] transfer: (.*)$'){ShowTransfer ($Matches[1]|ConvertFrom-Json);return}
  ClearTransfer
- if($Line -match '1/5'){Write-Host '（1/5）检查电脑和网络……'}
- elseif($Line -match '2/5'){Write-Host '（2/5）准备运行环境……'}
- elseif($Line -match '3/5'){Write-Host '（3/5）安装肥鱼助手和插件……'}
- elseif($Line -match '4/5'){Write-Host '（4/5）安装你选择的功能……'}
- elseif($Line -match '5/5'){Write-Host '（5/5）准备你的设置……'}
- elseif($Line -match 'download|下载'){return}elseif($Line -match '等待|冷启动'){Write-Host '肥鱼正在启动，首次启动可能需要几分钟，请不要关闭窗口……'}
+ if($Line -match '^\[Fat-Fish-Assistant\] install-stage: (.*)$'){
+  $stage=$Matches[1]|ConvertFrom-Json
+  $messages=@('检查电脑和网络……','准备运行环境……','安装肥鱼助手和插件……','安装你选择的功能……','准备你的设置……')
+  if($stage.version -eq 1 -and $stage.stage -in 1..5 -and $stage.total -eq 5){
+   Write-Host ('（'+$stage.stage+'/'+$stage.total+'）'+$messages[$stage.stage-1])
+  }
+  return
+ }
+ if($Line -match 'download|下载'){return}
+ if($Line -match '等待|冷启动'){Write-Host '肥鱼正在启动，首次启动可能需要几分钟，请不要关闭窗口……'}
 }
 function RunJson([string]$Executable,[string[]]$Arguments,[hashtable]$Payload){
- function QuoteArg([string]$Value){
-  $escaped=[regex]::Replace($Value,'(\\*)"','$1$1\"')
-  $escaped=[regex]::Replace($escaped,'(\\+)$','$1$1')
-  return '"'+$escaped+'"'
+ $onPoll={
+  try{CheckCancel}catch [OperationCanceledException]{
+   if(-not $script:cancelAnnounced){ClearTransfer;Write-Host '已收到 Ctrl+C，当前步骤结束后停止全部服务……';$script:cancelAnnounced=$true}
+  }
  }
- $start=New-Object Diagnostics.ProcessStartInfo
- $start.FileName=$Executable
- $start.Arguments=($Arguments|ForEach-Object {QuoteArg $_}) -join ' '
- $start.EnvironmentVariables['FFA_TRANSFER_PROGRESS']='1'
- $start.UseShellExecute=$false;$start.CreateNoWindow=$true;$start.WindowStyle='Hidden'
- $start.RedirectStandardInput=$true;$start.RedirectStandardOutput=$true;$start.RedirectStandardError=$true
- $start.StandardOutputEncoding=New-Object Text.UTF8Encoding($false);$start.StandardErrorEncoding=New-Object Text.UTF8Encoding($false)
- $process=New-Object Diagnostics.Process;$process.StartInfo=$start
- try{
-  [void]$process.Start()
-  $stdout=$process.StandardOutput.ReadToEndAsync();$stderr=$process.StandardError.ReadLineAsync()
-  if($null -ne $Payload){
-   $json=$Payload|ConvertTo-Json -Compress
-   $json=[regex]::Replace($json,'[^\x00-\x7F]',[Text.RegularExpressions.MatchEvaluator]{param($m) '\u{0:x4}' -f [int][char]$m.Value[0]})
-   $process.StandardInput.WriteLine($json);$json=$null
-  }
-  $process.StandardInput.Close()
-  while(-not $process.HasExited -or $null -ne $stderr){
-   try{CheckCancel}catch [OperationCanceledException]{
-    if(-not $script:cancelAnnounced){ClearTransfer;Write-Host '已收到 Ctrl+C，当前步骤结束后停止全部服务……';$script:cancelAnnounced=$true}
-   } # Finish the owned operation before stopping services.
-   if($null -ne $stderr -and $stderr.IsCompleted){
-    $line=$stderr.GetAwaiter().GetResult()
-    if($null -eq $line){$stderr=$null}
-    else{if($line.StartsWith('[Fat-Fish-Assistant]')){ShowProgress $line};$stderr=$process.StandardError.ReadLineAsync()}
-   }else{Start-Sleep -Milliseconds 100}
-  }
-  $process.WaitForExit();$raw=$stdout.GetAwaiter().GetResult();$exitCode=$process.ExitCode
- }finally{$process.Dispose()}
+ $onLine={param($line) if($line.StartsWith('[Fat-Fish-Assistant]')){ShowProgress $line}}
+ $managed=Invoke-FfaManagedProcess $Executable $Arguments -Payload $Payload -RedirectInput -TransferProgress -OnErrorLine $onLine -OnPoll $onPoll
+ $raw=$managed.Output
+ $exitCode=$managed.ExitCode
  ClearTransfer
  if([FatFishConsole]::CancelRequested -and -not $script:stopping){throw [OperationCanceledException]::new('用户按 Ctrl+C 停止服务')}
  if(-not $raw){throw ('管理接口没有返回结果，详细日志：'+(LogReference))}
@@ -59,23 +39,23 @@ function RunJson([string]$Executable,[string[]]$Arguments,[hashtable]$Payload){
  if($exitCode -ne 0){throw ('管理进程异常退出：'+$exitCode+'，详细日志：'+(LogReference))}
  return $result.data
 }
-function Api([string[]]$Arguments){
- $forward=@('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $project 'Fat-Fish-Assistant.ps1'),'-Root',$script:root,'-Json','-NonInteractive')
+function ManagedPython {
  $recordPath=Join-Path $script:root 'installation.json'
- if(Test-Path -LiteralPath $recordPath){
-  $record=Get-Content -Raw -Encoding UTF8 -LiteralPath $recordPath|ConvertFrom-Json
-  if($record.chat_python){
-   $candidate=if([IO.Path]::IsPathRooted($record.chat_python)){$record.chat_python}else{Join-Path $script:root $record.chat_python}
-   if(Test-Path -LiteralPath $candidate){$forward+=@('-Python',$candidate)}
-  }
- }
- return RunJson 'powershell.exe' ($forward+$Arguments) $null
+ if(-not (Test-Path -LiteralPath $recordPath)){return}
+ $record=Get-Content -Raw -Encoding UTF8 -LiteralPath $recordPath|ConvertFrom-Json
+ if(-not $record.chat_python){return}
+ $candidate=if([IO.Path]::IsPathRooted($record.chat_python)){$record.chat_python}else{Join-Path $script:root $record.chat_python}
+ if(Test-Path -LiteralPath $candidate){return $candidate}
 }
-function SecretApi([string[]]$Arguments,[hashtable]$Payload){
- $record=Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $script:root 'installation.json')|ConvertFrom-Json
- $python=if([IO.Path]::IsPathRooted($record.chat_python)){$record.chat_python}else{Join-Path $script:root $record.chat_python}
- # Secrets only enter stdin, never command-line arguments or a temporary file.
- return RunJson $python (@('-X','utf8','-B','-I',(Join-Path $project 'ffa.py'),'--root',$script:root)+$Arguments) $Payload
+function Api([string[]]$Arguments,[hashtable]$Payload){
+ $python=ManagedPython
+ if($python){
+  $forward=@('-X','utf8','-B','-I',(Join-Path $project 'ffa.py'),'--root',$script:root)
+  return RunJson $python ($forward+$Arguments) $Payload
+ }
+ if($null -ne $Payload){throw '请先准备受管理的 Python 环境，再输入凭据。'}
+ $forward=@('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $project 'Fat-Fish-Assistant.ps1'),'-Root',$script:root,'-Json','-NonInteractive')
+ return RunJson 'powershell.exe' ($forward+$Arguments) $null
 }
 function Folder([string]$Description,[string]$Default){
  $dialog=New-Object Windows.Forms.FolderBrowserDialog
@@ -242,7 +222,7 @@ try{
    if(-not(Test-Path -LiteralPath (Join-Path $runtime 'private/onebot-token.txt'))){Api @('config','initialize-chat')|Out-Null}
    if(-not(Test-Path -LiteralPath (Join-Path $runtime 'private/deepseek-key.txt'))){
     $key=ReadSecret '请输入 API Key（隐藏输入，不写普通日志）'
-    try{SecretApi @('config','apply','--file','-') @{deepseek_api_key=$key}|Out-Null}finally{$key=$null}
+    try{Api @('config','apply','--file','-') @{deepseek_api_key=$key}|Out-Null}finally{$key=$null}
    }
    SetBotIdentity
    if(-not(Test-Path -LiteralPath (Join-Path $runtime 'private/experience-v3.json'))){
@@ -261,7 +241,7 @@ try{
    $dialog.Filter='肥鱼助手加密迁移包 (*.ffa.zip)|*.ffa.zip';$dialog.FileName='Fat-Fish-Assistant-Migration-'+(Get-Date -Format 'yyyy-MM-dd')+'.ffa.zip'
    try{if($dialog.ShowDialog() -ne 'OK'){throw '已取消保存'};$destination=$dialog.FileName}finally{$dialog.Dispose()}
    $password=ReadSecret '设置迁移密码（至少 12 个字符；请妥善保管）' -Confirm
-   try{$result=SecretApi @('migration-export','--destination',$destination) @{password=$password}}finally{$password=$null}
+   try{$result=Api @('migration-export','--destination',$destination) @{password=$password}}finally{$password=$null}
    Write-Host ('迁移包已保存：'+$result.path)
    Write-Host ('包含 '+$result.files+' 个数据文件，大小 '+[Math]::Round($result.bytes/1MB,1)+' MB')
    Write-Host ('文件校验码 SHA256：'+$result.sha256)
@@ -278,7 +258,7 @@ try{
    Write-Host '准备固定版本运行环境；随后验证密码、数据和依赖版本，自动恢复到新实例。'
    try{
     Api @('install','--no-instance','--components','chat','--accept-external-licenses')|Out-Null
-    $result=SecretApi @('migration-import','--package',$package,'--confirm-source-offline') @{password=$password}
+    $result=Api @('migration-import','--package',$package,'--confirm-source-offline') @{password=$password}
    }finally{$password=$null}
    Write-Host ('已恢复 '+$result.files+' 个数据文件。正在准备登录……')
    SetBotIdentity

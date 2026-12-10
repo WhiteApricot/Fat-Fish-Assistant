@@ -1299,7 +1299,8 @@ async def probe_public_video_subtitles(target):
     return result.get("subtitle_catalog", "unavailable")
 
 
-async def read(reference, *, include_comments=False, owner_dynamic=False, public_only=False, read_subtitles=False):
+async def read(reference, *, include_comments=False, owner_dynamic=False, public_only=False,
+               read_subtitles=False) -> str:
     try:
         if reference.kind == "dynamic":
             from fat_fish.external_platform.bili_dynamic_detail import WhalePublicDynamicReader

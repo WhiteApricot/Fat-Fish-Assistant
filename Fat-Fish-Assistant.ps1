@@ -10,16 +10,14 @@ param(
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=New-Object Text.UTF8Encoding($false)
 $projectRoot=$PSScriptRoot
+. (Join-Path $projectRoot 'scripts/desktop/Invoke-ManagedProcess.ps1')
+. (Join-Path $projectRoot 'scripts/build/Test-ManagedPython.ps1')
 try{
  if(-not $Python){
   $command=Get-Command python -CommandType Application -ErrorAction SilentlyContinue|Select-Object -First 1
   if($command -and $command.Source -notlike '*WindowsApps*'){
-   $savedPreference=$ErrorActionPreference
-   $probe='import sys,struct; assert sys.version_info[:3]==(3,12,3) and struct.calcsize("P")==8'
-   if($Action -eq 'install' -and $env:FFA_CLAIM_DURABILITY -ne 'strict'){$probe+='; import sqlite3; assert sqlite3.sqlite_version_info >= (3,51,3)'}
-   try{$ErrorActionPreference='Continue'; & $command.Source -I -c $probe 2>$null; $probeExit=$LASTEXITCODE}
-   finally{$ErrorActionPreference=$savedPreference}
-   if($probeExit -eq 0){$Python=$command.Source}
+   $needSQLite=$Action -eq 'install' -and $env:FFA_CLAIM_DURABILITY -ne 'strict'
+   if(Test-FfaPython $command.Source -CurrentSQLite:$needSQLite){$Python=$command.Source}
   }
  }
  if(-not $Python){
@@ -52,31 +50,10 @@ try{
   $ownerValue=Read-Host 'Your QQ owner identity (digits only)'
   $forward+=@('--owner',$ownerValue)
  }
- # Pump progress explicitly: Windows PowerShell 5 must not turn native stderr
- # progress lines into terminating NativeCommandError records.
- function Quote-Argument([string]$Value){
-  $escaped=[regex]::Replace($Value,'(\\*)"','$1$1\"')
-  $escaped=[regex]::Replace($escaped,'(\\+)$','$1$1')
-  return '"'+$escaped+'"'
- }
- $start=New-Object Diagnostics.ProcessStartInfo
- $start.FileName=$Python
- $start.Arguments=(@('-X','utf8','-I',(Join-Path $projectRoot 'ffa.py'))+$forward+@($Options)|Where-Object {$null -ne $_}|ForEach-Object {Quote-Argument $_}) -join ' '
- $start.UseShellExecute=$false;$start.CreateNoWindow=$true;$start.WindowStyle='Hidden'
- $start.RedirectStandardOutput=$true;$start.RedirectStandardError=$true
- $start.StandardOutputEncoding=New-Object Text.UTF8Encoding($false);$start.StandardErrorEncoding=New-Object Text.UTF8Encoding($false)
- $process=New-Object Diagnostics.Process;$process.StartInfo=$start
- [void]$process.Start()
- $outputTask=$process.StandardOutput.ReadToEndAsync()
- $errorTask=$process.StandardError.ReadLineAsync()
- while(-not $process.HasExited -or $null -ne $errorTask){
-  if($null -ne $errorTask -and $errorTask.IsCompleted){
-   $line=$errorTask.GetAwaiter().GetResult()
-   if($null -eq $line){$errorTask=$null}
-   else{[Console]::Error.WriteLine($line);$errorTask=$process.StandardError.ReadLineAsync()}
-  }else{Start-Sleep -Milliseconds 100}
- }
- $process.WaitForExit();$resultText=$outputTask.GetAwaiter().GetResult();$resultCode=$process.ExitCode
+ $arguments=@('-X','utf8','-I',(Join-Path $projectRoot 'ffa.py'))+$forward+@($Options)
+ $managed=Invoke-FfaManagedProcess $Python $arguments -OnErrorLine {param($line) [Console]::Error.WriteLine($line)}
+ $resultText=$managed.Output
+ $resultCode=$managed.ExitCode
  if($Json){$resultText.Trim()}
  else{
   $result=$resultText|ConvertFrom-Json

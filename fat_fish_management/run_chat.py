@@ -37,11 +37,10 @@ def run_instance(instance, release):
     key=instance/'private/deepseek-key.txt'
     if key.exists():os.environ['DEEPSEEK_API_KEY']=key.read_text().strip()
     from fat_fish.adapters.astrbot_communication import filter_native_chat_outline
-    from fat_fish.core.local_credentials import install_capture,load_password
+    from fat_fish.core.local_credentials import install_capture
     from fat_fish.core.sqlite_policy import managed_sqlite
     install_capture(instance)
     logging.getLogger('astrbot').addFilter(filter_native_chat_outline)
-    if (instance/'private/dashboard-password.txt').exists():load_password(instance)
 
     async def run():
         # The pinned Lark SDK captures an asyncio loop when AstrBot imports it.

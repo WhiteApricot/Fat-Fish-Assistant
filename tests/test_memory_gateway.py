@@ -222,7 +222,8 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import ANY, AsyncMock, patch
         from fat_fish.core.identity import Role
         from fat_fish.memory.runtime import MemoryRuntime
-        from fat_fish.tasks.owner_reads import MIN_EXPLORATION_VIDEO_VIEWS, OwnerReadTasks
+        from fat_fish.tasks.bili_exploration import MIN_EXPLORATION_VIDEO_VIEWS
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
         from test_memory_runtime import FaultBackend
 
         with tempfile.TemporaryDirectory() as folder, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}):
@@ -255,7 +256,7 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await self.bridge.exploration_completed(message, "principal", "no-summary",
                                        {**doc, "summary": {"status": "unavailable"}}, allowed), "insufficient_evidence")
                 settings = {"global_features": {"webresearch": True}, "external_interests": {
-                    "bot": {"42": {"enabled": True, "revision": 3, "topics": {"公开素材": {}}}},
+                    "bot": {"assistant": {"enabled": True, "revision": 3, "topics": {"公开素材": {}}}},
                 }}
                 provider_read = AsyncMock(return_value=({
                     key: value for key, value in doc.items() if key not in {"origin", "summary"}
@@ -266,7 +267,7 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
                     summarizer=SimpleNamespace(choose=AsyncMock(), summarize=summarize),
                     memory_handoff=self.bridge.exploration_completed,
                 )
-                with patch("fat_fish.tasks.owner_reads.read_video_play_count",
+                with patch("fat_fish.tasks.bili_exploration.read_video_play_count",
                            AsyncMock(return_value=MIN_EXPLORATION_VIDEO_VIEWS)), patch(
                     "fat_fish.integrations.bili_chat_video.video_overview", provider_read
                 ):

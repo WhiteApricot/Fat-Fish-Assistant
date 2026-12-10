@@ -25,6 +25,8 @@ QQ 私聊的小程序读取取得同一视频的可用证据并送达普通回�
 
 受管宿主在 Provider 启动前打开准入账本的 WAL 保活连接，并在 Provider 停止后关闭。写事务仍使用自己的连接和正常的 SQLite 持久性设置。保活连接避免每个短事务退出时触发最后一个连接的 WAL 清理。
 
+网关按阶段推进。 `chat_admission.admit_chat` 认领事件并建立准入结果，网关连接当前消息的原生发送函数、回复节奏和撤权检查，合并同一轮输入。随后 `chat_preparation.prepare_chat` 解析主人的 B 站查找、翻页和发稿意图，以及本轮引用和图片。已经给出预览或澄清回复的消息在此返回，其余消息继续进入注册命令或普通聊天。B 站命令在 `bili_commands` 分派，发稿、确认与回读由 `bili_publication` 调用各项服务。桌面请求经过 `desktop_settings` 转入同一授权入口。原生发送和流式送达仍由网关交给 Runtime 记录，只有送达后的普通内容才交给记忆。 [准入](../../src/fat_fish/gateway/chat_admission.py) · [消息准备](../../src/fat_fish/gateway/chat_preparation.py) · [B 站命令](../../src/fat_fish/gateway/bili_commands.py)
+
 ## 撤回与提醒
 
 撤回由原生适配器核验来源，Runtime 再核对当前授权。Gateway 按原会话、作者和消息标识取消相关待发回复，交给记忆桥清理可追溯的活动、派生记录与上下文。清理能覆盖的范围取决于原消息证据和平台通知。

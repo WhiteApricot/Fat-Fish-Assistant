@@ -29,7 +29,6 @@ _SECTIONS = {
     "reply-policy": {"save": (1, 32)},
     "recommend": {"status": (0, 0), "off": (0, 0), "at": (3, 5), "on": (4, 6)},
     "policy": {"status": (0, 0), "off": (0, 0), "at": (5, 6), "on": (6, 6)},
-    "reply-watch": {"status": (0, 0), "off": (0, 0), "on": (4, 8)},
 }
 
 
@@ -60,7 +59,7 @@ class SettingsRequest:
         values = [value.strip() for value in values]
         expiry = {("schedule", "on"): 3, ("owner-exploration", "on"): 3,
                   ("daily-recommendation", "on"): 3, ("recommend", "at"): 2, ("recommend", "on"): 3,
-                  ("policy", "at"): 2, ("policy", "on"): 1, ("reply-watch", "on"): 3}.get((section, action))
+                  ("policy", "at"): 2, ("policy", "on"): 1}.get((section, action))
         if expiry is not None and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}", values[expiry]):
             try:
                 local = datetime.fromisoformat(values[expiry])
@@ -70,7 +69,7 @@ class SettingsRequest:
                 values[expiry] = selected.isoformat()
             except (ValueError, ZoneInfoNotFoundError, OverflowError) as exc:
                 raise ValueError("Invalid local authorization time") from exc
-        if expiry is not None and section != "reply-watch":
+        if expiry is not None:
             zone, *positionals = values
             until = positionals.pop(expiry - 1)
             channel_position = {"daily-recommendation": 4, "recommend": 1 if action == "at" else 2}.get(section)
@@ -167,7 +166,7 @@ class BiliSettingsMailbox:
             result["health"] = health
         self._publish("state.json", result)
 
-def desktop_values(*, interests, interaction, exploration, recommendation, daily, watch, now, owner_exploration=None):
+def desktop_values(*, interests, interaction, exploration, recommendation, daily, now, owner_exploration=None):
     """Project stored policies without exposing account identifiers, routing or audit metadata."""
     def window(entry, *, keys=("timezone", "starts", "stops", "expires", "quota"), enabled=True):
         values = (entry or {}).get("config") or {}
@@ -185,8 +184,6 @@ def desktop_values(*, interests, interaction, exploration, recommendation, daily
     daily_values.update(enabled=daily.get("enabled") is True,
                         permanent=daily.get("expires") == PERMANENT_EXPIRY,
                         scope=next(iter(scopes)) if len(scopes) == 1 else "both")
-    watch_values = window(watch)
-    watch_values["targets"] = [item["target"] for item in ((watch or {}).get("config") or {}).get("targets", ())]
     recommendation_values = {"channel": "here", "quota": 1, **window(
         recommendation, keys=("timezone", "starts", "stops", "expires", "at", "channel", "quota"),
     )}
@@ -195,8 +192,6 @@ def desktop_values(*, interests, interaction, exploration, recommendation, daily
         values = window(entry, keys=("timezone", "starts", "stops", "expires"),
                         enabled=bool(entry and entry["enabled"]))
         rounds = config.get("quota", default_rounds)
-        if "videos_per_run" not in config:
-            rounds = config.get("attempt_quota", rounds)
         return {**values, "quota": rounds, "videos_per_run": config.get("videos_per_run", 3)}
 
     owner_values = exploration_window(owner_exploration, 2)
@@ -205,9 +200,9 @@ def desktop_values(*, interests, interaction, exploration, recommendation, daily
     unified_enabled = (owner_values["enabled"] and owner_config.get("unified") is True
                        and recommendation_values["enabled"] and delivery_config.get("trigger") == "exploration"
                        and delivery_config.get("owner_schedule_revision") == owner_exploration["revision"])
-    old_activity = ((owner_values["enabled"] and owner_config.get("unified") is not True)
+    separate_schedule = ((owner_values["enabled"] and owner_config.get("unified") is not True)
                     or (recommendation_values["enabled"] and delivery_config.get("trigger") != "exploration"))
-    unified_values = {**owner_values, "enabled": unified_enabled, "legacy_active": old_activity,
+    unified_values = {**owner_values, "enabled": unified_enabled, "separate_schedule_active": separate_schedule,
                       "channel": owner_config.get("channel", recommendation_values["channel"]),
                       "send_quota": owner_config.get("send_quota", recommendation_values["quota"])}
     return {
@@ -221,5 +216,4 @@ def desktop_values(*, interests, interaction, exploration, recommendation, daily
         "daily-recommendation": unified_values,
         "recommend": recommendation_values,
         "policy": daily_values,
-        "reply-watch": watch_values,
     }

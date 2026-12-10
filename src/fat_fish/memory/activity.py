@@ -11,7 +11,6 @@ from fat_fish.memory.experience import contains_secret
 class ActivityKind(str, Enum):
     MESSAGE_RECEIVED = "message_received"
     MESSAGE_SENT = "message_sent"
-    LEGACY_GROUP_SUMMARY = "legacy_group_summary"
     BROWSE = "browse"
     READ = "read"
     COMMENT = "comment"

@@ -6,6 +6,8 @@ Windows 的安装、启动和换机 CMD 通过 `scripts/desktop/Invoke-Desktop.p
 
 `controller.owned_root` 与 `state` 核对受管安装身份和状态。安装、安装修复及换机由安装锁协调。`dependencies` 按包锁和外部源码清单取得依赖并应用具有前后哈希的固定补丁。`instance.initialize` 按锁定发布物创建实例、受管插件选项和原生人格。`seal_release` 和 `verify_release` 核验发布文件清单，`verify_plugins` 检查实例中的受管插件。安装修复先比较源版本、补丁和依赖指纹，再走受管切换流程。环境不匹配时返回问题与退出码。
 
+桌面和命令行通过 `Invoke-FfaManagedProcess` 采用同一套 Windows 参数规则。交互凭据以 JSON 从 stdin 发送，stdout 保留完整结果，stderr 可逐行接收状态，主进程读取真实退出码。桌面安装通过 stderr 的版本 1 安装阶段事件更新五步进度。普通命令行输出可读进度。显式或 PATH 中的解释器与安装引导使用同一套 Python 和 SQLite 检查。 [进程入口](../../scripts/desktop/Invoke-ManagedProcess.ps1) · [解释器检查](../../scripts/build/Test-ManagedPython.ps1) · [安装进度](../../fat_fish_management/install_progress.py)
+
 ## 生命周期
 
 1. `manage.prepare_start` 从实例状态选择已校验的发布物。实例锁内检查是否已停止、是否有未完成升级或换机，以及已有进程是否属于该实例。Linux 服务通过同一受管校验边界启动。
@@ -25,3 +27,5 @@ Core 通过原子重命名领取到 `processing.json`，查找当前可用的主
 `manage.activate` 在实例锁内执行发布切换。先验证目标发布和插件，要求原实例已停止，再记录事务状态、切换组件与更新实例引用。`recover_upgrade` 按已持久记录确定回到上一次可用状态或继续完成切换。`instance.backup` 在统一事务边界核查停机状态、软件指纹和受管文件。`instance.restore` 验证快照的清单和哈希，匹配当前格式与发行物，在目标目录建立一致的数据副本。记忆治理库、LivingMemory 数据及索引属于同一套备份。 [记忆存储](LIVING_MEMORY_RUNTIME.md#配置与数据库)
 
 `migration.export` 在源实例暂停后取得快照，再由包模块生成加密归档。`migration.import_package` 验证归档、锁定依赖及恢复边界，在新位置校验并重建组件。身份及业务回执随允许的快照保留。B 站 Bot 登录、运行工具绝对路径和需要重新授权的活动在目标实例重新登记。导入错误时仍用管理入口恢复源端，确保同一机器人不会在两个实例同时运行。 [Windows 换机](../MIGRATION.md) · [日常运维](../OPERATIONS.md)
+
+常规启动与升级要求当前版本的存储。已有实例若收到旧队列格式的明确诊断，先停机备份，然后用所选发布物的 `fat_fish_management/manage.py convert-queue --instance <目录>` 运行一次离线转换。该命令在实例锁内检查停机与升级状态，在单个事务里保留推荐占额和分享回执。随后启动时校验转换后的布局并登记当前版本。需要从旧记忆引擎完成首次切换的实例使用独立的 `convert-memory --instance <目录> --release <发布目录>` 入口，保留当前账号设置，LivingMemory 从空库开始。 [队列转换](../../fat_fish_management/queue_upgrade.py) · [管理入口](../../fat_fish_management/manage.py)

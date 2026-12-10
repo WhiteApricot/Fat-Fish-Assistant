@@ -9,7 +9,7 @@ from pathlib import Path
 
 from fat_fish.communication.model import Capability, ChatKind, NotSubmitted, Outgoing
 from fat_fish.external_platform.bili_comment_post import CommentIntent
-from fat_fish.external_platform.comment_publication import comment_matches
+from fat_fish.external_platform.comment_receipts import comment_matches
 from fat_fish.external_platform.policy import Channel, Destination, resolve_share
 from fat_fish.external_platform.publication import PublicationStore
 
@@ -187,7 +187,7 @@ class ShareDispatch:
             if submitted_at is not None or account != publisher.account or not authorize():
                 raise PermissionError("Mention authorization revoked")
             if publications is not None and not publications.claim_automatic_top_level(
-                    account, intent, "scheduled_mention", token, shares=self.store.path):
+                    account, intent, "scheduled_mention", token):
                 raise PermissionError("Automatic top-level comment already claimed")
             submitted_at = self.store.clock()
 

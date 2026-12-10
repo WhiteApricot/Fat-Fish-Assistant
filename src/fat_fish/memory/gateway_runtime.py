@@ -129,8 +129,7 @@ class GatewayMemory:
             root = self.gateway.path.with_name(MEMORY_DIRECTORY)
 
             async def factory():
-                return await open_living_memory(self.gateway.context, settings, root,
-                                                before_close=self._drain_engine)
+                return await open_living_memory(self.gateway.context, before_close=self._drain_engine)
 
             candidate = MemoryRuntime(
                 root / MEMORY_DATABASE, factory, top_k=settings.get("top_k", 5),

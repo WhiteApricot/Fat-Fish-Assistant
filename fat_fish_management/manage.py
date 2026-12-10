@@ -152,7 +152,7 @@ def activate(instance,release,fail=False,crash=False):
     with exclusive(instance):
         return _activate_locked(instance,release,fail,crash)
 
-def _activate_locked(instance,release,fail=False,crash=False):
+def _activate_locked(instance,release,fail=False,crash=False, *, convert_memory=False):
     verify_release(release)
     if process(instance) or any((instance/'private'/x).exists() for x in ['RUNNING','DIRTY']):raise ValueError('Stop cleanly before upgrade')
     metadata=json.loads((release/'release.json').read_text())
@@ -163,6 +163,8 @@ def _activate_locked(instance,release,fail=False,crash=False):
     if previous.get('memory_engine') == 'living_memory' and not uses_living_memory:
         raise ValueError('Cannot activate a retired memory backend')
     cutover = uses_living_memory and previous.get('memory_engine') != 'living_memory'
+    if cutover and not convert_memory:
+        raise ValueError('Convert the stopped instance memory settings before activating this release')
     journal=instance/'private/upgrade-journal.json'
     if journal.exists():raise ValueError('Interrupted upgrade requires recovery')
     suffix=secrets.token_hex(6)
@@ -209,6 +211,15 @@ def _activate_locked(instance,release,fail=False,crash=False):
             configure_plugin(instance)
         (instance/'private/previous-release.json').write_bytes(before)
     journal.rename(instance/'private'/('upgrade-completed-'+suffix+'.json'))
+
+
+def convert_legacy_memory(instance, release):
+    """One-time offline conversion of account settings; old memories stay retired."""
+    with exclusive(instance):
+        current = json.loads((instance / 'instance.json').read_text(encoding='utf-8'))
+        if current.get('memory_engine') == 'living_memory' or not release_uses_living_memory(release):
+            raise ValueError('Conversion requires a stopped old instance and a LivingMemory release')
+        _activate_locked(instance, release, convert_memory=True)
 
 def recover_upgrade(instance):
     with exclusive(instance):
@@ -258,9 +269,20 @@ def retire_memory(instance):
             raise ValueError('Complete the LivingMemory cutover before discarding retired memory')
         discard_retired_memory(instance)
 
+
+def convert_queue(instance):
+    from fat_fish_management.queue_upgrade import convert_task_database
+
+    with exclusive(instance):
+        if process(instance) or any((instance / 'private' / name).exists()
+                                    for name in ('RUNNING', 'DIRTY', 'upgrade-journal.json')):
+            raise ValueError('Stop cleanly before converting the Bilibili task database')
+        startable_release(instance)
+        convert_task_database(instance / 'private/ffa-external-reads.db')
+
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('command',choices=['start','stop','status','upgrade','rollback','recover-upgrade','recover-lifecycle','retire-memory'])
+    p.add_argument('command',choices=['start','stop','status','upgrade','rollback','recover-upgrade','recover-lifecycle','convert-memory','convert-queue','retire-memory'])
     p.add_argument('--instance',required=True,type=Path)
     p.add_argument('--python',type=Path,default=Path(sys.executable))
     p.add_argument('--release',type=Path)
@@ -272,6 +294,10 @@ if __name__=='__main__':
     elif a.command=='recover-lifecycle':
         with exclusive(root,'.start-lock'),exclusive(root):recover_stale(root)
     elif a.command=='stop':stop(root,a.force)
+    elif a.command=='convert-memory':
+        if a.release is None:p.error('--release is required for convert-memory')
+        convert_legacy_memory(root,a.release.resolve())
+    elif a.command=='convert-queue':convert_queue(root)
     elif a.command=='status':print(json.dumps({'running':process(root) is not None,'dirty':(root/'private/DIRTY').exists(),'clean_stop':(root/'private/STOPPED').exists()}))
     elif a.command=='upgrade':activate(root,a.release.resolve(),a.simulate_failure,a.simulate_crash)
     elif a.command=='recover-upgrade':recover_upgrade(root)
