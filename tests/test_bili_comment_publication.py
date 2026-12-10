@@ -746,7 +746,7 @@ class CommentPublicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(claim("two", "82"))
         self.assertIsNotNone(claim("three", "83"))
         self.assertIsNone(claim("four", "84"))
-        self.assertIsNotNone(claim("assistant-user", "84", 100))
+        self.assertIsNotNone(claim("assistant-user", "84", 250))
         self.assertIsNotNone(claim("owner", "85", None))
         self.assertIsNone(claim("owner", "85", None))
         self.timeline[0] += 7 * 86400

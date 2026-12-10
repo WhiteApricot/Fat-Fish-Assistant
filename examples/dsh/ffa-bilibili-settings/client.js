@@ -263,6 +263,10 @@ window.__ModuleLoader__.load({
           if (!Number.isInteger(rounds) || rounds<1 || rounds>explorationQuotaLimit) {
             setError("每日探索次数须为 1 至 "+explorationQuotaLimit+"。");return;
           }
+          const minutes = clockValue => Number(clockValue.slice(0,2))*60 + Number(clockValue.slice(3));
+          if (minutes(stop)-minutes(start) < rounds*5) {
+            setError("每轮探索至少要留五分钟，请把时段拉长一点。");return;
+          }
           if (perRunConfig && (!Number.isInteger(perRun) || perRun<1 || perRun>videosPerRunLimit)) {
             setError("每次最多探索的视频数须为 1 至 "+videosPerRunLimit+"。");return;
           }
@@ -369,9 +373,9 @@ window.__ModuleLoader__.load({
         h("form",{onSubmit:async e=>{
           e.preventDefault();
           if (disabled) return;
-          const valid=value=>/^(?:0|[1-9]\d?|100)$/.test(value);
+          const valid=value=>/^[0-9]+$/.test(value)&&Number.isSafeInteger(Number(value));
           if (!valid(userLimit)||!valid(strangerLimit)) {
-            setError("七天回复额度须为 0 至 100 的整数。");return;
+            setError("请输入 0 或正整数，数值过大时请调小。");return;
           }
           const ids=restricted?(authors??saved.join("\n")).split(/[\s，,]+/).filter(Boolean):saved;
           if(ids.length>30||new Set(ids).size!==ids.length||ids.some(id=>!/^[1-9]\d{0,23}$/.test(id))){
@@ -383,9 +387,9 @@ window.__ModuleLoader__.load({
           }
         }},
         h("div",{className:"fb-fields"},
-          label("每位肥鱼助手用户七天内最多回复",h("input",{type:"number",min:0,max:100,step:1,required:true,disabled,
+          label("每位肥鱼助手用户七天内最多回复",h("input",{type:"number",min:0,step:1,required:true,disabled,
             value:userLimit,onChange:e=>setUserQuota(e.target.value)})),
-          label("每位陌生用户七天内最多回复",h("input",{type:"number",min:0,max:100,step:1,required:true,disabled,
+          label("每位陌生用户七天内最多回复",h("input",{type:"number",min:0,step:1,required:true,disabled,
             value:strangerLimit,onChange:e=>setStrangerQuota(e.target.value)}))),
         restricted?label("额外允许的作者 UID", h("textarea",{rows:3,disabled,value:authors??saved.join("\n"),
           onChange:e=>setAuthors(e.target.value),placeholder:"一行一个 UID，覆盖该作者全部公开视频和动态"}),true):null,

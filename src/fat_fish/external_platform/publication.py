@@ -447,7 +447,9 @@ class PublicationStore:
                     return None
             elif reply_actor is not None:
                 if stranger_limit is not None:
-                    if type(stranger_limit) is not int or not 0 <= stranger_limit <= 100:
+                    from fat_fish.external_platform.interaction_settings import valid_reply_quota
+
+                    if not valid_reply_quota(stranger_limit):
                         raise ValueError("Invalid actor reply quota")
                     count = db.execute("""SELECT count(*) FROM publication_autonomous_reply c
                         JOIN publication p USING(id) WHERE c.account=? AND c.actor_hash=?

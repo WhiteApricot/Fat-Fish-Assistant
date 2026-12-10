@@ -6,6 +6,11 @@ import sqlite3
 from fat_fish.external_platform.policy import InteractionPolicy
 
 
+def valid_reply_quota(count):
+    # Keep the value exact when exchanging settings with the desktop UI.
+    return type(count) is int and 0 <= count <= (1 << 53) - 1
+
+
 class InteractionSettings:
     def __init__(self, path):
         self.path = path
@@ -63,7 +68,7 @@ class InteractionSettings:
                         "assistant_user_replies_per_7d": known, "authors": configured_authors}
             stranger = stranger_limit if stranger_limit is not None else row[0] if row else 3
             known = assistant_user_limit if assistant_user_limit is not None else row[2] if row else 100
-            if (any(type(count) is not int or not 0 <= count <= 100 for count in (stranger, known))
+            if (not all(valid_reply_quota(count) for count in (stranger, known))
                     or len(authors) > 30
                     or len(set(authors)) != len(authors)
                     or any(not re.fullmatch(r"[1-9][0-9]{0,23}", uid) for uid in authors)):
