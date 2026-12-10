@@ -1545,6 +1545,78 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                     draft.assert_not_awaited()
                     offer.assert_not_called()
 
+    async def test_owner_recommendation_scopes_bot_subtitles_to_current_private_draft(self):
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, Mock, patch
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
+        from fat_fish.core.identity import Role
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        address = ProviderId("qq", "fixture")
+        room = Conversation(address, "bot", ChatKind.PRIVATE, "owner", "default")
+        event = MessageEvent(room, Account(address, "owner"), "push", 0, "")
+        runtime = SimpleNamespace(authorize=lambda _: SimpleNamespace(role=Role.OWNER, principal_id="owner"))
+        config = {"global_features": {"webresearch": True}, "external_interests": {
+            "user": {"owner": {"enabled": True, "revision": 7, "topics": {"动画小剧场": {}}}},
+        }}
+        url = "https://www.bilibili.com/video/BV11TCgz8EFb"
+        source = {"url": url, "kind": "video", "native_id": "BV11TCgz8EFb"}
+        anonymous = {"source": source, "status": "partial", "reading_mode": "public_context_sample",
+                     "authentication": "anonymous", "metadata": {"title": "动画小剧场"}, "description": "公开简介"}
+        text = "只供私聊撰稿的测试字幕"
+        verified = {"source": source, "status": "partial", "authentication": "verified_bot",
+                    "subtitles": {"sample": [{"text": f"{text}{index}"} for index in range(15)]}}
+        for scenario in ("private", "public", "revoked", "cooldown", "mismatched_video"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as root, \
+                    patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}):
+                summary = AsyncMock(return_value={"status": "generated", "text": "内容概括：公开简介。",
+                                                  "recommendation_eligible": True})
+                model = SimpleNamespace(choose=AsyncMock(), summarize=summary)
+                draft = AsyncMock(return_value="这条动画小剧场或许合你口味。")
+                offer = Mock()
+                tasks = OwnerReadTasks(Path(root) / "tasks.db", lambda: runtime, lambda: config, summarizer=model,
+                                       public_text=lambda _: SimpleNamespace(suggest_recommendation=draft))
+                tasks.recommendations = SimpleNamespace(enqueue_exploration_candidate=offer)
+                delivery = {"channel": "bilibili_mention" if scenario == "public" else "bilibili_dm",
+                            "bot": "42", "expires": tasks.store.clock() + 1200}
+                tasks.store.set_recommendation_plan("owner", delivery, authorize=lambda: True)
+
+                async def read(target, **options):
+                    if options.get("public_only"):
+                        return json.dumps(anonymous)
+                    if scenario == "revoked":
+                        tasks.store.set_recommendation_plan("owner", None, authorize=lambda: True)
+                    if scenario == "cooldown":
+                        raise OSError("platform temporarily unavailable")
+                    if scenario == "mismatched_video":
+                        return json.dumps({**verified, "source": {**source, "native_id": "BV1QUW46oEHM"}})
+                    return json.dumps(verified)
+
+                reader = AsyncMock(side_effect=read)
+                with patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", reader):
+                    task = tasks.submit_exploration(event, "owner", url, deliver_on_complete=True)
+                    for _ in range(3 if scenario == "revoked" else 4):
+                        self.assertTrue(await tasks.scheduler.executor.run_once())
+                self.assertEqual(reader.await_count, 1 if scenario == "public" else 2)
+                self.assertNotIn(text, repr(summary.await_args.args[1]))
+                self.assertNotIn(text, repr(tasks.status(event, "owner", task)))
+                if scenario == "revoked":
+                    draft.assert_not_awaited()
+                    offer.assert_not_called()
+                else:
+                    draft.assert_awaited_once()
+                    self.assertEqual(draft.await_args.kwargs["private"], scenario != "public")
+                    attachment = draft.await_args.kwargs.get("private_evidence")
+                    if scenario == "private":
+                        lines = attachment["subtitles"].splitlines()
+                        self.assertEqual((len(lines), lines[0], lines[-1]), (12, f"{text}0", f"{text}14"))
+                        self.assertLessEqual(len(attachment["subtitles"]), 700)
+                    else:
+                        self.assertIsNone(attachment)
+                    offer.assert_called_once()
+                    self.assertNotIn(text, repr(offer.call_args.args[3]))
+
     async def test_multipart_public_subtitles_resume_and_require_verified_parts_before_memory(self):
         import json
         from types import SimpleNamespace

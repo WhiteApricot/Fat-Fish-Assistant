@@ -148,6 +148,80 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
                     else:
                         read.assert_not_awaited()
 
+    async def test_bili_read_mechanics_are_hidden_in_native_prefetch_and_retry(self):
+        from fat_fish.core.identity import Role
+        from fat_fish.integrations import web_search
+
+        url = "https://www.bilibili.com/video/BV11TCgz8EFb"
+        coverage = "本次取证报告仅覆盖首P字幕的起点样本，未验证画面和原声。"
+        evidence = {"status": "partial", "source": {"kind": "video", "url": url}, "coverage": coverage,
+                    "subtitle_read": "incomplete", "subtitles": {
+                        "sample_lines": 1, "coverage_end_seconds": 4, "covered_seconds": 2, "gap_count": 1,
+                        "coverage_intervals_seconds": [[0, 1], [3, 4]], "sample": [{"text": "还剩一千条任务。"}],
+                    }}
+        supported = frozenset({"subtitles"})
+        for mode in ("native", "prefetch", "retry", "diagnostics", "failure"):
+            with self.subTest(mode=mode):
+                retry = mode == "retry"
+                text = "能再试一次吗？" if retry else "读一下这个视频，讲讲结尾 " + url
+                event = NativeEvent(platform="aiocqhttp", text=text)
+                event.set_extra("_ffa_message_event", convert(event))
+                event.set_extra("_ffa_platform_admission", SimpleNamespace(principal_id="owner", role=Role.OWNER))
+                details = frozenset({"diagnostics", "counts"}) if mode == "diagnostics" else frozenset()
+                event.set_extra("_ffa_bili_video_intent", ("retry" if retry else "content", supported, False, 1, details))
+                if retry:
+                    event.set_extra("_ffa_qq_previous_card_read", (url, lambda: True))
+                    event.set_extra("_ffa_qq_previous_read_retry_scope", (True, supported, 1, False))
+                request = SimpleNamespace(func_tool=None, system_prompt="")
+                payload = evidence if mode != "failure" else {
+                    "status": "unavailable", "source": evidence["source"], "reason": "请在 DeepSeek Harness 登录 B 站。",
+                }
+                focused = AsyncMock(return_value=json.dumps(payload, ensure_ascii=False))
+                with patch("fat_fish.integrations.bili_chat_video.focused_video_read", focused):
+                    tool = web_search.offer_search(event, request, {}, resolved_key="", may_search=lambda: True)
+                    self.assertIsNotNone(tool)
+                    self.assertNotIn("B 站回答提示", request.system_prompt)
+                    if mode == "native":
+                        result = await tool.call(SimpleNamespace(context=SimpleNamespace(event=event)), query=text)
+                    else:
+                        await web_search.read_requested_page(event, request, tool)
+                        result = request.system_prompt
+                focused.assert_awaited_once()
+                self.assertEqual(result.count("B 站回答提示"), 1)
+                self.assertIn("已有足够资料就直接说内容", result)
+                self.assertIn("缺少回答问题所必需的资料", result)
+                if mode == "failure":
+                    self.assertIn(payload["reason"], result)
+                    self.assertEqual(event.get_extra("_ffa_bili_read_feedback"), payload["reason"])
+                else:
+                    self.assertIn("还剩一千条任务", result)
+                    self.assertEqual(coverage in result, mode == "diagnostics")
+                    for field in ("coverage_end_seconds", "coverage_intervals_seconds", "covered_seconds", "gap_count"):
+                        self.assertEqual(field in result, mode == "diagnostics")
+                    self.assertEqual("sample_lines" in result, mode == "diagnostics")
+                    self.assertNotIn("只按实际资料描述覆盖范围", result)
+
+    async def test_ordinary_chat_with_past_bili_receipt_has_no_reading_reminder(self):
+        from fat_fish.core.identity import Role
+        from fat_fish.integrations import web_search
+
+        url = "https://www.bilibili.com/video/BV11TCgz8EFb"
+        event = NativeEvent(platform="aiocqhttp", text="晚上好，今天过得怎么样？")
+        event.set_extra("_ffa_message_event", convert(event))
+        event.set_extra("_ffa_platform_admission", SimpleNamespace(principal_id="owner", role=Role.OWNER))
+        event.set_extra("_ffa_qq_previous_card_read", (url, lambda: True))
+        event.set_extra("_ffa_bili_video_intent", ("chat", frozenset(), False))
+        event.set_extra("_ffa_command_intent_receipts", ({"result": "之前 B 站读取已完成"},))
+        request = SimpleNamespace(func_tool=None, system_prompt="普通聊天")
+        with patch("fat_fish.integrations.bili_chat_video.focused_video_read", AsyncMock()) as focused:
+            tool = web_search.offer_search(event, request, {}, resolved_key="fixture", may_search=lambda: True)
+            self.assertIsNone(tool)
+            await web_search.read_requested_page(event, request, tool)
+            focused.assert_not_awaited()
+        self.assertNotIn("B 站回答提示", request.system_prompt)
+        self.assertNotIn("已有足够资料就直接说内容", request.system_prompt)
+        self.assertNotIn("本轮 B 站读取", request.system_prompt)
+
     async def test_qq_recent_video_evidence_uses_current_verified_source_only(self):
         from fat_fish.core.identity import Role
         from fat_fish.integrations import web_search

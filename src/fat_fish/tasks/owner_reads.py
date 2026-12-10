@@ -1179,6 +1179,40 @@ class OwnerReadTasks:
         return ReadSlice({"batch_selection": [[target, *detail] for target, detail in candidates.items()]},
                          resume_after=0)
 
+    @staticmethod
+    async def _read_private_recommendation_subtitles(target):
+        from fat_fish.memory.experience import sensitive_information
+
+        reference = bilibili_read.resolve(target)
+        if reference is None or reference.kind != "video" or reference.url != target:
+            return None
+        # Reuse the ordinary Bot-authenticated reading route, which verifies the account before reading.
+        try:
+            async with asyncio.timeout(25):
+                document = json.loads(await bilibili_read.read_target(target))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(document, dict):
+            return None
+        source = document.get("source")
+        if (document.get("authentication") != "verified_bot" or document.get("status") not in {"partial", "complete"}
+                or not isinstance(source, dict) or source.get("url") != target or source.get("native_id") != reference.native_id
+                or source.get("kind") != "video"):
+            return None
+        track = document.get("subtitles")
+        if not isinstance(track, dict) or not isinstance(track.get("sample"), list):
+            return None
+        lines = []
+        for cue in track["sample"][:400]:
+            raw = cue.get("text") if isinstance(cue, dict) else None
+            if isinstance(raw, str) and raw.strip() and not sensitive_information(raw):
+                lines.append(" ".join(raw.split())[:100])
+        if len(lines) > 12:
+            lines = [lines[index * (len(lines) - 1) // 11] for index in range(12)]
+        line_budget = min(100, (701 - len(lines)) // len(lines)) if lines else 0
+        excerpt = "\n".join(line[:line_budget] for line in lines) if lines else ""
+        return ({"subtitles": excerpt, "basis": "肥鱼助手登录后取得的首分 P 字幕片段"} if excerpt else None)
+
     def recoverable_discovery_replies(self):
         for task, namespace, seed in self.store.pending_discovery_replies():
             message = self._source_message(seed)
@@ -1566,8 +1600,29 @@ class OwnerReadTasks:
                             private = delivery is not None and delivery["config"].get("channel", "here") in {
                                 "here", "qq", "lark", "bilibili_dm",
                             }
-                            draft = await render(session_scope, candidate, can_read, private=private)
-                            if not await can_read():
+
+                            def private_delivery_current():
+                                active = self.store.recommendation_plans(seed["principal"]).get(seed["principal"])
+                                return (active == delivery and active["config"].get("bot") == plan["bot"]
+                                        and active["config"].get("expires", 0) > self.store.clock()
+                                        and self.store.authorizes_effect(lease))
+
+                            async def can_render():
+                                return await can_read() and (
+                                    not private or await asyncio.to_thread(private_delivery_current)
+                                )
+
+                            if not await can_render():
+                                raise PermissionError("Recommendation grant changed")
+                            private_options = {}
+                            if private and evidence.get("status") == "partial":
+                                excerpt = await self._read_private_recommendation_subtitles(candidate["target"])
+                                if not await can_render():
+                                    raise PermissionError("Private recommendation grant changed")
+                                if excerpt:
+                                    private_options["private_evidence"] = excerpt
+                            draft = await render(session_scope, candidate, can_render, private=private, **private_options)
+                            if not await can_render():
                                 raise PermissionError("Owner external read grant changed")
                             return ReadSlice({**checkpoint, "recommendation_draft": draft,
                                               "private_persona_plan_revision": delivery["revision"] if private and draft else None},

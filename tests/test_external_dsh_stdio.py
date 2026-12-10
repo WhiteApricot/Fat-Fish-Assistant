@@ -839,6 +839,22 @@ class DshEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await writer.suggest_recommendation(None, video, authorize, private=True))
         provider.text_chat.assert_awaited_once()
 
+    async def test_recommendation_includes_bot_subtitles_only_in_private_drafting(self):
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.external_platform.bili_public_text import BiliPublicText
+
+        writer = BiliPublicText()
+        video = {"title": "纸偶小剧场", "synopsis": "一则定格动画。", "basis": "简介、评论样本"}
+        excerpt = "那台机器怎么又自己走起来了？"
+        extra = {"subtitles": excerpt, "basis": "首分 P 字幕片段"}
+        with patch.object(writer, "_complete_recommendation", AsyncMock(return_value="纸偶追着自己的机器跑，怪可爱的。")) as complete:
+            authorize = AsyncMock(return_value=True)
+            await writer.suggest_recommendation(None, video, authorize, private=False, private_evidence=extra)
+            self.assertNotIn("字幕摘录", complete.await_args.args[2])
+            await writer.suggest_recommendation(None, video, authorize, private=True, private_evidence=extra)
+            self.assertEqual(complete.await_args.args[2]["字幕摘录"], excerpt)
+            self.assertIn("省略工具限制", complete.await_args.args[1])
+
     async def test_recommendation_introduction_requires_bounded_plain_text(self):
         from unittest.mock import AsyncMock, patch
         from fat_fish.external_platform.bili_public_text import BiliPublicText
