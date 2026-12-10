@@ -159,6 +159,30 @@ class FollowupSettingsTests(unittest.TestCase):
         self.assertFalse(saved["owner-exploration"]["enabled"])
         self.assertTrue(saved["recommend"]["enabled"])
 
+    def test_daily_recommendation_uses_one_switch_and_current_exploration_plan(self):
+        request = {"id": "1" * 32, "section": "daily-recommendation", "created_at": time.time()}
+        options = ["Asia/Taipei", "00:00", "24:00", "permanent", "2", "3", "bilibili_dm", "1"]
+        opened = SettingsRequest.parse({**request, "action": "on", "values": options})
+        self.assertEqual(opened.command, ("daily-recommendation", "on", *options))
+        closed = SettingsRequest.parse({**request, "action": "off", "values": []})
+        self.assertEqual(closed.command, ("daily-recommendation", "off"))
+        owner = {"enabled": True, "revision": 3, "config": {
+            "unified": True, "expires": 10, "channel": "bilibili_dm", "send_quota": 4, "quota": 2, "videos_per_run": 3}}
+        for revision in (2, 3):
+            rec = {"config": {"expires": 10, "trigger": "exploration", "owner_schedule_revision": revision}}
+            props = desktop_values(interests={}, interaction=False, exploration=None, owner_exploration=owner,
+                                   recommendation=rec, daily=None, watch=None, now=1)
+            row = props["daily-recommendation"]
+            self.assertEqual(row["enabled"], revision == 3)
+            self.assertFalse(row["legacy_active"])
+            self.assertEqual((row["channel"], row["quota"], row["videos_per_run"], row["send_quota"]),
+                             ("bilibili_dm", 2, 3, 4))
+
+        legacy = desktop_values(interests={}, interaction=False, exploration=None,
+                                recommendation={"config": {"expires": 10}}, daily=None, watch=None, now=1)
+        self.assertTrue(legacy["daily-recommendation"]["legacy_active"])
+        self.assertFalse(legacy["daily-recommendation"]["enabled"])
+
     def test_danmaku_hotspots_count_full_accessible_snapshot_only_when_requested(self):
         ordinary = {"cid": "5", "xml": "<i>" + "<d p='16,1'>你好</d>" * 52 + "<d p='31,1'>弹幕</d></i>"}
         self.assertNotIn("hotspots", project_danmaku(ordinary, "5", 40))

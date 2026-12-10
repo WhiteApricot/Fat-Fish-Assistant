@@ -199,15 +199,31 @@ class TaskStore:
             """, (namespace, revision)).fetchone()
         return {"state": row[0], "result": json.loads(row[1]) if row[1] else {}} if row else None
 
+    @staticmethod
+    def _write_recommendation_plan(db, recipient, config):
+        value = json.dumps(config, allow_nan=False) if config is not None else None
+        db.execute("""
+            INSERT INTO external_recommendation_plan VALUES (?, 1, ?)
+            ON CONFLICT(recipient) DO UPDATE SET revision=revision+1, config=excluded.config
+        """, (recipient, value))
+
     def set_recommendation_plan(self, recipient, config, *, authorize):
         with self.transaction() as db:
             if not authorize():
                 raise PermissionError("Recommendation plan authorization changed")
-            value = json.dumps(config, allow_nan=False) if config is not None else None
-            db.execute("""
-                INSERT INTO external_recommendation_plan VALUES (?, 1, ?)
-                ON CONFLICT(recipient) DO UPDATE SET revision=revision+1, config=excluded.config
-            """, (recipient, value))
+            self._write_recommendation_plan(db, recipient, config)
+
+    def save_daily_recommendation(self, bot, recipient, exploration, recommendation, *, authorize):
+        if (exploration is None) != (recommendation is None):
+            raise ValueError("Daily recommendation needs both exploration and delivery")
+        with self.transaction() as db:
+            if not authorize():
+                raise PermissionError("Daily recommendation authorization changed")
+            key = _exploration_plan_key(bot, "owner")
+            revision = self._write_exploration_plan(db, key, exploration)
+            if recommendation is not None:
+                recommendation = {**recommendation, "trigger": "exploration", "owner_schedule_revision": revision}
+            self._write_recommendation_plan(db, recipient, recommendation)
 
     def recommendation_exclusions(self, recipient):
         with closing(sqlite3.connect(self.path, timeout=5)) as db:
@@ -407,18 +423,22 @@ class TaskStore:
             config = _exploration_schedule_config(config)
         return {"revision": row[0], "enabled": bool(row[1]), "config": config, "latest": latest}
 
-    def save_plan(self, bot, config, *, authorize, kind='assistant'):
-        bot = _exploration_plan_key(bot, kind)
+    @staticmethod
+    def _write_exploration_plan(db, key, config):
         body = json.dumps(config or {}, sort_keys=True, allow_nan=False)
+        return db.execute("""
+            INSERT INTO external_explore_plan VALUES (?, 1, ?, ?)
+            ON CONFLICT(bot) DO UPDATE SET revision=revision+1, enabled=excluded.enabled,
+                 config=CASE WHEN excluded.enabled THEN excluded.config ELSE external_explore_plan.config END
+            RETURNING revision
+        """, (key, config is not None, body)).fetchone()[0]
+
+    def save_plan(self, bot, config, *, authorize, kind='assistant'):
+        key = _exploration_plan_key(bot, kind)
         with self.transaction() as db:
             if not authorize():
                 raise PermissionError("Exploration plan authorization revoked")
-            return db.execute("""
-                INSERT INTO external_explore_plan VALUES (?, 1, ?, ?)
-                ON CONFLICT(bot) DO UPDATE SET revision=revision+1, enabled=excluded.enabled,
-                     config=CASE WHEN excluded.enabled THEN excluded.config ELSE external_explore_plan.config END
-                RETURNING revision
-            """, (bot, config is not None, body)).fetchone()[0]
+            return self._write_exploration_plan(db, key, config)
 
     def admit_exploration_day(self, bot, revision, local_day, namespace, payload, expires, *, slot=0, kind='assistant'):
         bot = _exploration_plan_key(bot, kind)

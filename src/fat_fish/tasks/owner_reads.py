@@ -543,9 +543,45 @@ class OwnerReadTasks:
             return self.store.plan(bot, kind=kind)
         if len(args) not in {5, 6, 7} or args[0] != "on":
             raise ValueError("Invalid exploration schedule")
+        config = self._exploration_schedule_config(message, principal, args[1:], bot=bot, kind=kind)
+        self.store.save_plan(bot, config, authorize=authorize, kind=kind)
+        return self.store.plan(bot, kind=kind)
+
+    def configure_daily_recommendation(self, message, principal, args):
+        bot = os.getenv("FFA_BILI_BOT_UID")
+        if not bot or self.recommendations is None:
+            raise ValueError("Daily recommendation is unavailable")
+        authorize = lambda: self.authorized(message, principal, require_web=False)
+        if not authorize():
+            raise PermissionError("Daily recommendation authorization changed")
+        if not args:
+            plan = self.store.plan(bot, kind="owner")
+            return bool(plan and plan["enabled"] and plan["config"].get("unified")
+                        and self._owner_recommendation_matches(bot, principal, plan))
+        if args == ("off",):
+            self.store.save_daily_recommendation(bot, principal, None, None, authorize=authorize)
+            return False
+        if len(args) != 9 or args[0] != "on":
+            raise ValueError("Invalid daily recommendation settings")
+        config = self._exploration_schedule_config(message, principal, args[1:7], bot=bot, kind="owner",
+                                                   max_expiry_days=31)
+        channel, limit = args[7:]
+        recommendation = self.recommendations.delivery_plan(
+            message, principal, zone=ZoneInfo(config["timezone"]), expires=config["expires"],
+            cadence={key: config[key] for key in ("starts", "stops")}, channel=channel, limit=limit,
+        )
+        config.update(unified=True, channel=channel, send_quota=recommendation["quota"])
+        runtime = self.runtime()
+        self.store.save_daily_recommendation(
+            bot, principal, config, recommendation,
+            authorize=lambda: authorize() and self.recommendations.authorized(runtime, message, principal),
+        )
+        return True
+
+    def _exploration_schedule_config(self, message, principal, fields, *, bot, kind, max_expiry_days=None):
         if not self.exploration_configured:
             raise ValueError("DSH exploration runtime is not configured")
-        _, tz_name, starts, stops, expiration, *limit = args
+        tz_name, starts, stops, expiration, *limit = fields
         zone = ZoneInfo(tz_name)
         if any(not re.fullmatch(r"[0-9]{2}:[0-9]{2}", value) for value in (starts, stops)):
             raise ValueError("Invalid schedule window")
@@ -559,16 +595,14 @@ class OwnerReadTasks:
             int(starts[:2])*60+int(starts[3:]))
         if window_minutes < quota * 5:
             raise ValueError("Allow at least five minutes per exploration")
-        expires = parse_expiry(expiration, self.store.clock())
+        expires = parse_expiry(expiration, self.store.clock(), max_days=max_expiry_days)
         revision, topics = self._exploration_interests(kind, bot, principal)
         if not topics:
             raise ValueError("No public exploration topics")
-        config = {"room": message.conversation.storage_key, "sender": message.sender.subject,
+        return {"room": message.conversation.storage_key, "sender": message.sender.subject,
                   "principal": principal, "topics_revision": revision, "timezone": zone.key,
                   "starts": starts, "stops": stops, "expires": expires, "quota": quota,
                   "videos_per_run": videos_per_run}
-        self.store.save_plan(bot, config, authorize=authorize, kind=kind)
-        return self.store.plan(bot, kind=kind)
 
     def enqueue_due(self):
         self.enqueue_due_exploration()
@@ -777,8 +811,10 @@ class OwnerReadTasks:
         plan = self.store.plan(bot, kind=kind)
         if plan is None or not plan["enabled"]:
             return False
-        now = self.store.clock()
         config = plan["config"]
+        if config.get("unified") and not self._owner_recommendation_matches(bot, config["principal"], plan):
+            return False
+        now = self.store.clock()
         local = datetime.fromtimestamp(now, ZoneInfo(config["timezone"]))
         schedule_key = bot if kind == "assistant" else f"owner:{bot}"
         slot = due_slot(schedule_key, local, config["starts"], config["stops"], config["quota"], now)
@@ -821,7 +857,18 @@ class OwnerReadTasks:
             if (not current or not current["enabled"] or current["revision"] != plan["schedule"]
                     or current["config"].get("principal") != principal):
                 return False
+            if current["config"].get("unified") and not self._owner_recommendation_matches(plan["bot"], principal, current):
+                return False
         return bool(topics and plan["bot"] == os.getenv("FFA_BILI_BOT_UID") and revision == plan["revision"])
+
+    def _owner_recommendation_matches(self, bot, principal, plan):
+        sending = self.store.recommendation_plans(principal).get(principal)
+        if not sending:
+            return False
+        config = sending["config"]
+        return (config.get("trigger") == "exploration" and config.get("owner_schedule_revision") == plan["revision"]
+                and config.get("bot") == bot and config.get("expires", 0) > self.store.clock()
+                and plan["config"].get("principal") == principal)
 
     async def _explore_subtitle_parts(self, progress, authorize):
         base = progress["base"]

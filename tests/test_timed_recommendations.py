@@ -68,6 +68,52 @@ class TimedRecommendationTests(unittest.IsolatedAsyncioTestCase):
                           ("at", "Asia/Taipei", "09:30", "2026-12-09T12:00:00+08:00", channel))
         return service
 
+    async def test_unified_recommendation_sends_once_after_read_and_switches_off_together(self):
+        from fat_fish.core.identity import Role
+
+        self.runtime.authorize = lambda _: SimpleNamespace(principal_id=self.recipient, role=Role.OWNER)
+        service = self.configure("here")
+        self.tasks.summarizer = SimpleNamespace(choose=AsyncMock(), summarize=AsyncMock())
+        args = ("on", "Asia/Taipei", "09:00", "10:00", "2026-12-09T12:00:00+08:00", "2", "3", "here", "2")
+        self.assertTrue(self.tasks.configure_daily_recommendation(self.source, self.recipient, args))
+        self.assertTrue(self.tasks.configure_daily_recommendation(self.source, self.recipient, ()))
+        owner = self.store.plan("42", kind="owner")
+        sending = self.store.recommendation_plans(self.recipient)[self.recipient]["config"]
+        self.assertEqual(sending["owner_schedule_revision"], owner["revision"])
+        self.assertEqual((owner["config"]["quota"], owner["config"]["videos_per_run"],
+                          owner["config"]["send_quota"], sending["trigger"]), (2, 3, 2, "exploration"))
+
+        service.enqueue()
+        self.assertFalse(await self.tasks.scheduler.executor.run_once())
+        source = {"status": "complete", "reading_mode": "public_subtitles", "authentication": "anonymous",
+                  "source": {"url": self.target}}
+        self.assertIsNone(service.enqueue_exploration(self.source, self.recipient, "mismatch", source,
+                                                       exploration_revision=owner["revision"] + 1))
+        task = "read-in-owner-window"
+        self.proof.event_id = sha256(key("bot-exploration", task, self.target).encode()).hexdigest()
+        self.assertIsNotNone(service.enqueue_exploration(self.source, self.recipient, task, source,
+                                                          exploration_revision=owner["revision"]))
+        self.assertTrue(await self.tasks.scheduler.executor.run_once())
+        self.runtime.send.assert_awaited_once()
+        self.assertIsNotNone(service.enqueue_exploration(self.source, self.recipient, "queued-before-off", source))
+        self.assertFalse(self.tasks.configure_daily_recommendation(self.source, self.recipient, ("off",)))
+        self.assertFalse(self.tasks.configure_daily_recommendation(self.source, self.recipient, ()))
+        saved = self.store.plan("42", kind="owner")
+        self.assertFalse(saved["enabled"])
+        self.assertEqual(saved["config"], owner["config"])
+        self.assertEqual(self.store.recommendation_plans(self.recipient), {})
+        self.assertTrue(await self.tasks.scheduler.executor.run_once())
+        self.assertEqual(self.runtime.send.await_count, 1)
+
+    def test_unified_save_rolls_back_both_halves_after_invalid_delivery(self):
+        original = self.store.save_plan("42", {"quota": 2}, kind="owner", authorize=lambda: True)
+        self.store.set_recommendation_plan(self.recipient, {"quota": 1}, authorize=lambda: True)
+        with self.assertRaises(TypeError):
+            self.store.save_daily_recommendation("42", self.recipient, {"quota": 3},
+                                                 {"unsupported": object()}, authorize=lambda: True)
+        self.assertEqual(self.store.plan("42", kind="owner")["revision"], original)
+        self.assertEqual(self.store.recommendation_plans(self.recipient)[self.recipient]["config"], {"quota": 1})
+
     async def test_timed_push_only_uses_immutable_selected_observed_lark_route(self):
         service = self.configure("lark")
         plan = service.configure(self.source, self.recipient, ("status",))

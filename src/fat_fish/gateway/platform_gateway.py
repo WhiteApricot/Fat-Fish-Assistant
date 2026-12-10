@@ -1057,6 +1057,20 @@ class PlatformGateway:
             reply = await asyncio.to_thread(settings.replies)
             return (f"陌生用户每七天最多 {reply['stranger_replies_per_7d']} 条，"
                     f"肥鱼助手用户最多 {reply['assistant_user_replies_per_7d']} 条。受限作者 " + ("、".join(reply["authors"]) or "无") + "。")
+        if args[:1] == ("daily-recommendation",):
+            tasks = self._start_external_reads()
+            options = args[1:]
+            try:
+                enabled = await asyncio.to_thread(tasks.configure_daily_recommendation, message, admission.principal_id,
+                                                  options)
+            except (ValueError, PermissionError, ZoneInfoNotFoundError):
+                if options[:1] == ("on",):
+                    return "每日推荐未开启。请检查你的兴趣、探索时段、授权期限和送达方式。"
+                return "每日推荐设置未能处理。"
+            if options:
+                tasks.scheduler.notify()
+            return ("每日推荐已开启。读完符合条件的视频后，会按所选渠道尝试送达。"
+                    if enabled else "每日推荐已关闭。")
         if args[:1] == ("schedule",):
             tasks = self._start_external_reads()
             owner_exploration = args[1:2] == ("owner",)
@@ -3933,7 +3947,8 @@ class PlatformGateway:
         }
         status_commands = {
             "interaction": ("interact",), "mine": ("interest", "mine"), "bot": ("interest", "bot"),
-            "schedule": ("schedule",), "owner-exploration": ("schedule", "owner"), "recommend": ("recommend", "status"), "policy": ("policy",),
+            "schedule": ("schedule",), "owner-exploration": ("schedule", "owner"),
+            "daily-recommendation": ("daily-recommendation",), "recommend": ("recommend", "status"), "policy": ("policy",),
             "reply-watch": ("reply-watch",),
         }
         local_sections = {"chat", "bot", "mine", "interaction", "reply-policy", "platform-access"}

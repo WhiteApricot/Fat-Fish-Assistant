@@ -24,6 +24,7 @@ _SECTIONS = {
     "chat": {"web-on": (0, 0), "web-off": (0, 0), "commands-on": (0, 0), "commands-off": (0, 0),
              "persona": (1, 1), "persona-reset": (0, 0)},
     "schedule": {"status": (0, 0), "off": (0, 0), "on": (4, 6)},
+    "daily-recommendation": {"status": (0, 0), "off": (0, 0), "on": (8, 8)},
     "owner-exploration": {"status": (0, 0), "off": (0, 0), "on": (4, 6)},
     "reply-policy": {"save": (1, 32)},
     "recommend": {"status": (0, 0), "off": (0, 0), "at": (3, 5), "on": (4, 6)},
@@ -56,7 +57,8 @@ class SettingsRequest:
                               for c in value) for value in values)):
             raise ValueError("Desktop settings change is outside the supported scope")
         values = [value.strip() for value in values]
-        expiry = {("schedule", "on"): 3, ("owner-exploration", "on"): 3, ("recommend", "at"): 2, ("recommend", "on"): 3,
+        expiry = {("schedule", "on"): 3, ("owner-exploration", "on"): 3,
+                  ("daily-recommendation", "on"): 3, ("recommend", "at"): 2, ("recommend", "on"): 3,
                   ("policy", "at"): 2, ("policy", "on"): 1, ("reply-watch", "on"): 3}.get((section, action))
         if expiry is not None and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}", values[expiry]):
             try:
@@ -183,6 +185,17 @@ def desktop_values(*, interests, interaction, exploration, recommendation, daily
             rounds = config.get("attempt_quota", rounds)
         return {**values, "quota": rounds, "videos_per_run": config.get("videos_per_run", 3)}
 
+    owner_values = exploration_window(owner_exploration, 2)
+    owner_config = (owner_exploration or {}).get("config") or {}
+    delivery_config = (recommendation or {}).get("config") or {}
+    unified_enabled = (owner_values["enabled"] and owner_config.get("unified") is True
+                       and recommendation_values["enabled"] and delivery_config.get("trigger") == "exploration"
+                       and delivery_config.get("owner_schedule_revision") == owner_exploration["revision"])
+    old_activity = ((owner_values["enabled"] and owner_config.get("unified") is not True)
+                    or (recommendation_values["enabled"] and delivery_config.get("trigger") != "exploration"))
+    unified_values = {**owner_values, "enabled": unified_enabled, "legacy_active": old_activity,
+                      "channel": owner_config.get("channel", recommendation_values["channel"]),
+                      "send_quota": owner_config.get("send_quota", recommendation_values["quota"])}
     return {
         **{name: {"enabled": state.get("enabled") is True, "topics": list(state.get("topics", ())),
                     **({"learning": state.get("learning") is True} if name == "bot" else {})}
@@ -190,7 +203,8 @@ def desktop_values(*, interests, interaction, exploration, recommendation, daily
         "interaction": ({"enabled": interaction.enabled, "mode": interaction.mode}
                         if hasattr(interaction, "mode") else {"enabled": interaction}),
         "schedule": exploration_window(exploration, 1),
-        "owner-exploration": exploration_window(owner_exploration, 2),
+        "owner-exploration": owner_values,
+        "daily-recommendation": unified_values,
         "recommend": recommendation_values,
         "policy": daily_values,
         "reply-watch": watch_values,

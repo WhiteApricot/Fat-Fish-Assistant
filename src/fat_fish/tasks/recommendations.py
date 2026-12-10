@@ -135,30 +135,41 @@ class ScheduledRecommendations:
                 raise ValueError("Invalid recommendation schedule")
             channel = options.pop(0) if options and options[0] in _CHANNELS else "here"
             limit = options[0] if options else "1"
-            if len(options) > 1 or not re.fullmatch(r"[0-9]{1,2}", limit):
-                raise ValueError("Invalid recommendation channel or quota")
-            quota = int(limit)
-            if not 1 <= quota <= _MAX_DAILY_RECOMMENDATIONS:
-                raise ValueError("Invalid recommendation quota")
-            if channel not in _CHANNELS or (channel in _BILI_CHANNELS and self.dispatch_external is None):
-                raise ValueError("Selected recommendation channel is unavailable")
-            if not self.authorized(runtime, message, recipient):
-                raise PermissionError("Recommendation recipient lacks an active grant")
-            zone = ZoneInfo(timezone)
-            expires = parse_expiry(expiration, self.store.clock(), max_days=31)
-            bot = os.getenv("FFA_BILI_BOT_UID")
-            if not bot:
-                raise ValueError("Invalid recommendation lifetime or Bot")
-            config = {"room": source.storage_key, "sender": message.sender.subject,
-                      "timezone": zone.key, "channel": channel, "quota": quota, **cadence,
-                      "expires": expires, "bot": bot}
-            if channel in {"qq", "lark"} and channel != source.provider.platform:
-                account, destination = ShareDispatch(runtime, self.store).observed_messaging_route(
-                    recipient, Channel(channel), source)
-                config.update(delivery_room=destination.storage_key, delivery_sender=account.subject)
+            if len(options) > 1:
+                raise ValueError("Invalid recommendation send limit")
+            config = self.delivery_plan(message, recipient, zone=ZoneInfo(timezone),
+                                        expires=parse_expiry(expiration, self.store.clock(), max_days=31),
+                                        cadence=cadence, channel=channel, limit=limit)
             self.store.set_recommendation_plan(recipient, config,
                                                authorize=lambda: current() and self.authorized(runtime, message, recipient))
         return self.store.recommendation_plans(recipient).get(recipient)
+
+    def delivery_plan(self, message, recipient, *, zone, expires, cadence, channel, limit):
+        source = message.conversation
+        if (source.provider.platform not in {"qq", "lark"} or source.kind is not ChatKind.PRIVATE
+                or message.sender.subject != source.peer):
+            raise ValueError("Recommendation needs the recipient's own QQ or Lark private conversation")
+        if not re.fullmatch(r"[0-9]{1,2}", limit):
+            raise ValueError("Invalid recommendation send limit")
+        quota = int(limit)
+        if not 1 <= quota <= _MAX_DAILY_RECOMMENDATIONS:
+            raise ValueError("Invalid recommendation quota")
+        if channel not in _CHANNELS or (channel in _BILI_CHANNELS and self.dispatch_external is None):
+            raise ValueError("Selected recommendation channel is unavailable")
+        runtime = self.tasks.runtime()
+        if not self.authorized(runtime, message, recipient):
+            raise PermissionError("Recommendation recipient lacks an active grant")
+        bot = os.getenv("FFA_BILI_BOT_UID")
+        if not bot:
+            raise ValueError("Bot UID required")
+        config = {"room": source.storage_key, "sender": message.sender.subject,
+                  "timezone": zone.key, "channel": channel, "quota": quota, **cadence,
+                  "expires": expires, "bot": bot}
+        if channel in {"qq", "lark"} and channel != source.provider.platform:
+            account, destination = ShareDispatch(runtime, self.store).observed_messaging_route(
+                recipient, Channel(channel), source)
+            config.update(delivery_room=destination.storage_key, delivery_sender=account.subject)
+        return config
 
     def _window(self, config):
         from fat_fish.tasks.activity_window import window
@@ -190,6 +201,8 @@ class ScheduledRecommendations:
     def enqueue(self):
         for recipient, plan in self.store.recommendation_plans().items():
             config = plan["config"]
+            if config.get("trigger") == "exploration":
+                continue
             day, active, stop, slot, slot_start = self._window(config)
             if not active or config["bot"] != os.getenv("FFA_BILI_BOT_UID"):
                 continue
@@ -224,6 +237,13 @@ class ScheduledRecommendations:
         if (not bot or config["bot"] != bot or config["expires"] <= now
                 or not self.authorized(self.tasks.runtime(), message, recipient)):
             return None
+        if config.get("trigger") == "exploration":
+            owner_plan = self.store.plan(bot, kind="owner")
+            if (not owner_plan or not owner_plan["enabled"]
+                    or owner_plan["revision"] != config.get("owner_schedule_revision")
+                    or owner_plan["config"].get("principal") != recipient
+                    or (exploration_revision is not None and exploration_revision != owner_plan["revision"])):
+                return None
         from fat_fish.persona.chat_settings import ChatSettings
 
         current_interest_revision, topics = ChatSettings.external_interest_snapshot(
@@ -272,15 +292,23 @@ class ScheduledRecommendations:
                 return False
             config = plan["config"]
             if required_card is None:
+                if config.get("trigger") == "exploration":
+                    return False
                 actual_day, active, _, active_slot, active_start = self._window(config)
             else:
                 interest_revision, interests = snapshot()
                 if not interests or spec.get("owner_interest_revision") != interest_revision:
                     return False
-                if "owner_exploration_revision" in spec:
+                scheduled_revision = spec.get("owner_exploration_revision")
+                if config.get("trigger") == "exploration":
+                    pair_revision = config.get("owner_schedule_revision")
+                    if not pair_revision or (scheduled_revision is not None and scheduled_revision != pair_revision):
+                        return False
+                    scheduled_revision = pair_revision
+                if scheduled_revision is not None:
                     exploration = self.store.plan(bot, kind="owner")
                     if (not exploration or not exploration["enabled"]
-                            or exploration["revision"] != spec["owner_exploration_revision"]
+                            or exploration["revision"] != scheduled_revision
                             or exploration["config"].get("principal") != recipient):
                         return False
                 now = self.store.clock()

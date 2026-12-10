@@ -265,8 +265,8 @@ export default {
           if (!state?.status) {
             return respond(res, 409, { ok: false, error: '肥鱼助手尚未就绪，请稍后刷新。' });
           }
-          if (body.section === "owner-exploration" && !Object.hasOwn(state.settings || {}, body.section)) {
-            return respond(res, 409, { ok: false, error: '请更新肥鱼助手后再设置按你的兴趣探索。' });
+          if (body.section === "daily-recommendation" && !Object.hasOwn(state.settings || {}, body.section)) {
+            return respond(res, 409, { ok: false, error: '请更新肥鱼助手后再设置每日推荐。' });
           }
           const id = enqueue(dir, { section: body.section, action: body.action, values: body.values });
           return id ? respond(res, 202, { ok: true, id })
