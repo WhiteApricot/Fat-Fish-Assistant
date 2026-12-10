@@ -505,6 +505,62 @@ class DshEvidenceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(title, prompt)
 
 
+    async def test_recommendation_can_match_any_complete_configured_interest(self):
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.external_platform.dsh_evidence import DshEvidenceSummarizer
+
+        service = DshEvidenceSummarizer(None, model="fixture")
+        authorize = AsyncMock(return_value=True)
+        material = {"source": {"kind": "video"}, "authentication": "anonymous", "status": "partial"}
+        topics = ("动画小剧场", "动森建岛")
+        cases = (
+            ("小猫偷鱼记：一分钟定格短篇", "这是小猫偷鱼的定格动画短片。", "动森建岛",
+             "推荐判断：符合（标题）", True),
+            ("动森岛民区改造", "实录《集合啦！动物森友会》从空地规划到完工。", "动画小剧场",
+             "推荐判断：符合（内容资料）", True),
+            ("动画渲染工具教程", "教学样图里提到玩过《动物森友会》。", "动画小剧场",
+             "推荐判断：不符合", False),
+        )
+        for title, description, origin, assessment, expected in cases:
+            with self.subTest(title=title):
+                document = {**material, "metadata": {"title": title}, "description": description}
+                completion = AsyncMock(return_value=f"{assessment}\n内容概括：{description}")
+                with patch.object(service, "_complete", completion):
+                    result = await service.summarize(None, document, authorize, assess_recommendation=True,
+                                                     recommendation_topic=origin, recommendation_topics=topics)
+                self.assertIs(result["recommendation_eligible"], expected)
+                prompt = completion.await_args.args[1]
+                self.assertIn(json.dumps(topics, ensure_ascii=False), prompt)
+                self.assertIn("完整符合任意一个就可以", prompt)
+                self.assertIn("不要把不同标签的片段拼成一个条件", prompt)
+                self.assertIn("不限制匹配其他标签", prompt)
+                self.assertNotIn("无需另行匹配兴趣", prompt)
+
+    async def test_recommendation_never_exposes_invalid_configured_interests(self):
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.external_platform.dsh_evidence import DshEvidenceSummarizer
+
+        service = DshEvidenceSummarizer(None, model="fixture")
+        authorize = AsyncMock(return_value=True)
+        document = {"source": {"kind": "video"}, "authentication": "anonymous", "status": "partial",
+                    "metadata": {"title": "小猫偷鱼记：一分钟定格短篇"}}
+        invalid = "https://private.example/"
+        summary = "内容概括：小猫偷鱼定格动画。"
+        completion = AsyncMock(side_effect=("推荐判断：符合（标题）\n" + summary, summary))
+        with patch.object(service, "_complete", completion):
+            result = await service.summarize(None, document, authorize, assess_recommendation=True,
+                                             recommendation_topic=invalid,
+                                             recommendation_topics=[invalid, "动画小剧场", "动画小剧场"])
+            self.assertIs(result["recommendation_eligible"], True)
+            self.assertIn('["动画小剧场"]', completion.await_args.args[1])
+            self.assertNotIn(invalid, completion.await_args.args[1])
+            result = await service.summarize(None, document, authorize, assess_recommendation=True,
+                                             recommendation_topics=[invalid])
+            self.assertEqual(result, {"status": "generated", "text": summary})
+            self.assertNotIn(invalid, completion.await_args.args[1])
+            self.assertNotIn("无需另行匹配兴趣", completion.await_args.args[1])
+
+
     async def test_recommendation_short_intro_is_separate_and_uses_safe_voice(self):
         from unittest.mock import AsyncMock, patch
         from fat_fish.external_platform.dsh_evidence import DshEvidenceSummarizer

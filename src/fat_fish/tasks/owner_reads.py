@@ -1586,8 +1586,17 @@ class OwnerReadTasks:
                                      lease.task_id + ":summary") if plan else session_scope
                 assess = (plan and plan.get("kind") == "owner" and plan.get("deliver_on_complete")
                           and self.recommendations is not None and (result.get("source") or {}).get("kind") == "video")
-                options = ({"assess_recommendation": True,
-                            "recommendation_topic": None if plan.get("seed") else plan.get("topic")} if assess else {})
+                options = {}
+                if assess:
+                    options["assess_recommendation"] = True
+                    if not plan.get("seed"):
+                        _, topics = await asyncio.to_thread(self._exploration_interests, "owner",
+                                                            plan["bot"], seed["principal"])
+                        if topics:
+                            options.update(recommendation_topic=plan.get("topic"), recommendation_topics=topics)
+                        else:
+                            assess = False
+                            options["assess_recommendation"] = False
                 summary = (await self.summarizer.summarize(scope, result, can_read, **options)
                            if self.summarizer is not None else {"status": "unavailable", "reason": "runtime_disabled"})
                 if not await can_read():
