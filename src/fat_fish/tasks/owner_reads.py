@@ -1,6 +1,7 @@
 """Owner-initiated Bilibili reads using the durable task queue."""
 
 import asyncio
+from collections import deque
 from datetime import datetime, time as daytime
 from hashlib import sha256
 import json
@@ -491,8 +492,8 @@ class OwnerReadTasks:
         revision, topics = self._exploration_interests(kind, bot, principal)
         if not bot or not topics or not self.exploration_configured:
             raise ValueError("Exploration needs explicitly enabled topics and DSH")
-        exploration = {"bot": bot, "revision": revision, "kind": kind,
-                       "topic": topics[int(message.event_id[:8], 16) % len(topics)]}
+        start = int(message.event_id[:8], 16)
+        exploration = {"bot": bot, "revision": revision, "kind": kind, "topic": topics[start % len(topics)]}
         if deliver_on_complete:
             exploration["deliver_on_complete"] = True
         if target is not None:
@@ -507,9 +508,17 @@ class OwnerReadTasks:
                 plan["config"].get("videos_per_run", DEFAULT_EXPLORATION_VIDEOS) if plan is not None
                 else DEFAULT_EXPLORATION_VIDEOS
             )
+            if kind == "owner":
+                exploration["topics"] = self._owner_round_topics(topics, start, exploration["videos_per_run"])
         return self._enqueue(message, principal, None, priority=3, exploration=exploration,
                              discovery_origin=discovery_origin)
 
+
+    @staticmethod
+    def _owner_round_topics(topics, start, limit):
+        unique = tuple(dict.fromkeys(topics))
+        offset = start % len(unique)
+        return (unique[offset:] + unique[:offset])[:limit]
 
     def _exploration_interests(self, kind, bot, principal):
         if kind == "owner":
@@ -834,6 +843,10 @@ class OwnerReadTasks:
                 "exploration": {"bot": bot, "revision": revision, "kind": kind, "topic": topic,
                                 "schedule": plan["revision"], "videos_per_run": config["videos_per_run"],
                                 "deliver_on_complete": kind == "owner"}}
+        if kind == "owner":
+            seed["exploration"]["topics"] = self._owner_round_topics(
+                topics, date.toordinal() + index * config["videos_per_run"], config["videos_per_run"],
+            )
         message = self._source_message(seed)
         if not self.authorized(message, config["principal"]):
             return False
@@ -1060,8 +1073,8 @@ class OwnerReadTasks:
                     return ReadSlice({"context_evidence": evidence}, resume_after=0)
                 return ReadSlice({"summary_evidence": {**evidence, "origin": "bot_exploration"}}, resume_after=0)
             return ReadSlice(evidence, failed=True)
-        if owner_interest and ("candidates" in checkpoint or "readable_candidates" in checkpoint):
-            return await self._owner_candidate_slice(lease, checkpoint)
+        if owner_interest:
+            return await self._owner_candidate_slice(lease, checkpoint, authorize)
         if "candidates" in checkpoint:
             shortlist = min(plan.get("videos_per_run", DEFAULT_EXPLORATION_VIDEOS), MAX_EXPLORATION_VIDEOS)
             items = [item for item in checkpoint["candidates"] if within_exploration_read_budget(item)][
@@ -1123,35 +1136,48 @@ class OwnerReadTasks:
             if any(item["url"] == selection and item.get("subtitle_catalog") == "empty" for item in items):
                 return ReadSlice({"selection": selection, "no_public_track": True}, resume_after=0)
             return ReadSlice({"selection": selection}, resume_after=0)
-        if owner_interest:
-            result = await search_videos(plan["topic"])
-        else:
-            seen = await asyncio.to_thread(self.store.completed_exploration_videos, plan["bot"])
-            result = await discover_videos(plan["topic"], seen)
+        seen = await asyncio.to_thread(self.store.completed_exploration_videos, plan["bot"])
+        result = await discover_videos(plan["topic"], seen)
         if not await authorize():
             raise PermissionError("Exploration grant changed")
         if not result.get("items"):
             return ReadSlice(result, failed=result.get("status") == "unavailable")
         return ReadSlice({"candidates": result["items"]}, resume_after=0)
 
-    async def _owner_candidate_slice(self, lease, checkpoint):
+    async def _owner_candidate_slice(self, lease, checkpoint, authorize):
         plan = lease.payload["exploration"]
         limit = min(plan.get("videos_per_run", DEFAULT_EXPLORATION_VIDEOS), MAX_EXPLORATION_VIDEOS)
+        if "candidates" in checkpoint or "readable_candidates" in checkpoint:
+            lanes = [(plan["topic"], checkpoint.get("candidates", checkpoint.get("readable_candidates", ())))]
+        else:
+            topics = (plan.get("topics") or [plan["topic"]])[:limit]
+            lanes = checkpoint.get("topic_candidates", [])
+            if len(lanes) < len(topics):
+                topic = topics[len(lanes)]
+                result = await search_videos(topic)
+                if not await authorize():
+                    raise PermissionError("Exploration grant changed")
+                if result.get("status") == "unavailable":
+                    return ReadSlice(result, failed=True)
+                lanes = [*lanes, [topic, result.get("items", [])]]
+                if len(lanes) < len(topics):
+                    return ReadSlice({"topic_candidates": lanes}, resume_after=0)
         seen = await asyncio.to_thread(self.store.recommendation_exclusions, lease.payload["principal"])
         candidates = {}
-        for item in checkpoint.get("candidates", checkpoint.get("readable_candidates", ())):
-            ref = bilibili_read.resolve(item["url"])
-            if ref is None or ref.kind != "video" or ref.url in seen:
-                continue
-            candidates.setdefault(ref.url, item.get("subtitle_catalog") == "empty")
-            if len(candidates) >= limit:
+        remaining = deque((topic, iter(items)) for topic, items in lanes)
+        while remaining and len(candidates) < limit:
+            topic, items = remaining.popleft()
+            for item in items:
+                ref = bilibili_read.resolve(item["url"])
+                if ref is None or ref.kind != "video" or ref.url in seen or ref.url in candidates:
+                    continue
+                candidates[ref.url] = (item.get("subtitle_catalog") == "empty", topic)
+                remaining.append((topic, items))
                 break
         if not candidates:
             return ReadSlice({"status": "skipped", "reason": "no_new_candidate"})
-        if len(candidates) == 1:
-            target, no_public_track = next(iter(candidates.items()))
-            return ReadSlice({"selection": target, "no_public_track": no_public_track}, resume_after=0)
-        return ReadSlice({"batch_selection": list(candidates.items())}, resume_after=0)
+        return ReadSlice({"batch_selection": [[target, *detail] for target, detail in candidates.items()]},
+                         resume_after=0)
 
     def recoverable_discovery_replies(self):
         for task, namespace, seed in self.store.pending_discovery_replies():
@@ -1535,14 +1561,23 @@ class OwnerReadTasks:
 
                         candidate = _fresh_video_candidate(evidence)
                         if candidate is not None:
-                            draft = await render(session_scope, candidate, can_read)
+                            plans = await asyncio.to_thread(self.store.recommendation_plans, seed["principal"])
+                            delivery = plans.get(seed["principal"])
+                            private = delivery is not None and delivery["config"].get("channel", "here") in {
+                                "here", "qq", "lark", "bilibili_dm",
+                            }
+                            draft = await render(session_scope, candidate, can_read, private=private)
                             if not await can_read():
                                 raise PermissionError("Owner external read grant changed")
-                            return ReadSlice({**checkpoint, "recommendation_draft": draft}, resume_after=0)
+                            return ReadSlice({**checkpoint, "recommendation_draft": draft,
+                                              "private_persona_plan_revision": delivery["revision"] if private and draft else None},
+                                             resume_after=0)
                     await asyncio.to_thread(self.recommendations.enqueue_exploration_candidate,
                                             message, seed["principal"], lease.task_id, evidence,
                                             interest_revision=plan["revision"], exploration_revision=plan.get("schedule"),
-                                            message_text=checkpoint.get("recommendation_draft"))
+                                            message_text=(checkpoint.get("recommendation_draft")
+                                                          or checkpoint.get("prepared_recommendation_intro")),
+                                            private_persona_plan_revision=checkpoint.get("private_persona_plan_revision"))
             else:
                 result = checkpoint["summary_evidence"]
                 if not permits_summary_evidence(result):
@@ -1559,7 +1594,10 @@ class OwnerReadTasks:
                     raise PermissionError("Owner external read grant changed")
                 evidence = {**result, "summary": summary}
                 if assess and summary.get("recommendation_eligible") is True:
-                    return ReadSlice({"recommendation_evidence": evidence}, resume_after=0)
+                    intro = summary.get("recommendation_text")
+                    evidence["summary"] = {key: value for key, value in summary.items() if key != "recommendation_text"}
+                    return ReadSlice({"recommendation_evidence": evidence,
+                                      "prepared_recommendation_intro": intro}, resume_after=0)
             if (plan and evidence.get("status") == "complete"
                     and (evidence.get("reading_mode") != "public_subtitles"
                          or evidence["summary"].get("status") == "generated")

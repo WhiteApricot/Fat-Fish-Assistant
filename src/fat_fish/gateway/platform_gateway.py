@@ -307,12 +307,14 @@ class PlatformGateway:
             from fat_fish.external_platform.bili_reply_candidates import classify_reply_mention
             from fat_fish.external_platform.dsh_launcher import configured_dsh
             from fat_fish.external_platform.interaction_settings import InteractionSettings
+            from fat_fish.persona.persona_reply import public_default_voice
             from fat_fish.tasks.recommendations import ScheduledRecommendations
 
             summarizer = self._external_summarizer
             if summarizer is None:
                 try:
-                    summarizer = configured_dsh(scratch_root=self.path.parent.resolve())
+                    summarizer = configured_dsh(scratch_root=self.path.parent.resolve(),
+                                                public_voice=lambda: public_default_voice(self.context))
                 except ValueError:
                     logger.warning("FFA DSH launcher configuration is invalid")
 
@@ -335,7 +337,8 @@ class PlatformGateway:
                 room = message.conversation
                 kind = "FriendMessage" if room.kind is ChatKind.PRIVATE else "GroupMessage"
                 origin = f"{room.provider.instance}:{kind}:{room.thread}"
-                return ChatCoreBiliPublicText(self.context, origin)
+                platform = "aiocqhttp" if room.provider.platform == "qq" else room.provider.platform
+                return ChatCoreBiliPublicText(self.context, origin, platform)
 
             operations = self.path.with_name("ffa-external-operations.db")
             interaction_settings = InteractionSettings(self.path.with_name("ffa-external-policy.db"))

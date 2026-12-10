@@ -618,9 +618,12 @@ class TaskStore:
             """, (lease.task_id, lease.token, now, now)).fetchone()
             if parent is None:
                 return False
-            for index, (target, empty_catalog) in enumerate(items):
+            for index, (target, empty_catalog, *topic) in enumerate(items):
                 plan = {**lease.payload["exploration"], "videos_per_run": 1,
                         "batch_parent": lease.task_id, "batch_target": target, "no_public_track": empty_catalog}
+                if topic:
+                    plan["topic"] = topic[0]
+                    plan.pop("topics", None)
                 seed = {**lease.payload, "target": target, "exploration": plan}
                 body = json.dumps(seed, sort_keys=True, allow_nan=False)
                 db.execute("""

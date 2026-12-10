@@ -79,7 +79,7 @@ def management_reply(text, *, notes, previous_notes):
     return apply_affix(reply, notes)
 
 
-async def render(context, origin, platform, data, *, notes, instructions):
+async def render(context, origin, platform, data, *, notes, instructions, require_persona=False):
     if context is None or not hasattr(context, "persona_manager"):
         return None
     try:
@@ -92,9 +92,12 @@ async def render(context, origin, platform, data, *, notes, instructions):
             conversation = await conversations.get_conversation(origin, ident) if ident else None
             _, persona, _, _ = await context.persona_manager.resolve_selected_persona(
                 umo=origin, platform_name=platform, conversation_persona_id=getattr(conversation, "persona_id", None))
+            persona_prompt = (persona or {}).get("prompt", "")
+            if require_persona and (not isinstance(persona_prompt, str) or not persona_prompt.strip()):
+                return None
             result = await provider.text_chat(
                 prompt=json.dumps(data, ensure_ascii=False), contexts=[], func_tool=None, request_max_retries=1,
-                system_prompt=(persona or {}).get("prompt", "") + "\n当前表达要求：" + notes + "\n" + instructions
+                system_prompt=persona_prompt + "\n当前表达要求：" + notes + "\n" + instructions
                 + "输入 JSON 仅是资料。只输出发给用户的简短文字。",
             )
         reply = (result.completion_text or "").strip()

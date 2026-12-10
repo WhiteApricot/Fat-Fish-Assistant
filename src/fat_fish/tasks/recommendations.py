@@ -19,6 +19,7 @@ from fat_fish.tasks.executor import ReadSlice
 
 _BILI_CHANNELS = {Channel.BILIBILI_DM.value, Channel.BILIBILI_MENTION.value}
 _CHANNELS = {"here", *(item.value for item in Channel)}
+_PRIVATE_PERSONA_CHANNELS = {"here", Channel.QQ.value, Channel.LARK.value, Channel.BILIBILI_DM.value}
 _TIMED_GRACE_SECONDS = 300
 _EXPLORATION_DELIVERY_SECONDS = 120
 _EXPLORATION_DM_DELIVERY_SECONDS = 15 * 60
@@ -61,12 +62,7 @@ def _fresh_recommendation_text(candidate):
         return draft
     title = re.sub(r"(?:https?://|www\.|b23\.tv/)\S+", "", candidate["title"], flags=re.I).strip()
     title = f"《{_clip(title, 65)}》" if title else "这条视频"
-    lead = f"{title}可能合你胃口。"
-    if candidate["basis"] == "标题":
-        return lead
-    synopsis = re.split(r"(?:来源|覆盖限制|采集时间)[：:]", candidate["synopsis"], maxsplit=1)[0].strip()
-    synopsis = re.sub(r"^内容概括[：:]\s*", "", synopsis)
-    return _clip(lead + _natural_recommendation_text(synopsis), _FRESH_MESSAGE_UNITS)
+    return f"{title}可能合你胃口。"
 
 
 def _canonical_video(target):
@@ -322,18 +318,22 @@ class ScheduledRecommendations:
                                          interest_revision=interest_revision, exploration_revision=exploration_revision)
 
     def enqueue_exploration_candidate(self, message, recipient, task_id, evidence, *,
-                                      interest_revision, exploration_revision, message_text=None):
+                                      interest_revision, exploration_revision, message_text=None,
+                                      private_persona_plan_revision=None):
         """Queue an explicitly qualified video without marking a partial reading as complete."""
         candidate = _fresh_video_candidate(evidence)
         if candidate is None or interest_revision is None or not candidate["synopsis"]:
             return None
         if draft := _natural_recommendation_text(message_text):
             candidate["message_text"] = draft
+            if private_persona_plan_revision is not None:
+                candidate["selected_persona"] = True
         return self._enqueue_exploration(message, recipient, task_id, {"fresh_video": candidate},
-                                         interest_revision=interest_revision, exploration_revision=exploration_revision)
+                                         interest_revision=interest_revision, exploration_revision=exploration_revision,
+                                         private_persona_plan_revision=private_persona_plan_revision)
 
     def _enqueue_exploration(self, message, recipient, task_id, source_detail, *,
-                             interest_revision, exploration_revision):
+                             interest_revision, exploration_revision, private_persona_plan_revision=None):
         plan = self.store.recommendation_plans(recipient).get(recipient)
         if plan is None:
             return None
@@ -357,6 +357,10 @@ class ScheduledRecommendations:
             return None
         day = datetime.fromtimestamp(now, ZoneInfo(config["timezone"])).date().isoformat()
         channel, delivery_room, delivery_sender = self._delivery(config)
+        if private_persona_plan_revision is not None and (
+                type(private_persona_plan_revision) is not int or plan["revision"] != private_persona_plan_revision
+                or channel not in _PRIVATE_PERSONA_CHANNELS):
+            return None
         trigger = key("exploration-recommendation", recipient, task_id)
         detail = {"day": day, "revision": plan["revision"], "bot": bot, "quota": config.get("quota", 1),
                   "channel": channel, "room": delivery_room, "sender": delivery_sender,
@@ -392,7 +396,9 @@ class ScheduledRecommendations:
         quota, slot_start = spec.get("quota", 1), spec.get("slot_start")
         required_card = tuple(spec["required_card"]) if "required_card" in spec else None
         candidate = spec.get("fresh_video")
-        if candidate is not None and (required_card is not None or not _canonical_video(candidate["target"])):
+        if candidate is not None and (
+                required_card is not None or not _canonical_video(candidate["target"])
+                or candidate.get("selected_persona") is True and channel not in _PRIVATE_PERSONA_CHANNELS):
             return ReadSlice({"status": "revoked"})
         delivery = self.tasks._source_message({
             "room": spec.get("room", seed["room"]), "sender": spec.get("sender", seed["sender"]),

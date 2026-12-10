@@ -475,6 +475,59 @@ class DshEvidenceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("不能声称看过画面", prompt)
                 self.assertIn('"定格动画"', prompt)
 
+    async def test_recommendation_relevance_requires_the_whole_interest(self):
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.external_platform.dsh_evidence import DshEvidenceSummarizer
+
+        service = DshEvidenceSummarizer(None, model="fixture")
+        authorize = AsyncMock(return_value=True)
+        material = {"source": {"kind": "video"}, "authentication": "anonymous", "status": "partial"}
+        cases = (
+            ("逐帧动画入门教程", "这篇教程演示如何制作定格画面。",
+             "推荐判断：不符合", False),
+            ("小猫偷鱼记：一分钟定格短篇", "这是小猫偷鱼的定格动画短片。",
+             "推荐判断：符合（标题）", True),
+        )
+        for title, description, assessment, expected in cases:
+            with self.subTest(title=title):
+                document = {**material, "metadata": {"title": title}, "description": description}
+                completion = AsyncMock(return_value=f"{assessment}\n内容概括：{description}")
+                with patch.object(service, "_complete", completion):
+                    result = await service.summarize(None, document, authorize,
+                                                     assess_recommendation=True, recommendation_topic="动画小剧场")
+                self.assertIs(result["recommendation_eligible"], expected)
+                self.assertEqual(result["text"], "内容概括：" + description)
+                prompt = completion.await_args.args[1]
+                self.assertIn('"动画小剧场"', prompt)
+                self.assertIn("每个实质条件都必须有证据", prompt)
+                self.assertIn("允许同义表达，不要求出现原词", prompt)
+                self.assertIn("只沾到一个词、涉及相邻题材、顺带提及", prompt)
+                self.assertIn(title, prompt)
+
+
+    async def test_recommendation_short_intro_is_separate_and_uses_safe_voice(self):
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.external_platform.dsh_evidence import DshEvidenceSummarizer
+
+        voice = AsyncMock(return_value="轻松口语")
+        service = DshEvidenceSummarizer(None, model="fixture", public_voice=voice)
+        material = {"source": {"kind": "video"}, "authentication": "anonymous", "status": "partial",
+                    "metadata": {"title": "星轨定格动画"}, "description": "演示星轨定格动画的制作过程。"}
+        summary = "内容概括：这是一个星轨定格动画制作教程。"
+        introduction = "做星轨也能一帧一帧来，感觉你会喜欢这种小教程。"
+        completion = AsyncMock(side_effect=[
+            f"推荐判断：符合（内容资料）\n{summary}\n分享短句：{introduction}",
+            f"推荐判断：符合（内容资料）\n{summary}\n分享短句：推荐看看 https://example.com",
+        ])
+        with patch.object(service, "_complete", completion):
+            result = await service.summarize(None, material, AsyncMock(return_value=True), assess_recommendation=True)
+            self.assertEqual(result["text"], summary)
+            self.assertEqual(result["recommendation_text"], introduction)
+            self.assertIn("轻松口语", completion.await_args.args[1])
+            rejected = await service.summarize(None, material, AsyncMock(return_value=True), assess_recommendation=True)
+        self.assertTrue(rejected["recommendation_eligible"])
+        self.assertNotIn("recommendation_text", rejected)
+
     async def test_recommendation_assessment_is_opt_in_and_requires_public_content(self):
         from unittest.mock import AsyncMock, patch
         from fat_fish.external_platform.dsh_evidence import DshEvidenceSummarizer
@@ -644,7 +697,7 @@ class DshEvidenceTests(unittest.IsolatedAsyncioTestCase):
         from fat_fish.external_platform.bili_public_text import ChatCoreBiliPublicText
 
         draft = "这条教人做星轨定格动画，感觉你会想看看。"
-        model = AsyncMock(return_value=SimpleNamespace(completion_text=json.dumps({"introduction": draft})))
+        model = AsyncMock(return_value=SimpleNamespace(completion_text=draft))
         persona = SimpleNamespace(
             get_default_persona_v3=AsyncMock(return_value={"prompt": "说话轻松口语。我的孩子在休息。"}),
             resolve_selected_persona=AsyncMock(),
@@ -669,6 +722,66 @@ class DshEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("平常无需交代资料来源", kwargs["system_prompt"])
         self.assertIn("仅有标题时只讲标题已经说明的主题", kwargs["system_prompt"])
         self.assertIn("看过视频画面", kwargs["system_prompt"])
+
+    async def test_recommendation_introduction_accepts_fenced_and_legacy_wrappers(self):
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.external_platform.bili_public_text import BiliPublicText
+
+        writer = BiliPublicText()
+        candidate = {"title": "定格动画", "synopsis": "星轨逐帧制作。", "basis": "简介"}
+        draft = "这条把星轨做成了定格动画，感觉你会喜欢。"
+        structured = json.dumps({"introduction": draft}, ensure_ascii=False)
+        for model_output in (structured, json.dumps(draft), "```json\n" + structured + "\n```",
+                             "```text\n" + draft + "\n```"):
+            with self.subTest(model_output=model_output), patch.object(
+                    writer, "_complete_public", AsyncMock(return_value=model_output), create=True):
+                self.assertEqual(await writer.suggest_recommendation(None, candidate, AsyncMock()), draft)
+        for model_output, reason in (
+            (None, "runtime_no_draft"),
+            (json.dumps({"unknown": "内部材料"}), "invalid_draft"),
+            (json.dumps([{"introduction": "内部材料"}]), "invalid_draft"),
+            ("```json\n{", "invalid_draft"),
+            ("看看内部材料，链接在 [这里](https://example.com/secret)。", "filtered_draft"),
+        ):
+            with self.subTest(reason=reason), patch.object(
+                    writer, "_complete_public", AsyncMock(return_value=model_output), create=True), self.assertLogs(
+                        "fat_fish.external_platform.bili_public_text", level="INFO") as logs:
+                self.assertIsNone(await writer.suggest_recommendation(None, candidate, AsyncMock()))
+                self.assertIn(f"({reason})", logs.output[0])
+                self.assertNotIn("内部材料", logs.output[0])
+                self.assertNotIn("example.com", logs.output[0])
+
+
+    async def test_private_recommendation_uses_selected_astrbot_persona(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from fat_fish.external_platform.bili_public_text import ChatCoreBiliPublicText
+
+        origin = "qq-bot:FriendMessage:owner"
+        voice = "Selected conversation persona. Use an understated, playful voice."
+        draft = "这条用定格做流星，短短几秒还挺有意思。"
+        provider = SimpleNamespace(text_chat=AsyncMock(return_value=SimpleNamespace(completion_text=draft)))
+        manager = SimpleNamespace(resolve_selected_persona=AsyncMock(return_value=(None, {"prompt": voice}, None, None)))
+        conversations = SimpleNamespace(get_curr_conversation_id=AsyncMock(return_value="active"),
+                                        get_conversation=AsyncMock(return_value=SimpleNamespace(persona_id="selected")))
+        core = SimpleNamespace(persona_manager=manager, conversation_manager=conversations,
+                               get_using_provider_async=AsyncMock(return_value=provider))
+        writer = ChatCoreBiliPublicText(core, origin, "aiocqhttp")
+        video = {"title": "定格流星短剧", "synopsis": "用定格动画表现流星。", "basis": "简介"}
+        authorize = AsyncMock(return_value=True)
+
+        self.assertEqual(await writer.suggest_recommendation(None, video, authorize, private=True), draft)
+        manager.resolve_selected_persona.assert_awaited_once_with(
+            umo=origin, platform_name="aiocqhttp", conversation_persona_id="selected")
+        request = provider.text_chat.await_args.kwargs
+        self.assertIn(voice, request["system_prompt"])
+        self.assertNotIn(voice, request["prompt"])
+        self.assertEqual(request["contexts"], [])
+        self.assertIsNone(request["func_tool"])
+
+        manager.resolve_selected_persona.return_value = (None, {"prompt": ""}, None, None)
+        self.assertIsNone(await writer.suggest_recommendation(None, video, authorize, private=True))
+        provider.text_chat.assert_awaited_once()
 
     async def test_recommendation_introduction_requires_bounded_plain_text(self):
         from unittest.mock import AsyncMock, patch

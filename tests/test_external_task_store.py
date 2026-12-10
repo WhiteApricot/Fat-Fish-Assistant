@@ -1116,20 +1116,23 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
         room = Conversation(provider, "bot", ChatKind.PRIVATE, "owner", "default")
         event = MessageEvent(room, Account(provider, "owner"), "batch", 0, "")
         runtime = SimpleNamespace(authorize=lambda _: SimpleNamespace(role=Role.OWNER, principal_id="owner"))
+        topic_a, topic_b = "定格动画小剧场", "开源硬件总线"
         config = {"global_features": {"webresearch": True}, "external_interests": {
-            "user": {"owner": {"enabled": True, "revision": 7, "topics": {"定格动画小剧场": {}}}},
+            "user": {"owner": {"enabled": True, "revision": 7, "topics": {topic_a: {}, topic_b: {}}}},
             "bot": {"42": {"enabled": True, "revision": 3, "topics": {"公开主题": {}}}},
         }}
         urls = tuple("https://www.bilibili.com/video/" + native
                      for native in ("BV11TCgz8EFb", "BV1i24P6rEmt", "BV1QUW46oEHM"))
         delivered = "https://www.bilibili.com/video/BV1FAke00000"
         pending = "https://www.bilibili.com/video/BV1FAke00001"
-        items = [{"url": url, "title": "合成候选", "duration": "45:00"}
-                 for url in (delivered, pending, urls[0], urls[0] + "/", *urls[1:])]
-        search = AsyncMock(return_value={"status": "candidates", "items": items})
+        rows = {topic_a: (delivered, pending, urls[0], urls[0] + "/", urls[1]), topic_b: (urls[0], urls[2])}
+        search = AsyncMock(side_effect=lambda topic: {"status": "candidates", "items": [
+            {"url": url, "title": "合成候选", "duration": "45:00"} for url in rows[topic]
+        ]})
         discovery = AsyncMock()
         choices = AsyncMock()
         single_choice = AsyncMock()
+        summarize = AsyncMock(return_value={"status": "generated"})
 
         async def read_video(url, **kwargs):
             kind = ("complete", "partial", "unavailable")[urls.index(url)]
@@ -1146,15 +1149,24 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             memory = AsyncMock(return_value="accepted")
             tasks = OwnerReadTasks(Path(root) / "queue.db", lambda: runtime, lambda: config,
                                    summarizer=SimpleNamespace(choose=single_choice, choose_many=choices,
-                                                              summarize=AsyncMock(return_value={"status": "generated"})),
+                                                              summarize=summarize),
                                    memory_handoff=memory)
+            tasks.recommendations = SimpleNamespace()
             now = [100]
             tasks.store.clock = lambda: now[0]
             token = tasks.store.claim_recommendation("owner", delivered)
             tasks.store.settle_recommendation("owner", delivered, token, submitted=True)
             tasks.store.claim_recommendation("owner", pending)
             ident = tasks.submit_exploration(event, "owner", deliver_on_complete=True)
-            for _ in range(14):
+            for _ in range(2):
+                self.assertTrue(await tasks.scheduler.executor.run_once())
+            saved = tasks.store.claim(10)
+            searched_topics = [call.args[0] for call in search.await_args_list]
+            self.assertCountEqual(searched_topics, (topic_a, topic_b))
+            order = (urls[0], urls[2], urls[1]) if searched_topics[0] == topic_a else urls
+            self.assertEqual(tuple(row[0] for row in saved.checkpoint["batch_selection"]), order)
+            self.assertTrue(tasks.store.finish(saved, state="queued", document=saved.checkpoint))
+            for _ in range(12):
                 await tasks.scheduler.executor.run_once()
             now[0] += 6
             self.assertTrue(await tasks.scheduler.executor.run_once())
@@ -1165,13 +1177,33 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([item["status"] for item in result["items"]], ["complete", "partial"])
             self.assertTrue(result["recommendation_review"])
             self.assertNotIn("https://", PlatformGateway._format_bili_task_status(current))
-            self.assertCountEqual([call.args[0] for call in reader.await_args_list], urls)
-            search.assert_awaited_once_with("定格动画小剧场")
+            self.assertCountEqual(tuple(call.args[0] for call in reader.await_args_list), order)
+            topic_by_video = {call.args[1]["source"]["url"]: call.kwargs.get("recommendation_topic")
+                              for call in summarize.await_args_list}
+            self.assertEqual(topic_by_video, {urls[0]: searched_topics[0], urls[1]: topic_a})
             discovery.assert_not_awaited()
             probe.assert_not_awaited()
             choices.assert_not_awaited()
             single_choice.assert_not_awaited()
             memory.assert_awaited_once()
+
+    async def test_owner_exploration_rotates_topics_and_stops_after_a_platform_limit(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        topics = OwnerReadTasks._owner_round_topics(("甲主题", "乙主题", "丙主题", "甲主题"), 2, 2)
+        self.assertEqual(topics, ("丙主题", "甲主题"))
+        plan = {"kind": "owner", "topic": topics[0], "topics": topics, "videos_per_run": 2}
+        handler = SimpleNamespace()
+        lease = SimpleNamespace(payload={"exploration": plan})
+        limited = {"status": "unavailable", "error": "rate_limited", "reason": "B 站暂时限制搜索"}
+        search = AsyncMock(return_value=limited)
+        with patch("fat_fish.tasks.owner_reads.search_videos", search):
+            result = await OwnerReadTasks._owner_candidate_slice(handler, lease, {}, AsyncMock(return_value=True))
+        self.assertTrue(result.failed)
+        self.assertEqual(result.document, limited)
+        search.assert_awaited_once_with("丙主题")
 
     async def test_owner_context_keeps_verified_title_when_subtitles_and_samples_are_missing(self):
         from types import SimpleNamespace
@@ -1474,10 +1506,12 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                     tempfile.TemporaryDirectory() as root, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}), \
                     patch("fat_fish.tasks.owner_reads.bilibili_read.read_target",
                           AsyncMock(return_value=json.dumps(evidence))):
+                prepared = "This little animation might be right up your alley."
                 model = SimpleNamespace(choose=AsyncMock(), summarize=AsyncMock(return_value={
                     "status": "generated", "text": "A short film about animation.", "recommendation_eligible": eligible,
+                    "recommendation_text": prepared,
                 }))
-                draft = AsyncMock(return_value="I think you might like this little animation.")
+                draft = AsyncMock(return_value="I think you might like this little animation." if coverage == "complete" else None)
                 memory = AsyncMock(return_value="accepted")
                 offer = Mock(return_value=None)
                 tasks = OwnerReadTasks(Path(root) / "tasks.db", lambda: runtime, lambda: config,
@@ -1505,7 +1539,8 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((origin.conversation, principal, source_task), (room, "owner", task))
                     self.assertEqual(completed["source"]["url"], url)
                     self.assertEqual(completed["status"], coverage)
-                    self.assertEqual(offer.call_args.kwargs["message_text"], draft.return_value)
+                    self.assertEqual(offer.call_args.kwargs["message_text"], draft.return_value or prepared)
+                    self.assertNotIn("recommendation_text", completed["summary"])
                 else:
                     draft.assert_not_awaited()
                     offer.assert_not_called()

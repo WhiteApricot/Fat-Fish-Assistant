@@ -223,22 +223,51 @@ class TimedRecommendationTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(draft.encode("utf-16-le")), 250)
         self.assertLess(len((draft + "\n" + self.target).encode("utf-16-le")), 600)
 
+    async def test_private_persona_draft_is_fenced_by_exact_private_delivery_plan(self):
+        public_dispatch = AsyncMock(return_value="submitted")
+        service = self.configure("here", dispatch=public_dispatch)
+        options = {"interest_revision": 1, "exploration_revision": None,
+                   "message_text": "这条动画的转场你说不定会喜欢。"}
+
+        def revision():
+            return service.configure(self.source, self.recipient, ("status",))["revision"]
+
+        candidate = self.partial_candidate()
+        self.assertIsNone(service.enqueue_exploration_candidate(
+            self.source, self.recipient, "stale", candidate, **options,
+            private_persona_plan_revision=revision() + 1))
+        self.assertIsNotNone(service.enqueue_exploration_candidate(
+            self.source, self.recipient, "valid-private", candidate, **options,
+            private_persona_plan_revision=revision()))
+        with self.store.transaction() as db:
+            selected = db.execute("""SELECT json_extract(payload,'$.recommendation.fresh_video.selected_persona')
+                                    FROM external_read_task WHERE state='queued'""").fetchone()
+        self.assertEqual(tuple(selected), (1,))
+        service.configure(self.source, self.recipient,
+                          ("at", "Asia/Taipei", "09:30", "2026-12-09T12:00:00+08:00", "bilibili_mention"))
+        self.assertIsNone(service.enqueue_exploration_candidate(
+            self.source, self.recipient, "public", candidate, **options,
+            private_persona_plan_revision=revision()))
+        self.assertTrue(await self.tasks.scheduler.executor.run_once())
+        self.runtime.send.assert_not_awaited()
+        public_dispatch.assert_not_awaited()
+
     async def test_fresh_candidate_stages_bili_dm_without_inventing_a_reading_card(self):
         async def dispatch(runtime, message, recipient, token, channel, *, authorize):
             self.assertTrue(authorize())
             offer = self.store.share_offer(token, recipient, scheduled_channel=channel)
             self.assertEqual(offer["evidence"], {"bot": "42", "fresh_video": True, "scheduled_channel": channel})
             self.assertEqual(offer["target"], self.target)
-            self.assertIn("《无配音的动画短片》可能合你胃口。", offer["delivery_text"])
-            self.assertNotIn("example.com", offer["delivery_text"])
-            self.assertTrue(offer["delivery_text"].endswith(self.target))
+            self.assertEqual(offer["delivery_text"], "《无配音的动画短片》可能合你胃口。\n" + self.target)
             self.assertTrue(self.store.claim_share(token, recipient, channel, "receiver", scheduled=True))
             return "unknown"
 
         publisher = AsyncMock(side_effect=dispatch)
         service = self.configure("bilibili_dm", dispatch=publisher)
+        candidate = self.partial_candidate()
+        candidate["summary"]["text"] = "存在相关性，但证据未充分覆盖视频内容。"
         self.assertIsNotNone(service.enqueue_exploration_candidate(
-            self.source, self.recipient, "fresh-bili", self.partial_candidate(),
+            self.source, self.recipient, "fresh-bili", candidate,
             interest_revision=1, exploration_revision=None, message_text="额外链接 https://example.com"))
         self.assertTrue(await self.tasks.scheduler.executor.run_once())
         publisher.assert_awaited_once()
