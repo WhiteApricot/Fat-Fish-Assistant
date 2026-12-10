@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 from fat_fish.external_platform.authorization_expiry import parse_expiry
 from fat_fish.communication.model import Capability, ChatKind, NotSubmitted, Outgoing, key
+from fat_fish.external_platform.bili_dm_reply import whale_private_send_delay
 from fat_fish.external_platform.bili_plain_text import bili_plain_text
 from fat_fish.external_platform.policy import Channel
 from fat_fish.external_platform.share import ShareDispatch
@@ -20,7 +21,9 @@ _BILI_CHANNELS = {Channel.BILIBILI_DM.value, Channel.BILIBILI_MENTION.value}
 _CHANNELS = {"here", *(item.value for item in Channel)}
 _TIMED_GRACE_SECONDS = 300
 _EXPLORATION_DELIVERY_SECONDS = 120
+_EXPLORATION_DM_DELIVERY_SECONDS = 15 * 60
 _MAX_DAILY_RECOMMENDATIONS = 10
+_FRESH_MESSAGE_UNITS = 125
 
 
 def recommendation_evidence(bot, evidence):
@@ -28,21 +31,42 @@ def recommendation_evidence(bot, evidence):
             "revision": evidence.revision, "card_id": evidence.card_id, "card_version": evidence.card_version}
 
 
-def _synopsis_lead(basis):
-    return f"推荐理由（依据{basis}）：" if basis == "标题" else f"内容概括（依据{basis}）："
+def _clip(text, units):
+    encoded = " ".join(text.split()).encode("utf-16-le", errors="ignore")
+    if len(encoded) <= 2 * units:
+        return encoded.decode("utf-16-le")
+    return encoded[:2 * (units - 1)].decode("utf-16-le", errors="ignore").rstrip() + "…"
 
 
-def _bounded_dm_text(receipt, target, synopsis, *, basis="公开字幕"):
-    def clip(text, units):
-        encoded = " ".join(text.split()).encode("utf-16-le", errors="ignore")
-        if len(encoded) <= 2 * units:
-            return encoded.decode("utf-16-le")
-        return encoded[:2 * (units - 1)].decode("utf-16-le", errors="ignore").rstrip() + "…"
-
-    lines = [clip(receipt.partition("\n")[0], 95)]
+def _bounded_dm_text(receipt, target, synopsis):
+    lines = [_clip(receipt.partition("\n")[0], 95)]
     if synopsis:
-        lines.append(clip(_synopsis_lead(basis) + synopsis, 145))
+        lines.append(_clip("内容概括（依据公开字幕）：" + synopsis, 145))
     return "\n".join((*lines, target))
+
+
+def _natural_recommendation_text(value):
+    if not isinstance(value, str) or len(value) > 1000 or contains_secret(value):
+        return ""
+    text = " ".join(bili_plain_text(value).split())
+    if re.search(r"(?:https?://|www\.|b23\.tv/)", text, re.I):
+        return ""
+    if re.match(r"^(?:【系统】|B 站视频推荐|推荐理由|内容概括|覆盖限制|来源[：:])", text):
+        return ""
+    return _clip(text, _FRESH_MESSAGE_UNITS)
+
+
+def _fresh_recommendation_text(candidate):
+    if draft := candidate.get("message_text"):
+        return draft
+    title = re.sub(r"(?:https?://|www\.|b23\.tv/)\S+", "", candidate["title"], flags=re.I).strip()
+    title = f"《{_clip(title, 65)}》" if title else "这条视频"
+    lead = f"{title}可能合你胃口。"
+    if candidate["basis"] == "标题":
+        return lead
+    synopsis = re.split(r"(?:来源|覆盖限制|采集时间)[：:]", candidate["synopsis"], maxsplit=1)[0].strip()
+    synopsis = re.sub(r"^内容概括[：:]\s*", "", synopsis)
+    return _clip(lead + _natural_recommendation_text(synopsis), _FRESH_MESSAGE_UNITS)
 
 
 def _canonical_video(target):
@@ -99,8 +123,7 @@ async def _deliver_fresh_video(store, recipient, candidate, authorize, deliver, 
     async def allowed():
         return await asyncio.to_thread(authorize)
 
-    receipt = "\n".join((f"B 站视频推荐 · {candidate['title']}",
-                         _synopsis_lead(candidate["basis"]) + candidate["synopsis"], target))
+    receipt = f"{_fresh_recommendation_text(candidate)}\n{target}"
     status = await deliver(receipt, token, allowed, None, None) if await allowed() else "not_submitted"
     if status in {"submitted", "not_submitted"}:
         await asyncio.to_thread(store.settle_recommendation, recipient, target, token,
@@ -165,6 +188,7 @@ class ScheduledRecommendations:
         self.memory = memory
         self.authorized = authorized
         self.dispatch_external = dispatch_external
+        self._bili_dm_dispatch_lock = asyncio.Lock()
 
     def configure(self, message, recipient, args):
         source = message.conversation
@@ -298,11 +322,13 @@ class ScheduledRecommendations:
                                          interest_revision=interest_revision, exploration_revision=exploration_revision)
 
     def enqueue_exploration_candidate(self, message, recipient, task_id, evidence, *,
-                                      interest_revision, exploration_revision):
+                                      interest_revision, exploration_revision, message_text=None):
         """Queue an explicitly qualified video without marking a partial reading as complete."""
         candidate = _fresh_video_candidate(evidence)
         if candidate is None or interest_revision is None or not candidate["synopsis"]:
             return None
+        if draft := _natural_recommendation_text(message_text):
+            candidate["message_text"] = draft
         return self._enqueue_exploration(message, recipient, task_id, {"fresh_video": candidate},
                                          interest_revision=interest_revision, exploration_revision=exploration_revision)
 
@@ -342,10 +368,20 @@ class ScheduledRecommendations:
         source = self.tasks._source_message(seed)
         if not self.authorized(self.tasks.runtime(), source, recipient):
             return None
+        delivery_seconds = (_EXPLORATION_DM_DELIVERY_SECONDS if channel == Channel.BILIBILI_DM.value
+                            else _EXPLORATION_DELIVERY_SECONDS)
         return self.store.submit(self.tasks.namespace(source, recipient), trigger, seed,
-                                 priority=2, expires=min(config["expires"], now + _EXPLORATION_DELIVERY_SECONDS))
+                                 priority=2, expires=min(config["expires"], now + delivery_seconds))
 
     async def run(self, lease):
+        if lease.payload["recommendation"].get("channel") != Channel.BILIBILI_DM.value:
+            return await self._run(lease)
+        if self._bili_dm_dispatch_lock.locked():
+            return ReadSlice({"status": "waiting", "reason": "正在发送上一条 B 站私信。"}, resume_after=5)
+        async with self._bili_dm_dispatch_lock:
+            return await self._run(lease)
+
+    async def _run(self, lease):
         seed = lease.payload
         message = self.tasks._source_message(seed)
         runtime = self.tasks.runtime()
@@ -440,6 +476,15 @@ class ScheduledRecommendations:
         if await asyncio.to_thread(self.store.recommendation_day_reserved, recipient, day,
                                    quota=quota, slot_start=slot_start):
             return ReadSlice({"status": "quota_reserved"})
+        if channel == Channel.BILIBILI_DM.value:
+            try:
+                delay = await asyncio.to_thread(whale_private_send_delay, self.store.clock())
+            except (OSError, ValueError):
+                return ReadSlice({"status": "waiting", "reason": "暂时无法核对 B 站私信的发送间隔。"},
+                                 resume_after=30)
+            if delay > 0:
+                return ReadSlice({"status": "waiting", "reason": "正在等待 B 站私信的发送间隔。"},
+                                 resume_after=max(1, delay))
         revision, topics = await asyncio.to_thread(snapshot)
         external = channel in _BILI_CHANNELS
         if external and self.dispatch_external is None:
@@ -466,7 +511,7 @@ class ScheduledRecommendations:
             if external:
                 if candidate is not None:
                     target = candidate["target"]
-                    text = _bounded_dm_text(receipt, target, candidate["synopsis"], basis=candidate["basis"])
+                    text = receipt
                     origin = {"bot": bot, "fresh_video": True}
                 else:
                     target = evidence.source_ref

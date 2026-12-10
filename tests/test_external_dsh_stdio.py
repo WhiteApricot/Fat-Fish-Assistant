@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import tempfile
@@ -636,6 +637,59 @@ class DshEvidenceTests(unittest.IsolatedAsyncioTestCase):
         allowed.return_value = False
         self.assertIsNone(await writer.suggest_reply(None, candidate, allowed))
         self.assertEqual(model.await_count, 3)
+
+    async def test_chat_core_recommendation_uses_style_and_only_the_minimized_evidence(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from fat_fish.external_platform.bili_public_text import ChatCoreBiliPublicText
+
+        draft = "这条教人做星轨定格动画，感觉你会想看看。"
+        model = AsyncMock(return_value=SimpleNamespace(completion_text=json.dumps({"introduction": draft})))
+        persona = SimpleNamespace(
+            get_default_persona_v3=AsyncMock(return_value={"prompt": "说话轻松口语。我的孩子在休息。"}),
+            resolve_selected_persona=AsyncMock(),
+        )
+        context = SimpleNamespace(
+            persona_manager=persona, get_using_provider_async=AsyncMock(return_value=SimpleNamespace(text_chat=model)),
+        )
+        writer = ChatCoreBiliPublicText(context, "verified-origin")
+        target = "https://www.bilibili.com/video/BV11TCgz8EFb"
+        evidence = {"target": target, "title": "制作星轨定格动画",
+                    "synopsis": "标题提到制作星轨定格动画。" + target,
+                    "basis": "标题", "private_history": "私聊账户详情"}
+        authorize = AsyncMock(return_value=True)
+        self.assertEqual(await writer.suggest_recommendation(None, evidence, authorize), draft)
+        persona.resolve_selected_persona.assert_not_awaited()
+        context.get_using_provider_async.assert_awaited_once_with("verified-origin")
+        kwargs = model.await_args.kwargs
+        self.assertEqual(kwargs["contexts"], [])
+        self.assertIsNone(kwargs["func_tool"])
+        self.assertEqual(json.loads(kwargs["prompt"]), {"title": evidence["title"],
+                         "synopsis": "标题提到制作星轨定格动画。", "basis": "标题", "tone_reference": "轻松口语"})
+        self.assertIn("平常无需交代资料来源", kwargs["system_prompt"])
+        self.assertIn("仅有标题时只讲标题已经说明的主题", kwargs["system_prompt"])
+        self.assertIn("看过视频画面", kwargs["system_prompt"])
+
+    async def test_recommendation_introduction_requires_bounded_plain_text(self):
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.external_platform.bili_public_text import BiliPublicText
+
+        writer = BiliPublicText()
+        authorize = AsyncMock(return_value=True)
+        candidate = {"title": "定格动画", "synopsis": "简介写的是星轨逐帧制作。",
+                     "basis": "简介、评论样本"}
+        for text in ("网址是 example.com。", "看 h\u200bttps://example.org", "找＠某某", "内容概括：星轨。",
+                     "看看 sk-abcdefghijklmnop", "哈" * 131, "。"):
+            with self.subTest(text=text), patch.object(writer, "_complete_public", AsyncMock(
+                    return_value=json.dumps({"introduction": text}, ensure_ascii=False)), create=True):
+                self.assertIsNone(await writer.suggest_recommendation(None, candidate, authorize))
+        complete = AsyncMock(return_value=json.dumps({"introduction": "这条的简介说，要把星轨一帧一帧做出来。"}))
+        with patch.object(writer, "_complete_public", complete, create=True):
+            self.assertIsNone(await writer.suggest_recommendation(None, {**candidate, "basis": "不明来源"}, authorize))
+            complete.assert_not_awaited()
+            self.assertIn("一帧一帧", await writer.suggest_recommendation(None, candidate, authorize))
+            complete.assert_awaited_once()
+
 
     async def test_unavailable_reply_reports_shape_or_runtime_without_logging_content(self):
         from unittest.mock import AsyncMock, patch

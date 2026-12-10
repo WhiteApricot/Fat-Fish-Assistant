@@ -1109,6 +1109,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import AsyncMock, patch
         from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
         from fat_fish.core.identity import Role
+        from fat_fish.gateway.platform_gateway import PlatformGateway
         from fat_fish.tasks.owner_reads import OwnerReadTasks
 
         provider = ProviderId("qq", "test")
@@ -1162,6 +1163,8 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             result = current["result"]
             self.assertEqual((result["status"], result["attempted"]), ("batch_complete", 3))
             self.assertEqual([item["status"] for item in result["items"]], ["complete", "partial"])
+            self.assertTrue(result["recommendation_review"])
+            self.assertNotIn("https://", PlatformGateway._format_bili_task_status(current))
             self.assertCountEqual([call.args[0] for call in reader.await_args_list], urls)
             search.assert_awaited_once_with("定格动画小剧场")
             discovery.assert_not_awaited()
@@ -1466,23 +1469,25 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             evidence = {"source": {"url": url, "kind": "video", "native_id": "BV11TCgz8EFb"},
                         "status": coverage, "authentication": "anonymous",
                         "reading_mode": "public_subtitles" if coverage == "complete" else "public_context_sample",
-                        "text": "Public sample"}
+                        "metadata": {"title": "A public short film"}, "text": "Public sample"}
             with self.subTest(enabled=enabled, coverage=coverage, eligible=eligible), \
                     tempfile.TemporaryDirectory() as root, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}), \
                     patch("fat_fish.tasks.owner_reads.bilibili_read.read_target",
                           AsyncMock(return_value=json.dumps(evidence))):
                 model = SimpleNamespace(choose=AsyncMock(), summarize=AsyncMock(return_value={
-                    "status": "generated", "recommendation_eligible": eligible,
+                    "status": "generated", "text": "A short film about animation.", "recommendation_eligible": eligible,
                 }))
+                draft = AsyncMock(return_value="I think you might like this little animation.")
                 memory = AsyncMock(return_value="accepted")
                 offer = Mock(return_value=None)
                 tasks = OwnerReadTasks(Path(root) / "tasks.db", lambda: runtime, lambda: config,
-                                       summarizer=model, memory_handoff=memory)
+                                       summarizer=model, memory_handoff=memory,
+                                       public_text=lambda _: SimpleNamespace(suggest_recommendation=draft))
                 tasks.recommendations = SimpleNamespace(enqueue_exploration_candidate=offer)
                 tasks._learn_from_reading = AsyncMock()
                 task = tasks.submit_exploration(event, "owner", url, deliver_on_complete=enabled)
                 expected = enabled and eligible
-                for _ in range(2 + expected + (coverage == "complete")):
+                for _ in range(2 + 2 * expected + (coverage == "complete")):
                     self.assertTrue(await tasks.scheduler.executor.run_once())
                 result = tasks.status(event, "owner", task)["result"]
                 self.assertEqual(result["status"], coverage)
@@ -1494,12 +1499,15 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("experience", result)
                     memory.assert_not_awaited()
                 if expected:
+                    draft.assert_awaited_once()
                     offer.assert_called_once()
                     origin, principal, source_task, completed = offer.call_args.args
                     self.assertEqual((origin.conversation, principal, source_task), (room, "owner", task))
                     self.assertEqual(completed["source"]["url"], url)
                     self.assertEqual(completed["status"], coverage)
+                    self.assertEqual(offer.call_args.kwargs["message_text"], draft.return_value)
                 else:
+                    draft.assert_not_awaited()
                     offer.assert_not_called()
 
     async def test_multipart_public_subtitles_resume_and_require_verified_parts_before_memory(self):

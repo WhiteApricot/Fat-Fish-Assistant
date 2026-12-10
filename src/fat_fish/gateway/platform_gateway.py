@@ -460,6 +460,11 @@ class PlatformGateway:
 
         if kind == "batch_complete":
             items = result.get("items", [])[:6]
+            if result.get("recommendation_review"):
+                relevant = sum((item.get("summary") or {}).get("recommendation_eligible") is True for item in items)
+                if not relevant:
+                    return "本轮探索结束，没有找到能确认符合你兴趣的候选。"
+                return f"本轮探索找到 {relevant} 条符合你兴趣的候选。推荐请在你设置的渠道查看。"
             complete = sum(item.get("status") == "complete" for item in items)
             partial = sum(item.get("status") == "partial" for item in items)
             attempted = result.get("attempted", 0)

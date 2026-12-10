@@ -1,5 +1,6 @@
 from datetime import datetime
 from hashlib import sha256
+import json
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -9,10 +10,11 @@ from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
 from fat_fish.communication.model import Account, Capability, ChatKind, Conversation, MessageEvent, ProviderId, key
+from fat_fish.external_platform.bili_dm_reply import whale_private_send_delay
 from fat_fish.external_platform.policy import Admission
 from fat_fish.external_platform.share import ShareDispatch
 from fat_fish.tasks.owner_reads import OwnerReadTasks
-from fat_fish.tasks.recommendations import ScheduledRecommendations
+from fat_fish.tasks.recommendations import ScheduledRecommendations, _natural_recommendation_text
 from fat_fish.tasks.store import TaskStore
 
 
@@ -171,12 +173,13 @@ class TimedRecommendationTests(unittest.IsolatedAsyncioTestCase):
         for offset, task in enumerate(("fresh", "again")):
             self.now += offset * 86400
             self.assertIsNotNone(service.enqueue_exploration_candidate(
-                self.source, self.recipient, task, candidate, interest_revision=1, exploration_revision=None))
+                self.source, self.recipient, task, candidate, interest_revision=1, exploration_revision=None,
+                message_text="这条动画的转场有人夸得很有意思，感觉你会喜欢。"))
             self.assertTrue(await self.tasks.scheduler.executor.run_once())
         self.runtime.send.assert_awaited_once()
         actor, room, body, _ = self.runtime.send.await_args.args
         self.assertEqual((actor, room), (self.lark_actor, self.lark_room))
-        self.assertIn("内容概括（依据简介、评论样本）", body.text)
+        self.assertEqual(body.text, "这条动画的转场有人夸得很有意思，感觉你会喜欢。\n" + self.target)
         self.assertIn(self.target, body.text)
         self.assertNotIn("已读", body.text)
         self.bridge.recommend_read_experiences.assert_not_awaited()
@@ -210,8 +213,15 @@ class TimedRecommendationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.tasks.scheduler.executor.run_once())
         self.runtime.send.assert_awaited_once()
         body = self.runtime.send.await_args.args[2].text
-        self.assertIn("推荐理由（依据标题）", body)
+        self.assertIn("《定格动画的灯光布置》可能合你胃口。", body)
         self.assertNotIn("内容概括", body)
+
+    def test_fresh_recommendation_bounded_for_mixed_text_and_emoji(self):
+        draft = _natural_recommendation_text("这条 Gradient animation 真的很好玩！🐋 " * 20)
+        self.assertIn("Gradient animation", draft)
+        self.assertTrue(draft.endswith("…"))
+        self.assertLessEqual(len(draft.encode("utf-16-le")), 250)
+        self.assertLess(len((draft + "\n" + self.target).encode("utf-16-le")), 600)
 
     async def test_fresh_candidate_stages_bili_dm_without_inventing_a_reading_card(self):
         async def dispatch(runtime, message, recipient, token, channel, *, authorize):
@@ -219,7 +229,9 @@ class TimedRecommendationTests(unittest.IsolatedAsyncioTestCase):
             offer = self.store.share_offer(token, recipient, scheduled_channel=channel)
             self.assertEqual(offer["evidence"], {"bot": "42", "fresh_video": True, "scheduled_channel": channel})
             self.assertEqual(offer["target"], self.target)
-            self.assertIn("内容概括（依据简介、评论样本）", offer["delivery_text"])
+            self.assertIn("《无配音的动画短片》可能合你胃口。", offer["delivery_text"])
+            self.assertNotIn("example.com", offer["delivery_text"])
+            self.assertTrue(offer["delivery_text"].endswith(self.target))
             self.assertTrue(self.store.claim_share(token, recipient, channel, "receiver", scheduled=True))
             return "unknown"
 
@@ -227,7 +239,7 @@ class TimedRecommendationTests(unittest.IsolatedAsyncioTestCase):
         service = self.configure("bilibili_dm", dispatch=publisher)
         self.assertIsNotNone(service.enqueue_exploration_candidate(
             self.source, self.recipient, "fresh-bili", self.partial_candidate(),
-            interest_revision=1, exploration_revision=None))
+            interest_revision=1, exploration_revision=None, message_text="额外链接 https://example.com"))
         self.assertTrue(await self.tasks.scheduler.executor.run_once())
         publisher.assert_awaited_once()
         self.runtime.send.assert_not_awaited()
@@ -264,6 +276,52 @@ class TimedRecommendationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(await self.tasks.scheduler.executor.run_once())
         self.runtime.send.assert_not_awaited()
         self.bridge.recommend_read_experiences.assert_not_awaited()
+
+    async def test_exploration_bili_dm_defers_before_claim_and_sends_distinct_videos_at_configured_gap(self):
+        profile = self.root / "bili-profile"
+        traffic = profile / ".bili-ai" / "traffic-state.json"
+        traffic.parent.mkdir(parents=True)
+        config = profile / "dsh" / "bili-whale.config.json"
+        config.parent.mkdir()
+        config.write_text(json.dumps({"risk": {"dmGapSec": 75}}), encoding="utf-8")
+        self.enterContext(patch.dict("os.environ", {"FFA_BILI_WHALE_PROFILE_DIR": str(profile)}))
+        submitted = []
+
+        def traffic_write(stamp):
+            traffic.write_text(json.dumps({"accounts": {"earlier": {"lastWrite": (stamp - 300) * 1000},
+                                                         "most-recent": {"lastWrite": stamp * 1000}}}),
+                               encoding="utf-8")
+
+        async def dispatch(runtime, message, recipient, token, channel, *, authorize):
+            self.assertTrue(authorize())
+            offer = self.store.share_offer(token, recipient, scheduled_channel=channel)
+            submitted.append((self.now, offer["target"]))
+            traffic_write(self.now)
+            return "submitted"
+
+        service = self.configure("bilibili_dm", dispatch=dispatch)
+        service.configure(self.source, self.recipient,
+                          ("at", "Asia/Taipei", "09:30", "2026-12-09T12:00:00+08:00", "bilibili_dm", "3"))
+        traffic_write(self.now - 5)
+        self.assertEqual(whale_private_send_delay(self.now, profile), 70)
+        video_ids = ("BV11TCgz8EFb", "BV19RkDzdERE", "BV15ey8zqEiS")
+        for native_id in video_ids:
+            candidate = self.partial_candidate()
+            candidate["source"].update(native_id=native_id, url=f"https://www.bilibili.com/video/{native_id}")
+            self.assertIsNotNone(service.enqueue_exploration_candidate(
+                self.source, self.recipient, native_id, candidate, interest_revision=1, exploration_revision=None))
+        for _ in video_ids:
+            self.assertTrue(await self.tasks.scheduler.executor.run_once())
+        self.assertEqual(submitted, [])
+        self.assertFalse(self.store.recommendation_exclusions(self.recipient))
+        self.now += 70
+        for step in range(3):
+            for _ in range(3 - step):
+                self.assertTrue(await self.tasks.scheduler.executor.run_once())
+            self.assertEqual(len(submitted), step + 1)
+            self.now += 75
+        self.assertEqual({url.rsplit("/", 1)[1] for _, url in submitted}, set(video_ids))
+        self.assertEqual(submitted[-1][0] - submitted[0][0], 150)
 
     async def test_timed_recommendation_unknown_bili_route_never_falls_back_or_retries(self):
         selected = []

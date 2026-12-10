@@ -1018,6 +1018,7 @@ class OwnerReadTasks:
             if any(state in {"queued", "leased", "cancelling"} for state, _ in outcomes):
                 return ReadSlice(checkpoint, resume_after=5)
             return ReadSlice({"status": "batch_complete", "attempted": len(outcomes),
+                              "recommendation_review": bool(plan.get("deliver_on_complete")),
                               "items": [item for state, item in outcomes
                                         if state == "succeeded" and item.get("status") in {"complete", "partial"}]})
         if "subtitle_parts_pending" in checkpoint:
@@ -1528,9 +1529,20 @@ class OwnerReadTasks:
                 if (plan and plan.get("kind") == "owner" and plan.get("deliver_on_complete")
                         and self.recommendations is not None
                         and await asyncio.to_thread(self.store.authorizes_effect, lease)):
+                    render = getattr(public_writer, "suggest_recommendation", None) if self.public_text is not None else None
+                    if callable(render) and "recommendation_draft" not in checkpoint:
+                        from fat_fish.tasks.recommendations import _fresh_video_candidate
+
+                        candidate = _fresh_video_candidate(evidence)
+                        if candidate is not None:
+                            draft = await render(session_scope, candidate, can_read)
+                            if not await can_read():
+                                raise PermissionError("Owner external read grant changed")
+                            return ReadSlice({**checkpoint, "recommendation_draft": draft}, resume_after=0)
                     await asyncio.to_thread(self.recommendations.enqueue_exploration_candidate,
                                             message, seed["principal"], lease.task_id, evidence,
-                                            interest_revision=plan["revision"], exploration_revision=plan.get("schedule"))
+                                            interest_revision=plan["revision"], exploration_revision=plan.get("schedule"),
+                                            message_text=checkpoint.get("recommendation_draft"))
             else:
                 result = checkpoint["summary_evidence"]
                 if not permits_summary_evidence(result):

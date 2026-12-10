@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import math
+import os
 from pathlib import Path
 import re
 
@@ -16,6 +17,49 @@ _PINNED_DEFAULT_DM_GAP_SECONDS = 60
 logger = logging.getLogger(__name__)
 
 
+def _reply_gap_seconds(profile):
+    # Match the pinned traffic.mjs configuration path and default for the independent profile.
+    try:
+        raw = json.loads((profile / "dsh" / "bili-whale.config.json").read_text(encoding="utf-8"))
+        value = raw.get("risk", {}).get("dmGapSec", _PINNED_DEFAULT_DM_GAP_SECONDS)
+        seconds = float(value or 0)  # The fixed tool's Number() treats null and empty strings as zero.
+    except (AttributeError, OSError, TypeError, ValueError, OverflowError):
+        return _PINNED_DEFAULT_DM_GAP_SECONDS
+    return max(0, math.floor(seconds)) if math.isfinite(seconds) else _PINNED_DEFAULT_DM_GAP_SECONDS
+
+
+def whale_private_send_delay(now, profile=None):
+    """Read the pinned tool's shared write spacing before reserving a recommendation."""
+    profile = profile if profile is not None else os.getenv("FFA_BILI_WHALE_PROFILE_DIR")
+    if not profile:
+        return 0
+    directory = Path(profile)
+    if not directory.is_absolute():
+        raise ValueError("Bilibili tool profile must be absolute")
+    try:
+        with (directory / ".bili-ai" / "traffic-state.json").open("rb") as file:
+            raw = file.read(2_000_001)
+    except FileNotFoundError:
+        return 0
+    if len(raw) > 2_000_000:
+        raise ValueError("Bilibili traffic history exceeds read limit")
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("Invalid Bilibili traffic history")
+    accounts = data.get("accounts", {})
+    if not isinstance(accounts, dict) or not all(isinstance(row, dict) for row in accounts.values()):
+        raise ValueError("Invalid Bilibili traffic accounts")
+
+    def seconds(value):
+        if type(value) not in (int, float) or not 0 <= value <= 2**53 or not math.isfinite(value):
+            raise ValueError("Invalid Bilibili traffic timestamp")
+        return value / 1000
+
+    last_write = max((seconds(row.get("lastWrite", 0)) for row in accounts.values()), default=0)
+    gap_ready = last_write + _reply_gap_seconds(directory) if last_write else 0
+    return max(0, gap_ready - now, seconds(data.get("until", 0)) - now)
+
+
 class WhalePrivatePublisher:
     def __init__(self, *, tools, profile, bot):
         self.tools = Path(tools)
@@ -26,14 +70,7 @@ class WhalePrivatePublisher:
             raise ValueError("Fixed BiliWhale DM tools and an independent account required")
 
     def reply_gap_seconds(self):
-        # Match the pinned traffic.mjs configuration path and default for the independent profile.
-        try:
-            raw = json.loads((self.profile / "dsh" / "bili-whale.config.json").read_text(encoding="utf-8"))
-            value = raw.get("risk", {}).get("dmGapSec", _PINNED_DEFAULT_DM_GAP_SECONDS)
-            seconds = float(value or 0)  # The fixed tool's Number() treats null and empty strings as zero.
-        except (AttributeError, OSError, TypeError, ValueError, OverflowError):
-            return _PINNED_DEFAULT_DM_GAP_SECONDS
-        return max(0, math.floor(seconds)) if math.isfinite(seconds) else _PINNED_DEFAULT_DM_GAP_SECONDS
+        return _reply_gap_seconds(self.profile)
 
     async def wait_for_reply_gap(self, previous_receipt_at, allowed, *, clock):
         if previous_receipt_at is None:

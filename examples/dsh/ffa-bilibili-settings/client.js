@@ -710,7 +710,7 @@ window.__ModuleLoader__.load({
             state:values?.schedule,busy,legacy,interest:values?.bot,submit}),
           values?.["daily-recommendation"]
             ? h(Schedule,{section:"daily-recommendation",title:"每日推荐",
-                hint:"按你的兴趣探索新视频。符合兴趣且尚未推荐过的视频会立即送达。",
+                hint:"按你的兴趣探索新视频。符合兴趣且尚未推荐过的视频会立即安排送达。",
                 state:values["daily-recommendation"],busy,legacy:false,interest:values?.mine,submit,
                 outcome:recommendationOutcome})
             : values?h(Card,{title:"每日推荐",hint:"更新肥鱼助手后，即可设置按兴趣探索并立即推荐。"}):null,
