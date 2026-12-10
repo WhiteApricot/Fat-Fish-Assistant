@@ -112,6 +112,8 @@ class DailySummaries:
                 return ReadSlice({"status": "verified", "operation": operation}, resume_after=90)
             return ReadSlice({"status": "unknown", "operation": operation, "checks": retries},
                              resume_after=90 * retries if retries < 3 else None)
+        if await asyncio.to_thread(self.ledger.daily_frozen_on_other_account, owner, bot):
+            return ReadSlice({"status": "manual_review", "reason": "previous_bot_receipt_pending"})
         if any(row["state"] == "failed" for row in attempts):
             return ReadSlice({"status": "paused", "reason": "platform_rejected"})
         if any(row["state"] == "not_submitted" for row in attempts):

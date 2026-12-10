@@ -25,6 +25,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - name: Check Python syntax
         run: python -c "import ast,pathlib; [ast.parse(p.read_bytes(),filename=str(p)) for d in ('src','plugins','fat_fish_management','tests','diagnostics') for p in pathlib.Path(d).rglob('*.py')]"
       - name: Check distribution source archive
@@ -52,9 +55,11 @@ jobs:
           from pathlib import Path
 
           versions = {entry["name"]: entry["version"] for entry in json.loads(Path("manifests/core.json").read_text(encoding="utf-8"))}
-          names = ("cryptography", "psutil", "tzdata", "aiohttp", "pillow", "python-docx", "reportlab")
+          names = ("cryptography", "psutil", "tzdata", "tzlocal", "aiohttp", "pillow", "python-docx", "reportlab")
           dependencies = [f"{name}=={versions[name]}" for name in names]
           subprocess.check_call([sys.executable, "-m", "pip", "install", *dependencies])
         shell: python
       - name: Run offline regressions
         run: python -m unittest discover -s tests -v
+      - name: Run Bilibili desktop settings regressions
+        run: node --test tests/dsh_recommend_settings.test.mjs

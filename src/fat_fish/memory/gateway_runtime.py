@@ -76,7 +76,6 @@ class Mem0GatewayMemory:
         self.gateway = gateway
         self.runtime = None
         self.settings = {}
-        self.loop = None
 
     def options(self):
         path = self.gateway.path.with_name("ffa-mem0.json")
@@ -124,7 +123,6 @@ class Mem0GatewayMemory:
             if not candidate.ready:
                 await candidate.close()
                 return
-            self.loop = asyncio.get_running_loop()
             self.runtime = candidate
         except Exception as exc:
             logger.warning("FFA memory unavailable (%s)", type(exc).__name__)
@@ -554,14 +552,15 @@ class Mem0GatewayMemory:
             await runtime.erase(self.public_scope(principal), event_id=event_id)
         return result == "blocked"
 
-    def erase_private_principal(self, principal, message):
+    async def erase_private_principal(self, principal):
         runtime = self.runtime
-        if runtime is not None:
-            scope = self.scope(message.conversation, principal)
-            async def erase():
-                await runtime.erase(scope)
-                await runtime.erase(self.public_scope(principal))
-            asyncio.run_coroutine_threadsafe(erase(), self.loop).result()
+        if runtime is None:
+            root = self.gateway.path.with_name("ffa-mem0")
+            return not self.options() and not (root / "governance.sqlite3").exists()
+        scope = Scope("local", self.settings.get("bot_namespace", "ffa"), "private", principal)
+        await runtime.erase(scope)
+        await runtime.erase(self.public_scope(principal))
+        return True
 
     async def command(self, event, message, admission, words):
         runtime = self.runtime

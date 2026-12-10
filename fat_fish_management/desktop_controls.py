@@ -9,27 +9,9 @@ import socket
 import sys
 import time
 
-
-def runtime_environment(instance, environment):
-    path = instance / "private/ffa-bilibili-runtime.json"
-    if not path.is_file():
-        return
-    values = json.loads(path.read_text(encoding="utf-8"))
-    if (not isinstance(values, dict) or len(values) > 64 or any(
-        not (key in {"FASTEMBED_CACHE_PATH", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"}
-             or key.startswith(("FFA_BILI_", "FFA_DSH_BILI_")) and
-             not any(word in key for word in ("TOKEN", "PASSWORD", "COOKIE", "SECRET", "_KEY")))
-        or not isinstance(value, str) or not value or len(value) > 1000 or "\x00" in value
-        for key, value in values.items()
-    )):
-        raise ValueError("Invalid local Bilibili runtime settings")
-    for key, value in values.items():
-        environment.setdefault(key, value)
-    if values.get("FFA_BILI_RUNTIME_DISABLED") == "1":
-        environment["FFA_BILI_RUNTIME_DISABLED"] = "1"
-        for key in tuple(environment):
-            if key.startswith("FFA_BILI_ENABLE_"):
-                environment[key] = "0"
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from fat_fish_management.desktop_platforms import runtime_environment
 
 
 def open_loopback(url):

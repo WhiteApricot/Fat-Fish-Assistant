@@ -6,9 +6,17 @@ from typing import Callable
 from fat_fish.persona.persona_settings import PERSONA_ROUTES
 
 
+def platform_name(value):
+    """Translate public command arguments to the stored platform identifiers."""
+    value = value.lower()
+    if value == "bilibili":
+        raise ValueError("Unsupported platform")
+    return {"bili": "bilibili", "飞书": "lark"}.get(value, value)
+
+
 # Allowed argument counts include the subcommand itself.
 ROUTES = {
-    'help': {'': {0}, '*': {1}},
+    'help': {'': {0}, 'bili': {1, 2}, '*': {1}},
     'role': {'': {0}, 'help': {1}, 'list': {1, 2}, 'add': {2, 3}, 'remove': {2, 3},
              'set': {3, 4}, 'grant': {5}, 'moderator-add': {2}, 'moderator-remove': {2}, 'global': {2, 3}, 'undo': {1}},
     'globaladmin': {'list': {1}, 'add': {2}, 'remove': {2}},
@@ -38,7 +46,11 @@ ROUTES = {
     'grouppersona': {'': {0}, 'help': {1}, 'set': {2}, 'reset': {1}},
     'personal': {'': {0}, 'help': {1}, '简短': {1}, '标准': {1}, '详细': {1}},
 }
-ROUTES["bili"]["bind"] = {2, 3}
+ROUTES["bili"].update({
+    "help": {1}, "policy": set(range(1, 11)), "recommend": set(range(1, 11)),
+    "schedule": set(range(1, 12)), "daily-recommendation": set(range(1, 12)),
+    "comments": {2, 3, 4}, "thread": {3, 4}, "subtitles": {2, 3, 4, 6},
+})
 
 LOOKUP_ACTIONS = {
     "help": {"", "*"}, "history": {"", "all"}, "reminder": {"", "list", "show", "audio"},
@@ -55,9 +67,9 @@ def is_lookup(command):
         return False
     if command.args == ("help",) or command.name == "help":
         return True
-    if command.name == "bili" and (command.args in {(), ("interact",), ("policy",), ("schedule",),
+    if command.name == "bili" and ((len(command.args) == 2 and command.args[1] == "help")
+                                   or command.args in {(), ("interact",), ("policy",), ("schedule",),
                                                      ("recommend", "status"), ("results",)} or command.args[:1] == ("status",)
-                                    or command.args[:2] == ("bind", "status")
                                     or len(command.args) == 2 and command.args[0] in {"access", "interest"}):
         return True
     if command.name == "websearch" and command.args == ("sources",):

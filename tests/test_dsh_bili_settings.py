@@ -21,8 +21,8 @@ class DesktopSettingsTests(unittest.TestCase):
     def test_routes_only_settings_to_core_commands(self):
         self.request("recommend", "at", ["Asia/Taipei", "21:00", "2026-12-09T00:00:00+08:00", "bilibili_dm"])
         request = self.box.claim()
-        self.assertEqual(request.command, ("recommend", "at", "Asia/Taipei", "21:00",
-                                           "2026-12-09T00:00:00+08:00", "bilibili_dm"))
+        self.assertEqual(request.command, ("recommend", "at", "21:00", "bili_dm", "tz=Asia/Taipei",
+                                           "until=2026-12-09T00:00:00+08:00"))
         self.box.finish(request, True, "设置已更新")
         self.assertEqual(json.loads((self.root / "result.json").read_bytes())["id"], "a" * 32)
         self.assertFalse(self.box.processing.exists())
@@ -32,19 +32,21 @@ class DesktopSettingsTests(unittest.TestCase):
 
     def test_browser_dates_are_interpreted_in_selected_zone(self):
         data = self.request("recommend", "at", ["America/New_York", "21:00", "2027-01-02T18:30", "bilibili_dm"])
-        self.assertEqual(SettingsRequest.parse(data).command[4], "2027-01-02T18:30:00-05:00")
+        self.assertEqual(SettingsRequest.parse(data).command[-1], "until=2027-01-02T18:30:00-05:00")
         data["values"][2] = "2027-03-14T02:30"
         with self.assertRaisesRegex(ValueError, "authorization time"):
             SettingsRequest.parse(data)
 
     def test_desktop_accepts_channel_and_quota_for_both_recommendation_modes(self):
-        for mode, values in (
-            ("on", ["Asia/Taipei", "00:00", "24:00", "permanent", "bilibili_mention", "3"]),
-            ("at", ["Asia/Taipei", "21:00", "permanent", "bilibili_dm", "2"]),
+        for mode, times, channel, quota in (
+            ("on", ["00:00", "24:00"], "mention", "3"),
+            ("at", ["21:00"], "dm", "2"),
         ):
+            values = ["Asia/Taipei", *times, "permanent", f"bilibili_{channel}", quota]
             with self.subTest(mode=mode):
                 request = SettingsRequest.parse(self.request("recommend", mode, values))
-                self.assertEqual(request.command, ("recommend", mode, *values))
+                self.assertEqual(request.command, ("recommend", mode, *times, f"bili_{channel}", quota,
+                                                   "tz=Asia/Taipei", "until=permanent"))
 
     def test_desktop_values_preserve_schedule_modes_and_exclude_private_routing(self):
         from fat_fish.external_platform.dsh_bili_settings import desktop_values
@@ -104,7 +106,8 @@ class DesktopOwnerRouteTests(unittest.IsolatedAsyncioTestCase):
         from fat_fish.external_platform.authorization_expiry import PERMANENT_EXPIRY
         from fat_fish.gateway.platform_gateway import PlatformGateway
 
-        tasks = SimpleNamespace(exploration_configured=True, scheduler=SimpleNamespace(notify=Mock()),
+        tasks = SimpleNamespace(exploration_configured=True, store=SimpleNamespace(clock=lambda: 100),
+                                scheduler=SimpleNamespace(notify=Mock()),
                                 configure_schedule=Mock(return_value={
             "revision": 1, "enabled": True, "latest": None,
             "config": {"starts": "00:00", "stops": "24:00", "timezone": "Asia/Taipei",
@@ -113,7 +116,8 @@ class DesktopOwnerRouteTests(unittest.IsolatedAsyncioTestCase):
         gateway = SimpleNamespace(_start_external_reads=lambda: tasks)
         message = SimpleNamespace(conversation=SimpleNamespace(kind=ChatKind.PRIVATE))
         admission = SimpleNamespace(principal_id="owner", role=Role.OWNER)
-        save = ("on", "Asia/Taipei", "00:00", "24:00", "permanent", "2")
+        save = ("on", "00:00", "24:00", "2", "tz=Asia/Taipei", "until=permanent")
+        normalized = ("on", "Asia/Taipei", "00:00", "24:00", "permanent", "2")
         with patch.dict("os.environ", {"FFA_BILI_RUNTIME_DISABLED": "0"}):
             for args in (save, ()):
                 result = await PlatformGateway._bili_command(gateway, None, message, admission,
@@ -121,11 +125,11 @@ class DesktopOwnerRouteTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("00:00–24:00", result)
                 self.assertIn("永久有效", result)
                 self.assertIn("每天最多探索 2 次，每次最多探索 3 个不同视频", result)
-                tasks.configure_schedule.assert_called_with(message, "owner", args)
+                tasks.configure_schedule.assert_called_with(message, "owner", normalized if args else ())
             result = await PlatformGateway._bili_command(gateway, None, message, admission,
                                                         ("/bili", "schedule", "owner", *save), None)
             self.assertIn("主人兴趣探索", result)
-            tasks.configure_schedule.assert_called_with(message, "owner", save, kind="owner")
+            tasks.configure_schedule.assert_called_with(message, "owner", normalized, kind="owner")
             self.assertEqual(tasks.scheduler.notify.call_count, 2)
 
 
@@ -163,6 +167,33 @@ class DesktopOwnerRouteTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DesktopPlatformSelectionTests(unittest.TestCase):
+    def test_env_only_bilibili_uses_the_same_selection_in_health_and_worker(self):
+        from fat_fish_management.desktop_platforms import read_selection, save_selection, startup_environment
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        (root / "data").mkdir()
+        (root / "private").mkdir()
+        (root / "data/cmd_config.json").write_text(json.dumps({"platform": [
+            {"type": "aiocqhttp", "enable": False}, {"type": "lark", "enable": True},
+        ]}))
+        inherited = {"FFA_BILI_WHALE_CLI": "fixture", "FFA_BILI_ENABLE_PRIVATE_CHAT": "1",
+                     "FFA_DSH_BILI_TEST": "inherited"}
+        native, persisted, selected = read_selection(root, inherited)
+        self.assertEqual(persisted, {})
+        self.assertEqual(selected["enabled"], ["lark", "bilibili"])
+        effective = dict(inherited)
+        startup_environment(root, effective)
+        self.assertEqual(effective["FFA_DESKTOP_PLATFORM_SELECTION"], "lark,bilibili")
+
+        save_selection(root, native, persisted, ["lark"], selected["configured"])
+        _, persisted, selected = read_selection(root, inherited)
+        self.assertEqual(persisted, {"FFA_BILI_RUNTIME_DISABLED": "1"})
+        self.assertEqual(selected["enabled"], ["lark"])
+        effective = {**inherited, "FFA_BILI_RUNTIME_DISABLED": "0"}
+        startup_environment(root, effective)
+        self.assertEqual(effective["FFA_DESKTOP_PLATFORM_SELECTION"], "lark")
+        self.assertEqual(effective["FFA_BILI_ENABLE_PRIVATE_CHAT"], "0")
+
     def test_selection_does_not_remove_adapters_or_other_policy(self):
         from itertools import combinations
         from fat_fish_management.desktop_controls import runtime_environment

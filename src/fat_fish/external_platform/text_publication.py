@@ -19,12 +19,14 @@ class TextPublication:
         self.read_public_detail = read_public_detail
         self.account = account
 
-    async def dispatch_manual(self, owner, operation, version, digest, *, authorize):
+    async def dispatch_manual(self, owner, operation, version, digest, *, authorize, receipt_scope=None,
+                              receipt_origin=None):
         candidate = await asyncio.to_thread(self.ledger.draft, owner, operation)
         if (candidate is None or candidate["version"] != version or candidate["digest"] != digest
                 or self._public_text(candidate["payload"]) is None):
             return "not_claimed"
-        payload = await asyncio.to_thread(self.ledger.claim, owner, operation, version, digest, authorize=authorize)
+        payload = await asyncio.to_thread(self.ledger.claim, owner, operation, version, digest,
+                                          authorize=authorize, receipt_scope=receipt_scope, receipt_origin=receipt_origin)
         if payload is None:
             return "not_claimed"
         def authorize_dispatch():
@@ -75,6 +77,8 @@ class TextPublication:
             nonlocal submitted_at
             if submitted_at is not None or account != self.account or not authorize():
                 raise PermissionError("Publication dispatch context changed")
+            if not self.ledger.release_manual_submission(owner, operation, version, digest, account=account):
+                raise PermissionError("Publication lost its one-time submission grant")
             submitted_at = self.ledger.clock()
 
         try:

@@ -133,7 +133,14 @@ class ShareReconciliationTests(unittest.IsolatedAsyncioTestCase):
             reader.verify_reply.assert_awaited_with(peer, "12345", body, 100)
             publisher.reply.assert_awaited_once()
             self.assertIsNone(store.latest_share_token(principal, pending_dm=True))
-        store.settle_recommendation(principal, url, token, submitted=True)
+        with store.transaction() as db:
+            self.assertEqual(db.execute("SELECT state FROM external_recommendation WHERE token=?", (token,)).fetchone()[0],
+                             "submitted")
+            db.execute("UPDATE external_recommendation SET state='unknown' WHERE token=?", (token,))
+        store = TaskStore(store.path, clock=lambda: 101)
+        with store.transaction() as db:
+            self.assertEqual(db.execute("SELECT state FROM external_recommendation WHERE token=?", (token,)).fetchone()[0],
+                             "submitted")
         self.assertIsNone(store.share_offer(token, principal))
         self.assertIsNone(store.latest_share_token(principal))
         self.assertFalse(store.claim_share(token, principal, "qq", "another-channel"))

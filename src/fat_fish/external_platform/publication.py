@@ -63,6 +63,14 @@ class PublicationStore:
                 );
                 CREATE INDEX IF NOT EXISTS publication_submission_scope_latest
                     ON publication_submission_scope(scope, claimed DESC);
+                CREATE TABLE IF NOT EXISTS publication_manual_readback (
+                    id TEXT PRIMARY KEY, room TEXT NOT NULL, sender TEXT NOT NULL,
+                    checks INTEGER NOT NULL DEFAULT 0, ready REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS publication_manual_dispatch (
+                    id TEXT NOT NULL, version INTEGER NOT NULL, released_at REAL NOT NULL,
+                    PRIMARY KEY(id, version)
+                );
                 CREATE TABLE IF NOT EXISTS publication_image_dispatch (
                     id TEXT NOT NULL, version INTEGER NOT NULL, stage TEXT NOT NULL,
                     released_at REAL NOT NULL, PRIMARY KEY (id, version, stage)
@@ -234,7 +242,8 @@ class PublicationStore:
             db.execute("INSERT INTO publication_approval_event VALUES (?)", (event,))
             return True
 
-    def claim(self, owner, operation, version, digest, *, authorize, receipt_scope=None, image_execution=None):
+    def claim(self, owner, operation, version, digest, *, authorize, receipt_scope=None, receipt_origin=None,
+              image_execution=None):
         """Reserve one dispatch. An interrupted dispatch remains reconcilable."""
         with self._transaction() as db:
             if not authorize():
@@ -280,7 +289,56 @@ class PublicationStore:
             if receipt_scope is not None:
                 db.execute("INSERT INTO publication_submission_scope VALUES (?,?,?)",
                            (operation, receipt_scope, now))
+                if receipt_origin is not None:
+                    room, sender = receipt_origin
+                    db.execute("INSERT INTO publication_manual_readback(id,room,sender,ready) VALUES (?,?,?,?)",
+                               (operation, room, sender, now + 30))
             return json.loads(row["body"])
+
+    def release_manual_submission(self, owner, operation, version, digest, *, account):
+        """Record that the verified publisher is about to receive the one-time POST grant."""
+        with self._transaction() as db:
+            return db.execute("""
+                INSERT INTO publication_manual_dispatch
+                SELECT id, version, ? FROM publication
+                WHERE id=? AND owner=? AND version=? AND digest=? AND state='unknown'
+                  AND coalesce(json_extract(body,'$.account'), ?)=?
+                ON CONFLICT(id,version) DO NOTHING
+            """, (self.clock(), operation, owner, version, digest, account, account)).rowcount == 1
+
+    def manual_submission_released(self, owner, operation, version, digest):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            return db.execute("""
+                SELECT 1 FROM publication JOIN publication_manual_dispatch USING(id, version)
+                WHERE id=? AND owner=? AND version=? AND digest=?
+            """, (operation, owner, version, digest)).fetchone() is not None
+
+    def recoverable_manual_readbacks(self, account):
+        now = self.clock()
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            return db.execute("""
+                SELECT p.id,p.owner,p.version,p.digest,coalesce(json_extract(p.body,'$.kind'),'bilibili_dynamic_text'),
+                       route.room,route.sender,submission.dynamic_id,scope.scope
+                FROM publication p JOIN publication_manual_readback route USING(id)
+                JOIN publication_submission_scope scope USING(id)
+                JOIN publication_submission submission USING(id,version)
+                WHERE p.state='unknown' AND route.checks<3 AND route.ready<=?
+                  AND submission.account=? AND submission.submitted_at>?
+                  AND json_extract(p.body,'$.account')=submission.account
+                  AND coalesce(json_extract(p.body,'$.kind'),'bilibili_dynamic_text')
+                        IN ('bilibili_dynamic_text','bilibili_dynamic_image','bilibili_dynamic_edit','bilibili_dynamic_delete')
+                ORDER BY route.ready,p.id LIMIT 16
+            """, (now, account, now - 1800)).fetchall()
+
+    def reserve_manual_recheck(self, operation):
+        now = self.clock()
+        with self._transaction() as db:
+            return db.execute("""
+                UPDATE publication_manual_readback SET checks=checks+1,ready=?+90*(checks+1)
+                WHERE id=? AND checks<3 AND ready<=? AND EXISTS(
+                    SELECT 1 FROM publication WHERE id=? AND state='unknown'
+                )
+            """, (now, operation, now, operation)).rowcount == 1
 
     def scoped_submission(self, owner, scope, account):
         with closing(sqlite3.connect(self.path, timeout=5)) as db:
@@ -333,6 +391,16 @@ class PublicationStore:
                   AND json_extract(p.body,'$.kind')=? AND json_extract(p.body,'$.folder') IS ?
                 LIMIT 1
             """, (owner, account, kind, folder)).fetchone()
+
+    def oldest_unresolved_favorite(self, owner, account):
+        """Locate receipts scoped to the current Bot, including previously configured folders."""
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            return db.execute("""
+                SELECT p.id, p.version, p.digest FROM publication p JOIN publication_favorite c USING(id)
+                WHERE p.owner=? AND c.account=? AND p.state='unknown'
+                  AND json_extract(p.body,'$.kind')='bilibili_favorite'
+                ORDER BY c.claimed, p.id LIMIT 1
+            """, (owner, account)).fetchone()
 
     def close_abandoned_video_interaction(self, owner, operation, version, digest, *, kind, account, folder, authorize):
         with self._transaction() as db:
@@ -525,6 +593,8 @@ class PublicationStore:
                 UPDATE publication SET state='not_submitted', evidence=?
                 WHERE id=? AND owner=? AND version=? AND digest=? AND state='unknown'
                   AND NOT EXISTS (SELECT 1 FROM publication_submission WHERE id=publication.id)
+                  AND NOT EXISTS (SELECT 1 FROM publication_manual_dispatch WHERE id=publication.id
+                                  AND version=publication.version)
             """, (reason, operation, owner, version, digest)).rowcount == 1
 
     def settle(self, owner, operation, version, digest, *, succeeded, evidence):
@@ -631,17 +701,22 @@ class PublicationStore:
 
     def unresolved_daily(self, owner, account):
         with closing(sqlite3.connect(self.path, timeout=5)) as db:
-            rows = db.execute("""
-                SELECT publication.id, publication.version, digest, body, submission.dynamic_id
+            row = db.execute("""
+                SELECT publication.id, publication.version, digest, submission.dynamic_id
                 FROM publication JOIN publication_daily_claim USING(id)
-                LEFT JOIN publication_submission AS submission USING(id)
-                WHERE owner=? AND publication.state='unknown'
-                ORDER BY claimed,id LIMIT 10
-            """, (owner,)).fetchall()
-        for ident, version, digest, body, receipt in rows:
-            if json.loads(body).get("account") == account:
-                return {"id": ident, "version": version, "digest": digest, "receipt": receipt}
-        return None
+                LEFT JOIN publication_submission AS submission USING(id, version)
+                WHERE owner=? AND publication.state='unknown' AND json_extract(body,'$.account')=?
+                ORDER BY claimed,id LIMIT 1
+            """, (owner, account)).fetchone()
+        return dict(zip(("id", "version", "digest", "receipt"), row)) if row else None
+
+    def daily_frozen_on_other_account(self, owner, account):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            return db.execute("""
+                SELECT 1 FROM publication JOIN publication_daily_claim USING(id)
+                WHERE owner=? AND state='unknown' AND json_extract(body,'$.account') IS NOT ?
+                LIMIT 1
+            """, (owner, account)).fetchone() is not None
 
     def reserve_daily_recheck(self, operation):
         now = self.clock()

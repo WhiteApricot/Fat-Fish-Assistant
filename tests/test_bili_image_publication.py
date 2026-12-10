@@ -425,6 +425,62 @@ globalThis.fetch = async (address, options) => {{
 
 
 class ImagePublicationCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_restart_recovers_only_exact_owner_room_and_reads_once(self):
+        from hashlib import sha256
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId, key
+        from fat_fish.core.identity import Role
+        from fat_fish.gateway.platform_gateway import PlatformGateway
+
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        first = PlatformGateway(private=folder)
+        clock = [100.0]
+        path = first.path.with_name("ffa-external-operations.db")
+        ledger = PublicationStore(path, clock=lambda: clock[0])
+        provider = ProviderId("qq", "fixture")
+        sender = Account(provider, "actor")
+        room = Conversation(provider, "bot", ChatKind.PRIVATE, "actor", "original")
+        other = Conversation(provider, "bot", ChatKind.PRIVATE, "actor", "another")
+        operation = "fixture-op"
+        owner = SimpleNamespace(role=Role.OWNER, principal_id="owner")
+        journal = {"body": "公开测试文字", "audience": "public", "media": [], "account": "42"}
+        scope = sha256(key("bili-dynamic", "owner", sender.storage_key, room.storage_key).encode()).hexdigest()
+        version, digest = ledger.save("owner", operation, journal, previous_version=0)
+        self.assertTrue(ledger.previewed("owner", operation, version, digest))
+        self.assertTrue(ledger.approve("owner", operation, version, digest, "approve", expires=180))
+        self.assertIsNotNone(ledger.claim("owner", operation, version, digest, authorize=lambda: True,
+                                         receipt_scope=scope, receipt_origin=(room.storage_key, sender.subject)))
+        self.assertTrue(ledger.release_manual_submission("owner", operation, version, digest, account="42"))
+        self.assertFalse(ledger.record_not_submitted("owner", operation, version, digest, "preflight"))
+        self.assertTrue(ledger.remember_submission("owner", operation, version, digest, native_id="567",
+                                                  account="42", submitted_at=100))
+        clock[0] = 132
+
+        gateway = PlatformGateway(private=folder)
+        runtime = SimpleNamespace(authorize=lambda _: owner, send=AsyncMock())
+
+        async def verify(owner_id, ident, rev, fingerprint, *, authorize):
+            self.assertTrue(authorize())
+            self.assertTrue(ledger.settle(owner_id, ident, rev, fingerprint, succeeded=True, evidence="readback"))
+            return "succeeded"
+
+        service = SimpleNamespace(reconcile=AsyncMock(side_effect=verify))
+        with patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}), \
+                patch.object(gateway, "communication", return_value=runtime), \
+                patch.object(gateway, "_bili_text_publication", return_value=service):
+            denied = await gateway._bili_publication_command(
+                runtime, MessageEvent(other, sender, "query", 1, ""), owner, ("reconcile",), None,
+            )
+            self.assertIn("没有可核验", denied)
+            await gateway._recover_bili_publication_readback(ledger)
+            await gateway._bili_publication_readbacks[operation]
+        service.reconcile.assert_awaited_once()
+        runtime.send.assert_awaited_once()
+        self.assertEqual(runtime.send.await_args.args[:2], (sender, room))
+        self.assertEqual(ledger.recoverable_manual_readbacks("42"), [])
+
     async def test_later_public_proof_is_automatically_sent_to_original_room_once(self):
         from types import SimpleNamespace
         from unittest.mock import patch

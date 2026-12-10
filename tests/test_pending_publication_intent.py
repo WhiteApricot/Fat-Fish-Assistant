@@ -257,10 +257,10 @@ class PendingPublicationIntentTests(unittest.IsolatedAsyncioTestCase):
         store = PublicationStore(self.gateway.path.with_name("ffa-external-operations.db"))
         self.model.return_value = intent("confirm")
 
-        async def claim(owner, operation, version, digest, *, authorize):
+        async def claim(owner, operation, version, digest, **options):
             self.assertEqual((owner, operation, version, digest), (self.actor[0], *original[2][:3]))
             self.assertEqual(store.operation_state(owner, operation, version, digest), "approved")
-            self.assertIsNotNone(store.claim(owner, operation, version, digest, authorize=authorize))
+            self.assertIsNotNone(store.claim(owner, operation, version, digest, **options))
             return "unknown"
 
         dispatch = AsyncMock(side_effect=claim)

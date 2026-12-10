@@ -47,7 +47,7 @@ def main():
     tools = configure_tool_budget(args.unit)
     os.environ["FFA_EXTERNAL_CGROUP"] = str(tools)
     worker = Path(__file__).with_name("run_chat.py")
-    os.execv(sys.executable, [sys.executable, "-B", str(worker), "--instance", str(args.instance.resolve())])
+    os.execv(sys.executable, [sys.executable, "-B", str(worker), "--instance", str(args.instance.resolve()), "--linux-service"])
 
 
 if __name__ == "__main__":

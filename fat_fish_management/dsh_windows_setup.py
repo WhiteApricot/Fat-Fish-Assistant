@@ -46,7 +46,7 @@ def register_windows_runtime(instance, application):
         "launcher": str(launcher),
         "sha256": pin["launcher_sha256"],
         "asar_sha256": pin["asar_sha256"],
-        "model": preferences.get("model", "deepseek-v4-flash"),
+        "model": preferences.get("model", "deepseek-flash"),
         "slice_seconds": preferences.get("slice_seconds", 40),
         "use_instance_deepseek_key": preferences.get("use_instance_deepseek_key", True),
     }

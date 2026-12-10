@@ -23,6 +23,10 @@ class NotSubmitted(PermissionError):
     """The trusted adapter confirms it stopped before external dispatch."""
 
 
+class DeliveryRejected(PermissionError):
+    """The provider explicitly rejected the delivery and accepted no component."""
+
+
 class ProviderUnavailable(ConnectionError):
     """A provider cannot currently perform a transport-dependent check."""
 

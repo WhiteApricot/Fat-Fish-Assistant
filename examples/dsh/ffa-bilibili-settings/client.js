@@ -641,7 +641,10 @@ window.__ModuleLoader__.load({
                 setError(section === "reply-watch" ? "保存失败。请检查公开链接、授权日期和互动设置。"
                   : "保存失败。请检查日程时间、授权到期日或送达方式。");return false;
               }
-              if (!current.result.ok || /^(?:当前实例未配置|此实例未启用|请提供|没有可用|当前会话授权已变化)/.test(message)) {
+              const failed = typeof current.result.applied === "boolean"
+                ? !current.result.applied
+                : !current.result.ok || /^(?:当前实例未配置|此实例未启用|请提供|没有可用|当前会话授权已变化)/.test(message);
+              if (failed) {
                 setError(message);return false;
               }
               setReceipt(message);return true;

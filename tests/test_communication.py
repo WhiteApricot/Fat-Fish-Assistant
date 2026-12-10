@@ -14,9 +14,10 @@ from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from fat_fish.adapters.astrbot_communication import QQ, convert, filter_native_lark_chat_log
+from fat_fish.adapters.astrbot_communication import QQ, convert, filter_native_chat_outline
 from fat_fish.communication.model import (
-    Account, Capability, ChatKind, Conversation, MessageRetraction, NotSubmitted, Outgoing, ProviderId,
+    Account, Capability, ChatKind, Conversation, MessageRetraction, NativeReplyReceipt, NotSubmitted, Outgoing,
+    ProviderId,
 )
 from fat_fish.core.identity import IdentityDirectory, Role
 from fat_fish.gateway.platform_gateway import PlatformGateway
@@ -240,7 +241,7 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         lark = Account(self.providers[0], "ou_member")
         self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
         self.ids.confirm(lark, self.ids.invite(owner, owner, lark))
-        await self.event(owner, "/unlink lark office ou_member")
+        await self.event(owner, "/unlink lark")
         self.ids.unlink(owner, lark)
         self.ids.observe(member)
         self.ids.provision(owner, member, Role.MEMBER)
@@ -1823,11 +1824,36 @@ class CommunicationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "Only one account"):
             self.ids.invite(self.owner, self.owner, third)
         previous = self.ids.observe(second)
-        erase = Mock()
         with self.assertRaisesRegex(ValueError, "Only one account"):
-            self.ids.confirm_platform_link(second, self.ids.issue_platform_link(self.owner), erase_previous=erase)
-        erase.assert_not_called()
+            self.ids.confirm_platform_link(second, self.ids.issue_platform_link(self.owner))
+        self.assertEqual(self.ids.pending_principal_cleanup(), ())
         self.assertEqual(self.ids.principal_id(second), previous)
+
+    async def test_platform_link_cleanup_is_transactional_and_recoverable(self):
+        from fat_fish.gateway.platform_gateway import PlatformGateway
+
+        target = Account(self.lark, "ou_retired")
+        previous = self.ids.observe(target)
+        token = self.ids.issue_platform_link(self.owner)
+        with patch.object(self.ids, "_audit", side_effect=RuntimeError("rollback")):
+            with self.assertRaisesRegex(RuntimeError, "rollback"):
+                self.ids.confirm_platform_link(target, token)
+        self.assertEqual(self.ids.principal_id(target), previous)
+        self.assertEqual(self.ids.pending_principal_cleanup(), ())
+        self.assertEqual(self.ids.confirm_platform_link(target, token), previous)
+        self.assertEqual(self.ids.principal_id(target), self.ids.principal_id(self.owner))
+        restarted = IdentityDirectory(self.ids.path)
+        self.assertEqual(restarted.pending_principal_cleanup(), ((previous, 15),))
+
+        gateway = PlatformGateway(private=self.ids.path.parent)
+        gateway.chat_settings.erase_principal = Mock(side_effect=RuntimeError("temporary failure"))
+        gateway.memory_bridge.erase_private_principal = AsyncMock(return_value=False)
+        await gateway._clean_retired_principal(restarted, previous, 15)
+        self.assertEqual(restarted.pending_principal_cleanup(), ((previous, 9),))
+        gateway.chat_settings.erase_principal.side_effect = None
+        gateway.memory_bridge.erase_private_principal.return_value = True
+        await gateway._clean_retired_principal(restarted, previous, 9)
+        self.assertEqual(restarted.pending_principal_cleanup(), ())
 
     async def test_only_one_running_instance_for_builtin_platform(self):
         alternate = ProviderId("lark", "alternate")
@@ -1987,8 +2013,15 @@ class CommunicationTests(unittest.IsolatedAsyncioTestCase):
         native.bot_open_id = "900"
         first = NativeEvent(instance=address.instance, sender=alice.subject, thread="pinned-session")
         colliding = NativeEvent(instance=address.instance, sender=bob.subject, thread="pinned-session")
-        await self.deliver(first)
-        await self.deliver(colliding)
+        async def sdk_reply(event, target, result, send):
+            await send(result)
+            return NativeReplyReceipt("om_fixture", True)
+
+        make_reply = AsyncMock(side_effect=sdk_reply)
+        with patch.object(self.runtime.connections[address].provider, "reply_native", make_reply):
+            await self.deliver(first)
+            await self.deliver(colliding)
+        make_reply.assert_awaited_once()
         self.assertEqual(first.sent, ["业务回复"])
         self.assertTrue(colliding.stopped)
         self.assertEqual(colliding.sent, [])
@@ -1996,10 +2029,11 @@ class CommunicationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(PermissionError):
             await self.runtime.send(bob, route, Outgoing("mismatched native target"), "bad-route")
 
-    def test_native_chat_log_filters_lark_outlines(self):
-        record = logging.LogRecord("astrbot", logging.INFO, "event_bus.py", 1, "chat", (), None)
+    def test_native_chat_log_filters_private_payloads_and_keeps_diagnostics(self):
+        record = logging.LogRecord("astrbot", logging.INFO, "event_bus.py", 1, "/link synthetic-token", (), None)
         record.category = "user_chat"
-        record.platform_type = "lark"
-        self.assertFalse(filter_native_lark_chat_log(record))
-        record.platform_type = "aiocqhttp"
-        self.assertTrue(filter_native_lark_chat_log(record))
+        for platform in ("lark", "bilibili", "aiocqhttp", "qq"):
+            record.platform_type = platform
+            self.assertFalse(filter_native_chat_outline(record))
+        record.category = "connection"
+        self.assertTrue(filter_native_chat_outline(record))

@@ -58,6 +58,7 @@ class ReadExecutor:
             raise ValueError("Windows DSH requires a trusted slice selector")
         self.worker = worker_identity()
         self.startup_readiness = "unknown" if self.prepare_runtime else "disabled"
+        self.startup_readiness_reason = "waiting_for_handshake" if self.prepare_runtime else "runtime_not_configured"
 
     async def run_once(self, *, defer_background=False) -> bool:
         # The task owns its lease through settlement even if the caller shuts down.
@@ -111,6 +112,7 @@ class ReadExecutor:
                 error_type = type(error).__name__
                 if lease.runtime_readiness:
                     self.startup_readiness = "degraded"
+                    self.startup_readiness_reason = "handshake_timeout" if reason == "timeout" else "handshake_failed"
                     logger.warning("FFA DSH SDK readiness unavailable (%s)", error_type)
                 elif "account_reply" in lease.payload:
                     stage = _account_reply_stage(lease.checkpoint or {})
@@ -152,6 +154,7 @@ class ReadExecutor:
         ready = await self.prepare_runtime(timeout)
         status = "ready" if ready else "unavailable"
         self.startup_readiness = "ready" if ready else "degraded"
+        self.startup_readiness_reason = "handshake_verified" if ready else "handshake_failed"
         logger.info("FFA DSH SDK readiness %s (elapsed=%.3fs)", status, monotonic() - started)
         return ReadSlice({"status": status}, failed=not ready)
 

@@ -141,7 +141,7 @@ class DynamicRevision:
         return revision_preview_assets(actual) == revision_preview_assets(payload)
 
     async def dispatch(self, owner, operation, version, digest, *, authorize,
-                       defer_reconcile=False) -> DynamicRevisionStatus:
+                       defer_reconcile=False, receipt_scope=None, receipt_origin=None) -> DynamicRevisionStatus:
         if not await asyncio.to_thread(authorize):
             raise PermissionError("Dynamic edit authorization changed")
         candidate = await asyncio.to_thread(self.ledger.draft, owner, operation)
@@ -149,7 +149,8 @@ class DynamicRevision:
                 or not self._is_mutation(candidate["payload"])):
             return DynamicRevisionStatus.NOT_CLAIMED
         try:
-            payload = await asyncio.to_thread(self.ledger.claim, owner, operation, version, digest, authorize=authorize)
+            payload = await asyncio.to_thread(self.ledger.claim, owner, operation, version, digest,
+                                              authorize=authorize, receipt_scope=receipt_scope, receipt_origin=receipt_origin)
         except UnreconciledDynamicRevision:
             return DynamicRevisionStatus.TARGET_PENDING
         if payload is None:

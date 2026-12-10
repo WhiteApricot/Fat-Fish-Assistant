@@ -257,7 +257,7 @@ class ImagePublication:
         return payload["media"]
 
     async def dispatch_manual(self, owner, operation, version, digest, *, content, authorize, on_claim=None,
-                              defer_reconcile=False):
+                              defer_reconcile=False, receipt_scope=None, receipt_origin=None):
         candidate = await asyncio.to_thread(self.ledger.draft, owner, operation)
         if not candidate or candidate["version"] != version or candidate["digest"] != digest:
             return "not_claimed"
@@ -266,7 +266,8 @@ class ImagePublication:
             return "not_claimed"
         execution = uuid4().hex
         payload = await asyncio.to_thread(self.ledger.claim, owner, operation, version, digest,
-                                          authorize=authorize, image_execution=execution)
+                                          authorize=authorize, image_execution=execution, receipt_scope=receipt_scope,
+                                          receipt_origin=receipt_origin)
         if payload is None:
             return "not_claimed"
         stages = {}

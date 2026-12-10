@@ -15,6 +15,7 @@ from fat_fish.external_platform.dsh_evidence_broker import write_tool_overlay
 from fat_fish.external_platform.dsh_runtime_profile import profile_settings
 from fat_fish.external_platform.dsh_sessions import DshReadSessions, SessionScope
 from fat_fish.external_platform.dsh_stdio import DshStdio
+from fat_fish.model_config import DEFAULT_CHAT_MODEL
 
 
 class DshLauncher:
@@ -91,7 +92,7 @@ def configured_dsh(*, scratch_root, public_voice=None):
         return None
     if not launcher or not digest:
         raise ValueError("Incomplete DSH launcher configuration")
-    model = get("FFA_DSH_MODEL", "deepseek-v4-flash")
+    model = get("FFA_DSH_MODEL", DEFAULT_CHAT_MODEL)
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", model):
         raise ValueError("Invalid DSH model identifier")
     key = get("FFA_DSH_MODEL_API_KEY")

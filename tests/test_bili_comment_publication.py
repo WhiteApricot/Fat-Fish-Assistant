@@ -470,6 +470,8 @@ class FavoritePublicationTests(unittest.IsolatedAsyncioTestCase):
             version, digest = ledger.claim_video_interaction("owner", "before-auth", payload, authorize=authorizes)
             self.assertEqual(ledger.unresolved_video_interaction("owner", "42", "bilibili_favorite", "74"), ("before-auth", version, digest))
             self.assertIsNone(ledger.unresolved_video_interaction("owner", "42", "bilibili_favorite", "75"))
+            self.assertEqual(ledger.oldest_unresolved_favorite("owner", "42"), ("before-auth", version, digest))
+            self.assertIsNone(ledger.oldest_unresolved_favorite("owner", "43"))
             writer = SimpleNamespace(account="42", membership=AsyncMock())
             service = VideoInteractionPublication(ledger, writer, "bilibili_favorite")
             args = "owner", "before-auth", version, digest

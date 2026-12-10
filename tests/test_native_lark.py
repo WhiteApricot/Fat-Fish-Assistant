@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from types import SimpleNamespace
 
 from fat_fish.adapters.astrbot_communication import create_provider, convert
-from fat_fish.communication.model import Account, Capability, ChatKind, Conversation, Media, NotSubmitted, Outgoing, ProviderId
+from fat_fish.communication.model import Account, Capability, ChatKind, Conversation, DeliveryRejected, Media, NotSubmitted, Outgoing, ProviderId
 from fat_fish.communication.registry import ProviderContext
 
 try:
@@ -27,6 +27,38 @@ except ModuleNotFoundError as exc:
 
 @unittest.skipIf(LarkPlatformAdapter is None, "Requires pinned AstrBot test runtime")
 class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
+    async def test_non_fast_lark_reply_separates_rejection_unknown_and_partial_chain(self):
+        from astrbot.api.message_components import File
+        from test_communication import NativeEvent
+
+        adapter = self.adapter()
+        address = ProviderId("lark", "lark-a")
+        provider = create_provider(address, "ou_bot", ProviderContext(lambda: adapter, AsyncMock()), {})
+        event = NativeEvent(instance="lark-a", sender="ou_alice", bot="ou_bot", ident="om_in")
+        event.bot = adapter.lark_api
+        target = convert(event).conversation
+        api = adapter.lark_api.im.v1.message
+        refused = SimpleNamespace(success=lambda: False, code=230002)
+        accepted = SimpleNamespace(success=lambda: True, data=SimpleNamespace(message_id="om_out"))
+        unclear = SimpleNamespace(success=lambda: False, code=230002, raw=SimpleNamespace(status_code=503))
+
+        async def send_part(_, client, **route):
+            await client.im.v1.message.areply(route["reply_message_id"])
+
+        with patch.object(LarkMessageEvent, "send_message_chain", side_effect=send_part), \
+             patch.object(AstrMessageEvent, "send", new=AsyncMock()) as acknowledged:
+            for outcome, error in ((refused, DeliveryRejected), (unclear, ConnectionError),
+                                   (TimeoutError(), TimeoutError)):
+                with patch.object(api, "areply", side_effect=[outcome]):
+                    with self.assertRaises(error):
+                        await provider.reply_native(event, target, MessageChain().message("reply"), AsyncMock())
+            chain = MessageChain().message("reply")
+            chain.chain.append(File(name="file", file="fixture"))
+            with patch.object(api, "areply", side_effect=[accepted, refused]):
+                with self.assertRaisesRegex(ConnectionError, "partial submission"):
+                    await provider.reply_native(event, target, chain, AsyncMock())
+            acknowledged.assert_not_awaited()
+
     async def test_verified_private_reply_uses_chat_id_and_reuses_uuid_on_rejection(self):
         from astrbot.api.event import MessageChain
         from fat_fish.adapters.lark_latency import LarkLatency, attach_send_api
@@ -45,13 +77,14 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
         target = convert(event).conversation
         api = adapter.lark_api.im.v1.message
         rejected = SimpleNamespace(success=lambda: False, code=230002)
-        acknowledged = SimpleNamespace(success=lambda: True, code=0)
+        acknowledged = SimpleNamespace(success=lambda: True, code=0, data=SimpleNamespace(message_id="om_out"))
         with patch.object(api, "acreate", side_effect=(rejected, acknowledged)) as create, \
              patch.object(AstrMessageEvent, "send", new=AsyncMock()):
             await provider.start()
             detach_send = attach_send_api(adapter)
             try:
-                await provider.reply_native(event, target, result, AsyncMock())
+                receipt = await provider.reply_native(event, target, result, AsyncMock())
+                self.assertEqual(receipt.message_id, "om_out")
                 first, retry = [call.args[0] for call in create.await_args_list]
                 self.assertEqual((first.receive_id_type, first.request_body.receive_id), ("chat_id", "oc_fixture"))
                 self.assertEqual((retry.receive_id_type, retry.request_body.receive_id), ("open_id", "ou_alice"))
@@ -683,8 +716,17 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(speech.await_count, 2)
             speech.side_effect = OSError("test")
             failed = event("om_fail", voice=True)
-            await gateway.run(failed, AsyncMock())
-            self.assertIn("没能转写", failed.sent[0])
+            failed.bot = adapter.lark_api
+            failed.plain_result = lambda text: MessageChain().message(text)
+            accepted = SimpleNamespace(success=lambda: True, data=SimpleNamespace(message_id="om_stt_error"))
+            api = adapter.lark_api.im.v1.message
+            native_send = AsyncMock(return_value=accepted)
+            with patch.object(api, "acreate", native_send), patch.object(api, "areply", native_send), \
+                 patch.object(AstrMessageEvent, "send", new=AsyncMock()):
+                await gateway.run(failed, AsyncMock())
+            native_send.assert_awaited_once()
+            self.assertIn("没能转写", json.dumps(json.loads(
+                native_send.await_args.args[0].request_body.content), ensure_ascii=False))
             self.assertFalse(failed.message_str)
             await runtime.stop_all()
 
@@ -821,7 +863,7 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
             path.write_bytes(b"attachment fixture")
             image.return_value = SimpleNamespace(success=lambda: True, data=SimpleNamespace(image_key="img_sample"))
             file.return_value = SimpleNamespace(success=lambda: True, data=SimpleNamespace(file_key="file_sample"))
-            send.return_value = SimpleNamespace(success=lambda: True)
+            send.return_value = SimpleNamespace(success=lambda: True, data=SimpleNamespace(message_id="om_image_out"))
             outgoing = Outgoing("caption", media=(Media("image", str(path)),), mentions=("ou_alice",))
             await provider.send_checked(room, outgoing, lambda: True)
             self.assertEqual(send.await_args.args[0].request_body.receive_id, "oc_team")
@@ -1105,18 +1147,12 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
                 reply.chain.insert(0, Reply(id="om_sample"))
                 with patch.object(AstrMessageEvent, "send", new_callable=AsyncMock) as recorded, \
                      patch.object(adapter.lark_api.im.v1.message, "acreate", new_callable=AsyncMock) as api:
-                    api.return_value = SimpleNamespace(success=lambda: True)
+                    api.return_value = SimpleNamespace(success=lambda: True, data=SimpleNamespace(message_id="om_out"))
                     await provider.reply_native(event, message.conversation, reply, original)
                     recorded.assert_awaited_once()
-                if group:
-                    origin, direct = send.await_args.args
-                    self.assertEqual(origin, native_session)
-                    self.assertEqual([type(part).__name__ for part in direct.chain], ["Plain"])
-                    api.assert_not_awaited()
-                else:
-                    send.assert_not_awaited()
-                    api.assert_awaited_once()
-                    request = api.await_args.args[0]
-                    self.assertEqual((request.receive_id_type, request.request_body.receive_id), ("chat_id", room))
+                send.assert_not_awaited()
+                api.assert_awaited_once()
+                request = api.await_args.args[0]
+                self.assertEqual((request.receive_id_type, request.request_body.receive_id), ("chat_id", room))
                 original.assert_not_awaited()
         self.assertEqual(len(reached), 5)

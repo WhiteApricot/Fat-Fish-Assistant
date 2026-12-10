@@ -98,7 +98,7 @@ class DailySummariesTests(unittest.IsolatedAsyncioTestCase):
         expiry = datetime.fromtimestamp(self.now + 10800, timezone.utc).isoformat()
         with patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}), patch(
                 "fat_fish.external_platform.publication.PublicationStore", return_value=self.ledger):
-            receipt = gateway._bili_daily_policy(runtime, message, "owner", ("at", "UTC", "21:03", expiry, "highlight"))
+            receipt = gateway._bili_daily_policy(runtime, message, "owner", ("at", "21:03", "highlight", "tz=UTC", f"until={expiry}"))
         self.assertIn("21:03", receipt)
         self.assertFalse(self.worker.enqueue())
         self.now += 180
@@ -176,6 +176,9 @@ class DailySummariesTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.executor.run_once())
         pending = self.ledger.unresolved_daily("owner", "42")
         self.assertEqual(pending["receipt"], "1001")
+        self.assertFalse(self.ledger.daily_frozen_on_other_account("owner", "42"))
+        self.assertIsNone(self.ledger.unresolved_daily("owner", "77"))
+        self.assertTrue(self.ledger.daily_frozen_on_other_account("owner", "77"))
         for delay in (90, 90, 180):
             self.now += delay
             # Each scheduler attempt re-opens the same durable publication database.

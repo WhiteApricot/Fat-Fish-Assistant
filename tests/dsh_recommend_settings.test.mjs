@@ -40,8 +40,8 @@ function recommendationForm(settings) {
     index = 0;
     return component(props);
   }
-  const page = render(settingsPage, {}, ["schedules", {state: {settings: {recommend: settings}, status: {}}}]);
-  const row = nodes(page).find(node => node.props?.section === "recommend");
+  const page = render(settingsPage, {}, ["schedules", {state: {settings: {"daily-recommendation": settings}, status: {}}}]);
+  const row = nodes(page).find(node => node.props?.section === "daily-recommendation");
   const requests = [];
   const props = {...row.props, submit: async (...args) => {
     requests.push(JSON.parse(JSON.stringify(args)));
@@ -51,41 +51,44 @@ function recommendationForm(settings) {
   return {render: () => render(row.type, props, draft), requests};
 }
 
-test("an all-day recommendation keeps its route and quota when switching modes", async () => {
+test("an all-day recommendation keeps its route and quota when changing the allowed window", async () => {
   const form = recommendationForm({
     enabled: true, permanent: true, timezone: "UTC", starts: "00:00", stops: "24:00",
-    channel: "bilibili_dm", quota: 4,
+    channel: "bilibili_dm", quota: 2, videos_per_run: 3, send_quota: 14,
   });
   let tree = form.render();
   assert.equal(field(tree, "允许时段").props.value, "all");
   assert.equal(field(tree, "送达方式").props.value, "bilibili_dm");
-  assert.equal(field(tree, "每日最多推荐").props.value, "4");
-  assert.equal(field(tree, "每日最多推荐").props.max, 10);
+  assert.equal(field(tree, "每日最多推荐").props.value, "14");
   assert.ok(!field(tree, "送达方式").props.disabled);
   assert.deepEqual(field(tree, "送达方式").children.map(option => option.props.value),
     ["here", "qq", "lark", "bilibili_dm", "bilibili_mention"]);
-  change(field(tree, "执行方式"), "at");
+  change(field(tree, "允许时段"), "custom");
   tree = form.render();
   assert.equal(field(tree, "送达方式").props.value, "bilibili_dm");
   change(field(tree, "送达方式"), "bilibili_mention");
-  change(field(form.render(), "每日最多推荐"), "3");
-  change(field(form.render(), "执行方式"), "window");
+  change(field(form.render(), "每日最多推荐"), "13");
+  change(field(form.render(), "允许时段"), "all");
   tree = form.render();
   assert.equal(field(tree, "送达方式").props.value, "bilibili_mention");
   await submit(tree);
-  assert.deepEqual(form.requests, [["recommend", "on", ["UTC", "00:00", "24:00", "permanent", "bilibili_mention", "3"]]]);
+  assert.deepEqual(form.requests, [["daily-recommendation", "on",
+    ["UTC", "00:00", "24:00", "permanent", "2", "3", "bilibili_mention", "13"]]]);
 });
 
-test("old point settings default to one and reject an out-of-range quota", async () => {
-  const form = recommendationForm({enabled: true, permanent: true, timezone: "UTC", at: "20:40"});
+test("a daily recommendation defaults to one delivery and rejects invalid quotas", async () => {
+  const form = recommendationForm({enabled: true, permanent: true, timezone: "UTC", starts: "20:40", stops: "22:00"});
   let tree = form.render();
   assert.equal(field(tree, "每日最多推荐").props.value, "1");
   assert.equal(field(tree, "送达方式").props.value, "here");
-  change(field(tree, "每日最多推荐"), "11");
-  await submit(form.render());
-  assert.deepEqual(form.requests, []);
+  for (const invalid of ["0", "1.5", "9007199254740992"]) {
+    change(field(form.render(), "每日最多推荐"), invalid);
+    await submit(form.render());
+    assert.deepEqual(form.requests, []);
+  }
   change(field(form.render(), "每日最多推荐"), "2");
   change(field(form.render(), "送达方式"), "bilibili_dm");
   await submit(form.render());
-  assert.deepEqual(form.requests, [["recommend", "at", ["UTC", "20:40", "permanent", "bilibili_dm", "2"]]]);
+  assert.deepEqual(form.requests, [["daily-recommendation", "on",
+    ["UTC", "20:40", "22:00", "permanent", "2", "3", "bilibili_dm", "2"]]]);
 });

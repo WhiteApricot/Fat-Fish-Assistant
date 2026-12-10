@@ -182,6 +182,7 @@ class TaskStore:
                 db.execute("ALTER TABLE external_share_operation ADD COLUMN receipt_time INTEGER")
             if "mention_intent" not in columns:
                 db.execute("ALTER TABLE external_share_operation ADD COLUMN mention_intent TEXT")
+            self._settle_verified_recommendation_shares(db)
 
 
     def erase_recommendations(self, recipient):
@@ -416,10 +417,28 @@ class TaskStore:
         if state not in {"unknown", "submitted", "not_submitted"}:
             raise ValueError("Invalid private share settlement")
         with self.transaction() as db:
-            return db.execute("""
+            changed = db.execute("""
                 UPDATE external_share_operation SET state=?, receipt=?, receipt_time=COALESCE(?, receipt_time)
                 WHERE token=? AND channel=? AND address=? AND state='unknown'
             """, (state, receipt, receipt_time, token, channel, address)).rowcount == 1
+            if changed and state == "submitted":
+                self._settle_verified_recommendation_shares(db, token)
+            return changed
+
+    @staticmethod
+    def _settle_verified_recommendation_shares(db, token=None):
+        db.execute("""
+            UPDATE external_recommendation AS rec SET state='submitted'
+            WHERE rec.state='unknown' AND (? IS NULL OR rec.token=?)
+              AND EXISTS (
+                SELECT 1 FROM external_share_offer AS offer JOIN external_share_operation AS op USING(token)
+                WHERE offer.token=rec.token AND offer.recipient=rec.recipient
+                  AND op.channel IN ('bilibili_dm','bilibili_mention')
+                  AND json_extract(offer.evidence,'$.scheduled_channel')=op.channel
+                  AND op.state='submitted' AND op.receipt IS NOT NULL AND op.receipt_time IS NOT NULL
+                  AND (op.channel='bilibili_dm' OR (op.digest IS NOT NULL AND op.mention_intent IS NOT NULL))
+              )
+        """, (token, token))
 
     def plan(self, bot, *, kind='assistant'):
         bot = _exploration_plan_key(bot, kind)

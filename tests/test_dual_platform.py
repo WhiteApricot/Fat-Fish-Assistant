@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from fat_fish.adapters.astrbot_communication import convert, create_provider, QQ
-from fat_fish.communication.model import Account, ChatKind, MessageRetraction, ProviderId
+from fat_fish.communication.model import Account, ChatKind, MessageRetraction, NativeReplyReceipt, ProviderId
 from fat_fish.communication.registry import ProviderContext
 from fat_fish.core.identity import Role
 from fat_fish.gateway.platform_gateway import PlatformGateway
@@ -40,7 +40,14 @@ class DualPlatformTests(unittest.IsolatedAsyncioTestCase):
         event.set_extra('_ffa_lark_organization', ('app', 'tenant', 'tenant', 'user', '32'))
         async def downstream():
             await event.send('accepted')
-        await self.gateway.run(event, downstream)
+        async def sdk_reply(event, target, result, send):
+            await send(result)
+            return NativeReplyReceipt("om_fixture", True)
+
+        make_reply = AsyncMock(side_effect=sdk_reply)
+        with patch.object(self.provider, "reply_native", make_reply):
+            await self.gateway.run(event, downstream)
+        make_reply.assert_awaited_once()
         self.assertEqual(event.sent, ['accepted'])
         message = convert(event)
         admission = self.runtime.authorize(message)

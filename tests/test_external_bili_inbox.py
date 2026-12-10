@@ -93,7 +93,7 @@ class BiliIdentityBindingTests(unittest.IsolatedAsyncioTestCase):
 
             from dataclasses import replace
             event = CommandEvent()
-            command = replace(message, text="/invite bilibili 456")
+            command = replace(message, text="/invite bili 456")
             self.assertTrue(await gateway._identity_command(runtime, command, event))
             result = event.send.await_args.args[0]
             token = re.search(r"/link ([A-Za-z0-9_-]{43})", result)[1]
@@ -145,20 +145,20 @@ class BiliIdentityBindingTests(unittest.IsolatedAsyncioTestCase):
             fetch.assert_awaited_once_with(bot="123", peer="456", cursor=None)
             self.assertEqual(inbox.cursor("fixture", "123", "456"), "initial")
             self.assertFalse(access.resolve("456", authenticated=True)["dm_granted"])
-            self.assertIn("已验证", await gateway._bili_bind(runtime, message, admission, ("status", "456")))
-            self.assertIn("/unlink bilibili", await gateway._bili_bind(runtime, message, admission, ("457",)))
+            self.assertIn("已验证", await gateway._platform_invite(runtime, message, admission, "bili", "456", "status"))
+            self.assertIn("/unlink bili", await gateway._platform_invite(runtime, message, admission, "bili", "457"))
             identities.unlink(owner, target)
-            self.assertIn("绑定验证码", await gateway._bili_bind(runtime, message, admission, ("457",)))
-            self.assertIn("已取消", await gateway._bili_bind(runtime, message, admission, ("cancel", "457")))
+            self.assertIn("绑定验证码", await gateway._platform_invite(runtime, message, admission, "bili", "457"))
+            self.assertIn("已取消", await gateway._platform_invite(runtime, message, admission, "bili", "457", "cancel"))
             self.assertFalse(identities.scoped_invitation_peers(service.binding_context))
             access.change("458", "grant-read", authorize_owner=lambda: True)
-            self.assertIn("绑定验证码", await gateway._bili_bind(runtime, message, admission, ("458",)))
-            await gateway._bili_bind(runtime, message, admission, ("cancel", "458"))
+            self.assertIn("绑定验证码", await gateway._platform_invite(runtime, message, admission, "bili", "458"))
+            await gateway._platform_invite(runtime, message, admission, "bili", "458", "cancel")
             enabled = False
             self.assertFalse(await allowed())
 
             enabled = True
-            legacy = await gateway._bili_bind(runtime, message, admission, ("459",))
+            legacy = await gateway._platform_invite(runtime, message, admission, "bili", "459")
             second_token = re.search(r"/link ([A-Za-z0-9_-]{43})", legacy)[1]
             second_digest = hashlib.sha256(second_token.encode()).hexdigest()
             proofs.return_value = ({"digest": second_digest, "ts": int(identities.clock())},)
@@ -172,7 +172,7 @@ class BiliIdentityBindingTests(unittest.IsolatedAsyncioTestCase):
 
             # A crash after claim leaves transmission uncertain and must not resend.
             identities.unlink(owner, Account(address, "459"))
-            legacy = await gateway._bili_bind(runtime, message, admission, ("460",))
+            legacy = await gateway._platform_invite(runtime, message, admission, "bili", "460")
             last_token = re.search(r"/link ([A-Za-z0-9_-]{43})", legacy)[1]
             last_digest = hashlib.sha256(last_token.encode()).hexdigest()
             proofs.return_value = ({"digest": last_digest, "ts": int(identities.clock())},)
@@ -187,7 +187,7 @@ class BiliIdentityBindingTests(unittest.IsolatedAsyncioTestCase):
             identities.unlink(owner, Account(address, "460"))
             issue_time = 5000
             identities.clock = lambda: issue_time
-            pending = await gateway._bili_bind(runtime, message, admission, ("461",))
+            pending = await gateway._platform_invite(runtime, message, admission, "bili", "461")
             self.assertIn("180 秒", pending)
             before = proofs.await_count
             issue_time += 180

@@ -1,7 +1,10 @@
 """Regression coverage for the Linux installation and service boundaries."""
 
 import logging
+import json
+import os
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -11,9 +14,77 @@ from unittest.mock import patch
 from fat_fish.core.local_credentials import InitialPasswordFilter, load_password
 from fat_fish_management.dependencies import load, profile_fingerprint, verify_linux_core_host
 from fat_fish_management.linux_run import configure_tool_budget
+from fat_fish_management.lifecycle_lock import exclusive
+from fat_fish_management import linux_run, run_chat
 
 
 class LinuxDeploymentTest(unittest.TestCase):
+    def test_linux_service_launches_the_worker_with_managed_recovery(self):
+        with (TemporaryDirectory() as tmp,
+              patch.object(sys, "argv", ["linux_run", "--instance", tmp, "--unit", "ffa.service"]),
+              patch.object(linux_run, "verify_linux_core_host"),
+              patch.object(linux_run, "configure_tool_budget", return_value=Path(tmp)),
+              patch.dict(os.environ),
+              patch.object(os, "execv") as launch):
+            linux_run.main()
+        self.assertEqual(launch.call_args.args[1][-3:], ["--instance", str(Path(tmp).resolve()), "--linux-service"])
+
+    def test_service_recovers_dead_writer_but_preserves_migration_upgrade_and_dirty_evidence(self):
+        from fat_fish_management.instance import seal_release
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            instance = root / "instance"
+            private = instance / "private"
+            private.mkdir(parents=True)
+            release = root / "release"
+            gateway = release / "astrbot/astrbot/core/fat_fish_gateway.py"
+            gateway.parent.mkdir(parents=True)
+            gateway.write_text("from fat_fish.gateway.platform_gateway import PlatformGateway\n")
+            seal_release(release)
+            (instance / "instance.json").write_text(json.dumps({"release": str(release)}))
+            (instance / "data").mkdir()
+            (instance / "data/cmd_config.json").write_text(json.dumps({
+                "dashboard": {"host": "127.0.0.1"}, "platform": [],
+            }))
+            (private / "instance-identity.json").write_text(json.dumps({"schema": 2, "mode": "verified"}))
+            with closing(sqlite3.connect(private / "ffa-mem0-identities.sqlite3")) as db:
+                db.execute("CREATE TABLE fixture (id INTEGER)")
+            marker = private / "RUNNING"
+            marker.write_text("999999")
+
+            def run(container, selected):
+                self.assertEqual((container, selected), (instance, release))
+                self.assertFalse(marker.exists())
+                with self.assertRaises(RuntimeError), exclusive(instance):
+                    self.fail("Worker lost lifecycle lock")
+
+            with (patch.object(sys, "argv", ["run_chat", "--instance", str(instance), "--linux-service"]),
+                  patch.dict(os.environ),
+                  patch("fat_fish_management.manage.psutil.pid_exists", return_value=False),
+                  patch.object(run_chat, "run_instance", side_effect=run) as worker):
+                run_chat.main()
+                self.assertEqual(len(list(private.glob("lifecycle-history/*/RUNNING"))), 1)
+                marker.write_text("999999")
+                for fence, reason in (("MIGRATED-OUT.json", "suspended"), ("upgrade-journal.json", "Interrupted")):
+                    with self.subTest(fence=fence):
+                        (private / fence).write_text("{}")
+                        with self.assertRaisesRegex(ValueError, reason):
+                            run_chat.main()
+                        self.assertTrue(marker.exists())
+                        (private / fence).unlink()
+                with patch("fat_fish_management.manage.psutil.pid_exists", return_value=True):
+                    with self.assertRaisesRegex(ValueError, "Recorded PID still exists"):
+                        run_chat.main()
+                    self.assertTrue(marker.exists())
+                (private / "DIRTY").touch()
+                (private / "bad.sqlite").write_bytes(b"not a valid database" * 80)
+                with self.assertRaises(sqlite3.DatabaseError):
+                    run_chat.main()
+                self.assertTrue(marker.exists())
+                self.assertTrue((private / "DIRTY").exists())
+                worker.assert_called_once()
+
     def test_linux_lock_keeps_core_versions_and_replaces_only_native_artifacts(self):
         core = {row["name"]: row for row in load("core.json")}
         linux = {row["name"]: row for row in load("linux-core.json")}

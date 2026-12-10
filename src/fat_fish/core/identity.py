@@ -78,6 +78,11 @@ class IdentityDirectory:
             CREATE UNIQUE INDEX IF NOT EXISTS active_identity_binding
                 ON identity_bindings(address) WHERE revoked_at IS NULL;
             CREATE TABLE IF NOT EXISTS retired_accounts (address TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS identity_cleanup_outbox (
+                principal_id TEXT PRIMARY KEY,
+                created_at REAL NOT NULL,
+                remaining INTEGER NOT NULL DEFAULT 15
+            );
             CREATE TABLE IF NOT EXISTS owner_challenges (
                 digest TEXT PRIMARY KEY, address TEXT NOT NULL, expires REAL NOT NULL
             );
@@ -547,7 +552,20 @@ class IdentityDirectory:
                        (self._digest(token), source.storage_key, principal, now + 300))
             return token
 
-    def confirm_platform_link(self, target, token, *, erase_previous=None):
+    def pending_principal_cleanup(self):
+        with self.transaction() as db:
+            return tuple(db.execute("SELECT principal_id, remaining FROM identity_cleanup_outbox "
+                                    "ORDER BY created_at, principal_id").fetchall())
+
+    def finish_principal_cleanup(self, principal, step):
+        if step not in {1, 2, 4, 8}:
+            raise ValueError("Invalid identity cleanup stage")
+        with self.transaction(write=True) as db:
+            db.execute("UPDATE identity_cleanup_outbox SET remaining=remaining & ~? WHERE principal_id=?",
+                       (step, principal))
+            db.execute("DELETE FROM identity_cleanup_outbox WHERE principal_id=? AND remaining=0", (principal,))
+
+    def confirm_platform_link(self, target, token):
         with self.transaction(write=True) as db:
             digest = self._digest(token)
             row = db.execute("SELECT issuer_address,principal_id,expires FROM platform_link_codes WHERE digest=?",
@@ -571,8 +589,8 @@ class IdentityDirectory:
                                    (previous,)).fetchone()[0]
                 if count != 1:
                     raise PermissionError("Target has other active bindings")
-                if erase_previous is not None:
-                    erase_previous(previous)
+                db.execute("INSERT INTO identity_cleanup_outbox(principal_id,created_at) VALUES (?,?)",
+                           (previous, self.clock()))
                 db.execute("DELETE FROM account_members WHERE address=?", (target.storage_key,))
                 db.execute("DELETE FROM invitations WHERE person=? OR issuer=?", (previous, previous))
                 db.execute("DELETE FROM identity_audit WHERE principal_id=?", (previous,))

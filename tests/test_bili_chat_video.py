@@ -17,7 +17,8 @@ from fat_fish.integrations import bili_chat_video, bilibili_read, web_search
 
 
 TARGET = "https://www.bilibili.com/video/BV1FAke00000"
-PUBLIC_META = {"source": {"url": TARGET}, "status": "partial",
+VIDEO_SOURCE = {"url": TARGET, "kind": "video", "native_id": TARGET.rsplit("/", 1)[1]}
+PUBLIC_META = {"source": VIDEO_SOURCE, "status": "partial",
     "metadata": {"aid": "9", "parts": [
         {"number": 1, "cid": "16", "duration_seconds": 20},
         {"number": 2, "cid": "17", "duration_seconds": 30},
@@ -171,7 +172,7 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
             tools.remove_tool.assert_not_called()
             self.assertIn("本轮实际读到当前视频的评论样本 1 条", request.system_prompt)
             self.assertIn("本轮实际读到当前视频的楼中楼回复样本 1 条", request.system_prompt)
-            self.assertIn("不能把上述结果说成旧记忆、权限不足或没读到", request.system_prompt)
+            self.assertIn("不能说成旧记录、权限不足或未取得", request.system_prompt)
             self.assertNotIn("本轮实际读到当前视频的弹幕", request.system_prompt)
             context = SimpleNamespace(context=SimpleNamespace(event=event))
             self.assertIn("只能读取用户明确提供", await tool.call(context, query="读取 https://example.org/"))
@@ -225,7 +226,7 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
                     tool = web_search.offer_search(event, request, {}, may_search=lambda: True, resolved_key="")
                     await web_search.read_requested_page(event, request, tool)
                 self.assertIn("实际热评甲", request.system_prompt)
-                self.assertIn("不要从引述条目数推出或顺带汇报", request.system_prompt)
+                self.assertIn("内部编号或取样数量", request.system_prompt)
                 self.assertNotIn("评论样本 3 条", request.system_prompt)
                 self.assertNotIn("reported_total", request.system_prompt)
                 self.assertNotIn("reply_count", request.system_prompt)
@@ -271,7 +272,7 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
                     tool = web_search.offer_search(event, request, {}, may_search=lambda: True, resolved_key="")
                     await web_search.read_requested_page(event, request, tool)
                 self.assertIn("B 站读取结果", request.system_prompt)
-                self.assertIn("用日常聊天语气直接回答", request.system_prompt)
+                self.assertIn("像平时聊天一样先回答用户问的内容", request.system_prompt)
                 self.assertNotIn("native_id", request.system_prompt)
                 self.assertNotIn("body_field", request.system_prompt)
                 self.assertNotIn("example-secret", request.system_prompt)
@@ -431,7 +432,7 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(subtitle.await_args.args[1]["cid"], "17")
             thread.assert_awaited_once_with(TARGET, "9", "21", page=1)
 
-            def revoke(*args):
+            def revoke(*args, **kwargs):
                 allowed[0] = False
                 return {"status": "sampled", "items": [{"id": "21", "reply_count": 2}]}
 
@@ -447,7 +448,7 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
     async def test_owner_subtitle_fallback_reads_only_selected_part_without_other_video_material(self):
         read_meta = AsyncMock(return_value=json.dumps(PUBLIC_META))
         read_public = AsyncMock(return_value={"subtitle_read": "unavailable"})
-        read_exact = AsyncMock(return_value={"source": {"url": TARGET}, "status": "partial", "part": 2, "cid": "17",
+        read_exact = AsyncMock(return_value={"source": VIDEO_SOURCE, "status": "partial", "part": 2, "cid": "17",
                                              "subtitles": {"sample_lines": 1, "language": "ai-zh"}})
         with patch.object(bilibili_read, "read_target", read_meta), patch.object(
             bilibili_read, "read_public_video_subtitle_part", read_public,
@@ -482,7 +483,7 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
         event = SimpleNamespace(message_str=text, get_extra=state.get, set_extra=state.__setitem__)
         request = SimpleNamespace(func_tool=None, system_prompt="")
         receipt = AsyncMock()
-        failure = {"source": {"url": TARGET}, **bilibili_read._video_failure("bot_auth")}
+        failure = {"source": VIDEO_SOURCE, **bilibili_read._video_failure("bot_auth")}
         read = AsyncMock(side_effect=(json.dumps(PUBLIC_META), json.dumps(failure)))
         with patch.dict(sys.modules, {module.__name__: module}), patch.object(
             web_search, "bind_native_tool"
@@ -513,7 +514,7 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
                 tool.call.assert_awaited_once()
                 self.assertIn(evidence, request.system_prompt)
                 if provenance:
-                    self.assertIn("B 站读取结果来自本轮请求", request.system_prompt)
+                    self.assertIn("B 站读取结果和答复提示只用于本轮", request.system_prompt)
                     self.assertEqual(request.system_prompt.count(provenance), 1)
                 else:
                     self.assertIn("网页读取结果来自本轮请求，不要用过往记录代替", request.system_prompt)

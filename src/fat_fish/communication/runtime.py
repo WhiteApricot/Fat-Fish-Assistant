@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Protocol
 
 from fat_fish.communication.model import (
-    Account, AdapterManifest, Capability, ChatKind, Conversation, NativeReplyReceipt,
+    Account, AdapterManifest, Capability, ChatKind, Conversation, DeliveryRejected, NativeReplyReceipt,
     NotSubmitted, Outgoing, ProviderId, SINGLE_INSTANCE_PLATFORMS, identifier,
 )
 from fat_fish.communication.reply_outbox import ReplyOutbox
@@ -476,6 +476,9 @@ class CommunicationRuntime:
                         submitted = True
                         break
             result = await submit(authorize)
+        except DeliveryRejected:
+            await settle("rejected")
+            raise
         except BaseException:
             if reserved and submitted:
                 await settle("uncertain")
@@ -557,6 +560,9 @@ class CommunicationRuntime:
                 receipt = await checked(target, message, before_submit)
                 if not authorized:
                     raise RuntimeError("Provider returned without a successful submission check")
+            except DeliveryRejected:
+                self.seen.finish_delivery(scope, operation_id, "rejected")
+                raise
             except NotSubmitted:
                 self.seen.finish_delivery(scope, operation_id, "unknown" if authorized else "retryable")
                 raise

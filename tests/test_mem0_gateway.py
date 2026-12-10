@@ -218,12 +218,11 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bridge.runtime.events, [])
 
     async def test_bot_read_card_has_independent_subject_and_no_user_recall_grant(self):
-        import json
         import tempfile
-        from unittest.mock import AsyncMock, patch
+        from unittest.mock import ANY, AsyncMock, patch
         from fat_fish.core.identity import Role
         from fat_fish.memory.runtime import MemoryRuntime
-        from fat_fish.tasks.owner_reads import OwnerReadTasks
+        from fat_fish.tasks.owner_reads import MIN_EXPLORATION_VIDEO_VIEWS, OwnerReadTasks
         from test_mem0_runtime import FaultBackend
 
         with tempfile.TemporaryDirectory() as folder, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}):
@@ -258,23 +257,25 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
                 settings = {"global_features": {"webresearch": True}, "external_interests": {
                     "bot": {"42": {"enabled": True, "revision": 3, "topics": {"公开素材": {}}}},
                 }}
-                provider_read = AsyncMock(return_value=json.dumps({
+                provider_read = AsyncMock(return_value=({
                     key: value for key, value in doc.items() if key not in {"origin", "summary"}
-                }))
+                }, None))
                 summarize = AsyncMock(return_value=doc["summary"])
                 tasks = OwnerReadTasks(
                     root / "queue.db", lambda: SimpleNamespace(authorize=lambda _: current), lambda: settings,
                     summarizer=SimpleNamespace(choose=AsyncMock(), summarize=summarize),
                     memory_handoff=self.bridge.exploration_completed,
                 )
-                with patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", provider_read):
+                with patch("fat_fish.tasks.owner_reads.read_video_play_count",
+                           AsyncMock(return_value=MIN_EXPLORATION_VIDEO_VIEWS)), patch(
+                    "fat_fish.integrations.bili_chat_video.video_overview", provider_read
+                ):
                     ident = tasks.submit_exploration(message, "principal", doc["source"]["url"])
                     for _ in range(3):
                         self.assertTrue(await tasks.scheduler.executor.run_once())
                     outcome = tasks.status(message, "principal", ident)
                 self.assertEqual(outcome["result"]["experience"], "accepted")
-                provider_read.assert_awaited_once_with(doc["source"]["url"], include_comments=True, public_only=True,
-                                                       read_subtitles=True)
+                provider_read.assert_awaited_once_with(doc["source"]["url"], account_reads=False, authorize=ANY)
                 summarize.assert_awaited_once()
                 bot = self.bridge.bot_experience_subject("42")
                 bot_scope = self.bridge.public_scope(bot)

@@ -51,13 +51,16 @@ class DshRuntimeProfileTests(unittest.TestCase):
                 "fat_fish.external_platform.dsh_wsl.DshWslLauncher") as launcher:
             configured = dsh_launcher.configured_dsh(scratch_root=self.root)
             self.assertIsNotNone(configured)
+            self.assertEqual(configured.model, "deepseek-flash")
             launcher.assert_called_once_with("Ubuntu", "1000", "/opt/ffa/dsh-launcher", "a" * 64,
                                              model_key=None, scratch_root=self.root, rpc_timeout=24, cold_timeout=109)
             launcher.reset_mock()
             with patch.dict(dsh_launcher.os.environ, {"FFA_DSH_WSL_DISTRO": "Override",
                             "FFA_DSH_WSL_UID": "1100", "FFA_DSH_READONLY_LAUNCHER": "/other/launcher",
-                            "FFA_DSH_READONLY_LAUNCHER_SHA256": "b" * 64}):
-                self.assertIsNotNone(dsh_launcher.configured_dsh(scratch_root=self.root))
+                            "FFA_DSH_READONLY_LAUNCHER_SHA256": "b" * 64,
+                            "FFA_DSH_MODEL": "deepseek-v4-flash"}):
+                configured = dsh_launcher.configured_dsh(scratch_root=self.root)
+                self.assertEqual(configured.model, "deepseek-v4-flash")
             launcher.assert_called_once_with("Override", "1100", "/other/launcher", "b" * 64,
                                              model_key=None, scratch_root=self.root, rpc_timeout=18, cold_timeout=115)
 

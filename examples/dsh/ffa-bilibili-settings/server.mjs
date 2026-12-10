@@ -135,18 +135,31 @@ async function refreshHostHealth(directory, explicit) {
   }
 }
 
+function runtimeHealthDetail(current) {
+  return ({
+    waiting_for_handshake: "等待 DeepSeek Harness 启动握手。",
+    runtime_not_configured: "尚未配置 DeepSeek Harness 任务环境。",
+    handshake_verified: "本次启动握手已通过。",
+    handshake_timeout: "DeepSeek Harness 启动握手超时。",
+    handshake_failed: "无法完成 DeepSeek Harness 层的启动握手。",
+  })[current?.runtime_reason] ?? ({
+    ready: "本次启动的任务环境检查已通过。",
+    degraded: "本次启动的任务环境检查未通过。",
+    disabled: "未启用任务环境。",
+  })[current?.runtime] ?? "等待任务环境启动检查。";
+}
+
 export function biliHealthView(probe, snapshot) {
   const host = probe?.data;
   const current = host?.pid && snapshot?.pid === host.pid ? snapshot : null;
   return {checked_at: probe?.checkedAt ?? null, components: [
-    {name:"B 站登录设置", status:host ? (host.bili_data ? "ready" : "offline") : "unknown",
-      detail:"检查肥鱼助手能否保存 B 站登录设置。"},
-    {name:"视频画面与声音", status:host ? (host.bili_media ? "ready" : "offline") : "unknown",
-      detail:"检查能否获取视频画面和声音。"},
+    {name:"B 站资料目录", status:host ? (host.bili_data ? "ready" : "offline") : "unknown",
+      detail:"检查已配置的 B 站资料目录是否可写。"},
+    {name:"FFmpeg 可见性", status:host ? (host.bili_media ? "ready" : "offline") : "unknown",
+      detail:"检查实例能否找到 FFmpeg。实际提取画面和声音需要再核验隔离运行环境。"},
     {name:"B 站私信读取", status:current?.bilibili ?? "unknown",
       detail:current?.bilibili === "ready" ? "近期已确认肥鱼助手能读取 B 站私信。日常私信仅限主人。" : "近期未确认 B 站私信可读。"},
-    {name:"B 站深度阅读环境", status:current?.runtime ?? "unknown",
-      detail:"检查能否深读视频和自主探索。"}
+    {name:"B 站深度阅读环境", status:current?.runtime ?? "unknown", detail:runtimeHealthDetail(current)}
   ]};
 }
 
@@ -170,9 +183,7 @@ export function healthView(probe, snapshot) {
     platform("bilibili", "Bilibili", current?.bilibili ?? "unknown", ({
       ready: "近期私信读取已验证账号。", disabled: "未配置账号或私信服务。"
     })[current?.bilibili] ?? "暂无近期账号回执。"),
-    row("DeepSeek Harness 任务环境", current?.runtime ?? "unknown", ({
-      ready: "本次启动的任务环境检查已通过。", degraded: "本次启动的任务环境检查未通过。", disabled: "未启用任务环境。"
-    })[current?.runtime] ?? "等待任务环境启动检查。"),
+    row("DeepSeek Harness 任务环境", current?.runtime ?? "unknown", runtimeHealthDetail(current)),
     row("SnowLuma 控制台", host?.snowluma ?? "unknown", ({
       ready: "本机管理页已响应。", offline: "SnowLuma 不在运行中。", degraded: "本机管理端口不可用。"
     })[host?.snowluma] ?? "暂未核验本机管理页。")

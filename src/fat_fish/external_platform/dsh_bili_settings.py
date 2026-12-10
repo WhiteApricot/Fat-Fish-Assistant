@@ -38,6 +38,7 @@ class SettingsRequest:
     request_id: str
     section: str
     command: tuple[str, ...]
+    action: str = ""
 
     @classmethod
     def parse(cls, body):
@@ -69,6 +70,16 @@ class SettingsRequest:
                 values[expiry] = selected.isoformat()
             except (ValueError, ZoneInfoNotFoundError, OverflowError) as exc:
                 raise ValueError("Invalid local authorization time") from exc
+        if expiry is not None and section != "reply-watch":
+            zone, *positionals = values
+            until = positionals.pop(expiry - 1)
+            channel_position = {"daily-recommendation": 4, "recommend": 1 if action == "at" else 2}.get(section)
+            if channel_position is not None and channel_position < len(positionals):
+                channel = positionals[channel_position]
+                positionals[channel_position] = {
+                    "bilibili_dm": "bili_dm", "bilibili_mention": "bili_mention",
+                }.get(channel, channel)
+            values = [*positionals, f"tz={zone}", f"until={until}"]
         if section == "chat":
             if action.startswith(("web-", "commands-")):
                 feature, enabled = action.split("-")
@@ -83,7 +94,7 @@ class SettingsRequest:
             else:
                 base = (section,)
             command = base if action == "status" and section != "recommend" else (*base, action, *values)
-        return cls(ident, section, command)
+        return cls(ident, section, command, action)
 
 
 class BiliSettingsMailbox:
@@ -125,7 +136,8 @@ class BiliSettingsMailbox:
         if not self.available():
             return None
         if self.processing.exists():
-            self._publish("result.json", {"ok": False, "message": "上次设置结果未知，请读取当前设置后再决定。"})
+            self._publish("result.json", {"ok": False, "applied": False, "code": "unknown",
+                                         "message": "上次设置结果未知，请读取当前设置后再决定。"})
             self.processing.unlink()
         try:
             self.request.rename(self.processing)
@@ -141,8 +153,10 @@ class BiliSettingsMailbox:
             self.finish(invalid, False, "设置请求无效或已过期，请刷新当前设置。")
             return None
 
-    def finish(self, request, ok, message):
-        self._publish("result.json", {"id": request.request_id if request else None, "ok": ok, "message": message})
+    def finish(self, request, ok, message, *, code=None, applied=None):
+        self._publish("result.json", {"id": request.request_id if request else None, "ok": ok, "message": message,
+                                     "applied": ok if applied is None else applied,
+                                     "code": code or ("applied" if ok else "rejected")})
         self.processing.unlink(missing_ok=True)
 
     def state(self, status, features, *, settings=None, health=None):

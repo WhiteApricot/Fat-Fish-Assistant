@@ -138,7 +138,7 @@ class DailyPolicyCommandTests(unittest.IsolatedAsyncioTestCase):
             message = SimpleNamespace(conversation=SimpleNamespace(kind=ChatKind.PRIVATE))
             runtime = SimpleNamespace(authorize=lambda _: owner)
             expiry = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
-            command = ["/bili", "policy", "on", "UTC", expiry, "summary"]
+            command = ["/bili", "policy", "on", "summary", "tz=UTC", f"until={expiry}"]
             denied = await gateway._bili_command(runtime, message, other, command, object())
             self.assertIn("主人", denied)
             self.assertFalse(gateway.path.with_name("ffa-external-operations.db").exists())
@@ -164,7 +164,7 @@ class DailyPolicyCommandTests(unittest.IsolatedAsyncioTestCase):
         from fat_fish.external_platform.publication import PublicationStore
         from fat_fish.gateway.platform_gateway import PlatformGateway
 
-        with tempfile.TemporaryDirectory() as root:
+        with tempfile.TemporaryDirectory() as root, patch.dict(environ, {"FFA_BILI_BOT_UID": "42"}):
             gateway = PlatformGateway(private=Path(root))
             gateway._send_command_receipt = AsyncMock(return_value="unknown")
             now = [0]
@@ -217,16 +217,15 @@ class DailyPolicyCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("已过期", await command("/confirm", "duplicate"))
             dispatch.assert_awaited_once()
             reconcile = "/bili publish reconcile"
-            self.assertIn("尚无与当前动态版本匹配", await command(reconcile, "reconcile-1"))
+            self.assertIn("当前私聊没有可核验的动态发布记录", await command(reconcile, "reconcile-1"))
             args = dispatch.await_args.args
             self.assertEqual(args[:3], ("owner", "draft-2", 1))
             actual = PublicationStore(gateway.path.with_name("ffa-external-operations.db"))
-            self.assertIsNotNone(actual.claim(*args, authorize=lambda: True))
+            self.assertIsNotNone(actual.claim(*args, **dispatch.await_args.kwargs))
             self.assertTrue(actual.remember_submission(*args, native_id="111", account="42",
                                                        submitted_at=actual.clock()))
             self.assertTrue(actual.settle(*args, succeeded=True, evidence="fixture verified receipt"))
-            with patch.dict(environ, {"FFA_BILI_BOT_UID": "42"}):
-                result = await command(reconcile, "reconcile-confirmed")
+            result = await command(reconcile, "reconcile-confirmed")
             self.assertIn("https://www.bilibili.com/opus/111", result)
 
 

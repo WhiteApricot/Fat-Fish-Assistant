@@ -10,10 +10,10 @@ ONEBOT_NAME = "aiocqhttp"
 ADAPTER_ID = "astrbot"
 
 
-def filter_native_lark_chat_log(record):
-    """Suppress private-platform event outlines, including one-time binding commands."""
+def filter_native_chat_outline(record):
+    """Suppress message outlines at the fixed host's user-chat logging boundary."""
     return not (getattr(record, "category", None) == "user_chat"
-                and getattr(record, "platform_type", None) in {"lark", "bilibili"})
+                and getattr(record, "platform_type", None) in {ONEBOT_NAME, "qq", "lark", "bilibili"})
 
 
 def provider_id(event):

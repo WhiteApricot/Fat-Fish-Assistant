@@ -275,10 +275,10 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNotNone(tool)
                 await web_search.read_requested_page(event, request, tool)
                 self.assertEqual(focused.await_args.args, (url, frozenset({"comments"}), 1))
-                self.assertIn("本轮取得了该视频的评论样本", request.system_prompt)
+                self.assertIn("本轮已成功获取该视频的评论资料", request.system_prompt)
                 self.assertIn("新热评", request.system_prompt)
                 self.assertNotIn("评论样本 1 条", request.system_prompt)
-                self.assertEqual(request.system_prompt.count("用日常聊天语气直接回答内容"), 1)
+                self.assertEqual(request.system_prompt.count("像平时聊天一样先回答用户问的内容"), 1)
                 self.assertEqual(state["_ffa_qq_card_read_receipt"], (url, False, None))
             for question in ("晚安", "请再搜一下这个梗", "其他视频的评论区最好笑的评论是啥"):
                 event, request, _ = entry(question, _ffa_qq_previous_card_read=linked)

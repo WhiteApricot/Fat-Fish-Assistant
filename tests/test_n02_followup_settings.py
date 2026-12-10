@@ -114,13 +114,13 @@ class FollowupSettingsTests(unittest.TestCase):
             with self.subTest(action=action), self.assertRaises(ValueError):
                 SettingsRequest.parse({**request, "action": action})
 
-    def test_desktop_exploration_forwards_both_limits_and_accepts_older_forms(self):
+    def test_desktop_exploration_forwards_limits_and_named_options(self):
         window = ["Asia/Taipei", "00:00", "24:00", "2026-12-31T20:30"]
         request = {"id": "1" * 32, "section": "schedule", "action": "on", "created_at": time.time()}
         for limits in ([], ["2"], ["2", "3"], ["5", "1"]):
             with self.subTest(limits=limits):
                 result = SettingsRequest.parse({**request, "values": [*window, *limits]})
-                self.assertEqual(result.command, ("schedule", "on", *window[:3], "2026-12-31T20:30:00+08:00", *limits))
+                self.assertEqual(result.command, ("schedule", "on", *window[1:3], *limits, "tz=Asia/Taipei", "until=2026-12-31T20:30:00+08:00"))
         with self.assertRaises(ValueError):
             SettingsRequest.parse({**request, "values": [*window, "2", "3", "bilibili_dm"]})
 
@@ -145,7 +145,7 @@ class FollowupSettingsTests(unittest.TestCase):
         values = ["Asia/Taipei", "00:00", "24:00", "2026-12-31T20:30", "4", "2"]
         owner = SettingsRequest.parse({**request, "action": "on", "values": values})
         self.assertEqual(owner.command,
-                         ("schedule", "owner", "on", *values[:3], "2026-12-31T20:30:00+08:00", "4", "2"))
+                         ("schedule", "owner", "on", *values[1:3], "4", "2", "tz=Asia/Taipei", "until=2026-12-31T20:30:00+08:00"))
         disabled = SettingsRequest.parse({**request, "action": "off", "values": []})
         self.assertEqual(disabled.command, ("schedule", "owner", "off"))
         defaults = desktop_values(interests={}, interaction=False, exploration=None,
@@ -163,7 +163,8 @@ class FollowupSettingsTests(unittest.TestCase):
         request = {"id": "1" * 32, "section": "daily-recommendation", "created_at": time.time()}
         options = ["Asia/Taipei", "00:00", "24:00", "permanent", "2", "3", "bilibili_dm", "42"]
         opened = SettingsRequest.parse({**request, "action": "on", "values": options})
-        self.assertEqual(opened.command, ("daily-recommendation", "on", *options))
+        self.assertEqual(opened.command, ("daily-recommendation", "on", "00:00", "24:00", "2", "3", "bili_dm", "42",
+                                          "tz=Asia/Taipei", "until=permanent"))
         closed = SettingsRequest.parse({**request, "action": "off", "values": []})
         self.assertEqual(closed.command, ("daily-recommendation", "off"))
         owner = {"enabled": True, "revision": 3, "config": {
