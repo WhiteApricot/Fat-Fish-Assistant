@@ -130,6 +130,15 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
 
         first = await self.runtime.recommendable_cards(cards, topics)
         self.assertEqual(tuple(item.source_ref for item in first), tuple(sources[:2]))
+        exact = (sources[2], sources[2])
+        event_topics = ("没有出现在摘要里的相关主题",)
+        self.assertEqual(await self.runtime.recommendable_cards(cards, event_topics), ())
+        matched = await self.runtime.recommendable_cards(cards, event_topics, required_card=exact)
+        self.assertEqual(tuple(item.source_ref for item in matched), (sources[2],))
+        self.assertEqual(await self.runtime.recommendable_cards(
+            cards, event_topics, required_card=(sources[2], "different-event")), ())
+        self.assertEqual(await self.runtime.recommendable_cards(
+            cards, event_topics, required_card=exact, excluded_targets=(sources[2],)), ())
         store = TaskStore(Path(self.temp.name) / "recommendations.sqlite")
         token = store.claim_recommendation("first-recipient", sources[0])
         store.settle_recommendation("first-recipient", sources[0], token, submitted=True)

@@ -838,8 +838,9 @@ class MemoryRuntime:
             for row in rows:
                 material = (row["title"] + "\n" + row["summary"] + "\n" + row["excerpts"]).casefold()
                 score = sum(topic.casefold() in material for topic in topics[:4])
-                if score and self._unexpired(row["expires"]) and self._source_allowed(row["authorization_ref"],
-                                                                                       row["principal"]):
+                # A completion-triggered recommendation already selected the exact public card for the owner's interest.
+                if (target is not None or score) and self._unexpired(row["expires"]) and self._source_allowed(
+                        row["authorization_ref"], row["principal"]):
                     ranked.append((score, row))
             hits = []
             seen = set()
