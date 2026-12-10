@@ -8,7 +8,7 @@ import json
 import logging
 from pathlib import Path
 
-from fat_fish.communication.model import Capability, ProviderId, identifier
+from fat_fish.communication.model import Capability, ProviderId, SINGLE_INSTANCE_PLATFORMS, identifier
 
 
 logger = logging.getLogger(__name__)
@@ -183,6 +183,12 @@ class ProviderRegistry:
                 instances[address] = (definition, identifier(row["bot"]), config)
             except (ImportError, KeyError, TypeError, ValueError) as exc:
                 logger.warning("FFA provider configuration rejected (%s)", type(exc).__name__)
+        for platform in SINGLE_INSTANCE_PLATFORMS:
+            addresses = [address for address in instances if address.platform == platform]
+            if len(addresses) > 1:
+                logger.warning("Multiple providers enabled for platform %s", platform)
+                for address in addresses:
+                    del instances[address]
         self._stamp, self._instances = stamp, instances
         return instances.copy()
 

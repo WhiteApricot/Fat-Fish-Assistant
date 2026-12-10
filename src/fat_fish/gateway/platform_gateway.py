@@ -21,7 +21,7 @@ from fat_fish.communication.model import Account, Capability, ChatKind, Conversa
 from fat_fish.communication.registry import ProviderContext, ProviderRegistry
 from fat_fish.communication.onebot_inbox import InboxAdmission, OneBotInbox
 from fat_fish.communication.runtime import CommunicationRuntime, IDENTITY_VERIFIED
-from fat_fish.core.identity import IdentityDirectory, Role
+from fat_fish.core.identity import IdentityDirectory, PlatformAccountAlreadyLinked, Role
 from fat_fish.external_platform.bili_plain_text import bili_plain_text
 from fat_fish.memory.experience import contains_secret, sensitive_information
 from fat_fish.participation.participation import DEFAULT_COOLDOWN, Participation
@@ -3387,9 +3387,11 @@ class PlatformGateway:
             return f"已撤销 {target.subject} 的全局管理员权限"
         if pending[0] == "unlink":
             try:
-                await asyncio.to_thread(runtime.identities.unlink, message.sender, pending[1][0])
+                target, principal = pending[1]
+                await asyncio.to_thread(runtime.identities.unlink, message.sender, target,
+                                        expected_principal=principal)
             except PermissionError:
-                return "当前权限不足，账号未解绑。"
+                return "绑定状态或权限已变化，账号未解绑。"
             return "已解绑目标账号。"
         if pending[0] == "reset-memory":
             bridge = self.memory_bridge
@@ -4164,19 +4166,12 @@ class PlatformGateway:
                         await asyncio.to_thread(runtime.identities.confirm_platform_link, account, args[0],
                                                 erase_previous=erase_previous)
                     response = IDENTITY_VERIFIED
-                elif command == "unlink" and len(args) == 3:
-                    target = Account(ProviderId(*args[:2]), args[2])
-                    principal, role = await asyncio.to_thread(runtime.identities.resolve_principal, account)
-                    target_id = await asyncio.to_thread(runtime.identities.principal_id, target)
-                    if not principal or not target_id or (principal != target_id and role != Role.OWNER):
-                        raise PermissionError("Unlink authorization required")
-                    if role < Role.MEMBER:
-                        raise PermissionError("Unlink requires an admitted account")
-                    actor = (principal, account.storage_key)
-                    self.pending.issue(actor, message.conversation.storage_key, "unlink", (target,))
-                    response = "请在 90 秒内发送 /confirm 确认解绑。"
+                elif command == "unlink" and len(args) in {1, 3}:
+                    response = await self._prepare_identity_unlink(runtime, message, args)
                 else:
                     response = "账号操作格式有误。"
+            except PlatformAccountAlreadyLinked:
+                response = "你已绑定该平台的账号，请先用 /unlink 解除原绑定。"
             except (PermissionError, ValueError):
                 response = "账号操作未完成，请核对授权、邀请和当前账号。"
             await runtime.identity_reply(message, account, lambda: event.send(event.plain_result("【系统】" + response)))
@@ -4185,6 +4180,33 @@ class PlatformGateway:
             raise
         runtime.seen.finish_delivery(scope, message.event_id, "completed")
         return True
+
+    async def _prepare_identity_unlink(self, runtime, message, args):
+        account = message.sender
+        identities = runtime.identities
+        principal, role = await asyncio.to_thread(identities.resolve_principal, account)
+        if not principal or role < Role.MEMBER:
+            raise PermissionError("Unlink requires an admitted account")
+        labels = {"qq": "QQ", "lark": "飞书", "bilibili": "B 站"}
+        if len(args) == 1:
+            name = args[0].lower()
+            platform = {"飞书": "lark", "b站": "bilibili", "哔哩哔哩": "bilibili"}.get(name, name)
+            accounts = await asyncio.to_thread(identities.platform_accounts, principal, platform)
+            if not accounts:
+                return "你没有在这个平台绑定账号。"
+            if len(accounts) != 1:
+                return "这个平台有多条历史绑定，请联系管理员核对后再解绑。"
+            target, = accounts
+            target_id = principal
+        else:
+            target = Account(ProviderId(*args[:2]), args[2])
+            target_id = await asyncio.to_thread(identities.principal_id, target)
+            if not target_id or (principal != target_id and role != Role.OWNER):
+                raise PermissionError("Unlink authorization required")
+        actor = (principal, account.storage_key)
+        self.pending.issue(actor, message.conversation.storage_key, "unlink", (target, target_id))
+        platform_name = labels.get(target.provider.platform, target.provider.platform)
+        return f"将解绑 {platform_name} 账号 {target.subject}。请在 90 秒内发送 /confirm 确认。"
 
     async def _group_whitelist_command(self, runtime, message, event):
         room = message.conversation

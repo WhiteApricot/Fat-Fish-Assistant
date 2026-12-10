@@ -25,6 +25,10 @@ class Role(IntEnum):
         return ("已封禁", "访客", "普通成员", "全局管理员", "主人")[self + 1]
 
 
+class PlatformAccountAlreadyLinked(ValueError):
+    pass
+
+
 class IdentityDirectory:
     def __init__(self, path, *, clock=time.time):
         self.path = path
@@ -331,7 +335,21 @@ class IdentityDirectory:
             self._bind(db, account.storage_key, principal, "provider-first-contact")
             return principal
 
+    @staticmethod
+    def _platform_bindings(db, principal, platform):
+        return db.execute("""SELECT address FROM identity_bindings
+            WHERE principal_id=? AND revoked_at IS NULL AND json_extract(address, '$[0]')=?
+            ORDER BY address""", (principal, platform)).fetchall()
+
+    def platform_accounts(self, principal, platform):
+        with self.transaction() as db:
+            addresses = self._platform_bindings(db, principal, platform)
+        return tuple(Account(ProviderId(name, instance), subject)
+                     for (address,) in addresses for name, instance, subject in [json.loads(address)])
+
     def _bind(self, db, address, person, method, *, issuer=None):
+        if self._platform_bindings(db, person, json.loads(address)[0]):
+            raise PlatformAccountAlreadyLinked("Only one account per platform can be linked")
         now = self.clock()
         db.execute("INSERT OR IGNORE INTO accounts(address) VALUES (?)", (address,))
         binding = str(uuid4())
@@ -484,12 +502,14 @@ class IdentityDirectory:
             raise ValueError("Invalid binding timeout")
         with self.transaction(write=True) as db:
             issuer, authority = self._lookup(db, actor)
-            principal, role = self._lookup(db, existing)
+            principal, role, principal_id = self._lookup_identity(db, existing)
             if issuer is None or principal is None or authority < Role.VISITOR or role < Role.VISITOR or (
                     issuer != principal and authority != Role.OWNER):
                 raise PermissionError("Binding authorization required")
             if self._lookup(db, target)[0] is not None:
                 raise ValueError("Target already has an identity")
+            if self._platform_bindings(db, principal_id, target.provider.platform):
+                raise PlatformAccountAlreadyLinked("Only one account per platform can be linked")
             now = self.clock()
             db.execute("DELETE FROM invitations WHERE expires<=?", (now,))
             if context is not None:
@@ -507,7 +527,7 @@ class IdentityDirectory:
                 VALUES (?,?,?,?,?,?,?,?)
             """, (self._digest(token), target.storage_key, principal, issuer, now + ttl, actor.storage_key, context, now))
             self._audit(db, "binding-issued", target.storage_key, actor=actor.storage_key,
-                        principal=self._lookup_identity(db, existing)[2])
+                        principal=principal_id)
             return token
 
     @staticmethod
@@ -544,6 +564,8 @@ class IdentityDirectory:
             if (current != principal or issuer_role == Role.BLOCKED or target.provider.platform == platform
                     or (previous != principal and target_role in {Role.BLOCKED, Role.OWNER})):
                 raise PermissionError("Binding authorization denied")
+            if previous != principal and self._platform_bindings(db, principal, target.provider.platform):
+                raise PlatformAccountAlreadyLinked("Only one account per platform can be linked")
             if previous is not None and previous != principal:
                 count = db.execute("SELECT count(*) FROM identity_bindings WHERE principal_id=? AND revoked_at IS NULL",
                                    (previous,)).fetchone()[0]
@@ -646,14 +668,15 @@ class IdentityDirectory:
                     principal=self._lookup_identity(db, authenticated_target)[2])
         return row[1]
 
-    def unlink(self, actor, account):
+    def unlink(self, actor, account, *, expected_principal=None):
         with self.transaction(write=True) as db:
-            principal, _ = self._lookup(db, account)
+            principal, target_role, principal_id = self._lookup_identity(db, account)
             issuer, authority = self._lookup(db, actor)
-            if principal is None or issuer is None or authority < Role.VISITOR or (
-                    issuer != principal and authority != Role.OWNER):
+            if (principal is None or issuer is None or authority < Role.VISITOR
+                    or (expected_principal is not None and principal_id != expected_principal)
+                    or (issuer != principal and authority != Role.OWNER)):
                 raise PermissionError("Unlink authorization required")
-            if self._lookup(db, account)[1] == Role.OWNER:
+            if target_role == Role.OWNER:
                 count = db.execute("""SELECT count(*) FROM identity_bindings JOIN people USING(principal_id)
                     WHERE role=? AND revoked_at IS NULL""", (Role.OWNER,)).fetchone()[0]
                 if count <= 1:

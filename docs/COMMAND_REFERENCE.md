@@ -15,7 +15,7 @@
 | 主人初始化 | 私聊 `/owner`，同一账号发送 `/owner 验证码` |
 | 邀请绑定 | `/invite`，在另一个平台的机器人私聊发送 `/link 邀请码` |
 | 绑定指定账号 | 在可使用肥鱼助手的私聊发送 `/invite bilibili <B站UID>`，在 3 分钟内用指定账号向提示的机器人发送 `/link 邀请码`。绑定期间每 15 秒查收验证消息，验证成功会向原 B 站私聊尝试发送一条绑定确认。超时后停止此次查收。可在发起处使用 `/invite bilibili <B站UID> status` 查询，或用 `/invite bilibili <B站UID> cancel` 取消。旧的 `/bili bind` 仍兼容。主人可用 `/bili access <B站UID>` 查看账号当前身份。 |
-| 解绑 | `/unlink 平台 实例 账号` |
+| 解绑 | 在私聊发送 `/unlink qq`、`/unlink lark` 或 `/unlink bilibili`，核对自己的待解绑账号后，在 90 秒内发送 `/confirm`。每个平台可绑定一个账号。 |
 | 角色 | `/role`，管理者可在私聊申请 `/role grant 平台 实例 账号 member` |
 | 群准入 | 主人可在群内 @机器人并发送 `/whitelist add` 或 `/whitelist remove`。私聊也支持 `/whitelist list`、`/whitelist add 群号` 和 `/whitelist remove 群号`。 |
 | 群参与 | `/groupmode`，有权管理时可选择 `mention` 或 `smart` |

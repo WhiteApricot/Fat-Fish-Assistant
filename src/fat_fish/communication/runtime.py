@@ -10,10 +10,10 @@ from typing import Protocol
 
 from fat_fish.communication.model import (
     Account, AdapterManifest, Capability, ChatKind, Conversation, NativeReplyReceipt,
-    NotSubmitted, Outgoing, ProviderId, identifier,
+    NotSubmitted, Outgoing, ProviderId, SINGLE_INSTANCE_PLATFORMS, identifier,
 )
 from fat_fish.communication.reply_outbox import ReplyOutbox
-from fat_fish.core.identity import Role
+from fat_fish.core.identity import PlatformAccountAlreadyLinked, Role
 from fat_fish.gateway.dedup import SeenMessages
 from fat_fish.gateway.claim_checkpoint import ClaimLedgerBusy
 from fat_fish.permissions.service import PermissionService
@@ -84,17 +84,27 @@ class CommunicationRuntime:
                 return True
             if slot.state == "stop_failed":
                 return False
+            if address.platform in SINGLE_INSTANCE_PLATFORMS and any(
+                    other.platform == address.platform and other != address
+                    and connection.state in {"starting", "running", "stop_failed"}
+                    for other, connection in self.connections.items()):
+                logger.warning("Another provider instance is active for platform %s", address.platform)
+                return False
+            slot.state = "starting"
             try:
                 slot.start_attempts += 1
                 await slot.provider.start()
             except (Exception, asyncio.CancelledError) as exc:
-                slot.state = "start_failed"
                 slot.last_error = type(exc).__name__
                 try:
                     await slot.provider.stop()
-                except Exception as cleanup_error:
+                except (Exception, asyncio.CancelledError) as cleanup_error:
                     slot.state = "stop_failed"
                     logger.warning("FFA provider startup cleanup failed (%s)", type(cleanup_error).__name__)
+                    if isinstance(cleanup_error, asyncio.CancelledError):
+                        raise
+                else:
+                    slot.state = "start_failed"
                 if isinstance(exc, asyncio.CancelledError):
                     raise
                 logger.warning("FFA provider start failed (%s)", type(exc).__name__)
@@ -292,7 +302,10 @@ class CommunicationRuntime:
             return "该账号尚未关联到当前身份。", None
         if previous is not None or not eligible():
             return "该账号已有身份或业务授权，请先在原渠道解除关联或请主人撤权。", None
-        return None, self.identities.invite(actor, actor, target, context=context, ttl=ttl)
+        try:
+            return None, self.identities.invite(actor, actor, target, context=context, ttl=ttl)
+        except PlatformAccountAlreadyLinked:
+            return f"你已绑定该平台的账号，请先用 /unlink {target.provider.platform} 解除原绑定。", None
 
     async def confirm_identity_proof(self, account, bot, context, digest, occurred, *, available, acknowledge):
         """Consume a verified private-transport proof and durably queue its receipt."""

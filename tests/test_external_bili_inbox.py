@@ -146,6 +146,8 @@ class BiliIdentityBindingTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(inbox.cursor("fixture", "123", "456"), "initial")
             self.assertFalse(access.resolve("456", authenticated=True)["dm_granted"])
             self.assertIn("已验证", await gateway._bili_bind(runtime, message, admission, ("status", "456")))
+            self.assertIn("/unlink bilibili", await gateway._bili_bind(runtime, message, admission, ("457",)))
+            identities.unlink(owner, target)
             self.assertIn("绑定验证码", await gateway._bili_bind(runtime, message, admission, ("457",)))
             self.assertIn("已取消", await gateway._bili_bind(runtime, message, admission, ("cancel", "457")))
             self.assertFalse(identities.scoped_invitation_peers(service.binding_context))
@@ -169,6 +171,7 @@ class BiliIdentityBindingTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(receipt.await_count, 2)
 
             # A crash after claim leaves transmission uncertain and must not resend.
+            identities.unlink(owner, Account(address, "459"))
             legacy = await gateway._bili_bind(runtime, message, admission, ("460",))
             last_token = re.search(r"/link ([A-Za-z0-9_-]{43})", legacy)[1]
             last_digest = hashlib.sha256(last_token.encode()).hexdigest()
@@ -181,6 +184,7 @@ class BiliIdentityBindingTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(reopened.pending_binding_receipts(service.binding_context))
             self.assertEqual(receipt.await_count, 2)
 
+            identities.unlink(owner, Account(address, "460"))
             issue_time = 5000
             identities.clock = lambda: issue_time
             pending = await gateway._bili_bind(runtime, message, admission, ("461",))

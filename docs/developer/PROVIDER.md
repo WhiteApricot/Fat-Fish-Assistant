@@ -1,6 +1,6 @@
 # Provider 接口与生命周期
 
-`ProviderRegistry` 从内置 JSON 清单与受信 Python 包加载定义。外部包使用 `fat_fish.communication_providers` entry point，发行包须列入 `trusted_packages`。实例配置为 schema 2，指定 provider、platform、instance、bot、enabled 与选用的 config。重复标识、未知能力、依赖缺失或无效配置会被拒绝或跳过，细节见注册实现。
+`ProviderRegistry` 从内置 JSON 清单与受信 Python 包加载定义。外部包使用 `fat_fish.communication_providers` entry point，发行包须列入 `trusted_packages`。实例配置为 schema 2，指定 provider、platform、instance、bot、enabled 与选用的 config。重复标识、未知能力、依赖缺失或无效配置会被拒绝或跳过，细节见注册实现。QQ、飞书和 B 站各允许一个运行实例。若同一平台配置了多个有效的已启用实例，就拒绝启动该平台的这些实例。
 
 | 接口 | 调用约定 |
 | --- | --- |

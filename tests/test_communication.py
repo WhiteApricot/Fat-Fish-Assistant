@@ -213,6 +213,43 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         await self.gateway.run(event, downstream)
         return event
 
+    async def test_unlink_by_platform_targets_only_the_signed_in_principal(self):
+        owner = Account(QQ, "31")
+        member = Account(QQ, "32")
+        lark = Account(self.providers[0], "ou_member")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        self.ids.observe(member)
+        self.ids.provision(owner, member, Role.MEMBER)
+        self.ids.confirm(lark, self.ids.invite(member, member, lark))
+
+        owner_attempt = await self.event(owner, "/unlink lark")
+        self.assertIn("没有在这个平台绑定账号", owner_attempt.sent[0])
+        preview = await self.event(member, "/unlink 飞书")
+        self.assertIn("将解绑 飞书 账号 ou_member", preview.sent[0])
+        self.assertNotIn(lark.provider.instance, preview.sent[0])
+        self.assertEqual(self.ids.principal_id(lark), self.ids.principal_id(member))
+
+        receipt = await self.event(member, "/confirm")
+        self.assertIn("已解绑目标账号", receipt.sent[0])
+        self.assertIsNone(self.ids.principal_id(lark))
+        self.assertEqual(self.ids.resolve(member)[1], Role.MEMBER)
+
+    async def test_explicit_unlink_confirmation_cannot_revoke_reassigned_account(self):
+        owner = Account(QQ, "31")
+        member = Account(QQ, "32")
+        lark = Account(self.providers[0], "ou_member")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        self.ids.confirm(lark, self.ids.invite(owner, owner, lark))
+        await self.event(owner, "/unlink lark office ou_member")
+        self.ids.unlink(owner, lark)
+        self.ids.observe(member)
+        self.ids.provision(owner, member, Role.MEMBER)
+        self.ids.confirm(lark, self.ids.invite(member, member, lark))
+
+        receipt = await self.event(owner, "/confirm")
+        self.assertIn("绑定状态或权限已变化", receipt.sent[0])
+        self.assertEqual(self.ids.principal_id(lark), self.ids.principal_id(member))
+
     async def test_revoked_memory_regenerates_once_without_stale_reply(self):
         from unittest.mock import AsyncMock
 
@@ -932,6 +969,10 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         other = Account(self.providers[0], "49")
         await self.event(other, "你好")
         previous = self.ids.principal_id(other)
+        duplicate = self.ids.issue_platform_link(qq)
+        self.assertIn("你已绑定该平台的账号", (await self.event(other, "/link " + duplicate)).sent[0])
+        self.assertEqual(self.ids.principal_id(other), previous)
+        self.ids.unlink(qq, alice)
         await self.bind(qq, other)
         self.assertEqual(self.ids.principal_id(other), principal)
         with closing(sqlite3.connect(self.ids.path)) as db:
@@ -1767,6 +1808,58 @@ class CommunicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ids.resolve(target), (None, Role.VISITOR))
         self.assertIsNone(self.ids.principal_id(target))
 
+    def test_only_one_linked_account_per_platform_across_invitation_paths(self):
+        first = Account(self.lark, "ou_first")
+        second = Account(ProviderId("lark", "new-instance"), "ou_second")
+        third = Account(self.lark, "ou_third")
+        first_token = self.ids.invite(self.owner, self.owner, first)
+        second_token = self.ids.invite(self.owner, self.owner, second)
+        self.ids.confirm(first, first_token)
+        principal = self.ids.principal_id(self.owner)
+        self.assertEqual(self.ids.platform_accounts(principal, "lark"), (first,))
+
+        with self.assertRaisesRegex(ValueError, "Only one account"):
+            self.ids.confirm(second, second_token)
+        with self.assertRaisesRegex(ValueError, "Only one account"):
+            self.ids.invite(self.owner, self.owner, third)
+        previous = self.ids.observe(second)
+        erase = Mock()
+        with self.assertRaisesRegex(ValueError, "Only one account"):
+            self.ids.confirm_platform_link(second, self.ids.issue_platform_link(self.owner), erase_previous=erase)
+        erase.assert_not_called()
+        self.assertEqual(self.ids.principal_id(second), previous)
+
+    async def test_only_one_running_instance_for_builtin_platform(self):
+        alternate = ProviderId("lark", "alternate")
+        self.runtime.register(VerifiedProvider(alternate))
+        self.assertFalse(await self.runtime.enable(alternate))
+        self.assertTrue(self.runtime.connections[self.lark].enabled)
+        await self.runtime.disable(self.lark)
+        self.assertTrue(await self.runtime.enable(alternate))
+        self.assertTrue(self.runtime.connections[self.second].enabled)
+
+    async def test_failed_start_keeps_platform_reserved_until_cleanup(self):
+        await self.runtime.disable(self.lark)
+        failing = self.providers[self.lark]
+        failing.fail = True
+        cleanup_entered, allow_cleanup = asyncio.Event(), asyncio.Event()
+
+        async def stop():
+            cleanup_entered.set()
+            await allow_cleanup.wait()
+
+        failing.stop = stop
+        alternate = ProviderId("lark", "alternate")
+        self.runtime.register(VerifiedProvider(alternate))
+        start = asyncio.create_task(self.runtime.enable(self.lark))
+        try:
+            await asyncio.wait_for(cleanup_entered.wait(), timeout=1)
+            self.assertFalse(await self.runtime.enable(alternate))
+        finally:
+            allow_cleanup.set()
+            self.assertFalse(await start)
+        self.assertTrue(await self.runtime.enable(alternate))
+
     def test_unlink_revokes_issuing_account_and_preserves_binding_audit(self):
         alias = Account(self.lark, "ou_alias")
         target = Account(self.second, "target")
@@ -1874,6 +1967,7 @@ class CommunicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.runtime.health(self.lark), "disabled")
 
     async def test_declared_native_provider_only_routes_observed_sessions(self):
+        await self.runtime.disable(self.lark)
         address = ProviderId("lark", "native-lark")
         alice = Account(address, "ou_alice")
         bob = Account(address, "ou_bob")
