@@ -182,7 +182,7 @@ class TimedRecommendationTests(unittest.IsolatedAsyncioTestCase):
         self.bridge.recommend_read_experiences.assert_not_awaited()
         self.assertIsNone(self.store.latest_share_token(self.recipient))
 
-    async def test_fresh_candidate_validates_provenance_quality_and_interest_revision(self):
+    async def test_fresh_candidate_validates_provenance_relevance_and_interest_revision(self):
         service = self.configure("here")
         candidate = self.partial_candidate()
         for invalid in ({**candidate, "authentication": "verified_bot"},
@@ -196,6 +196,22 @@ class TimedRecommendationTests(unittest.IsolatedAsyncioTestCase):
         self.tasks.settings()["external_interests"]["user"][self.recipient]["revision"] += 1
         self.assertTrue(await self.tasks.scheduler.executor.run_once())
         self.runtime.send.assert_not_awaited()
+
+    async def test_descriptive_title_requires_explicit_relevance_and_discloses_its_basis(self):
+        service = self.configure("here")
+        candidate = {**self.partial_candidate(), "metadata": {"title": "定格动画的灯光布置"},
+                     "description": "", "comments": {"items": []}}
+        options = {"interest_revision": 1, "exploration_revision": None}
+        self.assertIsNone(service.enqueue_exploration_candidate(
+            self.source, self.recipient, "title-unverified", candidate, **options))
+        candidate["summary"].update(recommendation_title_basis=True, text="标题明确提到定格动画的灯光布置。")
+        self.assertIsNotNone(service.enqueue_exploration_candidate(
+            self.source, self.recipient, "title-verified", candidate, **options))
+        self.assertTrue(await self.tasks.scheduler.executor.run_once())
+        self.runtime.send.assert_awaited_once()
+        body = self.runtime.send.await_args.args[2].text
+        self.assertIn("推荐理由（依据标题）", body)
+        self.assertNotIn("内容概括", body)
 
     async def test_fresh_candidate_stages_bili_dm_without_inventing_a_reading_card(self):
         async def dispatch(runtime, message, recipient, token, channel, *, authorize):

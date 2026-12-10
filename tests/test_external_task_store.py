@@ -1109,7 +1109,6 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import AsyncMock, patch
         from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
         from fat_fish.core.identity import Role
-        from fat_fish.external_platform.dsh_evidence import CandidateBatchChoice
         from fat_fish.tasks.owner_reads import OwnerReadTasks
 
         provider = ProviderId("qq", "test")
@@ -1122,9 +1121,12 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
         }}
         urls = tuple("https://www.bilibili.com/video/" + native
                      for native in ("BV11TCgz8EFb", "BV1i24P6rEmt", "BV1QUW46oEHM"))
-        items = [{"url": url, "title": "合成候选", "duration": "0:16"} for url in urls]
+        delivered = "https://www.bilibili.com/video/BV1FAke00000"
+        pending = "https://www.bilibili.com/video/BV1FAke00001"
+        items = [{"url": url, "title": "合成候选", "duration": "45:00"}
+                 for url in (delivered, pending, urls[0], urls[0] + "/", *urls[1:])]
         discovery = AsyncMock(return_value={"status": "candidates", "items": items})
-        choices = AsyncMock(return_value=CandidateBatchChoice(urls))
+        choices = AsyncMock()
         single_choice = AsyncMock()
 
         async def read_video(url, **kwargs):
@@ -1136,7 +1138,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                 patch("fat_fish.tasks.owner_reads.discover_videos", discovery), \
                 patch("fat_fish.tasks.owner_reads.bilibili_read._check_bili_cooldown"), \
                 patch("fat_fish.tasks.owner_reads.bilibili_read.probe_public_video_subtitles",
-                      new_callable=AsyncMock, return_value="listed"), \
+                      new_callable=AsyncMock) as probe, \
                 patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", side_effect=read_video) as reader:
             memory = AsyncMock(return_value="accepted")
             tasks = OwnerReadTasks(Path(root) / "queue.db", lambda: runtime, lambda: config,
@@ -1145,6 +1147,9 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                                    memory_handoff=memory)
             now = [100]
             tasks.store.clock = lambda: now[0]
+            token = tasks.store.claim_recommendation("owner", delivered)
+            tasks.store.settle_recommendation("owner", delivered, token, submitted=True)
+            tasks.store.claim_recommendation("owner", pending)
             ident = tasks.submit_exploration(event, "owner", deliver_on_complete=True)
             for _ in range(14):
                 await tasks.scheduler.executor.run_once()
@@ -1157,9 +1162,35 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([item["status"] for item in result["items"]], ["complete", "partial"])
             self.assertCountEqual([call.args[0] for call in reader.await_args_list], urls)
             discovery.assert_awaited_once()
-            choices.assert_awaited_once()
+            self.assertCountEqual(discovery.await_args.args[1], ("BV1FAke00000", "BV1FAke00001"))
+            probe.assert_not_awaited()
+            choices.assert_not_awaited()
             single_choice.assert_not_awaited()
             memory.assert_awaited_once()
+
+    async def test_owner_context_keeps_verified_title_when_subtitles_and_samples_are_missing(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        url = "https://www.bilibili.com/video/BV11TCgz8EFb"
+        evidence = {
+            "status": "partial", "authentication": "anonymous", "subtitle_read": "over_budget",
+            "source": {"kind": "video", "url": url, "native_id": "BV11TCgz8EFb"},
+            "metadata": {"aid": "123", "title": "详细讲解帆船如何迎风前进", "duration_seconds": 2300},
+            "comments": {"status": "unavailable", "items": []},
+            "danmaku": {"status": "unavailable", "items": []},
+        }
+        handler = SimpleNamespace()
+        authorize = AsyncMock(return_value=True)
+        with patch("fat_fish.external_platform.bili_media.media_tools_configured", return_value=False):
+            owner = await OwnerReadTasks._explore_public_context(handler, {"context_evidence": evidence},
+                                                                authorize, owner_interest=True)
+            assistant = await OwnerReadTasks._explore_public_context(handler, {"context_evidence": evidence}, authorize)
+        self.assertEqual(owner.document["summary_evidence"]["metadata"]["title"], evidence["metadata"]["title"])
+        self.assertEqual(owner.document["summary_evidence"]["status"], "partial")
+        self.assertEqual(owner.document["summary_evidence"]["subtitle_read"], "over_budget")
+        self.assertTrue(assistant.failed)
 
     async def test_exploration_uses_bot_topics_and_rejects_out_of_set_selection(self):
         from dataclasses import replace

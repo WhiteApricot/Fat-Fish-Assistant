@@ -28,6 +28,10 @@ def recommendation_evidence(bot, evidence):
             "revision": evidence.revision, "card_id": evidence.card_id, "card_version": evidence.card_version}
 
 
+def _synopsis_lead(basis):
+    return f"推荐理由（依据{basis}）：" if basis == "标题" else f"内容概括（依据{basis}）："
+
+
 def _bounded_dm_text(receipt, target, synopsis, *, basis="公开字幕"):
     def clip(text, units):
         encoded = " ".join(text.split()).encode("utf-16-le", errors="ignore")
@@ -37,7 +41,7 @@ def _bounded_dm_text(receipt, target, synopsis, *, basis="公开字幕"):
 
     lines = [clip(receipt.partition("\n")[0], 95)]
     if synopsis:
-        lines.append(clip(f"内容概括（依据{basis}）：" + synopsis, 145))
+        lines.append(clip(_synopsis_lead(basis) + synopsis, 145))
     return "\n".join((*lines, target))
 
 
@@ -62,7 +66,9 @@ def _fresh_video_candidate(evidence):
     if not all(isinstance(text, str) and text.strip() and not contains_secret(text) for text in (title, synopsis)):
         return None
     sources = []
-    if evidence.get("reading_mode") == "public_subtitles" and evidence["status"] == "complete":
+    if summary.get("recommendation_title_basis") is True:
+        sources.append("标题")
+    elif evidence.get("reading_mode") == "public_subtitles" and evidence["status"] == "complete":
         sources.append("公开字幕")
     else:
         if evidence.get("text"):
@@ -93,8 +99,8 @@ async def _deliver_fresh_video(store, recipient, candidate, authorize, deliver, 
     async def allowed():
         return await asyncio.to_thread(authorize)
 
-    receipt = (f"B 站视频推荐 · {candidate['title']}\n"
-               f"内容概括（依据{candidate['basis']}）：{candidate['synopsis']}\n{target}")
+    receipt = "\n".join((f"B 站视频推荐 · {candidate['title']}",
+                         _synopsis_lead(candidate["basis"]) + candidate["synopsis"], target))
     status = await deliver(receipt, token, allowed, None, None) if await allowed() else "not_submitted"
     if status in {"submitted", "not_submitted"}:
         await asyncio.to_thread(store.settle_recommendation, recipient, target, token,

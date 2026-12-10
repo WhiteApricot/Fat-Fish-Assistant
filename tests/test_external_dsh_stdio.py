@@ -441,7 +441,7 @@ class DshEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, {"status": "generated", "text": "摘要"})
 
 
-    async def test_recommendation_quality_is_separate_from_summary_and_read_status(self):
+    async def test_recommendation_relevance_is_separate_from_summary_and_read_status(self):
         from unittest.mock import AsyncMock, patch
         from fat_fish.external_platform.dsh_evidence import DshEvidenceSummarizer
 
@@ -455,9 +455,9 @@ class DshEvidenceTests(unittest.IsolatedAsyncioTestCase):
         }
         summary = "内容概括：有观众提到作者用逐帧定格表现星轨。"
         for status, response, expected in (
-            ("partial", "推荐判断：合格\n" + summary, True),
-            ("complete", "推荐判断：不推荐\n" + summary, False),
-            ("partial", "推荐判断：也许合格\n" + summary, False),
+            ("partial", "推荐判断：符合（内容资料）\n" + summary, True),
+            ("complete", "推荐判断：不符合\n" + summary, False),
+            ("partial", "推荐判断：也许相关\n" + summary, False),
             ("partial", summary, False),
         ):
             with self.subTest(status=status, response=response):
@@ -470,7 +470,7 @@ class DshEvidenceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(evidence["status"], status)
                 completion.assert_awaited_once()
                 prompt = completion.await_args.args[1]
-                self.assertIn("没有口播或可用字幕并不影响推荐资格", prompt)
+                self.assertIn("不要根据主观喜好、制作水准、字幕有无或阅读完整度淘汰符合条件的视频", prompt)
                 self.assertIn("不能声称看过画面", prompt)
                 self.assertIn('"定格动画"', prompt)
 
@@ -481,8 +481,8 @@ class DshEvidenceTests(unittest.IsolatedAsyncioTestCase):
         service = DshEvidenceSummarizer(None, model="fixture")
         authorize = AsyncMock(return_value=True)
         material = {"source": {"kind": "video"}, "authentication": "anonymous", "status": "partial",
-                    "metadata": {"title": "星轨"}, "local_media": {"frame_seconds": [2, 8]}}
-        summary = "内容概括：视频标题为星轨。"
+                    "metadata": {"duration_seconds": 16}, "local_media": {"frame_seconds": [2, 8]}}
+        summary = "内容概括：公开资料暂不能确定视频主题。"
         completion = AsyncMock(return_value=summary)
         with patch.object(service, "_complete", completion):
             for document, assess in (
@@ -497,6 +497,44 @@ class DshEvidenceTests(unittest.IsolatedAsyncioTestCase):
                                              authorize, assess_recommendation=True)
             self.assertEqual(result, {"status": "unavailable", "reason": "public_evidence_unverified"})
             self.assertEqual(completion.await_count, 3)
+
+
+    async def test_verified_title_can_establish_relevance_without_other_content(self):
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.external_platform.dsh_evidence import DshEvidenceSummarizer
+
+        service = DshEvidenceSummarizer(None, model="fixture")
+        authorize = AsyncMock(return_value=True)
+        material = {"source": {"kind": "video"}, "authentication": "anonymous", "status": "partial",
+                    "metadata": {"title": "如何制作星轨定格动画"}}
+        summary = "内容概括：从标题来看，这是一条制作星轨定格动画的视频。"
+        completion = AsyncMock(side_effect=(
+            "推荐判断：符合（标题）\n" + summary,
+            "推荐判断：符合（标题）\n" + summary,
+            "推荐判断：符合（内容资料）\n" + summary,
+            "推荐判断：不符合\n" + summary,
+            summary,
+        ))
+        with patch.object(service, "_complete", completion):
+            for topic in ("定格动画", None):
+                result = await service.summarize(None, material, authorize, assess_recommendation=True,
+                                                 recommendation_topic=topic)
+                self.assertEqual(result, {"status": "generated", "text": summary,
+                                          "recommendation_eligible": True, "recommendation_title_basis": True})
+                prompt = completion.await_args.args[1]
+                if topic is None:
+                    self.assertIn("用户明确指定的视频", prompt)
+                else:
+                    self.assertIn('"定格动画"', prompt)
+                    self.assertIn("笼统标题", prompt)
+            for unsupported in (None, "烹饪"):
+                result = await service.summarize(None, material, authorize, assess_recommendation=True,
+                                                 recommendation_topic=unsupported)
+                self.assertEqual(result, {"status": "generated", "text": summary, "recommendation_eligible": False})
+            result = await service.summarize(None, material, authorize, assess_recommendation=True,
+                                             recommendation_topic="https://private.example/")
+            self.assertEqual(result, {"status": "generated", "text": summary})
+            self.assertNotIn("private.example", completion.await_args.args[1])
 
 
     async def test_public_interaction_uses_only_default_persona_and_bound_context(self):

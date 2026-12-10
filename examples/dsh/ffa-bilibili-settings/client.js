@@ -302,7 +302,7 @@ window.__ModuleLoader__.load({
         missingExpiry?h("p",{className:"fb-note"},"现有到期日暂无法显示。保存更改时请重新选择。"):null,
         missingTopics?h("p",{className:"fb-note"},explorationHint):null,
         perRunConfig?h("p",{className:"fb-extra"},
-          "合格视频不足时，实际阅读数量可能少于上限。手动探索不占定时次数。"):null,
+          "可读取的候选不足时，实际阅读数量可能少于上限。手动探索不占定时次数。"):null,
         h("form",{onSubmit:event=>{
           if (enabled) return save(event);
           event.preventDefault();
@@ -710,7 +710,7 @@ window.__ModuleLoader__.load({
             state:values?.schedule,busy,legacy,interest:values?.bot,submit}),
           values?.["daily-recommendation"]
             ? h(Schedule,{section:"daily-recommendation",title:"每日推荐",
-                hint:"按你的兴趣探索新视频。找到有充分资料、值得推荐的视频后，会立即送达。",
+                hint:"按你的兴趣探索新视频。符合兴趣且尚未推荐过的视频会立即送达。",
                 state:values["daily-recommendation"],busy,legacy:false,interest:values?.mine,submit,
                 outcome:recommendationOutcome})
             : values?h(Card,{title:"每日推荐",hint:"更新肥鱼助手后，即可设置按兴趣探索并立即推荐。"}):null,

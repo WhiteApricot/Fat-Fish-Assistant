@@ -487,6 +487,8 @@ class PlatformGateway:
             "subtitle_catalog_unavailable": "暂时无法核实公开字幕。",
             "exploration_evidence_unavailable": "没有取得足够的公开视频资料。",
             "source_already_explored": "这一条已探索过。",
+            "already_recommended": "这条视频已推荐过，或正在核对送达结果。",
+            "no_new_candidate": "没有找到尚未推荐、且可以核实来源的视频。",
             "no_suitable_candidate": "没有找到合适的公开内容。",
             "invalid_choice": "没有找到可核验的候选。",
             "runtime_unavailable": "DeepSeek Harness 的阅读功能暂不可用。",
@@ -1116,7 +1118,7 @@ class PlatformGateway:
             result = ("已安排探索，完成后会在这里告诉你。"
                       if auto else "已安排探索，可发送 /bili status 查看进度。")
             if deliver:
-                result += "找到质量合格、符合兴趣的视频后，会按已开启的设置尝试推荐。"
+                result += "确认视频符合兴趣且尚未推荐过，就会按已开启的设置尝试送达。"
             return result
         if len(args) >= 2 and args[0] == "search":
             tasks = self._start_external_reads()
