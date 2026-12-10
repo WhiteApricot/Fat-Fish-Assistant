@@ -122,7 +122,7 @@ def _bili_chat_evidence(payload, details):
     diagnostics = {"scope", "requested_evidence", "collected_at", "authentication", "body_field", "reading_mode",
                    "failure_code", "sort", "page", "pinned", "truncated", "coverage",
                    "coverage_start_seconds", "coverage_end_seconds", "coverage_intervals_seconds", "covered_seconds",
-                   "gap_count", "subtitle_read"}
+                   "gap_count", "subtitle_read", "read_throttled"}
     hidden = (set() if "counts" in details else counts) | (set() if "identifiers" in details else identifiers)
     if "diagnostics" not in details:
         hidden |= diagnostics
@@ -451,7 +451,7 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
     from astrbot.core.agent.tool import FunctionTool, ToolSet
     from fat_fish.integrations.bili_chat_video import (
         VIDEO_DESCRIPTION_PROVENANCE, _attach_cover, focused_video_read, media_fallback_for_unsubtitled_video,
-        video_screenshot_timestamp,
+        video_overview, video_screenshot_timestamp,
     )
 
     if request.func_tool:
@@ -664,25 +664,10 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
                 elif reference.kind == "video" and explicit_read and on_read is not None:
                     async def scoped_reader(target):
                         nonlocal public_video_metadata
-                        public = await bilibili_read.read_target(target, public_only=True, read_subtitles=True)
-                        if not allowed():
-                            raise PermissionError("Bilibili read authorization changed")
-                        if not account_reads:
-                            return public
-                        public_result = json.loads(public)
-                        public_video_metadata = public_result
-                        if public_result.get("status") == "complete":
-                            return public
-                        authenticated = await bilibili_read.read_target(target)
-                        bot_result = json.loads(authenticated)
-                        if (public_result.get("status") == "partial"
-                                and bot_result.get("status") == "unavailable"
-                                and bot_result.get("failure_code") in bilibili_read.BILI_READ_FAILURES):
-                            public_result["account_read_failure"] = {
-                                field: bot_result[field] for field in ("failure_code", "reason")
-                            }
-                            return json.dumps(public_result, ensure_ascii=False)
-                        return authenticated
+                        chosen, public_video_metadata = await video_overview(
+                            target, account_reads=account_reads, allowed=allowed,
+                        )
+                        return json.dumps(chosen, ensure_ascii=False)
 
                 platform_request = ReadRequest(route.platform, conversation, reference.url, route.capability)
                 try:

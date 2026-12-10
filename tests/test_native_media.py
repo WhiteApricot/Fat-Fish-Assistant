@@ -148,6 +148,94 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
                     else:
                         read.assert_not_awaited()
 
+    async def test_exploration_and_chat_share_fields_but_keep_their_budgets(self):
+        from dataclasses import asdict
+        from fat_fish.integrations import bili_chat_video
+
+        reference = bili_chat_video.bilibili_read.resolve("https://www.bilibili.com/video/BV11TCgz8EFb")
+        part = {"number": 1, "cid": "25", "duration_seconds": 16}
+        public = {"source": asdict(reference), "authentication": "anonymous", "status": "partial",
+                  "metadata": {"aid": "80", "parts": [part]}}
+        load = AsyncMock(return_value=json.dumps(public))
+        comments = AsyncMock(return_value={"status": "sampled", "items": [{"text": "第一条评论"}]})
+        danmaku = Mock(return_value={"status": "sampled", "items": [{"time_seconds": 2, "text": "弹幕"}]})
+        with patch.object(bili_chat_video.bilibili_read, "read_target", load), patch.object(
+                bili_chat_video.bilibili_read, "read_public_comments", comments), patch.object(
+                bili_chat_video, "_tool", return_value=Path("bili.mjs")), patch.object(
+                bili_chat_video, "_public_media", danmaku):
+            fields = {"comments", "danmaku"}
+            result = json.loads(await bili_chat_video.focused_video_read(
+                reference.url, fields, 1, account_reads=False, allowed=lambda: True,
+            ))
+            explored = json.loads(await bili_chat_video.focused_video_read(
+                reference.url, fields, 1, account_reads=False, authorize=AsyncMock(return_value=True),
+                preloaded=public, expanded=True,
+            ))
+        load.assert_awaited_once_with(reference.url, public_only=True)
+        self.assertEqual(result["comments"], explored["comments"])
+        self.assertEqual(result["danmaku"], explored["danmaku"])
+        self.assertEqual([call.kwargs["expanded"] for call in comments.await_args_list], [False, True])
+        self.assertEqual([call.kwargs["expanded"] for call in danmaku.call_args_list], [False, True])
+        self.assertNotIn("comments", public)
+        self.assertNotIn("danmaku", public)
+
+    async def test_shared_subtitle_read_does_not_repeat_public_or_bypass_cooldown(self):
+        from dataclasses import asdict
+        from fat_fish.integrations import bili_chat_video
+
+        reference = bili_chat_video.bilibili_read.resolve("https://www.bilibili.com/video/BV11TCgz8EFb")
+        part = {"number": 1, "cid": "25", "duration_seconds": 16}
+        public = {"source": asdict(reference), "authentication": "anonymous", "status": "partial",
+                  "metadata": {"aid": "80", "parts": [part]}}
+        authorize = AsyncMock(return_value=True)
+        anonymous_subtitles = AsyncMock(return_value={"subtitle_read": "cooldown"})
+        account_subtitles = AsyncMock(return_value={"source": asdict(reference), "status": "partial", "part": 1,
+                                                   "cid": "25", "subtitles": {"sample_lines": 1}})
+        comments = AsyncMock()
+        with patch.object(bili_chat_video.bilibili_read, "read_public_video_subtitle_part", anonymous_subtitles), \
+                patch.object(bili_chat_video.bilibili_read, "read_target_subtitles", account_subtitles), \
+                patch.object(bili_chat_video, "_read_video_comments", comments):
+            result = json.loads(await bili_chat_video.focused_video_read(
+                reference.url, {"subtitles", "comments"}, 1, account_reads=True,
+                authorize=authorize, preloaded=public, expanded=True,
+            ))
+            self.assertIs(result["read_throttled"], True)
+            self.assertEqual(result["subtitles"]["status"], "blocked")
+            account_subtitles.assert_not_awaited()
+            comments.assert_not_awaited()
+            sampled = await bili_chat_video.read_video_subtitle_part(
+                reference, part, authorize=authorize, account_reads=True, public_attempt={"subtitle_read": "incomplete"},
+            )
+            self.assertEqual(sampled["authentication"], "verified_bot")
+            self.assertEqual(sampled["subtitle_read"], "sampled")
+            self.assertEqual(sampled["subtitles"]["sample_lines"], 1)
+        anonymous_subtitles.assert_awaited_once()
+        account_subtitles.assert_awaited_once_with(reference.url, part=1, cid="25", language="auto")
+
+    async def test_shared_overview_reuses_public_source_and_rejects_uncorrelated_snapshot(self):
+        from dataclasses import asdict
+        from fat_fish.integrations import bili_chat_video
+
+        reference = bili_chat_video.bilibili_read.resolve("https://www.bilibili.com/video/BV11TCgz8EFb")
+        public = {"source": asdict(reference), "authentication": "anonymous", "status": "partial"}
+        private = {**public, "authentication": "verified_bot"}
+        load = AsyncMock(return_value=json.dumps(private))
+        with patch.object(bili_chat_video.bilibili_read, "read_target", load):
+            chosen, anonymous = await bili_chat_video.video_overview(
+                reference.url, account_reads=True, allowed=lambda: True, public=public,
+            )
+            self.assertEqual(chosen, private)
+            self.assertEqual(anonymous, public)
+            bad_source = {**public, "source": {**public["source"], "native_id": "BV1QUW46oEHM"}}
+            with self.assertRaises(ValueError):
+                await bili_chat_video.video_overview(reference.url, account_reads=True,
+                                                     authorize=AsyncMock(return_value=True), public=bad_source)
+            limited, _ = await bili_chat_video.video_overview(
+                reference.url, account_reads=True, allowed=lambda: True, public={**public, "subtitle_read": "cooldown"},
+            )
+            self.assertIs(limited["read_throttled"], True)
+        load.assert_awaited_once_with(reference.url)
+
     async def test_bili_read_mechanics_are_hidden_in_native_prefetch_and_retry(self):
         from fat_fish.core.identity import Role
         from fat_fish.integrations import web_search

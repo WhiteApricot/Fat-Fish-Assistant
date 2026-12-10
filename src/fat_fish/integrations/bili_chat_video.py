@@ -1,5 +1,4 @@
 """Focused, read-only video evidence for the existing chat Web-read tool."""
-import asyncio
 import base64
 from functools import partial
 import json
@@ -178,8 +177,8 @@ def _public_media(reference, kind, part, *, hotspots=False, expanded=False):
     with tool_scratch("ffa-bili-chat-evidence-") as directory:
         run = bilibili_read._run_read_process(argv, cwd=directory,
                                               env=bilibili_read.whale_public_tool_environment(directory))
-    if run.returncode == 5 and kind == "danmaku":
-        return {"status": "blocked", "reason": "B 站当前限制公开媒体读取"}
+    if run.returncode == 5:
+        raise bilibili_read.BiliTrafficPaused("Public video media restricted")
     if run.returncode or not 0 < len(run.stdout) <= (3_200_000 if kind == "danmaku" else 360_000):
         return None
     document = json.loads(run.stdout)
@@ -248,39 +247,149 @@ def _attach_cover(event, request, image, allowed):
     return True
 
 
-async def read_exploration_sample(reference, metadata, field):
-    """Use one anonymous interaction sample per exploration slice."""
-    cli = _tool()
-    if field == "comments" and cli is not None:
-        return await bilibili_read.read_public_comments(reference, cli, {"oid": metadata["aid"], "type": 1},
-                                                       expanded=True)
-    if field == "danmaku" and metadata.get("parts"):
-        try:
-            result = await bilibili_read._finish_blocking_read(
-                partial(_public_media, expanded=True), reference, "danmaku", metadata["parts"][0],
-            )
-            return result or {"status": "unavailable"}
-        except bilibili_read.BiliTrafficPaused:
-            return {"status": "blocked"}
-        except (OSError, ValueError, subprocess.TimeoutExpired):
-            pass
-    return {"status": "unavailable"}
+async def _check_video_read(allowed=None, authorize=None):
+    if ((allowed is None and authorize is None) or (allowed is not None and not allowed())
+            or (authorize is not None and not await authorize())):
+        raise PermissionError("Video evidence authorization changed")
 
 
-async def focused_video_read(target, fields, part_number, *, account_reads, allowed, cover_attachment):
-    """Read only requested evidence categories for one canonical Bilibili video."""
-    def check():
-        if not allowed():
-            raise PermissionError("Video evidence authorization changed")
+def _matches_video(document, reference):
+    source = document.get("source") if isinstance(document, dict) else None
+    return (isinstance(source, dict) and source.get("url") == reference.url
+            and source.get("kind") == "video" and source.get("native_id") == reference.native_id)
 
-    check()
+
+def _read_throttled(result):
+    return (result.get("status") == "blocked" or result.get("failure_code") == "rate_limited"
+            or result.get("subtitle_read") == "cooldown" or result.get("read_throttled") is True)
+
+
+def _public_video_document(document, reference):
+    if not _matches_video(document, reference) or document.get("authentication") != "anonymous":
+        raise ValueError("Preloaded Bilibili video must match the anonymous source")
+    return dict(document)
+
+
+async def video_overview(target, *, account_reads, allowed=None, authorize=None, public=None):
+    """Read the anonymous overview first and retain it separately from account-only evidence."""
+    await _check_video_read(allowed, authorize)
+    reference = bilibili_read.resolve(target)
+    if reference is None or reference.kind != "video":
+        raise ValueError("Bilibili video overview needs its canonical video")
+    if public is None:
+        public = json.loads(await bilibili_read.read_target(reference.url, public_only=True, read_subtitles=True))
+        await _check_video_read(allowed, authorize)
+        if not _matches_video(public, reference):
+            raise ValueError("Anonymous video overview identity changed")
+    else:
+        public = _public_video_document(public, reference)
+    if _read_throttled(public):
+        return {**public, "read_throttled": True}, public
+    if not account_reads or public.get("status") == "complete":
+        return public, public
+    authenticated = json.loads(await bilibili_read.read_target(reference.url))
+    await _check_video_read(allowed, authorize)
+    if not _matches_video(authenticated, reference):
+        return public, public
+    if (authenticated.get("status") in {"partial", "complete"}
+            and authenticated.get("authentication") == "verified_bot"):
+        return authenticated, public
+    code = authenticated.get("failure_code")
+    if public.get("status") == "partial" and code in bilibili_read.BILI_READ_FAILURES:
+        failure = {key: authenticated[key] for key in ("failure_code", "reason") if key in authenticated}
+        return {**public, "account_read_failure": failure,
+                **({"read_throttled": True} if _read_throttled(authenticated) else {})}, public
+    if authenticated.get("status") == "unavailable":
+        return authenticated, public
+    return public, public
+
+
+async def read_video_subtitle_part(reference, part, *, authorize, account_reads=False, include_incomplete=True,
+                                   public_attempt=None):
+    """Share one part's public-first subtitle lookup without promoting Bot samples to public evidence."""
+    await _check_video_read(authorize=authorize)
+    result = public_attempt
+    if result is None:
+        result = await bilibili_read.read_public_video_subtitle_part(
+            reference, part, include_incomplete=include_incomplete,
+        )
+        await _check_video_read(authorize=authorize)
+    if _read_throttled(result):
+        return {**result, "subtitle_read": "cooldown"}
+    if isinstance(result.get("subtitles"), dict):
+        return {**result, "authentication": "anonymous"}
+    if not account_reads:
+        return result
+    authenticated = await bilibili_read.read_target_subtitles(
+        reference.url, part=part["number"], cid=part["cid"], language="auto",
+    )
+    await _check_video_read(authorize=authorize)
+    if (not _matches_video(authenticated, reference) or authenticated.get("part") != part["number"]
+            or authenticated.get("cid") != part["cid"]):
+        return result
+    candidate = authenticated.get("subtitles")
+    if authenticated.get("status") == "partial" and isinstance(candidate, dict) and candidate.get("sample_lines"):
+        track = dict(candidate)
+        if collected_at := authenticated.get("collected_at"):
+            track["collected_at"] = collected_at
+        return {"subtitle_read": "sampled", "subtitles": track, "authentication": "verified_bot"}
+    if code := authenticated.get("failure_code"):
+        if code in bilibili_read.BILI_READ_FAILURES:
+            return {**result, "subtitle_read": "cooldown" if _read_throttled(authenticated) else result["subtitle_read"],
+                    "failure_code": code, "reason": authenticated.get("reason", bilibili_read.BILI_READ_FAILURES[code])}
+    return result
+
+
+async def _read_video_comments(reference, metadata, *, expanded):
+    cli, aid = _tool(), metadata.get("aid")
+    if cli is None or not aid:
+        return {"status": "unavailable"}
+    return await bilibili_read.read_public_comments(reference, cli, {"oid": aid, "type": 1}, expanded=expanded)
+
+
+async def _read_video_danmaku(reference, part, *, hotspots=False, expanded=False):
+    if part is None:
+        return {"status": "part_unavailable"}
+    try:
+        sample = await bilibili_read._finish_blocking_read(
+            partial(_public_media, hotspots=hotspots, expanded=expanded), reference, "danmaku", part,
+        )
+    except bilibili_read.BiliTrafficPaused:
+        return {"status": "blocked", "reason": "B 站当前限制公开弹幕读取"}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        sample = None
+    return sample or {"status": "unavailable"}
+
+
+async def focused_video_read(target, fields, part_number, *, account_reads, allowed=None, cover_attachment=None,
+                             authorize=None, preloaded=None, expanded=False):
+    """Read selected categories, optionally using separately verified anonymous metadata."""
+    async def check():
+        await _check_video_read(allowed, authorize)
+        return True
+
+    def finish():
+        return json.dumps(document, ensure_ascii=False)
+
+    def stop_if_throttled(result):
+        if not _read_throttled(result):
+            return False
+        document["read_throttled"] = True
+        return True
+
+    await check()
     reference = bilibili_read.resolve(target)
     if reference is None or reference.kind != "video":
         raise ValueError("Focused Bilibili evidence needs its canonical video")
-    document = json.loads(await bilibili_read.read_target(reference.url, public_only=True))
-    check()
-    if document.get("source", {}).get("url") != reference.url or document.get("status") != "partial":
-        return json.dumps(document, ensure_ascii=False)
+    if preloaded is None:
+        document = json.loads(await bilibili_read.read_target(reference.url, public_only=True))
+        await check()
+    else:
+        document = _public_video_document(preloaded, reference)
+    if stop_if_throttled(document):
+        return finish()
+    if document.get("source", {}).get("url") != reference.url or document.get("status") not in {"partial", "complete"}:
+        return finish()
 
     metadata = document.get("metadata", {})
     part = next((p for p in metadata.get("parts", ()) if p.get("number") == part_number), None)
@@ -301,81 +410,70 @@ async def focused_video_read(target, fields, part_number, *, account_reads, allo
     if "subtitles" in fields and "subtitle_strip" not in fields:
         track = {"status": "part_unavailable"} if part is None else {"status": "unavailable", "part": part_number}
         if part is not None:
-            check()
-            result = await bilibili_read.read_public_video_subtitle_part(reference, part, include_incomplete=True)
+            result = await read_video_subtitle_part(reference, part, authorize=check, account_reads=account_reads)
             if isinstance(result.get("subtitles"), dict):
-                track = {"status": "sampled", "part": part_number, "authentication": "anonymous",
-                         "track_coverage": result.get("subtitle_read"), **result["subtitles"]}
-            elif account_reads:
-                check()
-                authenticated = await bilibili_read.read_target_subtitles(
-                    reference.url, part=part_number, cid=part["cid"], language="auto",
-                )
-                candidate = authenticated.get("subtitles")
-                if (authenticated.get("source", {}).get("url") == reference.url
-                        and authenticated.get("part") == part_number and authenticated.get("cid") == part["cid"]
-                        and authenticated.get("status") == "partial" and isinstance(candidate, dict)
-                        and candidate.get("sample_lines")):
-                    track = {"status": "sampled", "part": part_number,
-                             "authentication": "verified_bot", **candidate}
-                    if collected_at := authenticated.get("collected_at"):
-                        track["collected_at"] = collected_at
-                elif (authenticated.get("source", {}).get("url") == reference.url
-                      and authenticated.get("part") == part_number and authenticated.get("cid") == part["cid"]
-                      and authenticated.get("failure_code") in bilibili_read.BILI_READ_FAILURES):
-                    for field in ("failure_code", "reason"):
-                        track[field] = authenticated[field]
-            if track["status"] != "sampled":
+                track = {"status": "sampled", "part": part_number, "authentication": result["authentication"],
+                         **result["subtitles"]}
+                if result["authentication"] == "anonymous":
+                    track["track_coverage"] = result.get("subtitle_read")
+            else:
                 track["public_evidence"] = result.get("subtitle_read") or "unavailable"
-        check()
+                for field in ("reason", "failure_code"):
+                    if field in result:
+                        track[field] = result[field]
+            if stop_if_throttled(result):
+                track["status"] = "blocked"
         document["subtitles"] = track
+        if document.get("read_throttled"):
+            return finish()
 
     if {"comments", "thread"} & fields:
-        check()
-        cli = _tool()
-        aid = metadata.get("aid")
-        comment_target = {"oid": aid, "type": 1}
-        comments = (await bilibili_read.read_public_comments(reference, cli, comment_target)
-                    if cli is not None and aid else {"status": "unavailable"})
-        check()
+        await check()
+        comments = await _read_video_comments(reference, metadata, expanded=expanded)
+        await check()
         if "comments" in fields:
             document["comments"] = comments
+        if stop_if_throttled(comments):
+            if "thread" in fields:
+                document["thread"] = comments
+            return finish()
         if "thread" in fields:
             root = next((item["id"] for item in comments.get("items", ()) if item["reply_count"] > 0), None)
-            document["thread"] = (await bilibili_read.read_target_thread(reference.url, aid, root, page=1)
+            document["thread"] = (await bilibili_read.read_target_thread(reference.url, metadata["aid"], root, page=1)
                                   if root else {"status": "no_verified_root"})
-            check()
+            await check()
+            if stop_if_throttled(document["thread"]):
+                return finish()
 
     if {"danmaku", "hotspots"} & fields:
-        check()
-        try:
-            danmaku = (await bilibili_read._finish_blocking_read(
-                           partial(_public_media, hotspots=True) if "hotspots" in fields else _public_media,
-                           reference, "danmaku", part,
-                       )
-                       if part is not None else None)
-        except (OSError, ValueError, subprocess.TimeoutExpired):
-            danmaku = None
-        check()
-        document["danmaku"] = danmaku or {"status": "part_unavailable" if part is None else "unavailable",
-                                          "part": part_number}
+        await check()
+        danmaku = await _read_video_danmaku(reference, part, hotspots="hotspots" in fields, expanded=expanded)
+        await check()
+        document["danmaku"] = {**danmaku, "part": part_number}
+        if stop_if_throttled(danmaku):
+            return finish()
 
     if "cover" in fields:
-        check()
+        await check()
         try:
             image = await bilibili_read._finish_blocking_read(_public_media, reference, "cover", None)
+        except bilibili_read.BiliTrafficPaused:
+            await check()
+            document["cover"] = {"status": "blocked", "reason": "B 站当前限制公开封面读取"}
+            stop_if_throttled(document["cover"])
+            return finish()
         except (KeyError, TypeError, OSError, ValueError, subprocess.TimeoutExpired):
             image = None
-        check()
+        await check()
         cover = image_description(image) if image else None
         collected_at = bilibili_read.evidence_collection_time() if cover else None
         try:
-            attached = bool(cover and cover_attachment(image, allowed))
+            attached = bool(cover and cover_attachment is not None and cover_attachment(image, allowed))
         except PermissionError:
             raise
         except OSError:
             attached = False
-        check()
+        await check()
         document["cover"] = (
             {"status": "prepared_image_evidence" if attached else "verified_image_unavailable_to_model",
              "width": cover["width"], "height": cover["height"], "collected_at": collected_at,
@@ -398,4 +496,4 @@ async def focused_video_read(target, fields, part_number, *, account_reads, allo
                 }
             document[field] = scoped
 
-    return json.dumps(document, ensure_ascii=False)
+    return finish()

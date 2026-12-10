@@ -1137,7 +1137,8 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
         async def read_video(url, **kwargs):
             kind = ("complete", "partial", "unavailable")[urls.index(url)]
             return json.dumps({"status": kind, "reading_mode": "public_subtitles", "authentication": "anonymous",
-                               "source": {"kind": "video", "url": url}, "text": "取证样本"})
+                               "source": {"kind": "video", "url": url, "native_id": url.rsplit("/", 1)[-1]},
+                               "text": "取证样本"})
 
         with tempfile.TemporaryDirectory() as root, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}), \
                 patch("fat_fish.tasks.owner_reads.search_videos", search), \
@@ -1249,8 +1250,9 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
         candidate = {"url": url, "title": "示例"}
         search = AsyncMock(return_value={"status": "candidates", "items": [candidate]})
         choose = AsyncMock(return_value="https://www.bilibili.com/video/BV1xx411c7mD/")
-        read = AsyncMock(return_value='{"status":"partial","source":{"kind":"video"},'
-                                          '"authentication":"anonymous","text":"evidence"}')
+        read = AsyncMock(return_value='{"status":"partial","source":{"kind":"video",'
+                                          '"url":"https://www.bilibili.com/video/BV1FAke00000",'
+                                          '"native_id":"BV1FAke00000"},"authentication":"anonymous","text":"evidence"}')
         summary = AsyncMock(return_value={"status": "generated", "text": "fixture"})
         with tempfile.TemporaryDirectory() as root, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}), \
                 patch("fat_fish.tasks.owner_reads.discover_videos", search), \
@@ -1276,7 +1278,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             result = tasks.status(event, "owner", good)["result"]
             self.assertEqual(result["origin"], "bot_exploration")
             self.assertEqual(result["summary"]["status"], "generated")
-            read.assert_awaited_once_with(url.rstrip('/'), include_comments=True, public_only=True, read_subtitles=True)
+            read.assert_awaited_once_with(url.rstrip('/'), public_only=True, read_subtitles=True)
 
             revoked = tasks.submit_exploration(replace(event, message_id="9"), "owner")
             self.assertTrue(await tasks.scheduler.executor.run_once())
@@ -1364,7 +1366,8 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
         }}
         bvid = "BV1FAke00000"
         url = f"https://www.bilibili.com/video/{bvid}"
-        metadata = {"aid": "123", "duration_seconds": 38, "parts": [{"number": 1, "cid": "456"}]}
+        metadata = {"aid": "123", "duration_seconds": 38,
+                    "parts": [{"number": 1, "cid": "456", "duration_seconds": 38}]}
         base = {"status": "partial", "authentication": "anonymous", "description": "短片说明",
                 "source": {"kind": "video", "native_id": bvid, "url": url}, "metadata": metadata}
         comments = {"status": "sampled", "items": [{"text": "观众看法"}]}
@@ -1379,8 +1382,10 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                 patch("fat_fish.tasks.owner_reads.discover_videos", AsyncMock(return_value={"items": [{"url": url}]})), \
                 patch("fat_fish.tasks.owner_reads.bilibili_read.probe_public_video_subtitles", AsyncMock(return_value="empty")), \
                 patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", AsyncMock(return_value=json.dumps(base))) as read, \
-                patch("fat_fish.integrations.bili_chat_video.read_exploration_sample",
-                      AsyncMock(side_effect=[comments, danmaku])) as sample, \
+                patch("fat_fish.integrations.bili_chat_video._read_video_comments",
+                      AsyncMock(return_value=comments)) as comment_sample, \
+                patch("fat_fish.integrations.bili_chat_video._read_video_danmaku",
+                      AsyncMock(return_value=danmaku)) as danmaku_sample, \
                 patch("fat_fish.external_platform.bili_media.media_tools_configured", return_value=True), \
                 patch("fat_fish.external_platform.bili_media.read_video_frames", AsyncMock(return_value=media)) as frames:
             tasks = OwnerReadTasks(Path(root) / "tasks.db", lambda: runtime, lambda: config,
@@ -1398,7 +1403,10 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["local_media"]["audio_signal"], "sampled")
         self.assertEqual(result["summary"]["status"], "generated")
         read.assert_awaited_once_with(url, include_comments=True, public_only=True)
-        self.assertEqual([call.args[-1] for call in sample.await_args_list], ["comments", "danmaku"])
+        comment_sample.assert_awaited_once()
+        danmaku_sample.assert_awaited_once()
+        self.assertTrue(comment_sample.await_args.kwargs["expanded"])
+        self.assertTrue(danmaku_sample.await_args.kwargs["expanded"])
         self.assertEqual(frames.await_args.kwargs["public_workspace"].name, "ffa-public-exploration")
         memory.assert_not_awaited()
         write_interaction.submit.assert_not_awaited()
@@ -1617,6 +1625,31 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                     offer.assert_called_once()
                     self.assertNotIn(text, repr(offer.call_args.args[3]))
 
+    async def test_private_recommendation_reuses_focused_subtitles_for_verified_part(self):
+        from unittest.mock import AsyncMock, patch
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        url = "https://www.bilibili.com/video/BV11TCgz8EFb"
+        part = {"number": 1, "cid": "456", "duration_seconds": 90}
+        public = {"subtitle_read": "unavailable"}
+        source = {"kind": "video", "url": url, "native_id": "BV11TCgz8EFb"}
+        text = "已登录后取得的样本"
+        track = {"source": source, "part": 1, "cid": "456", "status": "partial",
+                 "subtitles": {"sample_lines": 1, "sample": [{"text": text}]}}
+        read = AsyncMock(side_effect=[track, {**track, "cid": "789"}])
+        with patch("fat_fish.integrations.bilibili_read.read_target_subtitles", read), patch(
+            "fat_fish.integrations.bilibili_read.read_public_video_subtitle_part", new_callable=AsyncMock,
+        ) as anonymous:
+            proof = await OwnerReadTasks._read_private_recommendation_subtitles(url, public, part,
+                                                                                AsyncMock(return_value=True))
+            mismatched = await OwnerReadTasks._read_private_recommendation_subtitles(url, public, part,
+                                                                                     AsyncMock(return_value=True))
+        self.assertEqual(proof["subtitles"], text)
+        self.assertIsNone(mismatched)
+        self.assertEqual(read.await_count, 2)
+        self.assertEqual(read.await_args.kwargs, {"part": 1, "cid": "456", "language": "auto"})
+        anonymous.assert_not_awaited()
+
     async def test_multipart_public_subtitles_resume_and_require_verified_parts_before_memory(self):
         import json
         from types import SimpleNamespace
@@ -1654,8 +1687,11 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                 memory = AsyncMock(return_value="accepted")
                 with patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", read), patch(
                         "fat_fish.tasks.owner_reads.bilibili_read.read_public_video_subtitle_part", track), patch(
-                        "fat_fish.integrations.bili_chat_video.read_exploration_sample",
-                        AsyncMock(return_value={"status": "unavailable"})):
+                        "fat_fish.integrations.bili_chat_video._read_video_comments",
+                        AsyncMock(return_value={"status": "unavailable"})), patch(
+                        "fat_fish.integrations.bili_chat_video._read_video_danmaku",
+                        AsyncMock(return_value={"status": "unavailable"})), patch(
+                        "fat_fish.external_platform.bili_media.media_tools_configured", return_value=False):
                     tasks = OwnerReadTasks(path, lambda: runtime, lambda: config, summarizer=model, memory_handoff=memory)
                     task = tasks.submit_exploration(event, "owner", url)
                     for _ in range(2):
