@@ -71,6 +71,10 @@ class TaskStore:
                 ON external_read_task(json_extract(result,'$.source.url'))
                 WHERE state='succeeded' AND json_extract(result,'$.status') IN ('partial','complete')
             """)
+            db.execute("""CREATE TABLE IF NOT EXISTS external_explore_progress (
+                namespace TEXT NOT NULL, bot TEXT NOT NULL, url TEXT NOT NULL,
+                ready REAL NOT NULL, evidence TEXT NOT NULL, PRIMARY KEY(namespace,bot,url)
+            )""")
 
             db.execute("""
                 CREATE TABLE IF NOT EXISTS external_discovery_delivery (
@@ -511,7 +515,7 @@ class TaskStore:
         with self.transaction() as db:
             db.execute("INSERT OR IGNORE INTO external_explore_read VALUES (?,?,?)", (bot, principal, url))
 
-    def _seen_exploration_sources(self, db, bot, principal, urls, task=None):
+    def _seen_exploration_sources(self, db, bot, principal, urls, task=None, *, explicit=False, refresh=False):
         if not urls:
             return set()
         values = ",".join("(?)" for _ in urls)
@@ -522,38 +526,55 @@ class TaskStore:
             JOIN external_read_task r ON r.id=seen.task
             WHERE seen.task IS NOT ?
               AND (r.state IN ('leased','cancelling') OR (r.state='queued' AND r.expires>?)
-                   OR (r.state='succeeded' AND json_extract(r.result,'$.status') IN ('partial','complete')))
+                   OR (NOT ? AND r.state='succeeded' AND json_extract(r.result,'$.status')='complete'
+                       AND (json_extract(r.result,'$.authentication') IS NOT 'verified_bot'
+                            OR json_extract(r.payload,'$.principal')=?)))
             UNION
             SELECT candidate.url FROM candidate
             JOIN external_explore_read r ON r.url=candidate.url AND r.bot=? AND r.principal=?
+            WHERE NOT ?
             UNION
             SELECT candidate.url FROM candidate
             JOIN external_read_task r ON json_extract(r.result,'$.source.url')=candidate.url
-            WHERE r.id IS NOT ? AND r.state='succeeded' AND json_extract(r.result,'$.status') IN ('partial','complete')
+            WHERE r.id IS NOT ? AND NOT ? AND r.state='succeeded' AND json_extract(r.result,'$.status')='complete'
+              AND (json_extract(r.result,'$.authentication') IS NOT 'verified_bot'
+                   OR json_extract(r.payload,'$.principal')=?)
               AND (json_extract(r.payload,'$.exploration.bot')=?
                    OR (json_extract(r.payload,'$.exploration') IS NULL
                        AND json_extract(r.payload,'$.principal')=?
                        AND json_extract(r.payload,'$.platform_account')=?))
-        """, (*urls, bot, task, self.clock(), bot, principal, task, bot, principal, key("bilibili", bot)))
+        """, (*urls, bot, task, self.clock(), refresh, principal, bot, principal, explicit, task, refresh, principal,
+              bot, principal, key("bilibili", bot)))
         return {row[0] for row in rows}
 
     def exploration_seen_sources(self, bot, principal, urls):
         with closing(sqlite3.connect(self.path, timeout=5)) as db:
             return self._seen_exploration_sources(db, bot, principal, tuple(dict.fromkeys(urls)))
 
-    def exploration_source_seen(self, bot, principal, url, *, task=None):
+    def exploration_source_seen(self, bot, principal, url, *, task=None, explicit=False, refresh=False):
         with closing(sqlite3.connect(self.path, timeout=5)) as db:
-            return bool(self._seen_exploration_sources(db, bot, principal, (url,), task))
+            return bool(self._seen_exploration_sources(
+                db, bot, principal, (url,), task, explicit=explicit, refresh=refresh,
+            ))
 
-    def reserve_exploration_source(self, bot, url, task, *, principal=None):
+    def reserve_exploration_source(self, bot, url, task, *, principal=None, explicit=False, refresh=False):
         with self.transaction() as db:
-            if self._seen_exploration_sources(db, bot, principal, (url,), task):
+            if self._seen_exploration_sources(db, bot, principal, (url,), task, explicit=explicit, refresh=refresh):
                 return False
             db.execute("""
                 INSERT INTO external_explore_seen VALUES (?,?,?)
                 ON CONFLICT(bot,url) DO UPDATE SET task=excluded.task
             """, (bot, url, task))
             return True
+
+    def resumable_exploration_parts(self, task, bot, url):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            row = db.execute("""
+                SELECT prior.evidence FROM external_explore_progress prior
+                JOIN external_read_task current ON prior.namespace=current.namespace
+                WHERE current.id=? AND prior.url=? AND prior.bot=? AND prior.ready>=?
+            """, (task, url, bot, self.clock() - 1800)).fetchone()
+        return json.loads(row[0]) if row else {}
 
     def reply_watch(self, bot):
         with closing(sqlite3.connect(self.path, timeout=5)) as db:
@@ -764,7 +785,8 @@ class TaskStore:
                 FROM external_explore_seen s JOIN external_read_task r ON r.id=s.task
                 WHERE s.bot=? AND s.url LIKE 'https://www.bilibili.com/video/BV%'
                 AND (r.state IN ('leased','cancelling') OR (r.state='queued' AND r.expires>?)
-                     OR (r.state='succeeded' AND json_extract(r.result,'$.status') IN ('partial','complete')))
+                     OR (r.state='succeeded' AND json_extract(r.result,'$.status')='complete'
+                         AND json_extract(r.result,'$.authentication') IS NOT 'verified_bot'))
                 ORDER BY s.rowid DESC LIMIT 4096""", (bot, self.clock()))
             return tuple(dict.fromkeys(value for value, in (*rows, *reserved)
                         if isinstance(value, str) and re.fullmatch(r"BV[0-9A-Za-z]{10}", value)))
@@ -876,7 +898,9 @@ class TaskStore:
         if state not in {"queued", "succeeded", "failed"} or delay < 0:
             raise ValueError("Invalid completion")
         now = self.clock()
-        body = json.dumps(document, allow_nan=False)
+        progress = document.get("subtitle_resume") if state == "succeeded" else None
+        body = json.dumps({key: value for key, value in document.items() if key != "subtitle_resume"}
+                          if progress else document, allow_nan=False)
         if screenshot is not None:
             from fat_fish.external_platform.bili_media import MAX_SCREENSHOT_BYTES
 
@@ -894,6 +918,20 @@ class TaskStore:
                 WHERE id=? AND token=? AND state='leased' AND lease_until>?
             """, (state, now + delay, state, body, state, body, lease.task_id, lease.token, now)).rowcount == 1
             if changed:
+                if state == "succeeded" and (bot := lease.payload.get("exploration", {}).get("bot")):
+                    source = document.get("source", {})
+                    if target := source.get("url"):
+                        db.execute("DELETE FROM external_explore_progress WHERE ready<?", (now - 1800,))
+                        if progress:
+                            db.execute("""INSERT INTO external_explore_progress
+                                SELECT namespace, ?, ?, ?, ? FROM external_read_task WHERE id=?
+                                ON CONFLICT(namespace,bot,url) DO UPDATE SET
+                                    ready=excluded.ready,evidence=excluded.evidence
+                            """, (bot, target, now, json.dumps(progress, allow_nan=False), lease.task_id))
+                        elif document.get("status") == "complete":
+                            db.execute("""DELETE FROM external_explore_progress WHERE bot=? AND url=?
+                                AND namespace=(SELECT namespace FROM external_read_task WHERE id=?)
+                            """, (bot, target, lease.task_id))
                 if screenshot is not None:
                     db.execute("""
                         INSERT INTO external_discovery_screenshot (task,sha256,jpeg)
@@ -949,7 +987,10 @@ class TaskStore:
             return bool(dropped or stopped or batch_stopped)
 
     def claim_media_dispatch(self, lease, purpose):
-        if purpose not in {"audio_transcription", "vision_analysis"}:
+        paths = {"audio_transcription": "$.audio_transcription.cid", "vision_analysis": "$.vision_analysis.cid",
+                 "exploration_vision": "$.exploration.seed"}
+        path = paths.get(purpose)
+        if path is None:
             return False
         # Keep the existing ledger so historical audio attempts remain fenced.
         now = self.clock()
@@ -959,7 +1000,13 @@ class TaskStore:
                 SELECT id FROM external_read_task WHERE id=? AND token=? AND state='leased'
                 AND lease_until>? AND expires>?
                 AND json_extract(payload, ?) IS NOT NULL
-            """, (lease.task_id, lease.token, now, now, f"$.{purpose}.cid")).rowcount == 1
+            """, (lease.task_id, lease.token, now, now, path)).rowcount == 1
+
+    def recommendation_channel(self, task_id):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            row = db.execute("SELECT json_extract(payload,'$.recommendation.channel') FROM external_read_task WHERE id=?",
+                             (task_id,)).fetchone()
+        return row[0] if row else None
 
     def authorizes_effect(self, lease):
         now = self.clock()

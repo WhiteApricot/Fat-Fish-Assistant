@@ -372,6 +372,7 @@ class PlatformGateway:
                                                   dm_revision=self._bili_read_dm_revision,
                                                   learn_interests=self.chat_settings.learn_assistant_interests,
                                                   card_indexed=self.memory_bridge.card_indexed,
+                                                  lookup_public_card=self.memory_bridge.public_bili_card,
                                                   mention_classifier=classify_mention,
                                                   public_text=public_text,
                                                   card_requester=lambda rt, msg, actor: self._share_actor(rt, msg, actor).role.value
@@ -477,6 +478,13 @@ class PlatformGateway:
                 return ""
             return bili_plain_text(value).strip()[:limit]
 
+        def content_summary(item):
+            summary = item.get("summary") or {}
+            if summary.get("status") == "generated" and isinstance(summary.get("text"), str):
+                first_line = next((line.strip() for line in summary["text"].splitlines() if line.strip()), "")
+                return safe_text(re.sub(r"^内容概括[：:]\s*", "", first_line), 800)
+            return safe_text(item.get("text"), 400)
+
         if kind == "batch_complete":
             items = result.get("items", [])[:6]
             if result.get("recommendation_review"):
@@ -492,20 +500,18 @@ class PlatformGateway:
                 if len(lines) == 1:
                     lines.append("推荐请在你设置的渠道查看。")
                 return "\n\n".join(lines)
-            complete = sum(item.get("status") == "complete" for item in items)
-            partial = sum(item.get("status") == "partial" for item in items)
-            attempted = result.get("attempted", 0)
-            lines = [f"本轮安排了 {attempted} 个视频，完整读到 {complete} 个，取得部分资料 {partial} 个。"]
+            lines = []
             for item in items:
                 title = safe_text((item.get("metadata") or {}).get("title"), 80)
-                summary = safe_text((item.get("summary") or {}).get("text"), 120)
+                summary = content_summary(item)
                 source = (item.get("source") or {}).get("url")
-                label = "完整读到" if item.get("status") == "complete" else "只读到部分资料"
                 if title:
-                    lines.append(f"{label} · {title}" + (f"\n{summary}" if summary else ""))
+                    lines.append(f"《{title}》")
+                if summary:
+                    lines.append(summary)
                 if isinstance(source, str) and re.fullmatch(r"https://www\.bilibili\.com/video/BV[0-9A-Za-z]{10}", source):
                     lines.append(source)
-            return "\n".join(lines)
+            return "\n".join(lines)[:1600] or "这次没找到有内容可以聊的视频。"
 
         from fat_fish.integrations.bilibili_read import BILI_READ_FAILURES
 
@@ -543,10 +549,13 @@ class PlatformGateway:
                   "present": "已在收藏夹中", "absent": "不在收藏夹中",
                   "track_unavailable": "没有可用的字幕轨道", "empty_window": "该时间段没有字幕"}
         title = safe_text((result.get("metadata") or {}).get("title"), 100)
-        if exploration and (preview := safe_text(result.get("recommendation_preview"), 130)):
-            lines = ["本轮探索已为这条视频准备推荐。" + (f"《{title}》" if title else ""), preview]
+        if exploration and kind in {"partial", "complete"}:
             from fat_fish.integrations.bilibili_read import resolve
 
+            summary = safe_text(result.get("recommendation_preview"), 130) or content_summary(result)
+            if not summary:
+                return reason or "这次没读到足够的内容，暂时说不上它讲了什么。"
+            lines = [f"《{title}》", summary] if title else [summary]
             source = (result.get("source") or {}).get("url")
             if isinstance(source, str) and (reference := resolve(source)) and reference.url == source:
                 lines.append(source)
@@ -576,10 +585,6 @@ class PlatformGateway:
         source = (result.get("source") or {}).get("url")
         if isinstance(source, str) and (reference := resolve(source)) and reference.url == source:
             lines.append(reference.url)
-        if exploration and kind == "partial":
-            lines.append("这些是部分证据，暂不记为完整读过。")
-        if exploration and result.get("experience") == "accepted":
-            lines.append("已记录这次阅读。")
         return "\n".join(lines)[:1600]
 
     @staticmethod
@@ -854,7 +859,10 @@ class PlatformGateway:
                             )
                         else:
                             text = self._format_bili_discovery(status)
-                            delivered = await runtime.send(message.sender, target, Outgoing("【系统】" + text),
+                            reading_result = (status.get("purpose") == "exploration"
+                                              and result.get("status") in {"complete", "partial", "batch_complete"})
+                            body = text if reading_result or result.get("purpose") == "chat_media" else "【系统】" + text
+                            delivered = await runtime.send(message.sender, target, Outgoing(body),
                                                            operation, recheck=allowed)
                         if delivered:
                             self._remember_bili_page(message, principal, task_id, status)
@@ -929,22 +937,21 @@ class PlatformGateway:
         from fat_fish.integrations.bilibili_read import BILI_READ_FAILURES, resolve
 
         ref = resolve(source) if isinstance(source, str) else None
-        coverage = ("已读完" if result.get("status") == "complete"
-                    else "只读到部分内容")
-        text = bili_plain_text(summary.get("text", "")) if summary.get("status") == "generated" else ""
+        raw = summary.get("text") if summary.get("status") == "generated" else result.get("text")
+        text = re.sub(r"^内容概括[：:]\s*", "", bili_plain_text(raw.splitlines()[0])) if isinstance(raw, str) and raw else ""
         if result.get("purpose") == "chat_media":
             from fat_fish.integrations.web_search import format_bili_chat_media
 
-            body = "【系统】" + format_bili_chat_media(result, max_chars=280)
+            body = format_bili_chat_media(result, max_chars=280)
         elif text and ref and not contains_secret(text):
-            prefix, suffix = f"【系统】B 站阅读结果（{coverage}）\n", f"\n{ref.url}"
-            budget = 600 - len((prefix + suffix).encode("utf-16-le"))
+            suffix = f"\n{ref.url}"
+            budget = 600 - len(suffix.encode("utf-16-le"))
             text = text[:150].encode("utf-16-le")[:budget].decode("utf-16-le", errors="ignore")
-            body = prefix + text + suffix
+            body = text + suffix
         elif ref and result.get("status") in {"partial", "complete"}:
-            body = f"【系统】已取得 B 站资料，暂时无法生成摘要。\n{ref.url}"
+            body = f"这次没读到足够的信息来讲清楚它。\n{ref.url}"
         else:
-            body = "【系统】这次没有读到可用的 B 站内容。"
+            body = "这次没读到这条内容。"
             failure_code = result.get("failure_code")
             if isinstance(failure_code, str) and failure_code in BILI_READ_FAILURES:
                 body += "\n" + BILI_READ_FAILURES[failure_code]

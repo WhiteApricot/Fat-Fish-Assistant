@@ -2,9 +2,12 @@
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-const [, , tools, bvid, cid, mode] = process.argv
+const [, , tools, bvid, cid, mode, durationValue] = process.argv
+const extended = mode === '--extended'
+const duration = Number(durationValue)
 if (!path.isAbsolute(tools) || !/^BV[A-Za-z0-9]{10}$/.test(bvid) ||
-    !/^[1-9][0-9]{0,23}$/.test(cid) || (mode !== undefined && mode !== '--catalog')) process.exit(2)
+    !/^[1-9][0-9]{0,23}$/.test(cid) || (mode !== undefined && mode !== '--catalog' && !extended) ||
+    (extended && (!Number.isFinite(duration) || duration <= 0 || duration > 1_000_000))) process.exit(2)
 const catalog = mode === '--catalog'
 const showCatalog = status => {
   process.stdout.write(JSON.stringify({ status }))
@@ -48,24 +51,50 @@ try {
 
 async function readTrack(tracks, guardedFetch) {
   const languages = ['zh-CN', 'zh-Hans', 'zh', 'ai-zh', 'en', 'en-US', 'ai-en']
-  const usable = tracks.filter(row => typeof row?.subtitle_url === 'string' &&
-    /^[A-Za-z0-9-]{1,24}$/.test(row.lan ?? ''))
-  const track = languages.map(lang => usable.find(row => row.lan === lang)).find(Boolean) ?? usable[0]
-  if (!track) process.exit(3)
-
-  const url = new URL(track.subtitle_url, 'https://www.bilibili.com')
-  if (url.protocol !== 'https:' || url.username || url.password || url.port || url.hash ||
-      !url.hostname.endsWith('.hdslb.com')) process.exit(3)
+  const usable = []
+  for (const row of tracks.slice(0, 128)) {
+    if (typeof row?.subtitle_url !== 'string' || !/^[A-Za-z0-9-]{1,24}$/.test(row.lan ?? '')) continue
+    let url
+    try { url = new URL(row.subtitle_url, 'https://www.bilibili.com') } catch { continue }
+    if (url.protocol !== 'https:' || url.username || url.password || url.port || url.hash ||
+        !url.hostname.endsWith('.hdslb.com')) continue
+    const priority = languages.indexOf(row.lan)
+    usable.push({ language: row.lan, url, priority: priority < 0 ? languages.length : priority })
+  }
+  usable.sort((left, right) => left.priority - right.priority)
+  if (!usable.length) process.exit(extended && !tracks.length ? 5 : 3)
   if (catalog) {
     showCatalog('listed')
     return
   }
+  let best, overBudget = false
+  for (const track of usable.slice(0, extended ? 3 : 1)) {
+    let body
+    try { body = await download(track.url, guardedFetch) } catch (error) {
+      if (restricted || error?.code === 'BILI_TRAFFIC_PAUSED') process.exit(4)
+      continue
+    }
+    if (body === 'over_budget') {
+      overBudget = true
+      continue
+    }
+    if (!body?.length) continue
+    const span = body.at(-1).to - body[0].from
+    if (!best || span > best.span) best = { language: track.language, body, span }
+    if (!extended || (span >= duration * .7 && body[0].from <= duration * .2)) break
+  }
+  if (!best) process.exit(extended ? (overBudget ? 7 : 6) : 3)
+  process.stdout.write(JSON.stringify({ bvid, cid, language: best.language,
+    body: best.body.map(row => ({ from: row.from, to: row.to, content: row.content })) }))
+}
+
+async function download(url, guardedFetch) {
   trackUrl = url.href
   const response = await guardedFetch(trackUrl, { redirect: 'error', headers: {
     referer: 'https://www.bilibili.com/video/' + bvid + '/',
   } })
   if (restricted || [401, 403, 412, 429].includes(response.status)) process.exit(4)
-  if (!response.ok || !response.body) process.exit(3)
+  if (!response.ok || !response.body) return null
   const reader = response.body.getReader()
   const chunks = []
   let size = 0
@@ -73,14 +102,20 @@ async function readTrack(tracks, guardedFetch) {
     const { value, done } = await reader.read()
     if (done) break
     size += value.byteLength
-    if (size > 128_000) {
+    if (size > (extended ? 2_000_000 : 128_000)) {
       await reader.cancel()
-      process.exit(3)
+      return 'over_budget'
     }
     chunks.push(Buffer.from(value))
   }
   const data = JSON.parse(Buffer.concat(chunks, size).toString('utf8'))
-  if (!Array.isArray(data.body) || data.body.length > 400) process.exit(3)
-  process.stdout.write(JSON.stringify({ bvid, cid, language: track.lan,
-    body: data.body.map(row => ({ from: row?.from, to: row?.to, content: row?.content })) }))
+  if (!Array.isArray(data.body)) return null
+  if (data.body.length > (extended ? 6000 : 400)) return 'over_budget'
+  let previous = -1
+  for (const row of data.body) {
+    if (!row || !Number.isFinite(row.from) || !Number.isFinite(row.to) || row.from < previous ||
+        row.from < 0 || row.to < row.from || row.to > 1_000_000 || typeof row.content !== 'string') return null
+    previous = row.from
+  }
+  return data.body
 }

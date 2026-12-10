@@ -4,6 +4,7 @@ from collections import Counter
 from contextlib import ExitStack
 from dataclasses import asdict
 from datetime import datetime, timezone
+from functools import partial
 from html.parser import HTMLParser
 import json
 from math import isfinite
@@ -573,14 +574,15 @@ def project_danmaku(payload, cid, duration=None, *, hotspots=False, spread=False
                                 "end_seconds": max(timestamps, default=None), "count": len(timestamps)}}
 
 
-def project_subtitle_track(raw, language):
+def project_subtitle_track(raw, language, *, extended=False):
     """Return bounded cues and exact coverage without promoting subtitles to video coverage."""
     if not isinstance(raw, dict) or not isinstance(raw.get("body"), list) or not raw["body"]:
         return None
     cues = []
     intervals = []
     prior = -1
-    text_budget = 12000
+    text_budget = 240_000 if extended else 12_000
+    cue_limit = 6000 if extended else 400
     for row in raw["body"]:
         if not isinstance(row, dict):
             return None
@@ -590,7 +592,7 @@ def project_subtitle_track(raw, language):
             return None
         prior = start
         text = _SENSITIVE_URL.sub("[已隐藏授权链接]", text)
-        if text_budget < len(text) or len(cues) >= 400:
+        if text_budget < len(text) or len(cues) >= cue_limit:
             text_budget = -1
             continue
         cues.append({"start_seconds": start, "end_seconds": stop, "text": text})
@@ -946,7 +948,8 @@ def _run_read_process(argv, *, cwd, env, timeout=10, input_bytes=None):
 
 
 
-async def read_target_subtitles(target, *, part, cid, language, start_seconds=None, end_seconds=None):
+async def read_target_subtitles(target, *, part, cid, language, start_seconds=None, end_seconds=None,
+                                extended=False):
     reference = resolve(target)
     if (reference is None or reference.kind != "video" or not reference.native_id.startswith("BV")
             or not re.fullmatch(r"[1-9][0-9]{0,23}", cid)
@@ -997,7 +1000,7 @@ async def read_target_subtitles(target, *, part, cid, language, start_seconds=No
             return None
         if status == "empty_window" and window is not None and data.get("body") == []:
             return {"status": status, **result, "selected_language": selected}
-        if status == "sampled" and (track := project_subtitle_track(data, selected)):
+        if status == "sampled" and (track := project_subtitle_track(data, selected, extended=extended)):
             if window is not None and any(
                 row["from"] < start_seconds or row["to"] > end_seconds for row in data["body"]
             ):
@@ -1109,8 +1112,8 @@ async def _finish_blocking_read(callback, *args):
         raise
 
 
-def project_public_video_reading(reference, metadata, payload):
-    """Only complete, bounded subtitle reading may become a textual experience."""
+def project_public_video_reading(reference, metadata, payload, *, extended=False):
+    """Validate the returned track separately from the summary input budget."""
     from fat_fish.memory.experience import sensitive_information
 
     part, = metadata["parts"]
@@ -1119,25 +1122,27 @@ def project_public_video_reading(reference, metadata, payload):
             or payload.get("cid") != part["cid"]
             or not re.fullmatch(r"[A-Za-z0-9-]{1,24}", str(payload.get("language") or ""))):
         return {"subtitle_read": "source_unverified"}
-    track = project_subtitle_track(payload, payload["language"])
+    track = project_subtitle_track(payload, payload["language"], extended=extended)
     if track is None:
         return {"subtitle_read": "unavailable"}
     cues = track["sample"]
     end = 0
     for cue in cues:
-        if cue["start_seconds"] - end > 12 or cue["end_seconds"] > duration + 0.5:
+        if (not extended and cue["start_seconds"] - end > 12) or cue["end_seconds"] > duration + 0.5:
             return {"subtitle_read": "incomplete"}
         end = max(end, cue["end_seconds"])
     text = "\n".join(cue["text"].strip() for cue in cues)
     start = track["coverage_start_seconds"]
-    if (track["truncated"] or start is None or start > 3 or end < duration - 3
-            or not text.strip() or len(text.encode()) > 4200 or len(cues) > 80
+    if (track["truncated"] or start is None
+            or (not extended and (start > 3 or end < duration - 3 or len(text.encode()) > 4200 or len(cues) > 80))
+            or not text.strip()
             or "[已隐藏授权链接]" in text or sensitive_information(text)
             or any(not cue["text"].strip() or cue["end_seconds"] <= cue["start_seconds"] for cue in cues)):
         return {"subtitle_read": "incomplete"}
     return {"status": "complete", "subtitle_read": "complete", "reading_mode": "public_subtitles",
             "subtitles": track, "text": text,
-            "coverage": "完成首分 P 公开字幕阅读。未核验画面、音频、评论或弹幕。"}
+            "coverage": "已读完整条公开字幕轨。字幕空白时段、画面、音频及互动区尚未核验。" if extended else
+                        "完成首分 P 公开字幕阅读。未核验画面、音频、评论或弹幕。"}
 
 
 def _read_public_video_track(cli, reference, part, *options):
@@ -1147,22 +1152,25 @@ def _read_public_video_track(cli, reference, part, *options):
                                  cwd=scratch, env=whale_public_tool_environment(scratch))
 
 
-def read_public_video_part(reference, part, *, include_incomplete=False):
+def read_public_video_part(reference, part, *, include_incomplete=False, extended=False):
     cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
     if (not reference.native_id.startswith("BV") or not cli.is_absolute() or cli.name != "bili.mjs"
             or not cli.is_file() or not re.fullmatch(r"[1-9][0-9]{0,23}", part["cid"])
-            or not 0 < part["duration_seconds"] <= (1_000_000 if include_incomplete else MAX_PUBLIC_SUBTITLE_PART_SECONDS)):
+            or not 0 < part["duration_seconds"] <= (1_000_000 if include_incomplete or extended else MAX_PUBLIC_SUBTITLE_PART_SECONDS)):
         return {"subtitle_read": "source_unverified"}
     try:
-        result = _read_public_video_track(cli, reference, part)
+        options = ("--extended", str(part["duration_seconds"])) if extended else ()
+        result = _read_public_video_track(cli, reference, part, *options)
         if result.returncode == 4:
             return {"subtitle_read": "cooldown"}
-        if result.returncode or not 0 < len(result.stdout) <= 150_000:
+        if extended and result.returncode in {5, 6, 7}:
+            return {"subtitle_read": {5: "no_track", 6: "download_failed", 7: "over_budget"}[result.returncode]}
+        if result.returncode or not 0 < len(result.stdout) <= (2_100_000 if extended else 150_000):
             return {"subtitle_read": "unavailable"}
         payload = json.loads(result.stdout)
-        projected = project_public_video_reading(reference, {"parts": [part]}, payload)
+        projected = project_public_video_reading(reference, {"parts": [part]}, payload, extended=extended)
         if include_incomplete and projected["subtitle_read"] == "incomplete":
-            sampled = project_subtitle_track(payload, payload["language"])
+            sampled = project_subtitle_track(payload, payload["language"], extended=extended)
             if (sampled and any(cue["text"].strip() for cue in sampled["sample"])
                     and all(cue["end_seconds"] <= part["duration_seconds"] + .5 for cue in sampled["sample"])):
                 projected["subtitles"] = sampled
@@ -1175,27 +1183,52 @@ def read_public_video_part(reference, part, *, include_incomplete=False):
         return {"subtitle_read": "unavailable"}
 
 
-async def read_public_video_subtitle_part(reference, part, *, include_incomplete=False):
-    if include_incomplete:
-        from functools import partial
-
-        return await _finish_blocking_read(partial(read_public_video_part, include_incomplete=True), reference, part)
+async def read_public_video_subtitle_part(reference, part, *, include_incomplete=False, extended=False):
+    if include_incomplete or extended:
+        return await _finish_blocking_read(partial(read_public_video_part, include_incomplete=include_incomplete,
+                                                  extended=extended), reference, part)
     return await _finish_blocking_read(read_public_video_part, reference, part)
 
 
-def read_public_video(reference, read_subtitles=False, *, subtitle_catalog=False, play_count_only=False):
+def _read_public_video_metadata(native_id):
     cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
-    if not reference.native_id.startswith("BV") or not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
-        return _video_failure("tool_unavailable")
+    if not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file():
+        return None, "tool_unavailable"
     bridge = Path(__file__).parent.parent / "external_platform" / "bili_public_video_metadata.mjs"
     with tool_scratch("ffa-bili-public-video-") as scratch:
-        result = _run_read_process(["node", str(bridge), str(cli.parent), reference.native_id],
+        result = _run_read_process(["node", str(bridge), str(cli.parent), native_id],
                                    cwd=scratch, env=whale_public_tool_environment(scratch))
     if result.returncode == 4:
-        return {"subtitle_catalog": "blocked"} if subtitle_catalog else _video_failure("rate_limited")
+        return None, "rate_limited"
     if result.returncode or not 0 < len(result.stdout) <= 400_000:
-        return _video_failure("read_unavailable")
-    document = json.loads(result.stdout)
+        return None, "read_unavailable"
+    return json.loads(result.stdout), None
+
+
+async def canonical_video_reference(reference):
+    """Resolve an av alias only after an anonymous response binds it to the BV."""
+    if reference.kind != "video" or not reference.native_id.startswith("av"):
+        return reference
+    aid = int(reference.native_id[2:])
+    if aid <= 0:
+        return None
+    try:
+        document, _ = await _finish_blocking_read(_read_public_video_metadata, f"av{aid}")
+    except (BiliTrafficPaused, OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    video = document.get("data") if isinstance(document, dict) and document.get("code") == 0 else None
+    if (not isinstance(video, dict) or type(video.get("aid")) is not int or video["aid"] != aid
+            or not isinstance(video.get("bvid"), str) or not re.fullmatch(r"BV[A-Za-z0-9]{10}", video["bvid"])):
+        return None
+    return resolve(f'https://www.bilibili.com/video/{video["bvid"]}')
+
+
+def read_public_video(reference, read_subtitles=False, *, subtitle_catalog=False, play_count_only=False):
+    if not reference.native_id.startswith("BV"):
+        return _video_failure("tool_unavailable")
+    document, error = _read_public_video_metadata(reference.native_id)
+    if error:
+        return {"subtitle_catalog": "blocked"} if subtitle_catalog and error == "rate_limited" else _video_failure(error)
     if play_count_only:
         data = document.get("data") if isinstance(document, dict) and document.get("code") == 0 else None
         if isinstance(data, dict) and data.get("bvid") == reference.native_id:
@@ -1278,7 +1311,7 @@ async def read(reference, *, include_comments=False, owner_dynamic=False, public
                 detail = await reader.read(reference.native_id)
                 result = dynamic_evidence(reference, detail)
                 public_comment_target = result.get("metadata", {}).get("comment_target")
-                if result["status"] == "partial" and not result["body_available"]:
+                if result["status"] == "partial" and (result.get("body_field") != "desc.text" or result.get("truncated")):
                     try:
                         page = await _finish_blocking_read(read_public_opus, reference)
                     except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -1291,14 +1324,18 @@ async def read(reference, *, include_comments=False, owner_dynamic=False, public
                         page["metadata"]["comment_target"] = public_comment_target
                         result = page
                 account, profile = os.getenv("FFA_BILI_BOT_UID"), os.getenv("FFA_BILI_WHALE_PROFILE_DIR")
-                if owner_dynamic and account and profile and result["status"] == "partial" and not result["body_available"]:
+                if (owner_dynamic and account and profile and result["status"] == "partial"
+                        and (result.get("body_field") != "desc.text" or result.get("truncated"))):
                     try:
                         authenticated = dynamic_evidence(reference, await reader.read_authenticated(
                             reference.native_id, profile=profile, account=account))
                     except (OSError, ValueError, subprocess.TimeoutExpired):
                         authenticated = {"status": "unavailable"}
-                    if authenticated.get("body_available"):
-                        result = {**authenticated, "status": "partial", "authentication": "verified_bot",
+                    public_author = result.get("metadata", {}).get("author_id")
+                    account_author = authenticated.get("metadata", {}).get("author_id")
+                    if (authenticated.get("body_field") == "desc.text" and account_author
+                            and (not public_author or account_author == public_author)):
+                        result = {**authenticated, "authentication": "verified_bot",
                                   "authenticated_read_status": "body_available",
                                   "coverage": "已核验 Bot 登录。此正文仅限主人私聊，公共可见性与媒体仍未核验。"}
                     else:

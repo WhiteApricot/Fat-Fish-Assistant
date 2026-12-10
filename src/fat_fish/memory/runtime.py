@@ -67,6 +67,7 @@ class ContentCard:
     url: str
     expires: str | None = None
     excerpts: tuple[str, ...] = ()
+    provenance: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -143,7 +144,7 @@ CREATE TABLE IF NOT EXISTS content_card (
     id TEXT PRIMARY KEY, scope TEXT NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL,
     summary TEXT NOT NULL, expires TEXT, version INTEGER NOT NULL,
     operation TEXT NOT NULL UNIQUE, created REAL NOT NULL, updated REAL NOT NULL,
-    excerpts TEXT NOT NULL
+    excerpts TEXT NOT NULL, provenance TEXT
 );
 CREATE TABLE IF NOT EXISTS tombstone (
     scope TEXT NOT NULL, event TEXT NOT NULL, PRIMARY KEY(scope,event)
@@ -158,9 +159,11 @@ def initialize_governance(path, *, scope_policies=None, scope_grants=()):
     with closing(sqlite3.connect(path, timeout=.2)) as db:
         db.execute("PRAGMA journal_mode=WAL")
         db.executescript(_SCHEMA)
-        if scope_policies is not None:
-            with db:
-                db.execute("BEGIN IMMEDIATE")
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if "provenance" not in {column[1] for column in db.execute("PRAGMA table_info(content_card)")}:
+                db.execute("ALTER TABLE content_card ADD COLUMN provenance TEXT")
+            if scope_policies is not None:
                 if not db.execute("INSERT OR IGNORE INTO control_setup VALUES (1)").rowcount:
                     return
                 db.executemany("INSERT INTO policy(scope,enabled) VALUES (?,?)", scope_policies)
@@ -276,6 +279,8 @@ class MemoryRuntime:
             from urllib.parse import urlsplit
 
             card = event.card
+            from fat_fish.external_platform.bili_card_evidence import card_provenance
+
             if (not self.allow_cards or event.role != "confirmed" or event.source_kind != "content_read"
                     or not event.delivery_ref or event.source_ref != card.url
                     or not event.authorization_ref or not public_url(card.url)
@@ -284,6 +289,8 @@ class MemoryRuntime:
                     or event.text != card.summary or not card.summary.strip()
                     or len(card.excerpts) > 3 or sum(len(item.encode()) for item in card.excerpts) > 512
                     or contains_secret([card.title, card.summary, *card.excerpts])
+                    or (card.provenance is not None
+                        and card_provenance(card.provenance, card.url, event.scope.kind) != card.provenance)
                     or not self._unexpired(card.expires)):
                 return "denied"
         elif event.source_kind == "content_read":
@@ -319,12 +326,14 @@ class MemoryRuntime:
                 card = event.card
                 card_id = _key(scope, "web", card.url, self.cutover_at)
                 excerpts = json.dumps(card.excerpts, ensure_ascii=False)
+                provenance = json.dumps(card.provenance, ensure_ascii=False, sort_keys=True) if card.provenance else None
                 previous = db.execute("SELECT * FROM content_card WHERE id=?", (card_id,)).fetchone()
                 if previous:
                     committed = db.execute("""SELECT 1 FROM publication WHERE
                         operation=? AND visible=1""", (previous["operation"],)).fetchone()
                     if committed and (previous["title"], previous["summary"], previous["expires"],
-                                      previous["excerpts"]) == (card.title, card.summary, card.expires, excerpts):
+                                      previous["excerpts"], previous["provenance"]) == (
+                                          card.title, card.summary, card.expires, excerpts, provenance):
                         return "duplicate"
                     if db.execute("SELECT 1 FROM job WHERE operation=? AND state IN ('applying','receipt')",
                                   (previous["operation"],)).fetchone():
@@ -332,11 +341,12 @@ class MemoryRuntime:
                     db.execute("UPDATE publication SET visible=0 WHERE operation=?", (previous["operation"],))
                     db.execute("UPDATE policy SET clean=0,retry_at=0 WHERE scope=?", (scope,))
                 now = time.time()
-                db.execute("""INSERT INTO content_card VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                db.execute("""INSERT INTO content_card VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(id) DO UPDATE SET title=excluded.title,summary=excluded.summary,
                     expires=excluded.expires,version=excluded.version,operation=excluded.operation,
-                    updated=excluded.updated,excerpts=excluded.excerpts""", (card_id, scope, card.url, card.title, card.summary,
-                    card.expires, previous["version"] + 1 if previous else 1, operation, now, now, excerpts))
+                    updated=excluded.updated,excerpts=excluded.excerpts,provenance=excluded.provenance""",
+                           (card_id, scope, card.url, card.title, card.summary, card.expires,
+                            previous["version"] + 1 if previous else 1, operation, now, now, excerpts, provenance))
             db.execute("""INSERT INTO job(operation,scope,event,principal,scope_kind,kind,occurred,source_ref,delivery_ref,authorization_ref,body,digest,revision,replaces)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (operation, scope, event.event_id,
                 event.principal, event.scope.kind, event.source_kind, event.occurred_at, event.source_ref,
@@ -923,6 +933,32 @@ class MemoryRuntime:
             return any(self._unexpired(row["expires"])
                        and self._source_allowed(row["authorization_ref"], row["principal"])
                        and self._public_card_evidence(scope, row) is not None for row in rows)
+
+        return await asyncio.to_thread(read)
+
+    async def exact_card(self, scope, url):
+        """Read the published card for this exact URL in a caller-authorized FFA scope."""
+        if not self.ready or not self.allow_cards:
+            return None
+
+        def read():
+            rows = self._public_card_snapshot("""
+                SELECT c.*, p.memory, j.event, j.occurred, j.authorization_ref, j.principal, s.revision
+                FROM content_card c JOIN publication p USING(operation,scope)
+                JOIN job j USING(operation) JOIN policy s ON s.scope=c.scope
+                WHERE c.scope=? AND c.url=? AND j.kind='content_read' AND p.visible=1 AND s.enabled=1
+            """, (scope.namespace, url))
+            for row in rows:
+                if (not self._unexpired(row["expires"])
+                        or not self._source_allowed(row["authorization_ref"], row["principal"])):
+                    continue
+                evidence = self._public_card_evidence(scope, row)
+                if evidence is not None and self.evidence_active_now((evidence,)):
+                    return {"title": row["title"], "url": row["url"], "summary": row["summary"],
+                            "card_id": evidence.card_id, "card_version": evidence.card_version,
+                            "memory_id": evidence.memory_id, "synopsis": evidence.synopsis,
+                            "provenance": json.loads(row["provenance"]) if row["provenance"] else None}
+            return None
 
         return await asyncio.to_thread(read)
 

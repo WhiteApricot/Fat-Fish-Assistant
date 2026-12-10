@@ -1,4 +1,5 @@
 """Read-only reconciliation of public Bilibili share comments."""
+import asyncio
 import json
 import time
 from dataclasses import asdict
@@ -10,9 +11,113 @@ import unittest
 from unittest.mock import ANY, AsyncMock, patch
 
 from fat_fish.external_platform.bili_comment_post import CommentIntent
+from fat_fish.communication.model import NotSubmitted
+from fat_fish.external_platform.comment_publication import CommentPublication, comment_document
 from fat_fish.external_platform.policy import Admission
+from fat_fish.external_platform.publication import PublicationStore
 from fat_fish.external_platform.share import ShareDispatch, scheduled_mention_description
 from fat_fish.tasks.store import TaskStore
+
+
+class AutomaticTopLevelTests(unittest.IsolatedAsyncioTestCase):
+    target = "https://www.bilibili.com/video/BV11TCgz8EFb"
+    review = CommentIntent(target, "5678", 1, "一条公开短评")
+    mention = CommentIntent(target, "5678", 1, "@接收者 一条推荐")
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.ledger = PublicationStore(self.root / "ffa-external-operations.db", clock=lambda: 100)
+        self.store = TaskStore(self.root / "ffa-external-reads.db", clock=lambda: 100)
+        self.token = self.store.claim_recommendation("recipient", self.target)
+        self.assertTrue(self.store.stage_scheduled_share(
+            "recipient", self.target, self.token, "bilibili_mention", {"bot": "42", "fresh_video": True},
+            delivery_text="一条推荐\n" + self.target,
+        ))
+        self.sent = []
+
+    def publisher(self, *, before_post=None):
+        async def submit(intent, check):
+            if before_post is not None:
+                await before_post()
+            try:
+                await asyncio.to_thread(check, "42")
+            except PermissionError:
+                raise NotSubmitted("revoked") from None
+            self.sent.append(intent.body)
+            raise OSError("Receipt lost after submission authorization")
+
+        return SimpleNamespace(account="42", submit=submit)
+
+    async def send_review(self, publisher):
+        status = await CommentPublication(self.ledger, publisher).dispatch_autonomous(
+            "recipient", "autonomous-review", self.review, revision=1,
+            experience_origin="fixture", authorize=lambda: True,
+        )
+        return status["state"]
+
+    async def send_mention(self, publisher):
+        return await ShareDispatch(None, self.store).bilibili_mention(
+            self.token, "recipient", Admission(authenticated=True, owner=True), self.mention, "77",
+            authorize=lambda: True, publisher=publisher, scheduled=True,
+        )
+
+    async def test_review_first_blocks_scheduled_mention_after_reopen(self):
+        self.assertEqual(await self.send_review(self.publisher()), "unknown")
+        self.store = TaskStore(self.store.path, clock=lambda: 101)
+        self.assertEqual(await self.send_mention(self.publisher()), "not_submitted")
+        self.assertEqual(self.sent, [self.review.body])
+
+    async def test_scheduled_mention_first_blocks_review_after_reopen(self):
+        self.assertEqual(await self.send_mention(self.publisher()), "unknown")
+        self.ledger = PublicationStore(self.ledger.path, clock=lambda: 101)
+        self.assertEqual(await self.send_review(self.publisher()), "not_submitted")
+        self.assertEqual(self.sent, [self.mention.body])
+
+    async def test_simultaneous_publishers_only_authorize_one_send(self):
+        arrived = 0
+        release = asyncio.Event()
+
+        async def ready():
+            nonlocal arrived
+            arrived += 1
+            if arrived == 2:
+                release.set()
+            await asyncio.wait_for(release.wait(), timeout=5)
+
+        publisher = self.publisher(before_post=ready)
+        states = await asyncio.gather(self.send_review(publisher), self.send_mention(publisher))
+        self.assertCountEqual(states, ["unknown", "not_submitted"])
+        self.assertEqual(len(self.sent), 1)
+
+    async def test_definite_preflight_refusal_leaves_slot_free(self):
+        async def refuse():
+            raise NotSubmitted("preflight")
+
+        self.assertEqual(await self.send_mention(self.publisher(before_post=refuse)), "not_submitted")
+        self.assertEqual(await self.send_review(self.publisher()), "unknown")
+        self.assertEqual(self.sent, [self.review.body])
+
+    async def test_existing_scheduled_mention_with_unknown_receipt_also_blocks_review(self):
+        intent = json.dumps({"account": "42", "peer": "77", **asdict(self.mention)}, sort_keys=True, ensure_ascii=False)
+        self.store.clock = lambda: 90
+        self.assertTrue(self.store.claim_share(self.token, "recipient", "bilibili_mention", "77",
+                                              digest=sha256(intent.encode()).hexdigest(), mention_intent=intent,
+                                              scheduled=True))
+        self.assertEqual(await self.send_review(self.publisher()), "not_submitted")
+        self.assertEqual(self.sent, [])
+        with self.store.transaction() as db:
+            db.execute("DELETE FROM external_share_offer WHERE token=?", (self.token,))
+        reopened = PublicationStore(self.ledger.path, clock=lambda: 101)
+        self.assertFalse(reopened.claim_automatic_top_level("42", self.review, "review", "later-review"))
+
+    async def test_existing_review_with_unknown_receipt_also_blocks_scheduled_mention(self):
+        self.ledger.clock = lambda: 90
+        self.assertIsNotNone(self.ledger.claim_autonomous_comment(
+            "recipient", "old-review", comment_document(self.review, "42"), revision=1,
+            authorize=lambda: True,
+        ))
+        self.assertEqual(await self.send_mention(self.publisher()), "not_submitted")
+        self.assertEqual(self.sent, [])
 
 
 class ShareReconciliationTests(unittest.IsolatedAsyncioTestCase):

@@ -275,7 +275,8 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
                         self.assertTrue(await tasks.scheduler.executor.run_once())
                     outcome = tasks.status(message, "principal", ident)
                 self.assertEqual(outcome["result"]["experience"], "accepted")
-                provider_read.assert_awaited_once_with(doc["source"]["url"], account_reads=False, authorize=ANY)
+                provider_read.assert_awaited_once_with(doc["source"]["url"], account_reads=False,
+                                                       authorize=ANY, extended=True)
                 summarize.assert_awaited_once()
                 bot = self.bridge.bot_experience_subject("42")
                 bot_scope = self.bridge.public_scope(bot)

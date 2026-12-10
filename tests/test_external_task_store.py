@@ -22,7 +22,7 @@ class TaskStoreTests(unittest.TestCase):
             store.remember_exploration_read("42", "owner", chat_video)
             store = TaskStore(path, clock=lambda: 1)
             self.assertEqual(store.exploration_seen_sources("42", "owner", (target, dynamic, chat_video)),
-                             {dynamic, chat_video})
+                             {chat_video})
             self.assertFalse(store.exploration_source_seen("43", "owner", dynamic))
             self.assertFalse(store.exploration_source_seen("42", "other", dynamic))
 
@@ -40,7 +40,32 @@ class TaskStoreTests(unittest.TestCase):
             self.assertTrue(store.finish(store.claim(5), state="succeeded", document={
                 "status": "partial", "source": {"url": target},
             }))
-            self.assertTrue(store.exploration_source_seen("42", "other", target))
+            self.assertFalse(store.exploration_source_seen("42", "other", target))
+
+    def test_partial_subtitle_progress_can_be_retried_only_in_its_original_scope(self):
+        with tempfile.TemporaryDirectory() as root:
+            clock = [100]
+            store = TaskStore(Path(root) / "tasks.db", clock=lambda: clock[0])
+            target = "https://www.bilibili.com/video/BV11TCgz8EFb"
+            seed = {"principal": "owner", "exploration": {"bot": "42"}}
+            first = store.submit("original", "one", seed, priority=2, expires=400)
+            lease = store.claim(5)
+            self.assertTrue(store.reserve_exploration_source("42", target, first, principal="owner"))
+            progress = {"signature": {"aid": "4"}, "collected": [
+                {"number": 1, "cid": "5", "state": "complete", "authentication": "anonymous", "text": "P1"},
+            ]}
+            self.assertTrue(store.finish(lease, state="succeeded", document={
+                "status": "partial", "source": {"url": target}, "subtitle_resume": progress,
+            }))
+            self.assertNotIn("subtitle_resume", store.status("original", first)["result"])
+            self.assertFalse(store.exploration_source_seen("42", "owner", target))
+            resumed = store.submit("original", "two", seed, priority=2, expires=400)
+            other = store.submit("different", "three", seed, priority=2, expires=400)
+            self.assertEqual(store.resumable_exploration_parts(resumed, "42", target), progress)
+            self.assertEqual(store.resumable_exploration_parts(other, "42", target), {})
+            self.assertEqual(store.resumable_exploration_parts(resumed, "24", target), {})
+            clock[0] += 1801
+            self.assertEqual(store.resumable_exploration_parts(resumed, "42", target), {})
 
     def test_exploration_batch_reuses_durable_children_and_cancels_with_parent(self):
         with tempfile.TemporaryDirectory() as root:
@@ -766,6 +791,29 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
         probe.start()
         self.addCleanup(probe.stop)
 
+    async def test_long_summary_yields_each_segment_without_changing_read_coverage(self):
+        from unittest.mock import AsyncMock
+        from fat_fish.external_platform.dsh_sessions import SessionScope
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        scope = SessionScope("bot", "owner", "private", "reading")
+        document = {"source": {"kind": "video"}, "status": "complete", "authentication": "anonymous",
+                    "origin": "bot_exploration", "reading_mode": "public_subtitles",
+                    "text": "甲" * 4400 + "乙" * 4400 + "丙"}
+        checkpoint = {"summary_evidence": document}
+        summarize = AsyncMock(side_effect=[{"status": "generated", "text": part} for part in ("甲", "乙", "丙")])
+        allowed = AsyncMock(return_value=True)
+        for _ in range(2):
+            pending, material = await OwnerReadTasks._summarize_segments(checkpoint, scope, summarize, allowed)
+            self.assertIsNone(material)
+            self.assertEqual(pending.resume_after, 0)
+            checkpoint = pending.document
+        pending, material = await OwnerReadTasks._summarize_segments(checkpoint, scope, summarize, allowed)
+        self.assertIsNone(pending)
+        self.assertEqual(material["text"], "甲\n乙\n丙")
+        self.assertEqual(material["status"], "complete")
+        self.assertEqual([len(call.args[1]["text"]) for call in summarize.await_args_list], [4400, 4400, 1])
+
     async def test_scoped_result_and_revocation(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch
@@ -1321,7 +1369,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             result = tasks.status(event, "owner", good)["result"]
             self.assertEqual(result["origin"], "bot_exploration")
             self.assertEqual(result["summary"]["status"], "generated")
-            read.assert_awaited_once_with(url.rstrip('/'), public_only=True, read_subtitles=True)
+            read.assert_awaited_once_with(url.rstrip('/'), public_only=True, read_subtitles=False)
 
             search.return_value = {"status": "candidates", "items": [
                 {"url": "https://www.bilibili.com/video/BV1xx411c7mD/", "title": "另一条公开视频"},
@@ -1376,7 +1424,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                 patch("fat_fish.tasks.owner_reads.discover_videos", new_callable=AsyncMock) as feed, \
                 patch("fat_fish.tasks.owner_reads.bilibili_read.probe_public_video_subtitles",
                       new_callable=AsyncMock, side_effect=["empty", "listed", "over_budget"]) as probe:
-            for index, expected in enumerate(candidates[1:4], 1):
+            for index, expected in enumerate(candidates[:3], 1):
                 self.assertFalse(OwnerReadTasks._slice_uses_dsh(lease.payload, lease.checkpoint))
                 result = await OwnerReadTasks._explore_slice(handler, lease, None, authorize)
                 self.assertEqual(result.resume_after, 0)
@@ -1387,10 +1435,8 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(OwnerReadTasks._slice_uses_dsh(lease.payload, lease.checkpoint))
             result = await OwnerReadTasks._explore_slice(handler, lease, None, authorize)
             self.assertEqual(result.document, {"selection": selection.url})
-            self.assertEqual(choose.await_args.args[2], [{**candidates[1], "subtitle_catalog": "empty"}, candidates[2]])
-            lease.checkpoint = {"candidates": [candidates[0], candidates[-1]]}
-            result = await OwnerReadTasks._explore_slice(handler, lease, None, authorize)
-            self.assertEqual(result.document, {"status": "skipped", "reason": "candidates_exceed_read_budget"})
+            self.assertEqual(choose.await_args.args[2], [{**candidates[0], "subtitle_catalog": "empty"}, candidates[1],
+                                                        {**candidates[2], "subtitle_catalog": "over_budget"}])
             choose.assert_awaited_once()
             read.assert_not_awaited()
             feed.assert_not_awaited()
@@ -1448,7 +1494,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["danmaku"]["items"], danmaku["items"])
         self.assertEqual(result["local_media"]["audio_signal"], "sampled")
         self.assertEqual(result["summary"]["status"], "generated")
-        read.assert_awaited_once_with(url, include_comments=True, public_only=True)
+        read.assert_awaited_once_with(url, public_only=True, read_subtitles=False)
         comment_sample.assert_awaited_once()
         danmaku_sample.assert_awaited_once()
         self.assertTrue(comment_sample.await_args.kwargs["expanded"])
@@ -1484,7 +1530,10 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             result = await OwnerReadTasks._explore_slice(
                 handler, SimpleNamespace(payload=lease.payload, checkpoint=first.document),
                 None, AsyncMock(return_value=True))
-            self.assertEqual(result.document, {"readable_candidates": [{**candidates[1], "subtitle_catalog": "empty"}]})
+            self.assertEqual(result.document, {"readable_candidates": [
+                {**candidates[0], "subtitle_catalog": "unavailable"},
+                {**candidates[1], "subtitle_catalog": "empty"},
+            ]})
             self.assertEqual([call.args[0] for call in probe.await_args_list], [row["url"] for row in candidates])
             probe.side_effect = None
             probe.return_value = "listed"
@@ -1539,7 +1588,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import AsyncMock, patch
         from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
         from fat_fish.core.identity import Role
-        from fat_fish.tasks.owner_reads import ExplorationAlreadyRead, OwnerReadTasks
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
 
         account = ProviderId("qq", "fixture")
         event = MessageEvent(Conversation(account, "bot", ChatKind.PRIVATE, "owner", "default"),
@@ -1555,8 +1604,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             tasks = OwnerReadTasks(Path(root) / "queue.db", lambda: runtime, lambda: settings,
                                    summarizer=SimpleNamespace(choose=AsyncMock()))
             tasks.store.remember_exploration_read("42", "owner", seen)
-            with self.assertRaises(ExplorationAlreadyRead):
-                tasks.submit_exploration(event, "owner", seen + "/?t=1")
+            self.assertFalse(tasks.store.exploration_source_seen("42", "owner", seen, explicit=True))
 
             eligible = await tasks._filter_exploration_candidates(
                 SimpleNamespace(payload={"principal": "owner", "exploration": {"bot": "42"}}),
@@ -1564,14 +1612,18 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual([item["url"] for item in eligible], [fresh])
 
+            document = {"status": "partial", "authentication": "anonymous", "source": {
+                "kind": "video", "url": low, "native_id": low.rsplit("/", 1)[-1]},
+            }
             with patch("fat_fish.tasks.owner_reads.read_video_play_count", return_value=299) as count, patch(
-                    "fat_fish.integrations.bili_chat_video.video_overview") as deep_read:
+                    "fat_fish.integrations.bili_chat_video.video_overview",
+                    AsyncMock(return_value=(document, document))) as deep_read:
                 task = tasks.submit_exploration(event, "owner", low)
                 self.assertTrue(await tasks.scheduler.executor.run_once())
-                count.assert_awaited_once_with(low)
-                deep_read.assert_not_awaited()
-            self.assertEqual(tasks.status(event, "owner", task)["result"]["reason"], "video_views_too_low")
-            self.assertTrue(tasks.submit_exploration(replace(event, message_id="new"), "owner", low))
+                count.assert_not_awaited()
+                deep_read.assert_awaited_once()
+                self.assertTrue(await tasks.scheduler.executor.run_once())
+            self.assertEqual(tasks.status(event, "owner", task)["result"]["status"], "partial")
 
     async def test_owner_exploration_recommends_qualified_video_independently_of_complete_reading(self):
         import json
@@ -1780,6 +1832,8 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                 memory = AsyncMock(return_value="accepted")
                 with patch("fat_fish.tasks.owner_reads.bilibili_read.read_target", read), patch(
                         "fat_fish.tasks.owner_reads.bilibili_read.read_public_video_subtitle_part", track), patch(
+                        "fat_fish.tasks.owner_reads.bilibili_read.read_target_subtitles",
+                        AsyncMock(return_value={"status": "unavailable"})), patch(
                         "fat_fish.integrations.bili_chat_video._read_video_comments",
                         AsyncMock(return_value={"status": "unavailable"})), patch(
                         "fat_fish.integrations.bili_chat_video._read_video_danmaku",
@@ -2572,7 +2626,7 @@ class ScheduledRecommendationTests(unittest.IsolatedAsyncioTestCase):
                         raise PermissionError("Fixture revoked before send")
                     self.assertTrue(proactive and recheck())
                     self.assertIn(target, outgoing.text)
-                    self.assertIn("内容概括（依据公开字幕）：主角通过公开字幕讲述第一次探险。", outgoing.text)
+                    self.assertIn("主角通过公开字幕讲述第一次探险。", outgoing.text)
                     if case == "unknown":
                         raise ConnectionError("fixture uncertain")
                     return True

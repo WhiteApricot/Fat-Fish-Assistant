@@ -601,6 +601,20 @@ globalThis.fetch = async (address, options) => {
                 partial = project_public_video_reading(reference, metadata, {**payload, "body": body})
                 self.assertEqual(partial, {"subtitle_read": "incomplete"})
 
+    def test_extended_subtitles_keep_late_cues_past_interactive_summary_budget(self):
+        from fat_fish.integrations.bilibili_read import project_public_video_reading
+
+        reference = resolve("https://www.bilibili.com/video/BV1xx411c7mD")
+        metadata = {"parts": [{"cid": "99", "duration_seconds": 540}]}
+        body = [{"from": i, "to": i + 1, "content": "一段较长的字幕" * 5} for i in range(450)]
+        body.append({"from": 520, "to": 539, "content": "最后才揭晓谜底。"})
+        payload = {"bvid": reference.native_id, "cid": "99", "language": "zh-CN", "body": body}
+        self.assertEqual(project_public_video_reading(reference, metadata, payload)["subtitle_read"], "incomplete")
+        reading = project_public_video_reading(reference, metadata, payload, extended=True)
+        self.assertEqual(reading["status"], "complete")
+        self.assertEqual(reading["subtitles"]["sample_lines"], 451)
+        self.assertTrue(reading["text"].endswith("最后才揭晓谜底。"))
+
     def test_only_known_hosts_and_paths(self):
         self.assertEqual(resolve("https://www.bilibili.com/video/BV1xx411c7mD?x=1").native_id, "BV1xx411c7mD")
         self.assertEqual(resolve("https://www.bilibili.com/read/cv123").kind, "article")
@@ -981,8 +995,10 @@ class BilibiliDynamicReadTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(api_author=api_author, basic=basic), TemporaryDirectory() as directory:
                 cli = Path(directory) / "bili.mjs"
                 cli.touch()
-                api = {"code": 0, "data": {"item": {"id_str": "1234", "basic": basic,
-                       "modules": {"module_author": {"mid": api_author}}}}}
+                api = {"code": 0, "data": {"item": {"id_str": "1234", "basic": basic, "modules": {
+                    "module_author": {"mid": api_author},
+                    "module_dynamic": {"major": {"opus": {"summary": {"text": "仅有摘要"}}}},
+                }}}}
                 with (
                     patch.dict(os.environ, {"FFA_BILI_WHALE_CLI": str(cli)}),
                     patch("fat_fish.external_platform.bili_dynamic_detail.WhalePublicDynamicReader") as reader,
@@ -1000,6 +1016,21 @@ class BilibiliDynamicReadTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result["comments"], {"status": "target_unverified"})
                 else:
                     comments.assert_awaited_once_with(reference, cli, expected)
+
+    async def test_av_alias_requires_exact_aid_and_a_valid_bv(self):
+        from fat_fish.integrations.bilibili_read import canonical_video_reference
+
+        alias = resolve("https://www.bilibili.com/video/av007")
+        with patch("fat_fish.integrations.bilibili_read._read_public_video_metadata", return_value=(
+            {"code": 0, "data": {"aid": 7, "bvid": "BV1xx411c7mD"}}, None,
+        )) as read:
+            result = await canonical_video_reference(alias)
+        self.assertEqual(result.url, "https://www.bilibili.com/video/BV1xx411c7mD")
+        read.assert_called_once_with("av7")
+        with patch("fat_fish.integrations.bilibili_read._read_public_video_metadata", return_value=(
+            {"code": 0, "data": {"aid": 8, "bvid": "BV1xx411c7mD"}}, None,
+        )):
+            self.assertIsNone(await canonical_video_reference(alias))
 
 
 class BilibiliAudioTranscriptionTests(unittest.IsolatedAsyncioTestCase):
@@ -1396,6 +1427,34 @@ class ReadProcessTests(unittest.TestCase):
 
 
 class BiliVisionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_short_main_visual_stays_partial_without_four_supporting_observations(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from fat_fish.external_platform.bili_video_vision import analyze_public_video
+
+        prefix = "fat_fish.external_platform.bili_video_vision"
+        config = {"provider": "fixture", "base": "https://vision.example/v1"}
+        times = [1, 3, 5, 7]
+        observations = [{"frame": index, "requested_seconds": stamp, "text": "柠檬片浮在杯里"}
+                        for index, stamp in enumerate(times, 1)]
+        provider = SimpleNamespace(provider_config={"type": "openai_chat_completion"},
+                                   client=SimpleNamespace(base_url=config["base"]), get_model=lambda: "vision")
+        with (
+            patch(prefix + ".vision_config", return_value=config),
+            patch(prefix + "._capture_frames", return_value=(times, [b"mock"] * 4)),
+            patch(prefix + "._describe", new_callable=AsyncMock) as describe,
+        ):
+            args = dict(cid="42", duration=8, config=config, workspace=Path("unused"),
+                        lookup=AsyncMock(return_value=provider), authorize=lambda: True, claim=lambda: True,
+                        read_main_visual=True)
+            for main, expected in ((None, "partial"), ("一杯放了柠檬片的饮料", "complete")):
+                describe.return_value = (observations, main)
+                observed = await analyze_public_video("https://www.bilibili.com/video/BV1FAke00000", **args)
+                self.assertEqual(observed["status"], expected)
+                if main:
+                    self.assertEqual(observed["reading_mode"], "public_visual_main")
+                    self.assertEqual(observed["vision"]["main_content"], main)
+
     async def test_four_frames_only_and_no_submission_after_revocation(self):
         from contextlib import asynccontextmanager
         import json

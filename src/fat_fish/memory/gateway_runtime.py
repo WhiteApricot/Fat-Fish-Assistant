@@ -74,6 +74,32 @@ def _card_synopsis(summary):
     return synopsis if len(synopsis) <= 140 else synopsis[:137].rstrip() + "…"
 
 
+def _short_visual_main(result):
+    metadata, vision = result.get("metadata"), result.get("vision")
+    if not isinstance(metadata, dict) or not isinstance(vision, dict) or vision.get("status") != "analyzed":
+        return False
+    parts = metadata.get("parts")
+    if not isinstance(parts, list) or len(parts) != 1 or not isinstance(parts[0], dict):
+        return False
+    duration = parts[0].get("duration_seconds")
+    text, observations = vision.get("main_content"), vision.get("observations")
+    if (type(duration) not in {int, float} or not 0 < duration <= 12 or metadata.get("part_count") != 1
+            or not isinstance(text, str) or text != result.get("text") or not text.strip()
+            or contains_secret(text) or len(text.encode()) > 4800
+            or not isinstance(observations, list) or len(observations) != 4):
+        return False
+    stamps = []
+    for frame in observations:
+        if not isinstance(frame, dict):
+            return False
+        when, description = frame.get("requested_seconds"), frame.get("text")
+        if (type(when) not in {int, float} or not 0 <= when <= duration
+                or not isinstance(description, str) or not description.strip() or contains_secret(description)):
+            return False
+        stamps.append(when)
+    return all(earlier < later for earlier, later in zip(stamps, stamps[1:]))
+
+
 class GatewayMemory:
     def __init__(self, gateway):
         self.gateway = gateway
@@ -156,9 +182,10 @@ class GatewayMemory:
     def authorize_source(self, reference, principal):
         try:
             authority = json.loads(reference)
-            if len(authority) == 5 and authority[0] in {"bot-exploration", "bot-interaction"}:
-                _, bot, owner, room_key, subject = authority
-                if (not bot or bot != os.getenv("FFA_BILI_BOT_UID") or principal != self.bot_experience_subject(bot)
+            if len(authority) == 5 and authority[0] in {"bot-exploration", "bot-interaction", "owner-bili-evidence"}:
+                purpose, bot, owner, room_key, subject = authority
+                expected = owner if purpose == "owner-bili-evidence" else self.bot_experience_subject(bot)
+                if (not bot or bot != os.getenv("FFA_BILI_BOT_UID") or principal != expected
                         or self.options().get("content_cards") is not True):
                     return False
             else:
@@ -189,6 +216,30 @@ class GatewayMemory:
 
     def bot_experience_subject(self, bot):
         return str(uuid5(NAMESPACE_URL, key("ffa-bilibili-bot", self.settings.get("bot_namespace", "ffa"), bot)))
+
+    async def exact_bili_card(self, scope, target):
+        from fat_fish.external_platform.bili_card_evidence import card_provenance
+        from fat_fish.integrations.bilibili_read import canonical_video_reference, resolve
+
+        runtime = self.runtime
+        reference = resolve(target) if isinstance(target, str) else None
+        if runtime is None or reference is None or reference.kind not in {"dynamic", "video"}:
+            return None
+        reference = await canonical_video_reference(reference)
+        if reference is None:
+            return None
+        card = await runtime.exact_card(scope, reference.url)
+        if card is not None:
+            card["provenance"] = card_provenance(card["provenance"], reference.url, scope.kind)
+        return card
+
+    async def public_bili_card(self, target):
+        bot = os.getenv("FFA_BILI_BOT_UID")
+        if not bot:
+            return None
+        scope = self.public_scope(self.bot_experience_subject(bot))
+        card = await self.exact_bili_card(scope, target)
+        return card if bot == os.getenv("FFA_BILI_BOT_UID") else None
 
     async def recommend_read_experiences(self, bot, topics, *, excluded_targets=(), required_card=None):
         """Only trusted Core code may directly read the independent Bot scope."""
@@ -224,28 +275,35 @@ class GatewayMemory:
         return all(entry.scope == scope.namespace for entry in evidence) and runtime.evidence_active_now(evidence)
 
     async def exploration_completed(self, message, principal, task, result, authorize):
-        """Submit only complete autonomous reading to an independent N01 scope."""
+        """Publish anonymous readings to the Bot; authenticated evidence stays with its owner."""
+        from fat_fish.external_platform.bili_card_evidence import preferred_card_provenance
         from fat_fish.integrations.bilibili_read import resolve
 
         runtime = self.runtime
         bot = os.getenv("FFA_BILI_BOT_UID")
         if runtime is None or self.settings.get("content_cards") is not True or not bot:
             return "disabled"
+        auth = result.get("authentication")
         if (result.get("origin") != "bot_exploration" or result.get("status") != "complete"
-                or result.get("authentication") == "verified_bot"):
+                or auth not in ("anonymous", "verified_bot")):
             return "insufficient_evidence"
         metadata, source = result.get("metadata", {}), result.get("source", {})
         reference = resolve(source.get("url", ""))
         if reference is None or reference.kind != source.get("kind") or reference.native_id != source.get("native_id"):
             return "insufficient_evidence"
-        if reference.kind == "video" and (result.get("reading_mode") != "public_subtitles"
-                or result.get("authentication") != "anonymous"
-                or result.get("summary", {}).get("status") != "generated"):
+        private = auth == "verified_bot"
+        mode = result.get("reading_mode")
+        visual = not private and mode == "public_visual_main" and _short_visual_main(result)
+        summary_doc = result.get("summary")
+        if reference.kind == "video" and ((not visual and mode != ("account_subtitles" if private else "public_subtitles"))
+                or not isinstance(summary_doc, dict) or summary_doc.get("status") != "generated"):
             return "insufficient_evidence"
         if not await authorize():
             raise PermissionError("Exploration memory grant revoked")
-        subject = self.bot_experience_subject(bot)
-        scope = self.public_scope(subject)
+        subject = principal if private else self.bot_experience_subject(bot)
+        scope = self.scope(message.conversation, principal) if private else self.public_scope(subject)
+        if private and scope.kind != "private":
+            return "denied"
         if not await runtime.enabled(scope):
             return "disabled"
         label = metadata.get("title")
@@ -256,20 +314,25 @@ class GatewayMemory:
         if not isinstance(label, str) or len(label.encode()) > 400 or sensitive_information(label):
             label = "B 站公开内容"
         label = " ".join(label.split())
-        if reference.kind == "video":
+        if reference.kind == "video" and visual:
+            summary = f"肥鱼助手从四个代表画面核验了《{label}》的主要场景，未核验完整画面、音频或互动区。来源：{reference.url}"
+        elif reference.kind == "video":
             count = len(result.get("subtitle_parts") or ())
             scope_note = f"全部 {count} 个分 P" if count > 1 else "首分 P"
-            summary = f"肥鱼助手自主阅读了《{label}》{scope_note}的公开字幕，未核验画面、音频或互动区。来源：{reference.url}"
+            qualifier = "账号可读字幕" if private else "公开字幕"
+            summary = f"肥鱼助手自主阅读了《{label}》{scope_note}的{qualifier}，未核验画面、音频或互动区。来源：{reference.url}"
         else:
             summary = f"肥鱼助手完成自主阅读《{label}》。来源：{reference.url}"
         if synopsis := _card_synopsis(result.get("summary")):
             summary += "\n内容概括：" + synopsis
         receipt = hashlib.sha256(key("bot-exploration", task, reference.url).encode()).hexdigest()
-        auth_ref = key("bot-exploration", bot, principal, message.conversation.storage_key, message.sender.subject)
+        purpose = "owner-bili-evidence" if private else "bot-exploration"
+        auth_ref = key(purpose, bot, principal, message.conversation.storage_key, message.sender.subject)
         return await runtime.submit(SourceEvent(
             receipt, scope, summary, subject, source_kind="content_read", role="confirmed",
             occurred_at=time.time(), source_ref=reference.url, delivery_ref=receipt, authorization_ref=auth_ref,
-            card=ContentCard(label, summary, reference.url),
+            card=ContentCard(label, summary, reference.url,
+                             provenance=preferred_card_provenance(reference, result, scope.kind)),
         ))
 
     async def flush_publication_experiences(self, ledger_path):

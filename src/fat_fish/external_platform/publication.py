@@ -4,6 +4,7 @@ from datetime import datetime, time as daytime, timedelta
 import hashlib
 import json
 import math
+from pathlib import Path
 import re
 import sqlite3
 import time
@@ -93,6 +94,14 @@ class PublicationStore:
                     id TEXT PRIMARY KEY, account TEXT NOT NULL, target TEXT NOT NULL,
                     revision INTEGER NOT NULL, reserved REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS publication_top_level_comment (
+                    account TEXT NOT NULL, comment_type INTEGER NOT NULL, oid TEXT NOT NULL,
+                    target TEXT NOT NULL, route TEXT NOT NULL, operation TEXT NOT NULL,
+                    PRIMARY KEY(account, comment_type, oid), UNIQUE(account, target)
+                );
+                CREATE TABLE IF NOT EXISTS publication_top_level_epoch (
+                    id INTEGER PRIMARY KEY CHECK(id=1), started REAL NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS publication_autonomous_reply (
                     id TEXT PRIMARY KEY, account TEXT NOT NULL, actor_hash TEXT NOT NULL,
                     target TEXT NOT NULL, root TEXT NOT NULL, revision INTEGER NOT NULL, reserved REAL NOT NULL
@@ -108,6 +117,7 @@ class PublicationStore:
                     event TEXT PRIMARY KEY
                 );
             """)
+            db.execute("INSERT OR IGNORE INTO publication_top_level_epoch VALUES (1, ?)", (self.clock(),))
 
     @contextmanager
     def _transaction(self):
@@ -477,6 +487,51 @@ class PublicationStore:
     def has_unresolved_comments(self, account, *, excluding=None):
         with closing(sqlite3.connect(self.path, timeout=5)) as db:
             return self._unknown_comments(db, account, excluding)
+
+    def claim_automatic_top_level(self, account, intent, route, operation, *, shares=None):
+        """Fence both automatic top-level routes immediately before sending to Bilibili."""
+        from fat_fish.external_platform.bili_comment_post import CommentIntent
+
+        if (not isinstance(intent, CommentIntent) or intent.root is not None or intent.parent is not None
+                or not CommentIntent._id(account) or route not in {"review", "scheduled_mention"}
+                or not isinstance(operation, str) or not operation):
+            raise ValueError("Invalid automatic top-level comment")
+        shares = Path(shares) if shares is not None else Path(self.path).with_name("ffa-external-reads.db")
+        with self._transaction() as db:
+            epoch = db.execute("SELECT started FROM publication_top_level_epoch WHERE id=1").fetchone()[0]
+            prior_review = db.execute("""
+                SELECT c.id FROM publication_autonomous_comment c JOIN publication p USING(id)
+                WHERE c.account=? AND c.reserved<? AND p.state IN ('unknown','succeeded')
+                  AND (c.target=? OR (json_extract(p.body,'$.comment_type')=? AND json_extract(p.body,'$.oid')=?))
+                LIMIT 1
+            """, (account, epoch, intent.target, intent.comment_type, intent.oid)).fetchone()
+            prior_mention = (self._legacy_scheduled_mention(shares, account, intent, epoch)
+                             if prior_review is None and shares.exists() else None)
+            if prior_review is not None:
+                route, operation = "review", prior_review[0]
+            elif prior_mention is not None:
+                route, operation = "scheduled_mention", prior_mention
+            created = db.execute("INSERT OR IGNORE INTO publication_top_level_comment VALUES (?, ?, ?, ?, ?, ?)",
+                                 (account, intent.comment_type, intent.oid, intent.target, route, operation)).rowcount
+            return created == 1 and prior_review is None and prior_mention is None
+
+    @staticmethod
+    def _legacy_scheduled_mention(shares, account, intent, epoch):
+        # Old shares identify scheduled deliveries through the saved offer. The epoch excludes new
+        # lane claims, so opposite lanes cannot both fail by seeing the other's staging row.
+        with closing(sqlite3.connect(shares.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='external_share_operation'").fetchone():
+                return None
+            row = db.execute("""
+                SELECT s.token FROM external_share_operation s JOIN external_share_offer o USING(token)
+                WHERE s.channel='bilibili_mention' AND s.state IN ('unknown','submitted') AND s.created<?
+                  AND json_extract(o.evidence,'$.scheduled_channel')='bilibili_mention'
+                  AND json_extract(s.mention_intent,'$.account')=?
+                  AND (json_extract(s.mention_intent,'$.target')=? OR (
+                       json_extract(s.mention_intent,'$.comment_type')=? AND json_extract(s.mention_intent,'$.oid')=?))
+                LIMIT 1
+            """, (epoch, account, intent.target, intent.comment_type, intent.oid)).fetchone()
+            return row[0] if row is not None else None
 
     def operation_state(self, owner, operation, version, digest, *, require_live_manual=False):
         with closing(sqlite3.connect(self.path, timeout=5)) as db:

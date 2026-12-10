@@ -71,6 +71,9 @@ class CommentPublication:
                                                    require_live_manual=manual) != "unknown"
                     or (not manual and self.ledger.has_unresolved_comments(account, excluding=operation))):
                 raise PermissionError("Comment authorization revoked")
+            if (not manual and intent.root is None
+                    and not self.ledger.claim_automatic_top_level(account, intent, "review", operation)):
+                raise PermissionError("Automatic top-level comment already claimed")
             submitted_at = self.ledger.clock()
 
         try:
