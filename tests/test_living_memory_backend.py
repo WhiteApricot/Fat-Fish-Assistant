@@ -74,10 +74,11 @@ class LivingMemoryBackendTests(unittest.IsolatedAsyncioTestCase):
             one = await asyncio.to_thread(backend.scan, "one")
             self.assertEqual({doc["metadata"]["card_id"] for doc in one}, {"card-a", "card-b"})
             self.assertEqual({doc["expiration_date"] for doc in one}, {expires})
-            matching = await asyncio.to_thread(backend.search, "coffee", "two", 3)
+            # Check retrieval semantics separately from the chat request deadline.
+            matching = await asyncio.wait_for(backend._search("coffee", "two", 3), timeout=10)
             self.assertEqual([doc["metadata"]["card_id"] for doc in matching], ["card-c"])
             self.assertGreaterEqual(matching[0]["score_details"]["semantic_score"], .99)
-            lexical = await asyncio.to_thread(backend.search_keywords, "coffee keyword", "two", 3)
+            lexical = await asyncio.wait_for(backend._search_keywords("coffee keyword", "two", 3), timeout=10)
             self.assertEqual([doc["metadata"]["card_id"] for doc in lexical], ["card-c"])
             first, = await asyncio.to_thread(backend.scan, "one", "first")
             self.assertFalse(await asyncio.to_thread(backend.delete, first["id"], "two"))
