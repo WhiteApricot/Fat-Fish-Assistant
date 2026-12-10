@@ -85,7 +85,6 @@ window.__ModuleLoader__.load({
     const minutes = Array.from({length: 60}, (_, value) => String(value).padStart(2, "0"));
     const channelNames = {here:"原私聊", qq:"QQ 私聊", lark:"飞书私聊", bilibili_dm:"B 站私信",
       bilibili_mention:"视频评论 @ 我"};
-    const recommendationQuotaLimit = 10;
     const explorationQuotaLimit = 12;
     const videosPerRunLimit = 6;
     const display = text => typeof text === "string" ? text.replace(/\bFFA\b/g, "肥鱼助手")
@@ -271,8 +270,8 @@ window.__ModuleLoader__.load({
         if (dailyRecommendation) {
           const quota=Number(next.sendQuota);
           if (!Object.hasOwn(channelNames,next.channel)) {setError("请选择有效的送达方式。");return;}
-          if (!Number.isInteger(quota) || quota<1 || quota>recommendationQuotaLimit) {
-            setError("每日最多推荐须为 1 至 "+recommendationQuotaLimit+" 条。");return;
+          if (!/^[0-9]+$/.test(next.sendQuota) || !Number.isSafeInteger(quota) || quota<1) {
+            setError("每日最多推荐须为正整数，数值过大时请调小。");return;
           }
         }
         const civil = next.date + "T" + next.expiryTime;
@@ -331,7 +330,7 @@ window.__ModuleLoader__.load({
                 value:next.quota,onChange:e=>change("quota",e.target.value),style:{width:"80px"}})) : null),
             dailyRecommendation?h("div",{className:"fb-fields"},
               label("送达方式",pick(Object.entries(channelNames),next.channel,value=>change("channel",value))),
-              label("每日最多推荐",h("input",{type:"number",min:1,max:recommendationQuotaLimit,step:1,
+              label("每日最多推荐",h("input",{type:"number",min:1,step:1,
                 required:true,value:next.sendQuota,onChange:e=>change("sendQuota",e.target.value),
                 style:{width:"80px"}}))):null,
             h("div",{className:"fb-authorization"},

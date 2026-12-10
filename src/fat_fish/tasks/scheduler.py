@@ -12,6 +12,7 @@ from fat_fish.tasks.executor import ReadExecutor
 logger = logging.getLogger(__name__)
 
 _READINESS_RETRY_DELAY = 2
+PLAN_POLL_INTERVAL_SECONDS = 30
 _PRESSURE_SAMPLE_INTERVAL = 3
 _MEMORY_FLOOR_KIB = 384 * 1024
 _DISK_FLOOR_BYTES = 256 * 1024 * 1024
@@ -86,7 +87,7 @@ class ReadScheduler:
                 if self._stop.is_set():
                     break
             if monotonic() >= next_plan:
-                next_plan = monotonic() + 30
+                next_plan = monotonic() + PLAN_POLL_INTERVAL_SECONDS
                 try:
                     if self.enqueue_due is not None:
                         await asyncio.to_thread(self.enqueue_due)

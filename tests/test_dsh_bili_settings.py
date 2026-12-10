@@ -238,8 +238,9 @@ class ExternalActivityPolicyTests(unittest.TestCase):
         self.assertTrue(store.admit_exploration_day("42", revision, "2026-12-08", "owner", {}, 200, slot=1))
         self.assertFalse(store.admit_exploration_day("42", revision, "2026-12-08", "owner", {}, 200, slot=2))
         url = "https://www.bilibili.com/video/BV11TCgz8EFb"
-        self.assertTrue(store.reserve_exploration_source("42", url, "first"))
-        self.assertTrue(store.reserve_exploration_source("42", url, "first"))
+        first = store.submit("owner", "first", {}, priority=1, expires=200)
+        self.assertTrue(store.reserve_exploration_source("42", url, first))
+        self.assertTrue(store.reserve_exploration_source("42", url, first))
         self.assertFalse(store.reserve_exploration_source("42", url, "second"))
         self.assertIn("BV11TCgz8EFb", store.completed_exploration_videos("42"))
 

@@ -161,13 +161,13 @@ class FollowupSettingsTests(unittest.TestCase):
 
     def test_daily_recommendation_uses_one_switch_and_current_exploration_plan(self):
         request = {"id": "1" * 32, "section": "daily-recommendation", "created_at": time.time()}
-        options = ["Asia/Taipei", "00:00", "24:00", "permanent", "2", "3", "bilibili_dm", "1"]
+        options = ["Asia/Taipei", "00:00", "24:00", "permanent", "2", "3", "bilibili_dm", "42"]
         opened = SettingsRequest.parse({**request, "action": "on", "values": options})
         self.assertEqual(opened.command, ("daily-recommendation", "on", *options))
         closed = SettingsRequest.parse({**request, "action": "off", "values": []})
         self.assertEqual(closed.command, ("daily-recommendation", "off"))
         owner = {"enabled": True, "revision": 3, "config": {
-            "unified": True, "expires": 10, "channel": "bilibili_dm", "send_quota": 4, "quota": 2, "videos_per_run": 3}}
+            "unified": True, "expires": 10, "channel": "bilibili_dm", "send_quota": 42, "quota": 2, "videos_per_run": 3}}
         for revision in (2, 3):
             rec = {"config": {"expires": 10, "trigger": "exploration", "owner_schedule_revision": revision}}
             props = desktop_values(interests={}, interaction=False, exploration=None, owner_exploration=owner,
@@ -176,7 +176,7 @@ class FollowupSettingsTests(unittest.TestCase):
             self.assertEqual(row["enabled"], revision == 3)
             self.assertFalse(row["legacy_active"])
             self.assertEqual((row["channel"], row["quota"], row["videos_per_run"], row["send_quota"]),
-                             ("bilibili_dm", 2, 3, 4))
+                             ("bilibili_dm", 2, 3, 42))
 
         legacy = desktop_values(interests={}, interaction=False, exploration=None,
                                 recommendation={"config": {"expires": 10}}, daily=None, watch=None, now=1)

@@ -76,14 +76,15 @@ class TimedRecommendationTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.authorize = lambda _: SimpleNamespace(principal_id=self.recipient, role=Role.OWNER)
         service = self.configure("here")
         self.tasks.summarizer = SimpleNamespace(choose=AsyncMock(), summarize=AsyncMock())
-        args = ("on", "Asia/Taipei", "09:00", "10:00", "2026-12-09T12:00:00+08:00", "2", "3", "here", "2")
+        args = ("on", "Asia/Taipei", "09:00", "10:00", "2026-12-09T12:00:00+08:00", "2", "3", "here", "11")
         self.assertTrue(self.tasks.configure_daily_recommendation(self.source, self.recipient, args))
         self.assertTrue(self.tasks.configure_daily_recommendation(self.source, self.recipient, ()))
         owner = self.store.plan("42", kind="owner")
         sending = self.store.recommendation_plans(self.recipient)[self.recipient]["config"]
         self.assertEqual(sending["owner_schedule_revision"], owner["revision"])
         self.assertEqual((owner["config"]["quota"], owner["config"]["videos_per_run"],
-                          owner["config"]["send_quota"], sending["trigger"]), (2, 3, 2, "exploration"))
+                          owner["config"]["send_quota"], sending["trigger"]), (2, 3, 11, "exploration"))
+        self.assertEqual(sending["quota"], 11)
 
         service.enqueue()
         self.assertFalse(await self.tasks.scheduler.executor.run_once())
@@ -106,6 +107,19 @@ class TimedRecommendationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.recommendation_plans(self.recipient), {})
         self.assertTrue(await self.tasks.scheduler.executor.run_once())
         self.assertEqual(self.runtime.send.await_count, 1)
+
+    def test_legacy_daily_quota_accepts_larger_values_with_pollable_timed_slots(self):
+        service = self.configure("here")
+        args = ("at", "Asia/Taipei", "09:30", "2026-12-09T12:00:00+08:00", "here", "125")
+        config = service.configure(self.source, self.recipient, args)["config"]
+        self.assertEqual(config["quota"], 125)
+        self.now += 16
+        _, active, stop, slot, start = service._window(config)
+        self.assertTrue(active)
+        self.assertEqual((slot, stop - start), (0, 30))
+        for invalid in ("0", "-1", "1.5", "9007199254740992"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                service.configure(self.source, self.recipient, (*args[:-1], invalid))
 
     def test_unified_save_rolls_back_both_halves_after_invalid_delivery(self):
         original = self.store.save_plan("42", {"quota": 2}, kind="owner", authorize=lambda: True)
@@ -445,9 +459,7 @@ class TimedRecommendationTests(unittest.IsolatedAsyncioTestCase):
     async def test_fixed_quota_fits_five_minutes_and_does_not_backfill_slots(self):
         service = self.configure("here")
         args = ("at", "Asia/Taipei", "09:30", "permanent", "here")
-        with self.assertRaises(ValueError):
-            service.configure(self.source, self.recipient, (*args, "11"))
-        config = service.configure(self.source, self.recipient, (*args, "10"))["config"]
+        config = service.configure(self.source, self.recipient, (*args, "11"))["config"]
         starts = self.now + 15
         for slot in range(10):
             self.now = starts + (slot * 30) + 1

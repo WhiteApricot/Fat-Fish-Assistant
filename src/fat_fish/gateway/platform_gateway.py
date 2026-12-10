@@ -970,7 +970,7 @@ class PlatformGateway:
                 return ("用法：/bili recommend status|off，或 /bili recommend at "
                         "<时区> <HH:MM> <到期时间> [渠道] [每日上限]。"
                         "时段用 /bili recommend on <时区> <开始> <结束> <到期时间> [渠道] [每日上限]。"
-                        "渠道可选 here、qq、lark、bilibili_dm、bilibili_mention，额度 1–10。"
+                        "渠道可选 here、qq、lark、bilibili_dm、bilibili_mention。每日上限填写正整数。"
                         "仅限本人 QQ 或飞书私聊。可填 permanent，或选择 31 天内到期。")
             if not plan:
                 return "主动推荐已关闭。"

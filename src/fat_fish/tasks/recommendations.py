@@ -15,6 +15,7 @@ from fat_fish.external_platform.share import ShareDispatch
 from fat_fish.integrations.bilibili_read import resolve
 from fat_fish.memory.experience import contains_secret
 from fat_fish.tasks.executor import ReadSlice
+from fat_fish.tasks.scheduler import PLAN_POLL_INTERVAL_SECONDS
 
 
 _BILI_CHANNELS = {Channel.BILIBILI_DM.value, Channel.BILIBILI_MENTION.value}
@@ -23,7 +24,7 @@ _PRIVATE_PERSONA_CHANNELS = {"here", Channel.QQ.value, Channel.LARK.value, Chann
 _TIMED_GRACE_SECONDS = 300
 _EXPLORATION_DELIVERY_SECONDS = 120
 _EXPLORATION_DM_DELIVERY_SECONDS = 15 * 60
-_MAX_DAILY_RECOMMENDATIONS = 10
+_MAX_EXACT_SETTINGS_INTEGER = (1 << 53) - 1
 _FRESH_MESSAGE_UNITS = 125
 
 
@@ -233,10 +234,10 @@ class ScheduledRecommendations:
         if (source.provider.platform not in {"qq", "lark"} or source.kind is not ChatKind.PRIVATE
                 or message.sender.subject != source.peer):
             raise ValueError("Recommendation needs the recipient's own QQ or Lark private conversation")
-        if not re.fullmatch(r"[0-9]{1,2}", limit):
+        if not re.fullmatch(r"[0-9]+", limit):
             raise ValueError("Invalid recommendation send limit")
-        quota = int(limit)
-        if not 1 <= quota <= _MAX_DAILY_RECOMMENDATIONS:
+        digits = limit.lstrip("0")
+        if not 1 <= len(digits) <= 16 or (quota := int(digits)) > _MAX_EXACT_SETTINGS_INTEGER:
             raise ValueError("Invalid recommendation quota")
         if channel not in _CHANNELS or (channel in _BILI_CHANNELS and self.dispatch_external is None):
             raise ValueError("Selected recommendation channel is unavailable")
@@ -271,9 +272,11 @@ class ScheduledRecommendations:
         stop = min(end, config["expires"])
         if not start <= now < stop:
             return day, False, stop, 0, start
-        quota = config.get("quota", 1)
-        span = (end - start) / quota
-        slot = min(quota - 1, int((now - start) / span))
+        # The configured quota is enforced by the ledger. Legacy clock-based
+        # delivery needs slots long enough for the periodic scheduler to see.
+        slots = min(config.get("quota", 1), max(1, int((end - start) // PLAN_POLL_INTERVAL_SECONDS)))
+        span = (end - start) / slots
+        slot = min(slots - 1, int((now - start) / span))
         slot_start = start + slot * span
         return day, True, min(start + (slot + 1) * span, stop), slot, slot_start
 
