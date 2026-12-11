@@ -1,11 +1,12 @@
-"""Durable publication boundary for a single Mem0 owner."""
+"""Durable FFA publication boundary for the LivingMemory engine."""
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from hashlib import sha256
+from inspect import iscoroutinefunction
 import json
 import logging
 import math
@@ -14,13 +15,14 @@ import sqlite3
 from threading import Lock
 import time
 from datetime import date, datetime, timezone
-from typing import Protocol
 
 from fat_fish.memory.backend import MemoryBackend
+from fat_fish.memory.content_cards import ContentCards
+from fat_fish.memory.evidence import Evidence
 
 log = logging.getLogger(__name__)
 
-# Raw Qdrant cosine, calibrated separately from the Mem0 hybrid ranking score.
+# Require an actual semantic score even when the engine returns hybrid candidates.
 AUTO_RECALL_MIN_COSINE = 0.45
 
 
@@ -31,14 +33,22 @@ def _key(*values):
 def _recorded_platform(authorization_ref, *, private_only=False):
     try:
         reference = json.loads(authorization_ref)
-        if not isinstance(reference, list) or len(reference) != 2:
+        if not isinstance(reference, list):
             return None
-        room = json.loads(reference[0])
+        bili_evidence = (len(reference) == 5 and not private_only
+                         and reference[0] in ("bot-exploration", "bot-interaction", "owner-bili-evidence")
+                         and all(isinstance(field, str) and field for field in reference)
+                         and reference[1].isascii() and reference[1].isdigit())
+        if not bili_evidence and len(reference) != 2:
+            return None
+        room = json.loads(reference[3] if bili_evidence else reference[0])
     except (TypeError, ValueError):
         return None
     if not isinstance(room, list) or len(room) != 6 or not all(isinstance(value, str) for value in room):
         return None
     platform, _, _, kind, _, _ = room
+    if bili_evidence:
+        return "bilibili" if kind == "private" and platform in {"qq", "lark", "bilibili"} else None
     if private_only and kind != "private":
         return None
     return platform if kind in {"private", "group"} and platform in {"qq", "lark", "bilibili"} else None
@@ -67,6 +77,7 @@ class ContentCard:
     url: str
     expires: str | None = None
     excerpts: tuple[str, ...] = ()
+    provenance: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -85,54 +96,10 @@ class SourceEvent:
     card: ContentCard | None = None
 
 
-@dataclass(frozen=True)
-class Evidence:
-    memory_id: str
-    text: str
-    event_id: str
-    source_kind: str
-    occurred_at: float | None
-    direct: bool
-    scope: str
-    revision: int
-    speaker: str | None = None
-    source_ref: str | None = None
-    recipient: str | None = None
-    purpose: str | None = None
-    card_id: str | None = None
-    card_version: int | None = None
-    score: float | None = None
-    semantic_score: float | None = None
-    synopsis: str | None = None
-    recorded_platform: str | None = None
-    extraction_platform: str | None = None
-
-
-@dataclass(frozen=True)
-class ImportBatch:
-    import_id: str
-    source: str
-    schema_version: int
-    records: tuple[SourceEvent, ...]
-    cursor: str | None = None
-
-
-@dataclass(frozen=True)
-class ImportReceipt:
-    accepted: int
-    rejected: tuple[tuple[str, str], ...]
-    next_cursor: str | None
-
-
-class MemoryImport(Protocol):
-    """Future importers validate provenance/authorization before committing a batch."""
-
-    def validate(self, batch: ImportBatch, destination: Scope) -> ImportReceipt: ...
-    def submit(self, batch: ImportBatch, destination: Scope) -> ImportReceipt: ...
-    def status(self, import_id: str) -> ImportReceipt: ...
-
-
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS control_setup (
+    id INTEGER PRIMARY KEY CHECK(id=1)
+);
 CREATE TABLE IF NOT EXISTS policy (
     scope TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1,
     revision INTEGER NOT NULL DEFAULT 0, clean INTEGER NOT NULL DEFAULT 1,
@@ -144,7 +111,7 @@ CREATE TABLE IF NOT EXISTS job (
     occurred REAL, source_ref TEXT, delivery_ref TEXT, authorization_ref TEXT,
     body TEXT NOT NULL, digest TEXT NOT NULL, revision INTEGER NOT NULL,
     state TEXT NOT NULL DEFAULT 'pending', attempt INTEGER NOT NULL DEFAULT 0,
-    available REAL NOT NULL DEFAULT 0, checkpoint TEXT, receipt TEXT, replaces TEXT,
+    available REAL NOT NULL DEFAULT 0, receipt TEXT, replaces TEXT,
     UNIQUE(scope,event)
 );
 CREATE INDEX IF NOT EXISTS job_schedule ON job(state,available);
@@ -164,7 +131,7 @@ CREATE TABLE IF NOT EXISTS content_card (
     id TEXT PRIMARY KEY, scope TEXT NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL,
     summary TEXT NOT NULL, expires TEXT, version INTEGER NOT NULL,
     operation TEXT NOT NULL UNIQUE, created REAL NOT NULL, updated REAL NOT NULL,
-    excerpts TEXT NOT NULL
+    excerpts TEXT NOT NULL, provenance TEXT
 );
 CREATE TABLE IF NOT EXISTS tombstone (
     scope TEXT NOT NULL, event TEXT NOT NULL, PRIMARY KEY(scope,event)
@@ -172,12 +139,36 @@ CREATE TABLE IF NOT EXISTS tombstone (
 """
 
 
+def initialize_governance(path, *, scope_policies=None, scope_grants=()):
+    """Create the new ledger and optionally initialize its current permission controls once."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path, timeout=.2)) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.executescript(_SCHEMA)
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if "provenance" not in {column[1] for column in db.execute("PRAGMA table_info(content_card)")}:
+                db.execute("ALTER TABLE content_card ADD COLUMN provenance TEXT")
+            if scope_policies is not None:
+                if not db.execute("INSERT OR IGNORE INTO control_setup VALUES (1)").rowcount:
+                    return
+                db.executemany("INSERT INTO policy(scope,enabled) VALUES (?,?)", scope_policies)
+                db.executemany("INSERT INTO scope_grant(scope,recipient,purpose,actor,tenant,bot) "
+                               "VALUES (?,?,?,?,?,?)", scope_grants)
+
+
 class MemoryRuntime:
-    def __init__(self, path, backend_factory: Callable[[], MemoryBackend], *, recall_timeout=.25, top_k=5,
+    def __init__(self, path, backend_factory: Callable[[], MemoryBackend | Awaitable[MemoryBackend]], *,
+                 recall_timeout=.25, top_k=5,
                  scope_limit=3, token_budget=600, queue_limit=256, recall_parallel=10,
-                 authorize_source: Callable[[str, str], bool] | None = None, allow_cards=True):
+                 authorize_source: Callable[[str, str], bool] | None = None, allow_cards=True,
+                 cutover_at: float | None = None):
         if min(top_k, scope_limit, token_budget, queue_limit, recall_parallel) < 1 or recall_timeout <= 0:
             raise ValueError("Invalid memory runtime limits")
+        if cutover_at is not None and (type(cutover_at) not in (int, float) or not math.isfinite(cutover_at)
+                                       or cutover_at <= 0):
+            raise ValueError("Invalid memory cutover timestamp")
         self.path = Path(path)
         self.factory = backend_factory
         self.recall_timeout = recall_timeout
@@ -188,6 +179,7 @@ class MemoryRuntime:
         self.recall_parallel = recall_parallel
         self.authorize_source = authorize_source
         self.allow_cards = allow_cards
+        self.cutover_at = cutover_at
         self.backend: MemoryBackend | None = None
         self.worker = None
         self.readers = set()
@@ -195,6 +187,15 @@ class MemoryRuntime:
         self.stopping = False
         self._write_lock = Lock()
         self.card_repairs = set()
+        self.cards = ContentCards(
+            connect=lambda *args: self._db(*args), load_card=self._card, is_unexpired=self._unexpired,
+            source_authorized=self._source_allowed, scan=self._scan_cards,
+            available=lambda: self.ready and self.allow_cards,
+            evidence_active=self.evidence_active_now, limit=lambda: self.top_k,
+        )
+
+    def _scan_cards(self, scope, operation):
+        return self.backend.scan(scope, operation)
 
     @contextmanager
     def _db(self, write=False):
@@ -206,15 +207,15 @@ class MemoryRuntime:
                 yield db
 
     def _init(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self._db() as db:
-            db.execute("PRAGMA journal_mode=WAL")
-            db.executescript(_SCHEMA)
+        initialize_governance(self.path)
 
     async def start(self):
         if self.worker is not None:
             return
-        self.backend = await asyncio.to_thread(self.factory)
+        if iscoroutinefunction(self.factory):
+            self.backend = await self.factory()
+        else:
+            self.backend = await asyncio.to_thread(self.factory)
         try:
             await asyncio.to_thread(self._init)
         except BaseException:
@@ -251,6 +252,10 @@ class MemoryRuntime:
     async def _offer(self, event, replaces):
         if self.backend is None or self.stopping:
             return "busy"
+        if self.cutover_at is not None and (type(event.occurred_at) not in (int, float)
+                                            or not math.isfinite(event.occurred_at)
+                                            or event.occurred_at < self.cutover_at):
+            return "denied"
         if (event.schema_version != 1 or event.source_kind not in {"chat", "public_activity", "work", "content_read", "content_feedback"}
                 or event.role not in {"user", "confirmed"}
                 or not all((event.event_id, event.principal, event.text.strip()))
@@ -270,6 +275,8 @@ class MemoryRuntime:
             from urllib.parse import urlsplit
 
             card = event.card
+            from fat_fish.external_platform.bili_card_evidence import card_provenance
+
             if (not self.allow_cards or event.role != "confirmed" or event.source_kind != "content_read"
                     or not event.delivery_ref or event.source_ref != card.url
                     or not event.authorization_ref or not public_url(card.url)
@@ -278,6 +285,8 @@ class MemoryRuntime:
                     or event.text != card.summary or not card.summary.strip()
                     or len(card.excerpts) > 3 or sum(len(item.encode()) for item in card.excerpts) > 512
                     or contains_secret([card.title, card.summary, *card.excerpts])
+                    or (card.provenance is not None
+                        and card_provenance(card.provenance, card.url, event.scope.kind) != card.provenance)
                     or not self._unexpired(card.expires)):
                 return "denied"
         elif event.source_kind == "content_read":
@@ -308,17 +317,19 @@ class MemoryRuntime:
                 return "denied"
             if db.execute("SELECT count(*) FROM job WHERE state IN ('pending','applying','receipt')").fetchone()[0] >= self.queue_limit:
                 return "busy"
-            operation = _key(scope, event.event_id)
+            operation = _key(scope, event.event_id, self.cutover_at)
             if event.card is not None:
                 card = event.card
-                card_id = _key(scope, "web", card.url)
+                card_id = _key(scope, "web", card.url, self.cutover_at)
                 excerpts = json.dumps(card.excerpts, ensure_ascii=False)
+                provenance = json.dumps(card.provenance, ensure_ascii=False, sort_keys=True) if card.provenance else None
                 previous = db.execute("SELECT * FROM content_card WHERE id=?", (card_id,)).fetchone()
                 if previous:
                     committed = db.execute("""SELECT 1 FROM publication WHERE
                         operation=? AND visible=1""", (previous["operation"],)).fetchone()
                     if committed and (previous["title"], previous["summary"], previous["expires"],
-                                      previous["excerpts"]) == (card.title, card.summary, card.expires, excerpts):
+                                      previous["excerpts"], previous["provenance"]) == (
+                                          card.title, card.summary, card.expires, excerpts, provenance):
                         return "duplicate"
                     if db.execute("SELECT 1 FROM job WHERE operation=? AND state IN ('applying','receipt')",
                                   (previous["operation"],)).fetchone():
@@ -326,11 +337,12 @@ class MemoryRuntime:
                     db.execute("UPDATE publication SET visible=0 WHERE operation=?", (previous["operation"],))
                     db.execute("UPDATE policy SET clean=0,retry_at=0 WHERE scope=?", (scope,))
                 now = time.time()
-                db.execute("""INSERT INTO content_card VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                db.execute("""INSERT INTO content_card VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(id) DO UPDATE SET title=excluded.title,summary=excluded.summary,
                     expires=excluded.expires,version=excluded.version,operation=excluded.operation,
-                    updated=excluded.updated,excerpts=excluded.excerpts""", (card_id, scope, card.url, card.title, card.summary,
-                    card.expires, previous["version"] + 1 if previous else 1, operation, now, now, excerpts))
+                    updated=excluded.updated,excerpts=excluded.excerpts,provenance=excluded.provenance""",
+                           (card_id, scope, card.url, card.title, card.summary, card.expires,
+                            previous["version"] + 1 if previous else 1, operation, now, now, excerpts, provenance))
             db.execute("""INSERT INTO job(operation,scope,event,principal,scope_kind,kind,occurred,source_ref,delivery_ref,authorization_ref,body,digest,revision,replaces)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (operation, scope, event.event_id,
                 event.principal, event.scope.kind, event.source_kind, event.occurred_at, event.source_ref,
@@ -441,10 +453,10 @@ class MemoryRuntime:
                 ORDER BY rowid LIMIT 1""", (time.time(), self.allow_cards)).fetchone()
             return ("write", row) if row else (None, None)
 
-    def _persist(self, row, checkpoint):
+    def _persist(self, row):
         with self._db(True) as db:
-            db.execute("UPDATE job SET checkpoint=?,state='applying',attempt=attempt+1 WHERE operation=?",
-                       (json.dumps(checkpoint), row["operation"]))
+            db.execute("UPDATE job SET state='applying',attempt=attempt+1 WHERE operation=?",
+                       (row["operation"],))
 
     @staticmethod
     def _ids(points):
@@ -504,7 +516,7 @@ class MemoryRuntime:
                            (row["scope"],))
             db.executemany("INSERT INTO publication(scope,memory,operation,direct) VALUES (?,?,?,?)",
                            [(row["scope"], memory, row["operation"], int(memory in direct)) for memory in ids])
-            db.execute("UPDATE job SET state='committed',checkpoint=NULL,receipt=NULL,body='' WHERE operation=?",
+            db.execute("UPDATE job SET state='committed',receipt=NULL,body='' WHERE operation=?",
                        (row["operation"],))
             return True
 
@@ -537,6 +549,30 @@ class MemoryRuntime:
             db.execute("UPDATE policy SET clean=0,retry_at=0 WHERE scope=?", (scope,))
         return True
 
+    def _known_facts(self, row):
+        scope, principal = row["scope"], row["principal"]
+        visible = """SELECT p.memory,j.authorization_ref FROM publication p JOIN job j USING(operation)
+                     WHERE p.scope=? AND j.principal=? AND j.kind='chat' AND p.visible=1"""
+        with self._db() as db:
+            if not db.execute(visible + " LIMIT 1", (scope, principal)).fetchone():
+                return []
+        try:
+            matches = self.backend.search(row["body"], scope, 10)
+        except TimeoutError:
+            return []
+        facts = []
+        remaining = 1800
+        with self._db() as db:
+            for match in matches:
+                source = db.execute(visible + " AND p.memory=?",
+                                    (scope, principal, str(match["id"]))).fetchone()
+                fact = match.get("memory")
+                if (source and fact and len(fact) <= remaining
+                        and self._source_allowed(source["authorization_ref"], principal)):
+                    facts.append(fact)
+                    remaining -= len(fact)
+        return facts
+
     def _write(self, row):
         scope, operation = row["scope"], row["operation"]
         if not self._allowed(row):
@@ -545,14 +581,11 @@ class MemoryRuntime:
             return
         if self._quarantine_revoked_sources(scope):
             return
-        checkpoint = self.backend.checkpoint(scope)
-        self._persist(row, checkpoint)
+        self._persist(row)
         if not self._allowed(row):
             return
         body = row["body"]
         speaker = self._speaker(row)
-        if speaker:
-            body = json.dumps({"speaker": speaker, "statement": body}, ensure_ascii=False)
         messages = [{"role": "user", "content": body}]
         if row["kind"] == "content_read":
             with self._db() as db:
@@ -563,19 +596,24 @@ class MemoryRuntime:
             result = self.backend.add([{"role": "user", "content": card["summary"]}],
                                       scope, operation, infer=False, metadata=metadata,
                                       expiration_date=card["expires"])
-            points = self.backend.scan(scope, operation)
-            if len(points) != 1 or any(
-                point.get("metadata", {}).get(key) != value
-                for point in points for key, value in metadata.items()
-            ) or points[0].get("expiration_date") != card["expires"]:
-                raise RuntimeError("Invalid content publication")
         elif row["replaces"] is not None or row["kind"] in {"public_activity", "content_feedback"}:
             result = self.backend.add(messages, scope, operation, infer=False)
         else:
-            result = self.backend.add(messages, scope, operation)
+            metadata = {"ffa_speaker": speaker} if speaker else {}
+            known_facts = self._known_facts(row)
+            if not self._allowed(row):
+                return
+            if known_facts:
+                metadata["ffa_known_facts"] = known_facts
+            result = self.backend.add(messages, scope, operation, metadata=metadata or None)
         ids = self._ids(result)
-        if ids != self._ids(self.backend.scan(scope, operation)):
+        points = self.backend.scan(scope, operation)
+        if ids != self._ids(points) or any(not point.get("indexed", True) for point in points):
             raise RuntimeError("Incomplete memory operation")
+        if row["kind"] == "content_read" and (len(points) != 1 or any(
+                points[0].get("metadata", {}).get(key) != value for key, value in metadata.items()
+        ) or points[0].get("expiration_date") != card["expires"]):
+            raise RuntimeError("Invalid content publication")
         direct = {str(item["id"]) for item in result if item.get("memory") and item["memory"] in row["body"]}
         if row["replaces"] is not None:
             if len(ids) != 1:
@@ -589,15 +627,19 @@ class MemoryRuntime:
     def _recover(self, row):
         scope, operation = row["scope"], row["operation"]
         allowed = self._allowed(row)
+        points = self.backend.scan(scope, operation)
         if row["state"] == "receipt" and allowed:
             ids, direct = json.loads(row["receipt"])
-            if set(ids) == self._ids(self.backend.scan(scope, operation)):
+            if set(ids) == self._ids(points) and all(point.get("indexed", True) for point in points):
                 if self._publish(row, ids, direct):
                     return
-        self.backend.rollback(scope, operation, json.loads(row["checkpoint"]) if self._allowed(row) else [])
+        for point in points:
+            self.backend.delete(str(point["id"]), scope)
+        if self.backend.scan(scope, operation):
+            raise RuntimeError("Incomplete memory operation cleanup")
         retry = row["attempt"] < 3 and self._allowed(row)
         with self._db(True) as db:
-            db.execute("""UPDATE job SET state=?,available=?,checkpoint=NULL,receipt=NULL,
+            db.execute("""UPDATE job SET state=?,available=?,receipt=NULL,
                         body=CASE WHEN ? THEN body ELSE '' END WHERE operation=?""",
                        ("pending" if retry else "failed", time.time() + row["attempt"], retry, operation))
 
@@ -607,8 +649,8 @@ class MemoryRuntime:
             hidden = db.execute("SELECT memory FROM publication WHERE scope=? AND visible=0", (scope,)).fetchall()
         existing = self._ids(self.backend.scan(scope))
         for item in hidden:
-            if item["memory"] in existing:
-                self.backend.delete(item["memory"], scope)
+            if item["memory"] in existing and not self.backend.delete(item["memory"], scope):
+                raise RuntimeError("Incomplete memory deletion")
         self.backend.clear_context(scope)
         with self._db(True) as db:
             db.executemany("DELETE FROM publication WHERE scope=? AND memory=? AND visible=0",
@@ -632,37 +674,7 @@ class MemoryRuntime:
         return True
 
     def _repair_card(self, scope, card_id):
-        with self._db() as db:
-            row = db.execute("""SELECT j.* FROM content_card c JOIN job j USING(operation)
-                WHERE c.scope=? AND c.id=? AND j.state IN ('committed','failed')""",
-                             (scope, card_id)).fetchone()
-            card = self._card(db, row["operation"]) if row else None
-            published = db.execute("SELECT memory FROM publication WHERE operation=? AND visible=1",
-                                   (row["operation"],)).fetchone() if row else None
-        if not card or not self._source_allowed(row["authorization_ref"], row["principal"]):
-            return
-        points = self.backend.scan(scope, row["operation"])
-        if published and len(points) == 1:
-            point = points[0]
-            metadata = point.get("metadata") or {}
-            if (str(point["id"]) == published["memory"] and metadata.get("card_id") == card_id
-                    and metadata.get("card_version") == card["version"]
-                    and point.get("expiration_date") == card["expires"]):
-                return
-        with self._db(True) as db:
-            policy = db.execute("SELECT * FROM policy WHERE scope=?", (scope,)).fetchone()
-            if (not policy["enabled"] or not self._card(db, row["operation"])
-                    or db.execute("SELECT 1 FROM tombstone WHERE scope=? AND event IN (?,?)",
-                                  (scope, row["event"], row["delivery_ref"])).fetchone()):
-                return
-            for point in points:
-                db.execute("INSERT OR IGNORE INTO publication(scope,memory,operation,direct,visible)"
-                           " VALUES (?,?,?,0,0)", (scope, str(point["id"]), row["operation"]))
-            db.execute("UPDATE publication SET visible=0 WHERE operation=?", (row["operation"],))
-            db.execute("UPDATE policy SET clean=0,retry_at=0 WHERE scope=?", (scope,))
-            db.execute("""UPDATE job SET state='pending', body=?, revision=?, attempt=0, available=0
-                WHERE operation=? AND state IN ('committed','failed')""",
-                       (card["summary"], policy["revision"], row["operation"]))
+        return self.cards._repair_card(scope, card_id)
 
     async def _work(self):
         actions = {"write": self._write, "recover": self._recover, "clean": self._clean}
@@ -710,7 +722,8 @@ class MemoryRuntime:
             policy = self._policy(scope)
             if not policy or not policy["enabled"]:
                 continue
-            points = self.backend.search(query, scope, self.top_k)
+            search = self.backend.search_keywords if keywords else self.backend.search
+            points = search(query, scope, self.top_k)
             recipient = None if scope in direct_scopes else principal
             with self._db() as db:
                 if recipient is not None and not self._granted(db, scope, recipient, purpose):
@@ -806,111 +819,19 @@ class MemoryRuntime:
             task.exception()
 
 
-    def _public_card_snapshot(self, query, parameters):
-        for delay in (.05, .10, None):
-            try:
-                with self._db() as db:
-                    return db.execute(query, parameters).fetchall()
-            except sqlite3.OperationalError as error:
-                code = getattr(error, "sqlite_errorcode", 0)
-                if delay is None or (code & 0xff) not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
-                    raise
-                time.sleep(delay)
-
     async def recommendable_cards(self, scope, topics, *, excluded_targets=(), required_card=None):
-        """Rank existing public cards locally without exporting recommendation interests."""
-        if not self.ready or not self.allow_cards or scope.kind != "public" or not topics:
-            return ()
-        target, event = required_card or (None, None)
-
-        def read():
-            rows = self._public_card_snapshot("""
-                SELECT c.*, p.memory, j.event, j.occurred, j.authorization_ref, j.principal, s.revision
-                FROM content_card c JOIN publication p USING(operation,scope)
-                JOIN job j USING(operation) JOIN policy s ON s.scope=c.scope
-                WHERE c.scope=? AND p.visible=1 AND s.enabled=1
-                  AND c.url NOT IN (SELECT value FROM json_each(?))
-                  AND (? IS NULL OR (c.url=? AND j.event=?))
-                ORDER BY c.updated DESC LIMIT 100
-            """, (scope.namespace, json.dumps(excluded_targets), target, target, event))
-
-            ranked = []
-            for row in rows:
-                material = (row["title"] + "\n" + row["summary"] + "\n" + row["excerpts"]).casefold()
-                score = sum(topic.casefold() in material for topic in topics[:4])
-                # A completion-triggered recommendation already selected the exact public card for the owner's interest.
-                if (target is not None or score) and self._unexpired(row["expires"]) and self._source_allowed(
-                        row["authorization_ref"], row["principal"]):
-                    ranked.append((score, row))
-            hits = []
-            seen = set()
-            for _, row in sorted(ranked, key=lambda candidate: -candidate[0]):
-                if row["url"] in seen:
-                    continue
-                hit = self._public_card_evidence(scope, row)
-                if hit is not None:
-                    hits.append(hit)
-                    seen.add(row["url"])
-                    if len(hits) >= self.top_k:
-                        break
-            return tuple(hits)
-
-        return await asyncio.to_thread(read)
-
-    def _public_card_evidence(self, scope, row):
-        points = self.backend.scan(scope.namespace, row["operation"])
-        if not any(str(point.get("id")) == row["memory"]
-                   and (point.get("metadata") or {}).get("card_version") == row["version"]
-                   and (point.get("metadata") or {}).get("card_id") == row["id"]
-                   and point.get("expiration_date") == row["expires"] for point in points):
-            return None
-        _, _, synopsis = row["summary"].partition("\n内容概括：")
-        return Evidence(row["memory"], row["title"], row["event"], "content_read", row["occurred"],
-                        True, scope.namespace, row["revision"], source_ref=row["url"],
-                        card_id=row["id"], card_version=row["version"], synopsis=synopsis or None)
+        return await self.cards.recommendable_cards(
+            scope, topics, excluded_targets=excluded_targets, required_card=required_card,
+        )
 
     async def indexed_read(self, scope, source_event, url):
-        """Require the active Card and its indexed memory for this exact reading event."""
-        if not self.ready or not self.allow_cards:
-            return False
+        return await self.cards.indexed_read(scope, source_event, url)
 
-        def read():
-            rows = self._public_card_snapshot("""
-                SELECT c.*, p.memory, j.event, j.occurred, j.authorization_ref, j.principal, s.revision
-                FROM content_card c JOIN publication p USING(operation,scope)
-                JOIN job j USING(operation) JOIN policy s ON s.scope=c.scope
-                WHERE c.scope=? AND j.event=? AND c.url=? AND j.kind='content_read'
-                  AND p.visible=1 AND s.enabled=1
-            """, (scope.namespace, source_event, url))
-            return any(self._unexpired(row["expires"])
-                       and self._source_allowed(row["authorization_ref"], row["principal"])
-                       and self._public_card_evidence(scope, row) is not None for row in rows)
-
-        return await asyncio.to_thread(read)
+    async def exact_card(self, scope, url):
+        return await self.cards.exact_card(scope, url)
 
     async def daily_read_cards(self, scope, start, end):
-        """Read bounded, indexed public experiences within the given calendar interval."""
-        if (not self.ready or not self.allow_cards or scope.kind != "public"
-                or not 0 <= start < end or end - start > 32 * 86400):
-            return ()
-
-        def read():
-            rows = self._public_card_snapshot("""
-                SELECT c.*, p.memory, j.event, j.occurred, j.authorization_ref, j.principal, s.revision
-                FROM content_card c JOIN publication p USING(operation,scope)
-                JOIN job j USING(operation) JOIN policy s ON s.scope=c.scope
-                WHERE c.scope=? AND p.visible=1 AND s.enabled=1 AND j.principal=?
-                  AND j.kind='content_read' AND j.occurred>=? AND j.occurred<?
-                ORDER BY j.occurred DESC, c.id LIMIT 12
-            """, (scope.namespace, scope.owner, start, end))
-            hits = []
-            for row in rows:
-                if (self._unexpired(row["expires"]) and self._source_allowed(row["authorization_ref"], row["principal"])
-                        and (hit := self._public_card_evidence(scope, row)) is not None):
-                    hits.append(hit)
-            return tuple(hits)
-
-        return await asyncio.to_thread(read)
+        return await self.cards.daily_read_cards(scope, start, end)
 
     async def evidence_active(self, evidence):
         return await asyncio.to_thread(self.evidence_active_now, evidence)

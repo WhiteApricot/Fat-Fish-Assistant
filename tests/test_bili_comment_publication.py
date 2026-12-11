@@ -676,6 +676,19 @@ class CommentPublicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await receipt(), "succeeded")
         self.publisher.submit.assert_awaited_once()
 
+    async def test_nested_receipt_accepts_only_the_display_prefix_for_the_public_parent(self):
+        self.approve()
+        outgoing = {**self.row, "body": "回复 @某人 :fixture"}
+        parent = {**self.row, "reply": "29", "parent": "28", "author": "51", "author_name": "某人"}
+        self.publisher.read_public.side_effect = [outgoing, {**parent, "reply": "30"}]
+        self.assertEqual(await self.dispatch(), "unknown")
+        args = "owner", "operation", self.version, self.digest
+        self.publisher.read_public.side_effect = [outgoing, {**parent, "author_name": "别人"}]
+        self.assertEqual(await self.service.reconcile(*args, authorize=lambda: True), "unknown")
+        self.publisher.read_public.side_effect = [outgoing, parent]
+        self.assertEqual(await self.service.reconcile(*args, authorize=lambda: True), "succeeded")
+        self.publisher.submit.assert_awaited_once()
+
     async def test_verified_readback_durably_hands_off_only_public_interaction_metadata(self):
         origin = '["origin-room","owner-account"]'
         self.version, self.digest = self.ledger.save(
@@ -746,7 +759,7 @@ class CommentPublicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(claim("two", "82"))
         self.assertIsNotNone(claim("three", "83"))
         self.assertIsNone(claim("four", "84"))
-        self.assertIsNotNone(claim("assistant-user", "84", 100))
+        self.assertIsNotNone(claim("assistant-user", "84", 250))
         self.assertIsNotNone(claim("owner", "85", None))
         self.assertIsNone(claim("owner", "85", None))
         self.timeline[0] += 7 * 86400

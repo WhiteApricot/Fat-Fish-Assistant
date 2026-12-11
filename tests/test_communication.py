@@ -168,7 +168,7 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
             self.runtime.register(VerifiedProvider(address))
             await self.runtime.enable(address)
         self.sequence = 0
-        from test_mem0_runtime import FaultBackend
+        from test_memory_runtime import FaultBackend
 
         self.memory_backend = FaultBackend()
         self.memory_path = Path(tmp.name) / "memory-governance.sqlite3"

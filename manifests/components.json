@@ -20,6 +20,7 @@
       "sources": [
         "astrbot_plugin_continuous_message",
         "meme_manager",
+        "astrbot_plugin_livingmemory",
         "selfreply-decision"
       ]
     },

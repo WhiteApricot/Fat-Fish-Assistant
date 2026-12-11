@@ -45,7 +45,7 @@ def suspend_external_authority(private):
     runtime[BILI_DISABLED] = "1"
     publish_json(settings, runtime)
 
-    _change(private / "ffa-mem0-identities.sqlite3", {
+    _change(private / "ffa-identities-v2.sqlite3", {
         "identity_binding_outbox": ("DELETE FROM identity_binding_outbox",),
     })
     _change(private / "ffa-external-operations.db", {

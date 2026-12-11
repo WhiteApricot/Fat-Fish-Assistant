@@ -1,6 +1,6 @@
 # AstrBot 插件兼容性
 
-AstrBot 负责发现、加载插件并调用插件事件。FFA 构建正式发行物时，从仓库复制自有公共插件，并按 `manifests/sources.json` 获取锁定版本的 `astrbot_plugin_continuous_message` 和 `meme_manager`，校验下载摘要并应用锁定补丁。依赖构建还打包供 FFA 使用的独立决策代码。发行物会记录各文件摘要。
+AstrBot 负责发现、加载插件并调用插件事件。FFA 构建正式发行物时，从仓库复制自有公共插件，并按 `manifests/sources.json` 获取锁定版本的 `astrbot_plugin_continuous_message`、`meme_manager` 和 `astrbot_plugin_livingmemory`，校验下载摘要并应用锁定补丁。依赖构建还打包供 FFA 使用的独立决策代码。发行物会记录各文件摘要。
 
 受管启动、诊断、迁移和备份会依据发行清单检查实例插件。允许修改的配置有明确清单，随包安装的插件源码须与锁定摘要一致。Dashboard 能够安装的普通 AstrBot 插件可能被判定为未管理代码，不能据此确认其可在受管 FFA 运行。
 
@@ -8,4 +8,4 @@ AstrBot 负责发现、加载插件并调用插件事件。FFA 构建正式发�
 
 合并转发桥在受管消息收集插件就绪后注册，并在收集插件卸载时撤下。两者的目录发现顺序不影响桥接。依赖未启用时，普通聊天继续，合并转发仍受原有处理能力与授权限制。
 
-N07 将考虑公开的扩展协议，包括来源锁定、能力声明、权限隔离、版本兼容及升级校验。当前平台接入接口与 AstrBot 插件机制各有职责。[Provider 接口](PROVIDER.md)
+LivingMemory 的适配和生命周期见[记忆运行接口](LIVING_MEMORY_RUNTIME.md)。平台地址、账号和消息传输见 [Provider 接口](PROVIDER.md)。

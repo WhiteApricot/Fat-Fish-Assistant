@@ -93,6 +93,17 @@ class PublicationStore:
                     id TEXT PRIMARY KEY, account TEXT NOT NULL, target TEXT NOT NULL,
                     revision INTEGER NOT NULL, reserved REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS publication_top_level_comment (
+                    account TEXT NOT NULL, comment_type INTEGER NOT NULL, oid TEXT NOT NULL,
+                    target TEXT NOT NULL, route TEXT NOT NULL, operation TEXT NOT NULL,
+                    PRIMARY KEY(account, comment_type, oid), UNIQUE(account, target)
+                );
+                CREATE TABLE IF NOT EXISTS publication_top_level_epoch (
+                    id INTEGER PRIMARY KEY CHECK(id=1), started REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS publication_top_level_import (
+                    id INTEGER PRIMARY KEY CHECK(id=1)
+                );
                 CREATE TABLE IF NOT EXISTS publication_autonomous_reply (
                     id TEXT PRIMARY KEY, account TEXT NOT NULL, actor_hash TEXT NOT NULL,
                     target TEXT NOT NULL, root TEXT NOT NULL, revision INTEGER NOT NULL, reserved REAL NOT NULL
@@ -108,6 +119,7 @@ class PublicationStore:
                     event TEXT PRIMARY KEY
                 );
             """)
+            db.execute("INSERT OR IGNORE INTO publication_top_level_epoch VALUES (1, ?)", (self.clock(),))
 
     @contextmanager
     def _transaction(self):
@@ -437,7 +449,9 @@ class PublicationStore:
                     return None
             elif reply_actor is not None:
                 if stranger_limit is not None:
-                    if type(stranger_limit) is not int or not 0 <= stranger_limit <= 100:
+                    from fat_fish.external_platform.interaction_settings import valid_reply_quota
+
+                    if not valid_reply_quota(stranger_limit):
                         raise ValueError("Invalid actor reply quota")
                     count = db.execute("""SELECT count(*) FROM publication_autonomous_reply c
                         JOIN publication p USING(id) WHERE c.account=? AND c.actor_hash=?
@@ -477,6 +491,18 @@ class PublicationStore:
     def has_unresolved_comments(self, account, *, excluding=None):
         with closing(sqlite3.connect(self.path, timeout=5)) as db:
             return self._unknown_comments(db, account, excluding)
+
+    def prepare_automatic_comments(self, shares):
+        from fat_fish.external_platform.automatic_comment_claims import import_prior_claims
+
+        with self._transaction() as db:
+            import_prior_claims(db, shares)
+
+    def claim_automatic_top_level(self, account, intent, route, operation):
+        from fat_fish.external_platform.automatic_comment_claims import claim_top_level
+
+        with self._transaction() as db:
+            return claim_top_level(db, account, intent, route, operation)
 
     def operation_state(self, owner, operation, version, digest, *, require_live_manual=False):
         with closing(sqlite3.connect(self.path, timeout=5)) as db:

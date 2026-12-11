@@ -80,6 +80,20 @@ class DailySummariesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.received[0][0], self.draft.return_value + "\n\n" + self.url)
         self.assertEqual(self.ledger.unresolved_daily("owner", "42"), None)
 
+    async def test_video_summary_does_not_assume_subtitles(self):
+        from dataclasses import replace
+
+        card = replace(self.card, source_ref="https://www.bilibili.com/video/BV1v9sj6qE5x",
+                       synopsis="画面里是一杯放了柠檬片的饮料。")
+        self.memory.daily_bot_readings.return_value = (card,)
+        self.grant(("highlight",))
+        self.assertTrue(self.worker.enqueue())
+        self.assertTrue(await self.executor.run_once())
+        self.draft.assert_awaited_once_with(self.config, "highlight", (
+            {"标题": card.text, "概括": card.synopsis, "材料": "公开视频的已核实内容"},
+        ))
+        self.post.assert_awaited_once()
+
     async def test_owner_exact_schedule_uses_the_shared_ledger(self):
         from unittest.mock import patch
         from fat_fish.communication.model import Account, ChatKind, Conversation, ProviderId

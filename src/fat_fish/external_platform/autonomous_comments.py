@@ -10,7 +10,8 @@ import re
 from fat_fish.communication.model import key
 from fat_fish.external_platform.bili_comment_post import CommentIntent, WhaleCommentPublisher
 from fat_fish.external_platform.bili_access import BiliRole
-from fat_fish.external_platform.bili_reply_candidates import public_reply_actor, revalidate_reply_candidate
+from fat_fish.external_platform.bili_card_evidence import evidence_versions
+from fat_fish.external_platform.bili_reply_candidates import public_reply_actor, reply_context_current, revalidate_reply_candidate
 from fat_fish.external_platform.comment_publication import CommentPublication
 from fat_fish.external_platform.policy import Admission
 from fat_fish.external_platform.publication import PublicationStore
@@ -69,7 +70,8 @@ class AutonomousComments:
 
     async def submit(self, message, principal, task_id, evidence, text, revision, authorize, *, verify_evidence=None):
         if (evidence.get("origin") not in {"bot_exploration", "requested_card"} or evidence.get("status") != "complete"
-                or evidence.get("authentication") != "anonymous" or not isinstance(text, str)):
+                or evidence.get("authentication") != "anonymous" or evidence.get("reading_mode") == "public_visual_main"
+                or not isinstance(text, str)):
             return {"state": "insufficient_evidence"}
         body = self._proposal(text)
         if body is None:
@@ -106,6 +108,12 @@ class AutonomousComments:
                 or current.get("author_id") != author
                 or any(current.get(field) != metadata.get(field) for field in fields)):
             return {"state": "evidence_changed"}
+        if reference.kind == "dynamic":
+            original_body = next(iter(evidence_versions(reference, evidence)), None)
+            if original_body is not None:
+                current_body = next(iter(evidence_versions(reference, fresh)), None)
+                if current_body is None or current_body["version"] != original_body["version"]:
+                    return {"state": "evidence_changed"}
         if not await asyncio.to_thread(still_authorized):
             return {"state": "revoked"}
         try:
@@ -130,7 +138,8 @@ class AutonomousComments:
         operation = sha256(key("bot-reply", bot, target, comment).encode()).hexdigest()
         return PublicationStore(self.operations).operation_kind(principal, operation) == "bilibili_comment"
 
-    async def submit_reply(self, message, principal, target, coords, proof, text, revision, authorize):
+    async def submit_reply(self, message, principal, target, coords, proof, text, revision, authorize, *,
+                           context=None, lookup_public_card=None):
         body = self._proposal(text)
         if body is None:
             return {"state": "invalid_proposal"}
@@ -174,13 +183,22 @@ class AutonomousComments:
         except ValueError:
             return {"state": "unsupported_target"}
         original = CommentIntent(target, intent.oid, intent.comment_type, "read-only")
-        if self.mode() != "full":
+        fresh = None
+        limited = self.mode() != "full"
+        if limited or (trigger == "owned_post_comment" and context):
             fresh = json.loads(await read_target(target, public_only=True))
             author = fresh.get("metadata", {}).get("author_id")
-            if fresh.get("authentication") != "anonymous" or not await asyncio.to_thread(self.target_allowed, author):
+            if (fresh.get("authentication") != "anonymous"
+                    or (limited and not await asyncio.to_thread(self.target_allowed, author))):
                 return {"state": "revoked"}
-        if not await revalidate_reply_candidate(publisher, original, proof):
+        checks = {"public_source": fresh} if fresh is not None and trigger == "owned_post_comment" else {}
+        if not await revalidate_reply_candidate(publisher, original, proof, **checks):
             return {"state": "evidence_changed"}
+        if not await reply_context_current(target, context, lookup_public_card, public_source=fresh,
+                                           proof=proof, authorize=still_authorized):
+            return {"state": "evidence_changed"}
+        if not await asyncio.to_thread(still_authorized):
+            return {"state": "revoked"}
         operation = sha256(key("bot-reply", bot, target, intent.parent).encode()).hexdigest()
         actor = sha256(key("bot-reply-actor", bot, notice["author"]).encode()).hexdigest()
         limits = await asyncio.to_thread(self.settings.replies)

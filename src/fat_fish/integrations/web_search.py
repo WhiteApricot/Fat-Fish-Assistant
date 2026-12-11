@@ -1,5 +1,6 @@
 """FFA's intent-selected, permission-gated native DeepSeek web tool."""
 import asyncio
+from dataclasses import dataclass
 import hashlib
 import json
 import sqlite3
@@ -76,11 +77,11 @@ _BILI_VIDEO_PROVENANCE = (
     "不得把例子、模型先前的猜测或其他视频的描述当作这条视频的证据。"
 )
 _BILI_ANSWER_STYLE = (
-    "像平时聊天一样先回答用户问的内容。已有足够资料就直接说内容，到这里结束。"
-    "只在用户明确问依据或覆盖范围，或缺少回答问题所必需的资料时，才说明相应来源或限制。"
+    "像平时聊天一样先回答用户问的内容，语气像朋友。已有足够资料就直接说内容，到这里结束。"
+    "只有用户明确追问依据或阅读范围，或缺少回答问题所必需的资料，才简短说明。"
     "不要顺带报告分 P、字幕空档、没看画面或没听声音、工具字段、内部编号或取样数量。"
     "询问条数时只在相关处回答一次。让你列几条时直接列内容。"
-    "不得声称看过或听过未经核验的内容。缺少必要资料时简短说明已核实的具体原因，不猜测。"
+    "不得声称看过或听过未经核验的内容。确实失败时说清已核实的具体原因，少用工具或系统术语。"
 )
 
 
@@ -355,12 +356,11 @@ def format_bili_chat_media(result, *, max_chars=1100):
 
     if result.get("status") == "unavailable":
         reason = result.get("reason")
-        return ("B 站精读未取得可用结果。"
-                + (bili_plain_text(reason)[:100] if isinstance(reason, str) and not contains_secret(reason) else ""))
+        return bili_plain_text(reason)[:100] if isinstance(reason, str) and not contains_secret(reason) else "这次没能读到视频里的画面或声音。"
     source = (result.get("source") or {}).get("url")
     ref = bilibili_read.resolve(source) if isinstance(source, str) else None
     if ref is None or ref.kind != "video" or ref.url != source:
-        return "B 站精读未取得同一视频的可核验证据。"
+        return "这次没能确认拿到的是同一个视频。"
     observations = result.get("vision", {}).get("observations", ())
     audio = result.get("audio") or {}
     frames = result.get("requested_sample_seconds", ())
@@ -370,22 +370,16 @@ def format_bili_chat_media(result, *, max_chars=1100):
             second, value = item.get("requested_seconds"), item.get("text")
             if type(second) in {int, float} and isinstance(value, str) and not contains_secret(value):
                 rows.append(f"{second:g} 秒：{bili_plain_text(value)}")
-        text = "B 站画面样本的模型观察\n" + "\n".join(rows) if rows else "B 站精读未取得可核验的画面观察。"
+        text = "\n".join(rows) if rows else "这次没看清画面里的内容。"
     elif audio.get("status") == "transcribed" and isinstance(audio.get("text"), str) and not contains_secret(audio["text"]):
-        duration = audio.get("covered_seconds")
-        interval = f"开头约 {duration:g} 秒" if type(duration) in {int, float} else "开头"
-        text = f"B 站语音转写（{interval}）\n" + bili_plain_text(audio["text"])
+        text = "视频开头说的是：\n" + bili_plain_text(audio["text"])
     elif frames and all(type(second) in {int, float} for second in frames):
-        text = "B 站本地抽帧时间：" + "、".join(f"{second:g} 秒" for second in frames)
-        if audio:
-            text += "\n" + ("取得本地音频样本。" if audio.get("status") == "sampled" else "本地音频样本不可用。")
+        return "这次还没能辨认画面里的内容。你可以指定想让我看的时间点。"
     elif audio.get("status") == "sampled":
-        return "已取得开头的本地音频样本，未转写或上传。"
+        return "这次还没能确认视频开头说了什么。"
     else:
-        return "B 站精读未取得可核验结果。"
-    coverage = result.get("coverage")
-    suffix = "\n" + (bili_plain_text(coverage)[:100] + "\n" if isinstance(coverage, str) and not contains_secret(coverage)
-                     else "") + source
+        return "这次没能确认画面或声音里的内容。"
+    suffix = "\n" + source
     budget = max_chars - len(suffix)
     return (text[:budget - 1] + "…" if len(text) > budget else text) + suffix
 
@@ -461,28 +455,33 @@ def platform_read_gateway():
     return _PLATFORM_READ_GATEWAY
 
 
-def offer_search(event, request, settings, *, enabled=True, may_search, resolved_key=None, on_read=None):
-    from astrbot.core.agent.tool import FunctionTool, ToolSet
-    from fat_fish.integrations.bili_chat_video import (
-        VIDEO_DESCRIPTION_PROVENANCE, _attach_cover, focused_video_read, media_fallback_for_unsubtitled_video,
-        video_overview, video_screenshot_timestamp,
-    )
+@dataclass(frozen=True)
+class ChatReadingPlan:
+    urls: tuple[str, ...]
+    explicit_read: bool
+    question: str
+    focus: frozenset[str]
+    part_number: int
+    has_current_link: object
+    intent: str | None
+    screenshot_time: float | None
+    details: frozenset[str]
+    auto_media: bool
+    asks_video_content: bool
+    source_permission: object
+    follows_card: bool
+    reads_quoted_card: bool
+    gateway: object
+    public_only: bool
+    has_platform_link: bool
+    route: object
+    reads_content_question: bool
+    reads_video_focus: bool
 
-    if request.func_tool:
-        for name in (WEB_SEARCH_TOOL, READ_URL_TOOL):
-            request.func_tool.remove_tool(name)
-    admitted = event.get_extra("_ffa_platform_admission")
-    if not enabled or admitted is None:
-        request.system_prompt = (request.system_prompt or "") + (
-            "\n本轮联网搜索和阅读网页不可用。若用户明确要求联网，请告知当前无法联网。")
-        return
-    source = event.get_extra("_ffa_message_event")
-    current_text = source.text if source else event.message_str
-    account_reads = (source is not None and getattr(source.conversation, "kind", None) is ChatKind.PRIVATE
-                     and getattr(admitted, "role", None) is Role.OWNER)
-    if (event.get_extra("_ffa_search_blocked") or event.get_extra("_ffa_material")
-            or "[FFA_FILE_MATERIAL]" in event.message_str or contains_secret(event.message_str)):
-        return
+
+def prepare_chat_reading(event, source, current_text, account_reads):
+    from fat_fish.integrations.bili_chat_video import video_screenshot_timestamp
+
     current_urls = (url.rstrip(".,;!?") for url in URL.findall(current_text))
     urls = tuple(dict.fromkeys(url for url in current_urls if public_url(url)))[:10]
     explicit_read = explicit_link_read(current_text)
@@ -538,10 +537,9 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
             if retry:
                 asks_video_content, focus, part_number, auto_media = retry_scope
     if qq_private and not has_current_link and not urls and focus and card_followup and not getattr(source, "media", ()):
-        request.system_prompt = (request.system_prompt or "") + (
+        return None, (
             "\n本轮无法核验用户问的是哪条 B 站视频。请简短说明需要提供链接或引用原来的视频卡片。"
             "不要猜测视频或引用其他视频的资料。")
-        return
 
     gateway = platform_read_gateway()
     public_only = not account_reads
@@ -553,6 +551,57 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
     reads_video_focus = (bool(focus) and route is not None
                          and (selection is not None or not _SEARCH_INTENT.search(question))
                          and (route.reference is None or route.reference.kind == "video"))
+    return ChatReadingPlan(urls, explicit_read, question, focus, part_number, has_current_link, intent, screenshot_time,
+                           details, auto_media, asks_video_content, source_permission, follows_card, reads_quoted_card, gateway, public_only, has_platform_link, route, reads_content_question, reads_video_focus), None
+
+
+def offer_search(event, request, settings, *, enabled=True, may_search, resolved_key=None, on_read=None):
+    from astrbot.core.agent.tool import FunctionTool, ToolSet
+    from fat_fish.integrations.bili_chat_video import (
+        VIDEO_DESCRIPTION_PROVENANCE, _attach_cover, focused_video_read, media_fallback_for_unsubtitled_video,
+        video_overview,
+    )
+
+    if request.func_tool:
+        for name in (WEB_SEARCH_TOOL, READ_URL_TOOL):
+            request.func_tool.remove_tool(name)
+    admitted = event.get_extra("_ffa_platform_admission")
+    if not enabled or admitted is None:
+        request.system_prompt = (request.system_prompt or "") + (
+            "\n本轮联网搜索和阅读网页不可用。若用户明确要求联网，请告知当前无法联网。")
+        return
+    source = event.get_extra("_ffa_message_event")
+    current_text = source.text if source else event.message_str
+    account_reads = (source is not None and getattr(source.conversation, "kind", None) is ChatKind.PRIVATE
+                     and getattr(admitted, "role", None) is Role.OWNER)
+    if (event.get_extra("_ffa_search_blocked") or event.get_extra("_ffa_material")
+            or "[FFA_FILE_MATERIAL]" in event.message_str or contains_secret(event.message_str)):
+        return
+    plan, issue = prepare_chat_reading(event, source, current_text, account_reads)
+    if plan is None:
+        request.system_prompt = (request.system_prompt or "") + issue
+        return
+    qq_private = _qq_private(source)
+    urls = plan.urls
+    explicit_read = plan.explicit_read
+    question = plan.question
+    focus = plan.focus
+    part_number = plan.part_number
+    has_current_link = plan.has_current_link
+    intent = plan.intent
+    screenshot_time = plan.screenshot_time
+    details = plan.details
+    auto_media = plan.auto_media
+    asks_video_content = plan.asks_video_content
+    source_permission = plan.source_permission
+    follows_card = plan.follows_card
+    reads_quoted_card = plan.reads_quoted_card
+    gateway = plan.gateway
+    public_only = plan.public_only
+    has_platform_link = plan.has_platform_link
+    route = plan.route
+    reads_content_question = plan.reads_content_question
+    reads_video_focus = plan.reads_video_focus
     key = application_key(settings) if resolved_key is None else resolved_key
     if not key and not has_platform_link:
         request.system_prompt = (request.system_prompt or "") + "\n本轮缺少联网凭据，不可声称已经联网。"
@@ -662,6 +711,23 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
                         reference = route.reference if route is not None and route.platform == "bilibili" else None
                 if reference is None:
                     return "B 站短链接未能安全解析，请发送完整的视频、动态或专栏链接。"
+                if reference.kind == "video" and reference.native_id.startswith("av"):
+                    if not allowed():
+                        return "这次没有取得读取这个链接的权限。"
+                    alias_route = gateway.route(reference.url, public_only=True)
+                    if alias_route is None or not alias_route.available:
+                        return "这次没能核对这个 av 号，发我 BV 链接试试。"
+                    reference = await bilibili_read.canonical_video_reference(reference)
+                    if reference is None:
+                        return "B 站没有返回这个 av 号对应的视频，发我 BV 链接试试。"
+                    route = gateway.route(reference.url, public_only=public_only)
+                    if route is None or not allowed():
+                        return "这次没有取得读取这个链接的权限。"
+                read_public_only = public_only
+                if route.platform == "bilibili" and not route.available and account_reads:
+                    public_route = gateway.route(reference.url, public_only=True)
+                    if public_route is not None and public_route.available:
+                        route, read_public_only = public_route, True
                 if not route.available:
                     return "当前平台或所需的专用读取能力不可用。"
                 scoped_reader = None
@@ -672,21 +738,21 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
                 if evidence_focus and reference.kind == "video":
                     async def scoped_reader(target):
                         return await focused_video_read(
-                            target, evidence_focus, part_number, account_reads=account_reads, allowed=allowed,
+                            target, evidence_focus, part_number, account_reads=not read_public_only, allowed=allowed,
                             cover_attachment=lambda image, check: _attach_cover(event, request, image, check),
                         )
                 elif reference.kind == "video" and explicit_read and on_read is not None:
                     async def scoped_reader(target):
                         nonlocal public_video_metadata
                         chosen, public_video_metadata = await video_overview(
-                            target, account_reads=account_reads, allowed=allowed,
+                            target, account_reads=not read_public_only, allowed=allowed,
                         )
                         return json.dumps(chosen, ensure_ascii=False)
 
                 platform_request = ReadRequest(route.platform, conversation, reference.url, route.capability)
                 try:
                     evidence = await gateway.read(platform_request, authorize=authorize,
-                                                  reader=scoped_reader, public_only=public_only)
+                                                  reader=scoped_reader, public_only=read_public_only)
                 except PermissionError:
                     return "联网权限已变化，本次未能使用联网结果。"
                 except LookupError:
@@ -756,7 +822,7 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
                 if (route.platform == "bilibili" and on_read is not None and explicit_read and allowed()
                         and reference.kind == "dynamic" and payload.get("status") == "complete"
                         and payload.get("authentication") == "anonymous"
-                        and payload.get("body_field") == "desc.text"
+                        and payload.get("body_field") in {"desc.text", "public_page_plain_text"}
                         and isinstance(body, str) and body.strip() and not contains_secret(body)
                         and payload["source"].get("url") == reference.url):
                     author = payload["metadata"].get("author")
@@ -786,7 +852,7 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
                     return "联网权限已变化，本次未能使用联网结果。"
                 record_read = event.get_extra("_ffa_record_bili_read")
                 if (verified_bili and callable(record_read) and reference.kind in {"video", "dynamic"}
-                        and payload.get("status") in {"partial", "complete"} and _has_bili_read_content(payload)):
+                        and payload.get("status") == "complete" and _has_bili_read_content(payload)):
                     try:
                         await record_read(reference.url)
                     except (OSError, sqlite3.Error) as exc:

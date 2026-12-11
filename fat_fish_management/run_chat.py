@@ -37,11 +37,10 @@ def run_instance(instance, release):
     key=instance/'private/deepseek-key.txt'
     if key.exists():os.environ['DEEPSEEK_API_KEY']=key.read_text().strip()
     from fat_fish.adapters.astrbot_communication import filter_native_chat_outline
-    from fat_fish.core.local_credentials import install_capture,load_password
+    from fat_fish.core.local_credentials import install_capture
     from fat_fish.core.sqlite_policy import managed_sqlite
     install_capture(instance)
     logging.getLogger('astrbot').addFilter(filter_native_chat_outline)
-    if (instance/'private/dashboard-password.txt').exists():load_password(instance)
 
     async def run():
         # The pinned Lark SDK captures an asyncio loop when AstrBot imports it.
@@ -51,7 +50,7 @@ def run_instance(instance, release):
         config = json.loads((instance/'data/cmd_config.json').read_text(encoding='utf-8-sig'))
         if any(row.get('enable') and row.get('type') == 'lark' for row in config.get('platform', [])):
             try:
-                import lark_oapi
+                import lark_oapi  # noqa: F401 - load the SDK on the running host loop
             except ImportError:
                 logging.getLogger(__name__).warning('Lark SDK unavailable during host warmup')
         import main

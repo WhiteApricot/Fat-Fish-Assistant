@@ -23,7 +23,7 @@ Windows 用户从源码根目录的 CMD 入口管理肥鱼助手。向导会识�
 
 ## 持久性设置
 
-默认使用 Balanced，兼顾写入速度与持久性。操作系统崩溃或断电时，近期已提交的数据可能丢失。需要更强的持久性时，可在启动宿主的环境设置 `FFA_CLAIM_DURABILITY=strict`，然后正常重启。切换前先做备份。 [配置与恢复](MEM0_OPERATIONS.md)
+默认使用 Balanced，兼顾写入速度与持久性。操作系统崩溃或断电时，近期已提交的数据可能丢失。需要更强的持久性时，可在启动宿主的环境设置 `FFA_CLAIM_DURABILITY=strict`，然后正常重启。切换前先做备份。 [配置与恢复](MEMORY_OPERATIONS.md)
 
 恢复冷备份到新实例后，Bilibili 保持停用，须重新登记目标机的 Bot 登录和任务环境。旧审批退回草稿，待对账回执和普通读任务继续保留。DeepSeek Harness 与媒体临时工作区不进入备份。重新启用 B 站互动和发布前，请先核对快照之后的操作，再从当前实例重新授权。
 
@@ -45,6 +45,6 @@ Windows 用户从源码根目录的 CMD 入口管理肥鱼助手。向导会识�
 
 页面分别显示肥鱼助手核心、QQ、飞书、Bilibili、DeepSeek Harness 任务环境和 SnowLuma 控制台的状态。「待确认」时可以查看对应说明。Bilibili 的健康状态参考近期账号检查，主人的日常 B 站私信约每 5 分钟查收一次。DeepSeek Harness 任务环境状态参考本次运行检查，探索结果以实际任务回执为准。普通 QQ、飞书聊天可在独立任务环境停用时继续使用。需要确认实际收发时，请在对应平台使用自己的账号发一条测试私聊。 [故障排查](TROUBLESHOOTING.md#deepseek-harness-桌面设置未就绪)
 
-Windows 安装使用本机媒体工具。自动探索使用受支持的官方 Windows 版 DeepSeek Harness，安装并完成任务环境登记后，肥鱼助手会在启动时检查可用性。Linux 服务端使用 Linux 版的任务环境和媒体工具。 [任务环境配置](developer/PROVIDER.md)
+Windows 安装使用本机媒体工具。自动探索使用受支持的官方 Windows 版 DeepSeek Harness，安装并完成任务环境登记后，肥鱼助手会在启动时检查可用性。Linux 服务端使用 Linux 版的任务环境和媒体工具。 [任务环境配置](developer/BACKGROUND_RUNTIME.md)
 
 Linux 上如需接入 QQ，可运行官方 Linux 版 SnowLuma，把 OneBot 反向连接地址和访问令牌配置为当前肥鱼助手实例的值。SnowLuma 管理、登录和 QQ 接入在 Linux 版 WebUI 里完成。 [SnowLuma 官方发行](https://github.com/SnowLuma/SnowLuma/releases)

@@ -184,12 +184,13 @@ class TimedRecommendationTests(unittest.IsolatedAsyncioTestCase):
     async def test_qualified_partial_video_uses_same_dedupe_without_reading_card(self):
         service = self.configure("lark")
         candidate = self.partial_candidate()
-        for offset, task in enumerate(("fresh", "again")):
-            self.now += offset * 86400
-            self.assertIsNotNone(service.enqueue_exploration_candidate(
-                self.source, self.recipient, task, candidate, interest_revision=1, exploration_revision=None,
-                message_text="这条动画的转场有人夸得很有意思，感觉你会喜欢。"))
-            self.assertTrue(await self.tasks.scheduler.executor.run_once())
+        options = {"interest_revision": 1, "exploration_revision": None,
+                   "message_text": "这条动画的转场有人夸得很有意思，感觉你会喜欢。"}
+        self.assertIsNotNone(service.enqueue_exploration_candidate(self.source, self.recipient, "fresh", candidate, **options))
+        self.assertTrue(await self.tasks.scheduler.executor.run_once())
+        self.now += 86400
+        self.assertIsNone(service.enqueue_exploration_candidate(self.source, self.recipient, "again", candidate, **options))
+        self.assertFalse(await self.tasks.scheduler.executor.run_once())
         self.runtime.send.assert_awaited_once()
         actor, room, body, _ = self.runtime.send.await_args.args
         self.assertEqual((actor, room), (self.lark_actor, self.lark_room))
@@ -381,7 +382,8 @@ class TimedRecommendationTests(unittest.IsolatedAsyncioTestCase):
             offer = self.store.share_offer(token, recipient, scheduled_channel=channel)
             self.assertEqual(offer["target"], self.target)
             self.assertNotIn("分享这条", offer["delivery_text"])
-            self.assertIn("内容概括（依据公开字幕）", offer["delivery_text"])
+            self.assertIn("真实摘要", offer["delivery_text"])
+            self.assertNotIn("依据公开字幕", offer["delivery_text"])
             self.assertTrue(offer["delivery_text"].endswith(self.target))
             self.assertLessEqual(len(offer["delivery_text"].encode("utf-16-le")), 600)
             self.assertFalse(self.store.claim_share(token, recipient, channel, "receiver"))
@@ -496,7 +498,7 @@ class TimedRecommendationTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.send.assert_awaited_once()
         self.assertTrue(self.store.recommendation_day_reserved(self.recipient, day))
 
-    def test_daily_quota_schema_migrates_existing_reservations(self):
+    def test_daily_quota_schema_requires_explicit_conversion_and_preserves_existing_reservations(self):
         from contextlib import closing
 
         path = self.root / "legacy.db"
@@ -508,6 +510,10 @@ class TimedRecommendationTests(unittest.IsolatedAsyncioTestCase):
             )""")
             db.execute("INSERT INTO external_recommendation_day VALUES (?, ?, ?, ?)",
                        (self.recipient, day, "legacy", self.now - 60))
+        with self.assertRaisesRegex(ValueError, "explicit offline conversion"):
+            TaskStore(path, clock=lambda: self.now)
+        from fat_fish_management.queue_upgrade import convert_task_database
+        convert_task_database(path)
         store = TaskStore(path, clock=lambda: self.now)
         self.assertTrue(store.recommendation_day_reserved(self.recipient, day))
         self.assertFalse(store.recommendation_day_reserved(self.recipient, day, quota=2))

@@ -11,6 +11,7 @@ import tempfile
 from fat_fish.external_platform.image_publication import image_description, normalize_image
 from fat_fish.external_platform.tool_scratch import tool_scratch
 from fat_fish.integrations import bilibili_read
+from fat_fish.integrations.bili_evidence import BiliEvidence, matches_source
 from fat_fish.memory.experience import sensitive_information
 
 
@@ -254,9 +255,7 @@ async def _check_video_read(allowed=None, authorize=None):
 
 
 def _matches_video(document, reference):
-    source = document.get("source") if isinstance(document, dict) else None
-    return (isinstance(source, dict) and source.get("url") == reference.url
-            and source.get("kind") == "video" and source.get("native_id") == reference.native_id)
+    return reference.kind == "video" and isinstance(document, dict) and matches_source(document, reference)
 
 
 def _read_throttled(result):
@@ -270,19 +269,25 @@ def _public_video_document(document, reference):
     return dict(document)
 
 
-async def video_overview(target, *, account_reads, allowed=None, authorize=None, public=None):
+async def video_overview(target, *, account_reads, allowed=None, authorize=None, public=None,
+                         extended=False) -> tuple[BiliEvidence, BiliEvidence]:
     """Read the anonymous overview first and retain it separately from account-only evidence."""
     await _check_video_read(allowed, authorize)
     reference = bilibili_read.resolve(target)
     if reference is None or reference.kind != "video":
         raise ValueError("Bilibili video overview needs its canonical video")
     if public is None:
-        public = json.loads(await bilibili_read.read_target(reference.url, public_only=True, read_subtitles=True))
+        public = json.loads(await bilibili_read.read_target(reference.url, public_only=True,
+                                                          read_subtitles=not extended))
         await _check_video_read(allowed, authorize)
         if not _matches_video(public, reference):
             raise ValueError("Anonymous video overview identity changed")
     else:
         public = _public_video_document(public, reference)
+    if extended and public.get("status") == "partial":
+        parts = public.get("metadata", {}).get("parts", ())
+        if parts:
+            return {**public, "subtitle_read": "sequential"}, public
     if _read_throttled(public):
         return {**public, "read_throttled": True}, public
     if not account_reads or public.get("status") == "complete":
@@ -305,23 +310,24 @@ async def video_overview(target, *, account_reads, allowed=None, authorize=None,
 
 
 async def read_video_subtitle_part(reference, part, *, authorize, account_reads=False, include_incomplete=True,
-                                   public_attempt=None):
+                                   public_attempt=None, extended=False):
     """Share one part's public-first subtitle lookup without promoting Bot samples to public evidence."""
     await _check_video_read(authorize=authorize)
     result = public_attempt
     if result is None:
         result = await bilibili_read.read_public_video_subtitle_part(
-            reference, part, include_incomplete=include_incomplete,
+            reference, part, include_incomplete=include_incomplete, **({"extended": True} if extended else {}),
         )
         await _check_video_read(authorize=authorize)
     if _read_throttled(result):
         return {**result, "subtitle_read": "cooldown"}
     if isinstance(result.get("subtitles"), dict):
-        return {**result, "authentication": "anonymous"}
-    if not account_reads:
+        result = {**result, "authentication": "anonymous"}
+    if not account_reads or ("subtitles" in result and result.get("subtitle_read", "complete") == "complete"):
         return result
     authenticated = await bilibili_read.read_target_subtitles(
         reference.url, part=part["number"], cid=part["cid"], language="auto",
+        **({"extended": True} if extended else {}),
     )
     await _check_video_read(authorize=authorize)
     if (not _matches_video(authenticated, reference) or authenticated.get("part") != part["number"]
@@ -332,10 +338,23 @@ async def read_video_subtitle_part(reference, part, *, authorize, account_reads=
         track = dict(candidate)
         if collected_at := authenticated.get("collected_at"):
             track["collected_at"] = collected_at
-        return {"subtitle_read": "sampled", "subtitles": track, "authentication": "verified_bot"}
+        public = {"public_subtitles": result["subtitles"]} if "subtitles" in result else {}
+        if extended and not track.get("truncated") and track["sample_lines"] == track.get("total_lines"):
+            payload = {"bvid": reference.native_id, "cid": part["cid"], "language": track["language"], "body": [
+                {"from": cue["start_seconds"], "to": cue["end_seconds"], "content": cue["text"]}
+                for cue in track["sample"]
+            ]}
+            reading = bilibili_read.project_public_video_reading(reference, {"parts": [part]}, payload, extended=True)
+            if reading["subtitle_read"] == "complete":
+                return {**reading, **public, "subtitles": track, "authentication": "verified_bot",
+                        "reading_mode": "account_subtitles",
+                        "coverage": "已读完整条登录可见字幕轨。字幕空白时段、画面、音频及互动区尚未核验。"}
+        if result.get("subtitles") and result["subtitles"].get("covered_seconds", 0) >= track.get("covered_seconds", 0):
+            return result
+        return {**public, "subtitle_read": "sampled", "subtitles": track, "authentication": "verified_bot"}
     if code := authenticated.get("failure_code"):
         if code in bilibili_read.BILI_READ_FAILURES:
-            return {**result, "subtitle_read": "cooldown" if _read_throttled(authenticated) else result["subtitle_read"],
+            return {**result, "subtitle_read": "cooldown" if _read_throttled(authenticated) else result.get("subtitle_read", "unavailable"),
                     "failure_code": code, "reason": authenticated.get("reason", bilibili_read.BILI_READ_FAILURES[code])}
     return result
 

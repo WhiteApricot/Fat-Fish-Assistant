@@ -16,11 +16,11 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-import zipfile
 from pathlib import Path
 from fat_fish_management.lifecycle_lock import exclusive
 from fat_fish_management.external_restore import external_scratch, suspend_external_authority
 from fat_fish_management.dependencies import link_or_copy
+from fat_fish_management.memory_cutover import RETIREMENT, legacy_private_name, release_uses_living_memory
 
 SCHEMA = 1
 DATA_SCHEMA = 2
@@ -49,17 +49,15 @@ def verify_release(release):
         if digest(p)!=row['sha256']:raise ValueError('Release integrity mismatch; refusing activation')
 
 def legacy_data(name):
-    return (name.startswith(("data/plugin_data/astrbot_plugin_livingmemory/",
-                             "data/plugins/astrbot_plugin_livingmemory/",
-                             "private/ffa-identities.sqlite3", "private/ffa-memory.sqlite3"))
-            or name in {"private/ffa-memory.json", "data/config/astrbot_plugin_livingmemory_config.json"})
+    parts = name.casefold().split("/", 2)
+    return len(parts) >= 2 and parts[0] == "private" and legacy_private_name(parts[1])
 
 
 def require_verified_instance(instance):
     private = instance / 'private'
     identity = json.loads((private / 'instance-identity.json').read_text(encoding='utf-8'))
     if (identity.get('schema') != 2 or identity.get('mode') != 'verified'
-            or not (private / 'ffa-mem0-identities.sqlite3').is_file()):
+            or not (private / 'ffa-identities-v2.sqlite3').is_file()):
         raise ValueError('Invalid verified identity configuration')
 
 
@@ -125,17 +123,21 @@ def initialize(destination, release, seed_persona=True):
     link_or_copy(imageio_ffmpeg.get_ffmpeg_exe(),destination/'bin'/_ffmpeg_program())
     private = destination / 'private'
     (private / 'instance-identity.json').write_text(json.dumps({'schema': 2, 'mode': 'verified'}))
-    for name in ('ffa-communication.json', 'ffa-mem0.json'):
+    for name in ('ffa-communication.json', 'ffa-living-memory.json'):
         shutil.copy2(PROJECT / 'examples/config' / name, private / name)
     sys.path.insert(0, str(PROJECT / 'src'))
     try:
         from fat_fish.core.identity import IdentityDirectory
-        IdentityDirectory(private / 'ffa-mem0-identities.sqlite3').owner_account()
+        IdentityDirectory(private / 'ffa-identities-v2.sqlite3').owner_account()
     finally:
         sys.path.pop(0)
     (destination/'data/cmd_config.json').write_text(json.dumps({'dashboard':{'host':'127.0.0.1','port':6185},'platform':[],'provider':[],'admins_id':[],
         'provider_settings':{'persona_pool':['feiyu-v1']},'agent_runner':{'config':{'persona':{'persona_id':'feiyu-v1'}}}}))
-    (destination/'instance.json').write_text(json.dumps({'schema':SCHEMA,'project':'Fat-Fish-Assistant','deployment_id':secrets.token_hex(16),'release':str(release.resolve())}))
+    state = {'schema': SCHEMA, 'project': 'Fat-Fish-Assistant',
+             'deployment_id': secrets.token_hex(16), 'release': str(release.resolve())}
+    if release_uses_living_memory(release):
+        state['memory_engine'] = 'living_memory'
+    (destination/'instance.json').write_text(json.dumps(state))
     shutil.copytree(release/'plugins', destination/'data/plugins')
     shutil.copytree(PROJECT/'examples/config/plugins',destination/'data/config')
     for name in ['Persona_Master.md','Persona_Examples.json']:
@@ -158,7 +160,7 @@ def _backup_locked(instance, destination):
     locked_plugins={row['path'][len('plugins/'):]:row['sha256'] for row in json.loads((release/'payload-manifest.json').read_text()) if row['path'].startswith('plugins/')}
     fixed_assets={row['path']:row['sha256'] for row in json.loads((PROJECT/'manifests/model-runtime-lock.json').read_text())}
     environment={'private','data','persona','logs','bin','engines','models','instance.json','.fat-fish-assistant-private','.feiyu-private-boundary'}
-    custom=[p.name for p in instance.iterdir() if p.name not in environment and not p.name.startswith(('.plugin-','.staging-'))]
+    custom=[p.name for p in instance.iterdir() if p.name not in environment | {RETIREMENT} and not p.name.startswith(('.plugin-','.staging-'))]
     destination.mkdir(parents=True)
     protect_boundary(destination)
     rows=[]
@@ -212,7 +214,7 @@ def _backup_locked(instance, destination):
 def restore(snapshot,destination,release,installation_root=None,*,erasure_ledger=None):
     verify_release(release)
     if erasure_ledger is not None:
-        raise ValueError("Legacy memory erasure ledgers are not accepted by Mem0 instances")
+        raise ValueError("Legacy memory erasure ledgers are not accepted by current instances")
     if destination.exists():raise ValueError('Refusing to overwrite existing instance or newer chats')
     manifest=json.loads((snapshot/'manifest.json').read_text())
     if manifest['schema']!=DATA_SCHEMA:raise ValueError('Unsupported data schema; no writes performed')
@@ -226,6 +228,8 @@ def restore(snapshot,destination,release,installation_root=None,*,erasure_ledger
         seen.add(name.casefold())
         if name.casefold() in {'instance.json','private/running','private/dirty','private/stop','private/stopped','private/.instance-lock','private/.start-lock','private/migrated-out.json','private/upgrade-journal.json'}:
             raise ValueError('Snapshot contains forbidden runtime metadata')
+        if name.casefold().split('/', 1)[0] == RETIREMENT:
+            raise ValueError('Snapshot contains retired memory data')
         if legacy_data(name):
             raise ValueError("Snapshot contains legacy memory or identity data")
         path=(snapshot/'payload'/row['path']).resolve()

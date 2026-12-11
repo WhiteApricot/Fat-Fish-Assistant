@@ -8,7 +8,7 @@ from pathlib import Path
 from threading import Lock
 
 from fat_fish.communication.model import Capability, ChatKind, MessageRetraction, NotSubmitted
-from fat_fish.adapters.astrbot_communication import AstrBotCommunication, ONEBOT_NAME, convert
+from fat_fish.adapters.astrbot_communication import AstrBotCommunication, ONEBOT_NAME
 from fat_fish.adapters.onebot_retraction import OneBotRetractions, qq_id
 
 

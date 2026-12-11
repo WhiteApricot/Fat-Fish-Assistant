@@ -76,8 +76,11 @@ class BilibiliTierTests(unittest.TestCase):
             limits.replies(stranger_limit=3, assistant_user_limit=12, authors=["42"], authorize=lambda: True)
             values = limits.replies(limit=4, authors=["42"], authorize=lambda: True)
             self.assertEqual((values["stranger_replies_per_7d"], values["assistant_user_replies_per_7d"]), (4, 12))
+            values = limits.replies(stranger_limit=101, assistant_user_limit=250, authorize=lambda: True)
+            self.assertEqual(values["stranger_replies_per_7d"], 101)
+            self.assertEqual(limits.replies()["assistant_user_replies_per_7d"], 250)
             with self.assertRaises(ValueError):
-                limits.replies(stranger_limit=3, assistant_user_limit=101, authorize=lambda: True)
+                limits.replies(assistant_user_limit=1 << 53, authorize=lambda: True)
             defaults = InteractionSettings(Path(folder) / "fresh.db").replies()
             self.assertEqual((defaults["stranger_replies_per_7d"], defaults["assistant_user_replies_per_7d"]), (3, 100))
 

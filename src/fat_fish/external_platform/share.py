@@ -5,11 +5,13 @@ from dataclasses import asdict
 import hashlib
 import json
 import math
+from pathlib import Path
 
 from fat_fish.communication.model import Capability, ChatKind, NotSubmitted, Outgoing
 from fat_fish.external_platform.bili_comment_post import CommentIntent
-from fat_fish.external_platform.comment_publication import comment_matches
+from fat_fish.external_platform.comment_receipts import comment_matches
 from fat_fish.external_platform.policy import Channel, Destination, resolve_share
+from fat_fish.external_platform.publication import PublicationStore
 
 
 def scheduled_mention_description(offer):
@@ -24,14 +26,14 @@ def scheduled_mention_description(offer):
 
     heading, _, synopsis = block.partition("\n")
     prefix = "已读内容推荐 · "
-    if not heading.startswith(prefix):
+    if heading.startswith(prefix):
+        heading = f"《{heading.removeprefix(prefix)}》可能合你胃口。"
+    elif not heading.startswith("你可能会喜欢《"):
         return None
     synopsis = synopsis.removeprefix("内容概括（依据公开字幕）：")
     if len(synopsis) > 130:
         synopsis = synopsis[:129].rstrip() + "…"
-    return recommendation_introduction(synopsis) or recommendation_introduction(
-        f"《{heading.removeprefix(prefix)}》可能合你胃口。"
-    )
+    return recommendation_introduction(synopsis) or recommendation_introduction(heading)
 
 
 class ShareDispatch:
@@ -168,6 +170,10 @@ class ShareDispatch:
                                        scheduled_channel=channel.value if scheduled else None)
         if offer is None or offer["target"] != intent.target:
             raise PermissionError("Mention target is not the recipient's offered link")
+        publications = None
+        if scheduled:
+            path = Path(self.store.path).with_name("ffa-external-operations.db")
+            publications = await asyncio.to_thread(PublicationStore, path, self.store.clock)
         version = json.dumps({"account": publisher.account, "peer": peer, **asdict(intent)},
                              sort_keys=True, ensure_ascii=False)
         digest = hashlib.sha256(version.encode()).hexdigest()
@@ -180,6 +186,9 @@ class ShareDispatch:
             nonlocal submitted_at
             if submitted_at is not None or account != publisher.account or not authorize():
                 raise PermissionError("Mention authorization revoked")
+            if publications is not None and not publications.claim_automatic_top_level(
+                    account, intent, "scheduled_mention", token):
+                raise PermissionError("Automatic top-level comment already claimed")
             submitted_at = self.store.clock()
 
         try:

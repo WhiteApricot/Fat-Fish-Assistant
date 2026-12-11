@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 
 from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
-from fat_fish.memory.gateway_runtime import Mem0GatewayMemory
+from fat_fish.memory.gateway_runtime import GatewayMemory
 from fat_fish.memory.runtime import Evidence
 
 
@@ -45,7 +45,7 @@ class Runtime:
 
 class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.bridge = Mem0GatewayMemory(SimpleNamespace(path=Path("unused")))
+        self.bridge = GatewayMemory(SimpleNamespace(path=Path("unused")))
         self.bridge.runtime = Runtime()
 
     def event(self, text, *, platform="qq", group=False, reply_to=None):
@@ -222,12 +222,13 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import ANY, AsyncMock, patch
         from fat_fish.core.identity import Role
         from fat_fish.memory.runtime import MemoryRuntime
-        from fat_fish.tasks.owner_reads import MIN_EXPLORATION_VIDEO_VIEWS, OwnerReadTasks
-        from test_mem0_runtime import FaultBackend
+        from fat_fish.tasks.bili_exploration import MIN_EXPLORATION_VIDEO_VIEWS
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+        from test_memory_runtime import FaultBackend
 
         with tempfile.TemporaryDirectory() as folder, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}):
             root = Path(folder)
-            (root / "ffa-mem0.json").write_text('{"enabled":true,"content_cards":true}', encoding="utf-8")
+            (root / "ffa-living-memory.json").write_text('{"enabled":true,"content_cards":true}', encoding="utf-8")
             current = SimpleNamespace(principal_id="principal", role=Role.OWNER)
             permissions = SimpleNamespace(conversation=lambda *_: current)
             self.bridge.gateway.path = root / "instance"
@@ -255,7 +256,7 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await self.bridge.exploration_completed(message, "principal", "no-summary",
                                        {**doc, "summary": {"status": "unavailable"}}, allowed), "insufficient_evidence")
                 settings = {"global_features": {"webresearch": True}, "external_interests": {
-                    "bot": {"42": {"enabled": True, "revision": 3, "topics": {"公开素材": {}}}},
+                    "bot": {"assistant": {"enabled": True, "revision": 3, "topics": {"公开素材": {}}}},
                 }}
                 provider_read = AsyncMock(return_value=({
                     key: value for key, value in doc.items() if key not in {"origin", "summary"}
@@ -266,7 +267,7 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
                     summarizer=SimpleNamespace(choose=AsyncMock(), summarize=summarize),
                     memory_handoff=self.bridge.exploration_completed,
                 )
-                with patch("fat_fish.tasks.owner_reads.read_video_play_count",
+                with patch("fat_fish.tasks.bili_exploration.read_video_play_count",
                            AsyncMock(return_value=MIN_EXPLORATION_VIDEO_VIEWS)), patch(
                     "fat_fish.integrations.bili_chat_video.video_overview", provider_read
                 ):
@@ -275,7 +276,8 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
                         self.assertTrue(await tasks.scheduler.executor.run_once())
                     outcome = tasks.status(message, "principal", ident)
                 self.assertEqual(outcome["result"]["experience"], "accepted")
-                provider_read.assert_awaited_once_with(doc["source"]["url"], account_reads=False, authorize=ANY)
+                provider_read.assert_awaited_once_with(doc["source"]["url"], account_reads=False,
+                                                       authorize=ANY, extended=True)
                 summarize.assert_awaited_once()
                 bot = self.bridge.bot_experience_subject("42")
                 bot_scope = self.bridge.public_scope(bot)

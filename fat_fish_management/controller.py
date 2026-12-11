@@ -7,7 +7,6 @@ if __package__ in (None, ''):
 
 import argparse
 import contextlib
-import getpass
 import hashlib
 import json
 import os
@@ -25,6 +24,7 @@ import tempfile
 from pathlib import Path
 
 from src.fat_fish.model_config import DEFAULT_CHAT_MODEL
+from fat_fish_management.install_progress import progress
 from fat_fish_management.dependencies import PROJECT,acquire,build_release,clean_environment,digest,external,install_environment,load,profile_fingerprint,run_logged,unpack,verify_environment_versions,link_or_copy,RELEASE_LAYOUT,extend_core_environment
 
 from fat_fish_management import snowluma, windows
@@ -99,11 +99,6 @@ def atomic(path,data):
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
     temp=path.with_name(path.name+'.pending-'+secrets.token_hex(4))
     temp.write_text(json.dumps(data,ensure_ascii=False,indent=2)+'\n',encoding='utf-8');temp.replace(path)
-
-def progress(step,item):
-    labels={'download':'下载','cache-hit':'复用已校验缓存','build-from-pinned-source':'构建固定版本','install-locked-packages':'安装锁定依赖'}
-    details={'preflight and pinned component plan':'检查环境和固定版本计划','independent Python environments':'准备独立 Python 环境','verified upstream sources and compatibility patches':'校验外部源码及既有兼容补丁','optional external assets':'准备已选外部组件','independent instance initialization':'初始化独立实例'}
-    print(f'[Fat-Fish-Assistant] {labels.get(step,step)}: {details.get(item,item)}',file=sys.stderr,flush=True)
 
 def available_loopback_port(preferred):
     with socket.socket() as listener:
@@ -366,7 +361,8 @@ def install(root,args):
                     invoke(root,chat_python(root,record),'manage.py','upgrade','--instance',instance(root,record),'--release',release)
             record['release']=rel(root,release)
             record['components']['astrbot']={'installed':True,'version':load('sources.json')[0]['commit'],'path':rel(root,release/'astrbot'),'ownership':'managed','depends':['python']}
-            record['components']['plugins']={'installed':bool(plugins),'version':{x['name']:x['commit'] for x in load('sources.json') if x['name'] in plugins},'path':rel(root,release/'plugins'),'ownership':'managed','depends':['astrbot']}
+            packaged_plugins = {'astrbot_plugin_livingmemory', *plugins}
+            record['components']['plugins']={'installed':True,'version':{x['name']:x['commit'] for x in load('sources.json') if x['name'] in packaged_plugins},'path':rel(root,release/'plugins'),'ownership':'managed','depends':['astrbot']}
             save()
         progress('4/5','optional external assets')
         specs={x['id']:x for x in load('assets.json')}
@@ -649,7 +645,7 @@ def config_view(root,record):
     from fat_fish_management.instance import require_verified_instance
     target=instance(root,record);cfg=read(target/'data/cmd_config.json')
     require_verified_instance(target)
-    identity_db = (target / 'private/ffa-mem0-identities.sqlite3').resolve().as_uri() + '?mode=ro'
+    identity_db = (target / 'private/ffa-identities-v2.sqlite3').resolve().as_uri() + '?mode=ro'
     with closing(sqlite3.connect(identity_db, uri=True)) as db:
         approved_groups = db.execute('SELECT COUNT(*) FROM rooms').fetchone()[0]
     return {'project':'Fat-Fish-Assistant','dashboard':{'host':cfg['dashboard']['host'],'port':cfg['dashboard']['port']},'identity_valid':True,
@@ -724,7 +720,7 @@ def parser():
     backup=sub.add_parser('backup');backup.add_argument('--destination',required=True,type=Path)
     restore=sub.add_parser('restore');restore.add_argument('--snapshot',required=True,type=Path);restore.add_argument('--destination',type=Path);restore.add_argument('--erasure-ledger',type=Path)
     upgrade=sub.add_parser('upgrade');upgrade.add_argument('--release',required=True,type=Path)
-    recover=sub.add_parser('recover-upgrade')
+    sub.add_parser('recover-upgrade')
     export=sub.add_parser('migration-export');export.add_argument('--destination',required=True,type=Path)
     migration=sub.add_parser('migration-import');migration.add_argument('--package',required=True,type=Path);migration.add_argument('--confirm-source-offline',action='store_true');migration.add_argument('--cache',type=Path);migration.add_argument('--offline',action='store_true')
     resume=sub.add_parser('resume-source');resume.add_argument('--confirm-target-offline',action='store_true')

@@ -35,7 +35,11 @@ models/
 !/tests/test_sqlite_policy.py
 !/tests/test_onebot_inbox.py
 !/tests/test_sqlite_claim.py
-!/tests/test_mem0_gateway.py
+!/tests/test_memory_gateway.py
+!/tests/test_memory_runtime.py
+!/tests/test_living_memory_backend.py
+!/tests/test_bili_card_context.py
+!/tests/test_memory_cutover.py
 !/tests/test_native_media.py
 !/tests/test_native_memory_history.py
 !/tests/test_native_lark.py

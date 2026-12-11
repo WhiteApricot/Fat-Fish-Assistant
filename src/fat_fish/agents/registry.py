@@ -220,10 +220,6 @@ class AgentRegistry:
         return hashlib.sha256(serialized.encode()).hexdigest()
 
     @staticmethod
-    def _legacy_intent(tool, arguments):
-        return hashlib.sha256(encode([tool.name, arguments]).encode()).hexdigest()
-
-    @staticmethod
     def _event_id(operation_id, state):
         return hashlib.sha256(key(operation_id, state.value).encode()).hexdigest()
 
@@ -355,8 +351,7 @@ class AgentRegistry:
                 raise ValueError("Unknown operation")
             state = ActivityState(current["state"])
             claimed_states = {ActivityState.RUNNING, ActivityState.SUCCEEDED, ActivityState.FAILED}
-            legacy_claim = state in claimed_states and current["intent"] == self._legacy_intent(tool, arguments)
-            if current["intent"] != intent and not legacy_claim:
+            if current["intent"] != intent:
                 raise ValueError("Changed operation intent")
             if state in claimed_states:
                 return state
@@ -418,9 +413,8 @@ class AgentRegistry:
         intent = self._intent(tool, arguments, slot.manifest, slot.source)
         if (not current or current["state"] != ActivityState.RUNNING
                 or current["kind"] != tool.kind.value
-                or current["intent"] not in {intent, self._legacy_intent(tool, arguments)}):
+                or current["intent"] != intent):
             raise ValueError("No matching operation pending reconciliation")
-        intent = current["intent"]
         self._verified(slot, tool, operation_id, arguments, result)
         state = ActivityState.SUCCEEDED if result.succeeded else ActivityState.FAILED
         self._write(slot, tool, operation_id, intent, state, result.summary, result.evidence)

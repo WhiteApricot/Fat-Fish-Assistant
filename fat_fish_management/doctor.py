@@ -7,8 +7,6 @@ if __package__ in (None, ''):
 
 import argparse
 import json
-import sqlite3
-from contextlib import closing
 from pathlib import Path
 from fat_fish_management.instance import require_verified_instance,verify_release,verify_plugins
 from fat_fish_management.data_integrity import sqlite_checks

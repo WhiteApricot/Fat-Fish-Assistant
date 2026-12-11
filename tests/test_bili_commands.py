@@ -8,7 +8,8 @@ from fat_fish.commands.command_help import platform_help
 from fat_fish.commands.registry import Command, CommandRegistry, is_lookup, platform_name
 from fat_fish.communication.model import ChatKind
 from fat_fish.core.identity import Role
-from fat_fish.gateway.platform_gateway import PlatformGateway, _DesktopSettingEvent
+from fat_fish.gateway.management_event import DesktopSettingEvent
+from fat_fish.gateway.platform_gateway import PlatformGateway
 
 
 class BiliScheduleCommandTests(unittest.TestCase):
@@ -55,14 +56,18 @@ class BiliHelpAndDesktopTests(unittest.IsolatedAsyncioTestCase):
     async def test_desktop_recommendation_outcome_tracks_committed_business_result(self):
         tasks = SimpleNamespace(store=SimpleNamespace(clock=lambda: BiliScheduleCommandTests.now),
                                 scheduler=SimpleNamespace(notify=Mock()),
-                                configure_daily_recommendation=Mock(side_effect=[ValueError("no topics"), True, False]))
+                                configure_daily_recommendation=Mock(side_effect=[
+                                    ValueError("Allow at least five minutes per exploration"), True, False,
+                                ]))
         gateway = SimpleNamespace(_start_external_reads=lambda: tasks)
         with patch.dict("os.environ", {"FFA_BILI_RUNTIME_DISABLED": "0", "TZ": "UTC"}):
             for action, expected_code in (("on", "invalid_recommendation_policy"), ("on", "applied"), ("off", "applied")):
-                event = _DesktopSettingEvent()
+                event = DesktopSettingEvent()
                 result = await PlatformGateway._bili_command(
                     gateway, None, self.message, self.owner, ("/bili", "daily-recommendation", action), event,
                 )
                 self.assertIn("每日推荐", result)
+                if expected_code == "invalid_recommendation_policy":
+                    self.assertIn("每轮探索至少要留五分钟", result)
                 self.assertEqual(event.code, expected_code)
                 self.assertEqual(event.applied, expected_code == "applied")

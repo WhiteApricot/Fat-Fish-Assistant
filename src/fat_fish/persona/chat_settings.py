@@ -73,7 +73,7 @@ class ChatSettings:
             config = self.read()
             scope = config.setdefault("external_interests", {}).setdefault(kind, {})
             key = SHARED_ASSISTANT if kind == "bot" else subject
-            previous = scope.get(key, scope.get(subject, {"enabled": False, "revision": 0, "topics": {}}))
+            previous = scope.get(key, {"enabled": False, "revision": 0, "topics": {}})
             if action == "list":
                 return previous
             settings = deepcopy(previous)
@@ -103,17 +103,17 @@ class ChatSettings:
         if (kind, purpose) not in {("user", "recommendation"), ("bot", "exploration")}:
             raise PermissionError("External interest purpose mismatch")
         scope = config.get("external_interests", {}).get(kind, {})
-        settings = scope.get(SHARED_ASSISTANT, scope.get(subject, {})) if kind == "bot" else scope.get(subject, {})
+        settings = scope.get(SHARED_ASSISTANT if kind == "bot" else subject, {})
         topics = tuple(settings.get("topics", {})) if settings.get("enabled") is True else ()
         return settings.get("revision", 0), topics
 
     @staticmethod
-    def assistant_learning_enabled(config, legacy_subject):
+    def assistant_learning_enabled(config):
         profiles = config.get("external_interests", {}).get("bot", {})
-        profile = profiles.get(SHARED_ASSISTANT, profiles.get(legacy_subject, {}))
+        profile = profiles.get(SHARED_ASSISTANT, {})
         return profile.get("enabled") is True and profile.get("learning") is True
 
-    def learn_assistant_interests(self, legacy_subject, source, topics, *, authorize):
+    def learn_assistant_interests(self, source, topics, *, authorize):
         """Promote repeated observations from independent, eligible public content.
 
         Automatic additions leave the authorization revision unchanged. Explicit
@@ -132,7 +132,7 @@ class ChatSettings:
                 return
             config = self.read()
             scope = config.get("external_interests", {}).get("bot", {})
-            previous = scope.get(SHARED_ASSISTANT, scope.get(legacy_subject, {}))
+            previous = scope.get(SHARED_ASSISTANT, {})
             if previous.get("learning") is not True or previous.get("enabled") is not True:
                 return
             settings = deepcopy(previous)

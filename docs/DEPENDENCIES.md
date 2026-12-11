@@ -7,7 +7,7 @@
 | 飞书 | AstrBot 内置原生适配器与固定 SDK 提供长连接 | [飞书接入](LARK.md) |
 | SnowLuma / QQ | Windows QQ 兼容组件，使用官方发行包独立安装 | 官方 v2.4.2 Full，[Windows x64 发行锁](../manifests/snowluma/windows-x64.json) · [离线接入条件](SNOWLUMA_WINDOWS.md) |
 | Continuous Message、Meme Manager、SelfReply 决策子集 | 连续消息插件、表情和主动参与判断。受管聊天的回复轮次由肥鱼助手调度 | [固定提交及许可证](../manifests/sources.json) |
-| Mem0、Qdrant Local、FastEmbed、ONNX Runtime | 持久记忆、向量索引和 CPU BGE | [版本清单](../manifests/mem0-requirements.txt) · [启用与回滚](MEM0_OPERATIONS.md) |
+| LivingMemory | AstrBot 长期记忆插件、持久化与向量索引 | 2.16.2，[源码锁](../manifests/sources.json) · [启用与恢复](MEMORY_OPERATIONS.md) |
 | 语音组件 | DeepSeek ASR | [模型清单](../manifests/model-runtime-lock.json) |
 
 模型服务需按实际配置提供凭据。分发条件、模型与素材声明见 [第三方声明](../THIRD_PARTY_NOTICES.md)。
@@ -31,13 +31,13 @@ PyPI 优先使用国内镜像匹配固定文件名，失败后回退官方 PyPI�
 ```sh
 python3.12 -m fat_fish_management.linux_install \
   --instance /var/lib/ffa/instance \
-  --release /var/lib/ffa/releases/n02 \
+  --release /var/lib/ffa/releases/initial \
   --venv /opt/ffa/venv \
   --cache /var/cache/ffa
 ```
 
 离线安装增加 `--offline`，缓存须包含清单中对应的固定产物。可通过 `--reuse-release` 指定已封存发行物以复用经校验的上游文件。升级时先在独立路径准备候选版本，保留原有发行物作为回退入口。安装命令在已有实例目录处退出，以保护现有配置和数据。
 
-按 [systemd 示例](../examples/config/ffa-n02.service)配置服务。示例中 Core 与 AstrBot 驻留，DeepSeek Harness、Node 及媒体工具按任务启动，使用委托子组限制工具资源。Node、DeepSeek Harness 以及 Mem0/BGE 的独立部署和凭据仍需按对应配置启用。服务启动会在实例锁内检查迁出、升级和发布状态。上一次异常退出留下标记时，只有确认旧进程已退出且本地数据完整，才会归档标记并恢复启动。部署 OneBot 适配器或飞书前，应核对本机监听和凭据的权限。Linux 使用受管 FFmpeg 可执行文件 `bin/ffmpeg`。 管理页初始密码在 Linux 实例私有目录以服务账户专用的 0600 文件保存，日志只显示脱敏提示。管理页默认仅监听本机。
+按 [systemd 示例](../examples/config/ffa-n02.service)配置服务。示例中 Core 与 AstrBot 驻留，DeepSeek Harness、Node 及媒体工具按任务启动，使用委托子组限制工具资源。Node、DeepSeek Harness 以及 LivingMemory 使用的模型提供商及凭据仍需按对应配置启用。服务启动会在实例锁内检查迁出、升级和发布状态。上一次异常退出留下标记时，只有确认旧进程已退出且本地数据完整，才会归档标记并恢复启动。部署 OneBot 适配器或飞书前，应核对本机监听和凭据的权限。Linux 使用受管 FFmpeg 可执行文件 `bin/ffmpeg`。 管理页初始密码在 Linux 实例私有目录以服务账户专用的 0600 文件保存，日志只显示脱敏提示。管理页默认仅监听本机。
 
 [开发与验证流程](developer/DEVELOPMENT.md)。

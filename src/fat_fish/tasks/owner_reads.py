@@ -1,9 +1,7 @@
 """Owner-initiated Bilibili reads using the durable task queue."""
 
 import asyncio
-from collections import deque
-from datetime import datetime, time as daytime
-from hashlib import sha256
+from datetime import datetime
 import json
 import os
 import re
@@ -12,14 +10,14 @@ from zoneinfo import ZoneInfo
 from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId, key
 from fat_fish.core.identity import Role
 from fat_fish.external_platform.authorization_expiry import parse_expiry
-from fat_fish.external_platform.dsh_evidence import CandidateBatchChoice, CandidateChoice, permits_summary_evidence
+from fat_fish.external_platform.dsh_evidence import permits_summary_evidence
 from fat_fish.integrations import bilibili_read
 from fat_fish.external_platform.dsh_sessions import SessionScope
 from fat_fish.external_platform.bili_search import (
-    MAX_SEARCH_PAGE, RETRYABLE_SEARCH_ERRORS, discover_videos, public_query, related_videos, search_videos,
-    read_video_play_count, within_exploration_read_budget,
+    MAX_SEARCH_PAGE, RETRYABLE_SEARCH_ERRORS, public_query, related_videos, search_videos,
 )
 from fat_fish.persona.chat_settings import ChatSettings, feature_enabled
+from fat_fish.tasks import bili_engagement, bili_exploration, bili_reply_tasks
 from fat_fish.tasks.activity_window import due_slot, validate_window
 from fat_fish.tasks.executor import ReadExecutor, ReadSlice
 from fat_fish.tasks.scheduler import ReadScheduler
@@ -29,9 +27,6 @@ from fat_fish.tasks.store import (
 )
 
 
-MIN_EXPLORATION_VIDEO_VIEWS = 300
-PRIVATE_RECOMMENDATION_SUBTITLE_CHARS = 2200
-PRIVATE_RECOMMENDATION_SUBTITLE_LINES = 36
 
 
 class ExplorationAlreadyRead(ValueError):
@@ -42,7 +37,7 @@ class OwnerReadTasks:
     def __init__(self, path, runtime, settings, *, summarizer=None, memory_handoff=None, maintenance=None,
                  autonomous_comments=None, autonomous_likes=None, autonomous_favorites=None, vision_provider=None,
                  dm_revision=None, learn_interests=None, card_indexed=None, card_requester=None,
-                 mention_classifier=None, public_text=None):
+                 mention_classifier=None, public_text=None, lookup_public_card=None):
         from fat_fish.external_platform.bili_media_windows import read_task_budget
 
         self.store = TaskStore(path)
@@ -54,6 +49,7 @@ class OwnerReadTasks:
         self.card_indexed = card_indexed
         self.card_requester = card_requester
         self.mention_classifier = mention_classifier
+        self.lookup_public_card = lookup_public_card
         self.public_text = public_text
         self.next_account_reply_check = 0
         self.summarizer = summarizer
@@ -172,11 +168,11 @@ class OwnerReadTasks:
         bot = os.getenv("FFA_BILI_BOT_UID")
         source = evidence.get("source", {}).get("url")
         if (self.learn_interests is None or not bot or not source or not await asyncio.to_thread(allowed)
-                or not ChatSettings.assistant_learning_enabled(await asyncio.to_thread(self.settings), bot)):
+                or not ChatSettings.assistant_learning_enabled(await asyncio.to_thread(self.settings))):
             return
         topics = await public_interest_tags(evidence)
         if topics:
-            await asyncio.to_thread(self.learn_interests, bot, source, topics, authorize=allowed)
+            await asyncio.to_thread(self.learn_interests, source, topics, authorize=allowed)
 
     async def requested_card(self, message, principal, target, receipt):
         service = self.autonomous_comments
@@ -186,7 +182,7 @@ class OwnerReadTasks:
             return
         revision = await asyncio.to_thread(service.revision)
         learning = self.learn_interests is not None and ChatSettings.assistant_learning_enabled(
-            await asyncio.to_thread(self.settings), os.getenv("FFA_BILI_BOT_UID"))
+            await asyncio.to_thread(self.settings))
         if revision is None and not learning:
             return
         await asyncio.to_thread(self.store.submit, self.namespace(message, principal),
@@ -509,7 +505,7 @@ class OwnerReadTasks:
             ref = bilibili_read.resolve(target)
             if ref is None or ref.kind not in {"dynamic", "video"}:
                 raise ValueError("Unsupported public exploration seed")
-            if self.store.exploration_source_seen(bot, principal, ref.url):
+            if self.lookup_public_card is None and self.store.exploration_source_seen(bot, principal, ref.url, explicit=True):
                 raise ExplorationAlreadyRead
             exploration["seed"] = ref.url
             exploration["videos_per_run"] = 1
@@ -654,172 +650,15 @@ class OwnerReadTasks:
                               key("bili-account-reply", self._platform_account(), int(now // 300)),
                               seed, priority=3, expires=now + 480)
 
-    async def _account_reply_slice(self, lease, message, session_scope, authorize):
-        from fat_fish.external_platform.bili_reply_candidates import (
-            account_reply_notices, mention_admission_rejection, read_mention_context, refresh_reply_actor,
-            verify_account_notice,
-        )
+    _account_reply_slice = bili_reply_tasks.account_reply_slice
 
-        service = self.autonomous_comments
-        seed = lease.payload
-        revision = seed["account_reply"]
-        checkpoint = lease.checkpoint or {}
-        proof = checkpoint.get("reply_proof")
+    _read_mention_intent = staticmethod(bili_reply_tasks.read_mention_intent)
 
-        def next_notice(reason=None):
-            remaining = checkpoint["notices"][1:]
-            result = {"notices": remaining} if remaining else {"status": "done"}
-            skips = checkpoint.get("skipped", {})
-            if reason:
-                skips = {**skips, reason: skips.get(reason, 0) + 1}
-            if skips:
-                result["skipped"] = skips
-            return ReadSlice(result, resume_after=0 if remaining else None)
+    _mention_may_read = bili_reply_tasks.mention_may_read
 
-        def rejection():
-            # The write claim checks the ledger atomically and cannot re-enter it.
-            if not (authorize() and self.store.authorizes_effect(lease) and service.policy_revision() == revision):
-                return "reply_not_authorized"
-            if proof is not None:
-                bot = os.getenv("FFA_BILI_BOT_UID")
-                candidate = proof["candidate"]
-                if candidate.get("trigger") == "owned_post_comment" and (
-                    not bot or proof.get("author") != bot or not candidate.get("comment_id")
-                    or candidate.get("thread_root") != candidate["comment_id"]
-                ):
-                    return "notification_unverified"
-                reason = mention_admission_rejection(self.runtime(), self.store.path.with_name("ffa-external-policy.db"),
-                                                     bot, proof)
-                if reason:
-                    return reason
-                if (checkpoint.get("mention_intent", {}).get("action") == "read"
-                        and not self._mention_may_read(proof)):
-                    return "reply_not_authorized"
-                if not service.target_allowed(proof["author"]):
-                    return "reply_not_authorized"
-            return None
+    _direct_video_context = bili_reply_tasks.direct_video_context
 
-        def allowed():
-            return rejection() is None
-
-        async def may_reply():
-            return await asyncio.to_thread(allowed)
-
-        if not await asyncio.to_thread(
-            lambda: authorize() and self.store.authorizes_effect(lease) and service.policy_revision() == revision
-        ):
-            return ReadSlice({"status": "revoked"})
-        if proof is not None and (reason := await asyncio.to_thread(rejection)):
-            return next_notice(reason)
-        if "notices" not in checkpoint:
-            delay = await asyncio.to_thread(self.store.account_reply_poll_delay, lease, seed["platform_account"])
-            if delay is None:
-                return ReadSlice({"status": "revoked"})
-            if delay:
-                return ReadSlice(checkpoint, resume_after=delay)
-            rows = await account_reply_notices()
-            rows = [row for row in rows if isinstance(row, dict) and type(row.get("time")) is int
-                    and row["time"] > seed["since"]]
-            return ReadSlice({"notices": rows}, resume_after=0) if rows else ReadSlice({"status": "empty"})
-        notices = checkpoint["notices"]
-        if proof is None:
-            proof = await verify_account_notice(notices[0])
-            if proof is None or proof["candidate"]["truncated"]:
-                return next_notice("notification_unverified")
-            if not await asyncio.to_thread(service.target_allowed, proof.get("author")):
-                return next_notice("reply_not_authorized")
-            await refresh_reply_actor(
-                self.runtime(), self.store.path.with_name("ffa-external-policy.db"), os.getenv("FFA_BILI_BOT_UID"),
-                proof, lambda: authorize() and self.store.authorizes_effect(lease) and service.policy_revision() == revision,
-            )
-            if reason := await asyncio.to_thread(rejection):
-                return next_notice(reason)
-            return ReadSlice({**checkpoint, "reply_proof": proof}, resume_after=0)
-        candidate = proof["candidate"]
-        if await asyncio.to_thread(service.reply_recorded, seed["principal"], proof["target"], candidate["comment_id"]):
-            return next_notice("reply_already_recorded")
-        if await asyncio.to_thread(service.revision) != revision:
-            return ReadSlice({**checkpoint, "reason": "reply_waiting_reconciliation"}, resume_after=45)
-        if checkpoint.get("reason") == "reply_waiting_reconciliation":
-            checkpoint = {key: value for key, value in checkpoint.items() if key != "reason"}
-        if (self.public_text is not None and "reply_text" in checkpoint and not checkpoint.get("chat_core_draft")):
-            return next_notice("reply_proposal_superseded")
-        coords = {name: proof[name] for name in ("oid", "comment_type")}
-        target = proof["target"]
-        intent = None
-        if candidate.get("trigger") == "verified_mention":
-            intent = self._read_mention_intent(checkpoint.get("mention_intent"), target)
-            if intent is None:
-                intent, reason = await self._classify_reply_mention(message, proof, may_reply)
-                if reason:
-                    return next_notice(reason)
-                updated = {key: value for key, value in checkpoint.items() if key not in {"reply_context", "reply_text"}}
-                return ReadSlice({**updated, "mention_intent": intent}, resume_after=0)
-        if "reply_context" not in checkpoint:
-            context = None
-            if intent and intent["action"] == "read":
-                context = await read_mention_context(target, proof, may_reply, intent=intent, coords=coords, allow_fetch=allowed)
-                if not await may_reply():
-                    return next_notice("reply_not_authorized")
-                if not context or not context.get("text"):
-                    return next_notice((context or {}).get("reason", "mention_evidence_unavailable"))
-            return ReadSlice({**checkpoint, "reply_context": context}, resume_after=0)
-        if checkpoint.get("reply_text") is None:
-            scope = SessionScope(session_scope.instance, session_scope.principal, session_scope.conversation,
-                                 lease.task_id + ":" + candidate["comment_id"])
-            material = {**candidate, "context": checkpoint["reply_context"]}
-            if intent == {"action": "ordinary"}:
-                material["mention_reply_mode"] = "ordinary"
-            if title := proof.get("public_title"):
-                material["public_title"] = title
-            run = getattr(self._public_writer(message), "suggest_reply", None)
-            text = await run(scope, material, may_reply) if callable(run) else None
-            if not await may_reply():
-                return next_notice("reply_not_authorized")
-            if not text:
-                return next_notice("reply_proposal_unavailable")
-            return ReadSlice(self._draft_checkpoint(checkpoint, reply_text=text), resume_after=0)
-        result = await service.submit_reply(message, seed["principal"], target, coords, proof,
-                                            checkpoint["reply_text"], revision, allowed)
-        if (result and result["state"] == "not_claimed" and await may_reply()
-                and await asyncio.to_thread(service.revision) != revision):
-            return ReadSlice({**checkpoint, "reason": "reply_waiting_reconciliation"}, resume_after=45)
-        return next_notice()
-
-    @staticmethod
-    def _read_mention_intent(value, target):
-        from fat_fish.external_platform.bili_reply_candidates import mention_intent
-
-        reference = bilibili_read.resolve(target) if isinstance(target, str) else None
-        if reference is not None and value == {"action": "ordinary"}:
-            return value
-        if reference is not None and isinstance(value, dict) and value.get("action") == "read":
-            return mention_intent(value, reference.kind)
-        return None
-
-    def _mention_may_read(self, proof):
-        from fat_fish.external_platform.bili_reply_candidates import mention_actor_allowed
-
-        return mention_actor_allowed(self.runtime(), self.store.path.with_name("ffa-external-policy.db"),
-                                     os.getenv("FFA_BILI_BOT_UID"), proof)
-
-    async def _classify_reply_mention(self, message, proof, authorize):
-        if not await authorize():
-            return None, "reply_not_authorized"
-        if not callable(self.mention_classifier):
-            return None, "mention_classification_unavailable"
-        try:
-            value = await self.mention_classifier(message, proof)
-        except (OSError, RuntimeError, TypeError, ValueError):
-            value = None
-        if not await authorize():
-            return None, "reply_not_authorized"
-        if value == {"action": "ignore"}:
-            return None, "mention_not_read_request"
-        intent = self._read_mention_intent(value, proof["target"])
-        if intent and intent["action"] == "read" and not await asyncio.to_thread(self._mention_may_read, proof):
-            return {"action": "ordinary"}, None
-        return (intent, None) if intent else (None, "mention_classification_unavailable")
+    _classify_reply_mention = bili_reply_tasks.classify_reply_mention
 
     def enqueue_due_exploration(self):
         bot = os.getenv("FFA_BILI_BOT_UID")
@@ -896,409 +735,25 @@ class OwnerReadTasks:
                 and config.get("bot") == bot and config.get("expires", 0) > self.store.clock()
                 and plan["config"].get("principal") == principal)
 
-    async def _explore_subtitle_parts(self, progress, authorize, *, owner_interest=False):
-        from fat_fish.integrations.bili_chat_video import read_video_subtitle_part
+    _explore_subtitle_parts = bili_exploration.explore_subtitle_parts
 
-        base = progress["base"]
-        collected = progress["collected"]
-        reference = bilibili_read.resolve(base["source"]["url"])
-        if reference is None or reference.kind != "video":
-            raise ValueError("Invalid subtitle source")
-        parts = base["metadata"]["parts"]
-        cooldown = False
-        if len(collected) < len(parts):
-            part = parts[len(collected)]
-            result = await read_video_subtitle_part(reference, part, account_reads=False, authorize=authorize,
-                                                    include_incomplete=True)
-            if not await authorize():
-                raise PermissionError("Exploration grant changed")
-            evidence = {"number": part["number"], "cid": part["cid"],
-                        "state": result["subtitle_read"]}
-            if result["subtitle_read"] == "complete":
-                track = result["subtitles"]
-                evidence.update(language=track["language"], start_seconds=track["coverage_start_seconds"],
-                                end_seconds=track["coverage_end_seconds"], text=result["text"])
-                if collected_at := track.get("collected_at"):
-                    evidence["collected_at"] = collected_at
-            elif track := result.get("subtitles"):
-                evidence["text"] = "\n".join(cue["text"] for cue in track["sample"][:12])[:700]
-            collected = [*collected, evidence]
-            cooldown = result["subtitle_read"] == "cooldown"
-            if not cooldown:
-                return ReadSlice({"subtitle_parts_pending": {"base": base, "collected": collected}}, resume_after=0)
-        else:
-            current = json.loads(await bilibili_read.read_target(reference.url, public_only=True))
-            if not await authorize():
-                raise PermissionError("Exploration grant changed")
-            fields = ("aid", "parts", "part_count", "duration_seconds")
-            if (current.get("source") != base["source"] or current.get("authentication") != "anonymous"
-                    or any(current.get("metadata", {}).get(field) != base["metadata"][field] for field in fields)):
-                return ReadSlice({"source": base["source"], "status": "unavailable",
-                                  "subtitle_read": "source_unverified"}, failed=True)
+    _explore_public_context = bili_exploration.explore_public_context
 
-        read_parts = [{name: value for name, value in part.items() if name != "text"} for part in collected]
-        if cooldown:
-            if owner_interest:
-                return ReadSlice({"source": base["source"], "status": "paused", "reason": "B 站暂时限制了读取。"})
-            read_parts.extend({"number": part["number"], "cid": part["cid"], "state": "not_attempted"}
-                              for part in parts[len(collected):])
-        document = {**base, "origin": "bot_exploration", "subtitle_parts": read_parts, "text": "",
-                    "subtitle_read": "incomplete",
-                    "coverage": "仅依据下列分 P 的已取得公开字幕。未核验画面、音频、评论或弹幕。"}
-        included = 0
-        for part, projected in zip(collected, read_parts):
-            if part["state"] != "complete":
-                continue
-            text = f'{document["text"]}\nP{part["number"]}：\n{part["text"]}'.lstrip()
-            if len(json.dumps({**document, "text": text}, ensure_ascii=False, allow_nan=False)) > 11_800:
-                projected["state"] = "over_summary_budget"
-                continue
-            document["text"] = text
-            included += 1
-        if included == len(parts):
-            document.update(status="complete", subtitle_read="complete", reading_mode="public_subtitles",
-                            coverage=f"完成全部 {included} 个分 P 的公开字幕阅读。未核验画面、音频、评论或弹幕。")
-        elif not cooldown:
-            if not document["text"]:
-                document["text"] = "\n".join(part.get("text", "") for part in collected)[:900]
-            return ReadSlice({"context_evidence": document}, resume_after=0)
-        return ReadSlice({"summary_evidence": document}, resume_after=0)
+    _explore_slice = bili_exploration.explore_slice
 
-    async def _explore_public_context(self, checkpoint, authorize, *, owner_interest=False):
-        from fat_fish.external_platform.bili_media import read_video_frames
-        from fat_fish.integrations.bili_chat_video import focused_video_read
-        from fat_fish.memory.experience import sensitive_information
+    _private_exploration_allowed = bili_exploration.private_exploration_allowed
 
-        evidence = dict(checkpoint["context_evidence"])
-        source = evidence.get("source", {})
-        reference = bilibili_read.resolve(source.get("url") or "")
-        metadata = evidence.get("metadata", {})
-        if (reference is None or reference.kind != "video" or source.get("native_id") != reference.native_id
-                or evidence.get("authentication") != "anonymous" or not metadata.get("aid")):
-            return ReadSlice({"status": "unavailable", "reason": "exploration_evidence_unavailable"}, failed=True)
+    _compact_exploration = staticmethod(bili_exploration.compact_exploration)
 
-        for field in ("comments", "danmaku"):
-            if field in evidence:
-                continue
-            snapshot = json.loads(await focused_video_read(
-                reference.url, {field}, 1, account_reads=False, authorize=authorize, preloaded=evidence, expanded=True,
-            ))
-            if not await authorize():
-                raise PermissionError("Exploration grant changed")
-            sample = snapshot.get(field, {})
-            if snapshot.get("read_throttled") or sample.get("status") == "blocked":
-                return ReadSlice({"source": source, "status": "unavailable", "reason": "exploration_platform_restricted"},
-                                 failed=True)
-            items = []
-            seen = set()
-            for row in sample.get("items", ()):
-                text = row["text"].strip()
-                if not text or text in seen or sensitive_information(text):
-                    continue
-                seen.add(text)
-                item = {"text": text[:95]}
-                if field == "danmaku":
-                    item["time_seconds"] = row["time_seconds"]
-                items.append(item)
-            evidence[field] = {"status": sample.get("status"), "items": items}
-            return ReadSlice({"context_evidence": evidence}, resume_after=0)
+    _summary_material = staticmethod(bili_exploration.summary_material)
 
-        first_part = next((part for part in metadata.get("parts", ()) if part.get("number") == 1), None)
-        if "local_media" not in evidence and first_part is not None:
-            snapshot = json.loads(await focused_video_read(
-                reference.url, {"frames", "audio"}, 1, account_reads=True, authorize=authorize, preloaded=evidence,
-            ))
-            if snapshot.get("read_throttled"):
-                return ReadSlice({"source": source, "status": "unavailable", "reason": "exploration_platform_restricted"},
-                                 failed=True)
-            if snapshot.get("frames", {}).get("status") == "requires_queued_analysis":
-                if not await authorize():
-                    raise PermissionError("Exploration grant changed")
-                media = await read_video_frames(
-                    reference.url, cid=first_part["cid"], duration=first_part["duration_seconds"], include_audio=True,
-                    public_workspace=self.store.path.parent.resolve() / "ffa-public-exploration",
-                )
-                if not await authorize():
-                    raise PermissionError("Exploration grant changed")
-                audio = media.get("audio", {})
-                evidence["local_media"] = {"status": media.get("status"), "frame_seconds": media.get("requested_sample_seconds"),
-                                           "audio_signal": audio.get("status")}
-                return ReadSlice({"context_evidence": evidence}, resume_after=0)
+    _summarize_segments = staticmethod(bili_exploration.summarize_segments)
 
-        description = evidence.get("description") or ""
-        if not isinstance(description, str) or sensitive_information(description):
-            description = ""
-        description = description.strip()[:500]
-        title = metadata.get("title")
-        title_available = (owner_interest and isinstance(title, str) and title.strip()
-                           and not sensitive_information(title))
-        if not (title_available or description or evidence.get("text")
-                or any(evidence[name]["items"] for name in ("comments", "danmaku"))):
-            return ReadSlice({"source": source, "status": "unavailable", "reason": "exploration_evidence_unavailable"},
-                             failed=True)
-        projected = {key: evidence[key] for key in ("collected_at", "subtitle_read", "comments", "danmaku", "local_media")
-                     if key in evidence}
-        projected.update(source=source, metadata={key: metadata[key] for key in ("title", "author", "duration_seconds")
-                                                  if key in metadata},
-                         description=description, text=evidence.get("text", "")[:900], status="partial",
-                         origin="bot_exploration", authentication="anonymous", reading_mode="public_context_sample",
-                         coverage="仅使用实际取得的公开标题、简介、部分字幕和互动样本。讨论反映观众观点，不能当成画面或声音。"
-                                  "本地抽帧和音频信号只证明取样，不代表理解画面、听懂声音或完整阅读。")
-        progress = {"summary_evidence": projected}
-        if owner_interest and first_part is not None:
-            progress["recommendation_subtitle_part"] = {
-                key: first_part[key] for key in ("number", "cid", "duration_seconds") if key in first_part
-            }
-        return ReadSlice(progress, resume_after=0)
+    _filter_exploration_candidates = bili_exploration.filter_exploration_candidates
 
-    async def _explore_slice(self, lease, scope, authorize):
-        plan = lease.payload["exploration"]
-        checkpoint = lease.checkpoint or {}
-        owner_interest = plan.get("kind") == "owner"
-        if not await authorize():
-            raise PermissionError("Exploration grant changed")
-        if "batch_selection" in checkpoint:
-            if not await asyncio.to_thread(self.store.submit_exploration_items, lease, checkpoint["batch_selection"]):
-                raise PermissionError("Exploration lease changed")
-            return ReadSlice({"batch_wait": True}, resume_after=5)
-        if checkpoint.get("batch_wait"):
-            outcomes = await asyncio.to_thread(self.store.exploration_item_results, lease.task_id)
-            if any(state in {"queued", "leased", "cancelling"} for state, _ in outcomes):
-                return ReadSlice(checkpoint, resume_after=5)
-            return ReadSlice({"status": "batch_complete", "attempted": len(outcomes),
-                              "recommendation_review": bool(plan.get("deliver_on_complete")),
-                              "items": [item for state, item in outcomes
-                                        if state == "succeeded" and item.get("status") in {"complete", "partial"}]})
-        if "subtitle_parts_pending" in checkpoint:
-            return await self._explore_subtitle_parts(checkpoint["subtitle_parts_pending"], authorize,
-                                                      owner_interest=owner_interest)
-        if "context_evidence" in checkpoint:
-            return await self._explore_public_context(checkpoint, authorize, owner_interest=owner_interest)
-        selection = checkpoint.get("selection") or plan.get("seed") or plan.get("batch_target")
-        if selection:
-            reference = bilibili_read.resolve(selection)
-            if reference is None or reference.kind not in {"video", "dynamic"}:
-                raise ValueError("Invalid selected candidate")
-            if plan.get("batch_parent"):
-                try:
-                    await asyncio.to_thread(bilibili_read._check_bili_cooldown)
-                except bilibili_read.BiliTrafficPaused:
-                    return ReadSlice({"status": "paused", "reason": "B 站暂时限制了读取。"})
-            principal = lease.payload.get("principal")
-            if await asyncio.to_thread(self.store.exploration_source_seen, plan["bot"], principal,
-                                       reference.url, task=lease.task_id):
-                return ReadSlice({"status": "skipped", "reason": "source_already_explored"})
-            if owner_interest:
-                seen = await asyncio.to_thread(self.store.recommendation_exclusions, principal)
-                if reference.url in seen:
-                    return ReadSlice({"status": "skipped", "reason": "already_recommended"})
-            if reference.kind == "video":
-                try:
-                    views = await read_video_play_count(reference.url)
-                except bilibili_read.BiliTrafficPaused:
-                    return ReadSlice({"status": "paused", "reason": "exploration_platform_restricted"})
-                if not await authorize():
-                    raise PermissionError("Exploration grant changed")
-                if views is None:
-                    return ReadSlice({"status": "skipped", "reason": "video_views_unavailable"})
-                if views < MIN_EXPLORATION_VIDEO_VIEWS:
-                    return ReadSlice({"status": "skipped", "reason": "video_views_too_low"})
-            if not await asyncio.to_thread(
-                self.store.reserve_exploration_source, plan["bot"], reference.url, lease.task_id, principal=principal
-            ):
-                return ReadSlice({"status": "skipped", "reason": "source_already_explored"})
-            no_public_track = checkpoint.get("no_public_track") or plan.get("no_public_track")
-            if reference.kind == "video" and not no_public_track:
-                from fat_fish.integrations.bili_chat_video import video_overview
+    _owner_candidate_slice = bili_exploration.owner_candidate_slice
 
-                evidence, _ = await video_overview(reference.url, account_reads=False, authorize=authorize)
-            else:
-                evidence = json.loads(await bilibili_read.read_target(reference.url, include_comments=True,
-                                                                     public_only=True))
-            if not await authorize():
-                raise PermissionError("Exploration grant changed")
-            if evidence.get("status") in {"partial", "complete"} and permits_summary_evidence(evidence):
-                if owner_interest and evidence.get("subtitle_read") == "cooldown":
-                    return ReadSlice({"source": evidence["source"], "status": "paused", "reason": "B 站暂时限制了读取。"})
-                if reference.kind == "video" and evidence.get("subtitle_read") == "sequential":
-                    return ReadSlice({"subtitle_parts_pending": {"base": evidence, "collected": []}}, resume_after=0)
-                if (reference.kind == "video" and evidence["status"] == "partial" and evidence.get("metadata", {}).get("aid")
-                        and evidence.get("subtitle_read") not in {"cooldown", "source_unverified"}):
-                    return ReadSlice({"context_evidence": evidence}, resume_after=0)
-                return ReadSlice({"summary_evidence": {**evidence, "origin": "bot_exploration"}}, resume_after=0)
-            return ReadSlice(evidence, failed=True)
-        if owner_interest:
-            return await self._owner_candidate_slice(lease, checkpoint, authorize)
-        if "candidates" in checkpoint:
-            shortlist = min(plan.get("videos_per_run", DEFAULT_EXPLORATION_VIDEOS), MAX_EXPLORATION_VIDEOS)
-            items = [item for item in checkpoint["candidates"] if within_exploration_read_budget(item)][
-                :shortlist]
-            if not items:
-                return ReadSlice({"status": "skipped", "reason": "candidates_exceed_read_budget"})
-            probes = checkpoint.get("subtitle_probes", [])
-            outcome = await bilibili_read.probe_public_video_subtitles(items[len(probes)]["url"])
-            if not await authorize():
-                raise PermissionError("Exploration grant changed")
-            if outcome == "blocked":
-                return ReadSlice({"status": "unavailable", "reason": "subtitle_catalog_blocked"}, failed=True)
-            probes = [*probes, outcome if outcome in {"listed", "empty", "over_budget"} else "unavailable"]
-            if len(probes) < len(items):
-                return ReadSlice({"candidates": items, "subtitle_probes": probes}, resume_after=0)
-            readable = [item if outcome == "listed" else {**item, "subtitle_catalog": "empty"}
-                        for item, outcome in zip(items, probes) if outcome in {"listed", "empty"}]
-            if readable:
-                return ReadSlice({"readable_candidates": readable}, resume_after=0)
-            if "unavailable" in probes:
-                return ReadSlice({"status": "unavailable", "reason": "subtitle_catalog_unavailable"}, failed=True)
-            return ReadSlice({"status": "skipped", "reason": "candidates_exceed_read_budget"})
-        if "readable_candidates" in checkpoint:
-            items = checkpoint["readable_candidates"]
-            maximum = min(len(items), plan.get("videos_per_run", 1))
-            choose_many = getattr(self.summarizer, "choose_many", None)
-            if maximum > 1 and callable(choose_many):
-                choice = await choose_many(scope, plan["topic"], items, maximum, authorize)
-                if not await authorize():
-                    raise PermissionError("Exploration grant changed")
-                if not isinstance(choice, CandidateBatchChoice):
-                    return ReadSlice({"status": "unavailable", "reason": "runtime_unavailable"}, failed=True)
-                if choice.reason:
-                    failed = choice.reason in {"runtime_unavailable", "invalid_candidates"}
-                    return ReadSlice({"status": "unavailable" if failed else "skipped", "reason": choice.reason},
-                                     failed=failed)
-                catalog = {row["url"]: row.get("subtitle_catalog") == "empty" for row in items}
-                if (not 1 <= len(choice.urls) <= maximum or len(set(choice.urls)) != len(choice.urls)
-                        or any(url not in catalog for url in choice.urls)):
-                    return ReadSlice({"status": "skipped", "reason": "invalid_choice"})
-                if len(choice.urls) == 1:
-                    target = choice.urls[0]
-                    return ReadSlice({"selection": target, "no_public_track": catalog[target]}, resume_after=0)
-                return ReadSlice({"batch_selection": [[url, catalog[url]] for url in choice.urls]}, resume_after=0)
-            if not callable(getattr(self.summarizer, "choose", None)):
-                return ReadSlice({"status": "unavailable", "reason": "runtime_unavailable"}, failed=True)
-            choice = await self.summarizer.choose(scope, plan["topic"], items, authorize)
-            if not await authorize():
-                raise PermissionError("Exploration grant changed")
-            if choice is None:
-                choice = CandidateChoice(reason="runtime_unavailable")
-            if isinstance(choice, CandidateChoice) and choice.reason is not None:
-                failed = choice.reason in {"runtime_unavailable", "invalid_candidates"}
-                return ReadSlice({"status": "unavailable" if failed else "skipped", "reason": choice.reason},
-                                 failed=failed)
-            selection = choice.url if isinstance(choice, CandidateChoice) else choice
-            if not isinstance(selection, str) or all(row["url"] != selection for row in items):
-                return ReadSlice({"status": "skipped", "reason": "invalid_choice"})
-            if any(item["url"] == selection and item.get("subtitle_catalog") == "empty" for item in items):
-                return ReadSlice({"selection": selection, "no_public_track": True}, resume_after=0)
-            return ReadSlice({"selection": selection}, resume_after=0)
-        seen = await asyncio.to_thread(self.store.completed_exploration_videos, plan["bot"])
-        result = await discover_videos(plan["topic"], seen)
-        if not await authorize():
-            raise PermissionError("Exploration grant changed")
-        if not result.get("items"):
-            return ReadSlice(result, failed=result.get("status") == "unavailable")
-        items = await self._filter_exploration_candidates(lease, result["items"])
-        if not items:
-            return ReadSlice({"status": "skipped", "reason": "no_new_candidate"})
-        return ReadSlice({"candidates": items}, resume_after=0)
-
-    async def _filter_exploration_candidates(self, lease, items):
-        bot = lease.payload["exploration"]["bot"]
-        principal = lease.payload.get("principal")
-        candidates = [
-            (item, reference.url)
-            for item in items
-            if (type(views := item.get("views")) is not int or views >= MIN_EXPLORATION_VIDEO_VIEWS)
-            and (reference := bilibili_read.resolve(item["url"]))
-        ]
-        seen = await asyncio.to_thread(self.store.exploration_seen_sources, bot, principal,
-                                       tuple(url for _, url in candidates))
-        return [item for item, url in candidates if url not in seen]
-
-    async def _owner_candidate_slice(self, lease, checkpoint, authorize):
-        plan = lease.payload["exploration"]
-        limit = min(plan.get("videos_per_run", DEFAULT_EXPLORATION_VIDEOS), MAX_EXPLORATION_VIDEOS)
-        if "candidates" in checkpoint or "readable_candidates" in checkpoint:
-            lanes = [(plan["topic"], checkpoint.get("candidates", checkpoint.get("readable_candidates", ())))]
-        else:
-            topics = (plan.get("topics") or [plan["topic"]])[:limit]
-            lanes = checkpoint.get("topic_candidates", [])
-            if len(lanes) < len(topics):
-                topic = topics[len(lanes)]
-                result = await search_videos(topic)
-                if not await authorize():
-                    raise PermissionError("Exploration grant changed")
-                if result.get("status") == "unavailable":
-                    return ReadSlice(result, failed=True)
-                lanes = [*lanes, [topic, result.get("items", [])]]
-                if len(lanes) < len(topics):
-                    return ReadSlice({"topic_candidates": lanes}, resume_after=0)
-        seen = await asyncio.to_thread(self.store.recommendation_exclusions, lease.payload["principal"])
-        candidates = {}
-        remaining = deque()
-        for topic, items in lanes:
-            eligible = await self._filter_exploration_candidates(lease, items)
-            remaining.append((topic, iter(eligible)))
-        while remaining and len(candidates) < limit:
-            topic, items = remaining.popleft()
-            for item in items:
-                ref = bilibili_read.resolve(item["url"])
-                if ref is None or ref.kind != "video" or ref.url in seen or ref.url in candidates:
-                    continue
-                candidates[ref.url] = (item.get("subtitle_catalog") == "empty", topic)
-                remaining.append((topic, items))
-                break
-        if not candidates:
-            return ReadSlice({"status": "skipped", "reason": "no_new_candidate"})
-        return ReadSlice({"batch_selection": [[target, *detail] for target, detail in candidates.items()]},
-                         resume_after=0)
-
-    @staticmethod
-    async def _read_private_recommendation_subtitles(target, public, part, authorize):
-        from fat_fish.integrations.bili_chat_video import read_video_subtitle_part, video_overview
-        from fat_fish.memory.experience import sensitive_information
-
-        reference = bilibili_read.resolve(target)
-        if reference is None or reference.kind != "video" or reference.url != target:
-            return None
-        try:
-            async with asyncio.timeout(25):
-                if part:
-                    reading = await read_video_subtitle_part(
-                        reference, part, account_reads=True, authorize=authorize, include_incomplete=True,
-                        public_attempt={"subtitle_read": public.get("subtitle_read", "unavailable")},
-                    )
-                    if reading.get("authentication") != "verified_bot":
-                        return None
-                    track = reading.get("subtitles")
-                else:
-                    document, _ = await video_overview(target, account_reads=True, authorize=authorize, public=public)
-                    source = document.get("source")
-                    if (document.get("authentication") != "verified_bot"
-                            or document.get("status") not in {"partial", "complete"}
-                            or not isinstance(source, dict) or source.get("url") != target
-                            or source.get("native_id") != reference.native_id or source.get("kind") != "video"):
-                        return None
-                    track = document.get("subtitles")
-        except (OSError, ValueError):
-            return None
-        if not isinstance(track, dict) or not isinstance(track.get("sample"), list):
-            return None
-        lines = []
-        for cue in track["sample"][:400]:
-            raw = cue.get("text") if isinstance(cue, dict) else None
-            if isinstance(raw, str) and raw.strip() and not sensitive_information(raw):
-                lines.append(" ".join(raw.split())[:100])
-        excerpt = "\n".join(lines)
-        if len(lines) > PRIVATE_RECOMMENDATION_SUBTITLE_LINES or len(excerpt) > PRIVATE_RECOMMENDATION_SUBTITLE_CHARS:
-            # Keep every cue for short videos. Sample longer tracks across their timeline,
-            # with adjacent cues so the model can follow each scene's dialogue.
-            groups = 6
-            group_size = min((len(lines) + groups - 1) // groups, PRIVATE_RECOMMENDATION_SUBTITLE_LINES // groups)
-            starts = [index * (len(lines) - group_size) // (groups - 1) for index in range(groups)]
-            indexes = sorted({index for start in starts for index in range(start, start + group_size)})
-            line_budget = min(100, (PRIVATE_RECOMMENDATION_SUBTITLE_CHARS + 1) // len(indexes) - 1)
-            excerpt = "\n".join(lines[index][:line_budget] for index in indexes)
-        return ({"subtitles": excerpt, "basis": "肥鱼助手登录后取得的首分 P 字幕片段"} if excerpt else None)
+    _read_private_recommendation_subtitles = staticmethod(bili_exploration.read_private_recommendation_subtitles)
 
     def recoverable_discovery_replies(self):
         for task, namespace, seed in self.store.pending_discovery_replies():
@@ -1316,195 +771,11 @@ class OwnerReadTasks:
             priority=priority, expires=self.store.clock() + 1800, discovery_origin=discovery_origin,
         )
 
-    async def _autonomous_reply_slice(self, lease, message, scope, authorize):
-        from fat_fish.external_platform.bili_reply_candidates import (
-            mention_admission_rejection, read_mention_context, read_reply_candidates, refresh_reply_actor,
-            verified_public_reply_source,
-        )
+    _autonomous_reply_slice = bili_reply_tasks.autonomous_reply_slice
 
-        seed = lease.payload
-        revision = seed["reply_auto_revision"]
-        watch = seed.get("reply_watch")
-        service = self.autonomous_comments
-        run = getattr(self._public_writer(message), "suggest_reply", None)
-        checkpoint = lease.checkpoint or {}
-        active_proof = checkpoint.get("proof")
-        policy_db = self.store.path.with_name("ffa-external-policy.db")
+    _engagement_revisions = bili_engagement.engagement_revisions
 
-        def peer_rejection(proof):
-            return mention_admission_rejection(self.runtime(), policy_db, os.getenv("FFA_BILI_BOT_UID"), proof)
-
-        def allowed_target(proof):
-            return (proof["candidate"].get("trigger") != "verified_mention"
-                    or service.target_allowed(proof.get("author")))
-
-        def allowed():
-            if not (authorize() and self.store.authorizes_effect(lease) and watch is None):
-                return False
-            if active_proof is None:
-                return True
-            target = active_proof.get("target")
-            return (peer_rejection(active_proof) is None
-                    and (checkpoint.get("mention_intent", {}).get("action") != "read"
-                         or self._mention_may_read(active_proof))
-                    and (target is None or (target == seed["target"] and allowed_target(active_proof))))
-
-        async def may_reply():
-            return (service is not None and await asyncio.to_thread(allowed) and
-                    await asyncio.to_thread(service.revision) == revision)
-
-        if not callable(run) or not await may_reply():
-            return ReadSlice({"status": "revoked"})
-        coords = seed["reply_candidates"]
-        intent = None
-        candidate = active_proof["candidate"] if active_proof is not None else None
-        if candidate is not None and candidate.get("trigger") == "verified_mention":
-            if active_proof.get("target") == seed["target"]:
-                intent = self._read_mention_intent(checkpoint.get("mention_intent"), seed["target"])
-            if intent is None:
-                if active_proof.get("target") is None:
-                    source = await verified_public_reply_source(seed["target"], **coords)
-                    if source is None:
-                        return ReadSlice({"status": "skipped", "reason": "mention_target_unverified"})
-                    active_proof = {**active_proof, **source}
-                intent, reason = await self._classify_reply_mention(message, active_proof, may_reply)
-                if reason:
-                    return ReadSlice({"status": "skipped", "reason": reason})
-                return ReadSlice({"proof": active_proof, "mention_intent": intent}, resume_after=0)
-        if "proposal" in checkpoint:
-            if self.public_text is not None and not checkpoint.get("chat_core_draft"):
-                return ReadSlice({"status": "skipped", "reason": "reply_proposal_superseded"})
-            result = await service.submit_reply(message, seed["principal"], seed["target"], coords,
-                                                checkpoint["proof"], checkpoint["proposal"], revision, allowed)
-            return ReadSlice(result)
-        if candidate is not None:
-            if intent and intent["action"] == "read":
-                if "mention_context" not in checkpoint:
-                    context = await read_mention_context(seed["target"], active_proof, may_reply,
-                                                         intent=intent, coords=coords, allow_fetch=allowed)
-                    if context is None or not await may_reply():
-                        return ReadSlice({"status": "skipped", "reason": "mention_evidence_unavailable"})
-                    if not context.get("text"):
-                        return ReadSlice({"status": "skipped", **context})
-                    return ReadSlice({**checkpoint, "mention_context": context}, resume_after=0)
-                candidate = {**candidate, "context": checkpoint["mention_context"]}
-            elif intent == {"action": "ordinary"}:
-                candidate = {**candidate, "mention_reply_mode": "ordinary"}
-            proposal = await run(scope, candidate, may_reply)
-            if not proposal or not await may_reply():
-                return ReadSlice({"status": "skipped"})
-            return ReadSlice(self._draft_checkpoint(checkpoint, proposal=proposal), resume_after=0)
-        if watch is not None and not await asyncio.to_thread(
-            self.store.start_reply_watch_poll, lease, watch["bot"], watch["revision"],
-        ):
-            return ReadSlice({"status": "revoked"})
-        if not await may_reply():
-            return ReadSlice({"status": "revoked"})
-        observed = await read_reply_candidates(seed["target"], **coords, include_proof=True)
-        if not await may_reply():
-            return ReadSlice({"status": "revoked"})
-        skipped = {}
-        for proof in observed.get("proofs", ()):
-            candidate = proof["candidate"]
-            if candidate["truncated"]:
-                continue
-            await refresh_reply_actor(self.runtime(), policy_db, os.getenv("FFA_BILI_BOT_UID"), proof, allowed)
-            if reason := await asyncio.to_thread(peer_rejection, proof):
-                skipped[reason] = skipped.get(reason, 0) + 1
-                continue
-            if candidate.get("trigger") == "verified_mention":
-                source = await verified_public_reply_source(seed["target"], **coords)
-                if not await may_reply():
-                    return ReadSlice({"status": "revoked"})
-                if source is None:
-                    skipped["mention_target_unverified"] = skipped.get("mention_target_unverified", 0) + 1
-                    continue
-                proof = {**proof, **source}
-                if not await asyncio.to_thread(allowed_target, proof):
-                    skipped["reply_not_authorized"] = skipped.get("reply_not_authorized", 0) + 1
-                    continue
-            if watch is not None and (candidate["published_at"] <= watch["since"] or
-                    not await asyncio.to_thread(self.store.remember_watch_candidate, lease, watch["bot"],
-                                                seed["target"], candidate["comment_id"])):
-                continue
-            return ReadSlice({"proof": proof}, resume_after=0)
-        status = "skipped" if observed["status"] == "sampled" else observed["status"]
-        return ReadSlice({"status": status, **({"skipped": skipped} if skipped else {})}, failed=status == "unavailable")
-
-    def _engagement_revisions(self, owner, evidence):
-        from fat_fish.external_platform.autonomous_comments import public_video_commentable
-
-        options = {}
-        if (self.card_indexed is not None and self.autonomous_comments is not None
-                and not self.autonomous_comments.target_allowed(evidence.get("metadata", {}).get("author_id"))):
-            return options
-        if self.autonomous_likes is not None:
-            revision = self.autonomous_likes.revision(owner, evidence)
-            if revision is not None:
-                options["like"] = revision
-        if self.autonomous_favorites is not None:
-            revision = self.autonomous_favorites.revision(owner, evidence)
-            if revision is not None:
-                options["favorite"] = revision
-        coords = evidence.get("metadata", {}).get("comment_target") or {}
-        if self.autonomous_comments is not None and (
-                (coords.get("oid") and coords.get("type") in {11, 17}) or public_video_commentable(evidence)):
-            revision = self.autonomous_comments.revision()
-            if revision is not None:
-                options["comment"] = revision
-        return options
-
-    async def _engagement_slice(self, lease, message, scope, authorize):
-        seed = lease.payload
-        checkpoint = lease.checkpoint
-        evidence = checkpoint["engagement_evidence"]
-        allowed = checkpoint["engagement_revisions"]
-        owner = seed["principal"]
-
-        def live():
-            return authorize() and self.store.authorizes_effect(lease)
-
-        async def current_actions():
-            if not await asyncio.to_thread(live):
-                return {}
-            if self.card_indexed is not None and not await self.card_indexed(
-                message, owner, evidence["source"]["url"], checkpoint.get("engagement_card"), exploration=True,
-            ):
-                return {}
-            current = await asyncio.to_thread(self._engagement_revisions, owner, evidence)
-            return {name: revision for name, revision in allowed.items() if current.get(name) == revision}
-
-        if not (permitted := await current_actions()):
-            return ReadSlice({**evidence, "interaction": {"state": "revoked"}})
-        if proposal := checkpoint.get("engagement_proposal"):
-            if self.public_text is not None and not checkpoint.get("chat_core_draft"):
-                return ReadSlice({**evidence, "interaction": {"state": "proposal_superseded"}})
-            action = proposal["action"]
-            if action not in permitted:
-                return ReadSlice({**evidence, "interaction": {"state": "revoked"}})
-            revision = permitted[action]
-            if action in {"like", "favorite"}:
-                service = self.autonomous_likes if action == "like" else self.autonomous_favorites
-                outcome = await service.submit(owner, lease.task_id, evidence, proposal["text"], revision, live)
-                result = {**outcome, "state": outcome["status"]}
-                result.pop("status")
-            else:
-                result = await self.autonomous_comments.submit(message, owner, lease.task_id, evidence, proposal["text"],
-                                                               revision, live)
-            return ReadSlice({**evidence, "interaction": {"action": action, **result}})
-        run = getattr(self._public_writer(message), "suggest_engagement", None)
-        if not callable(run):
-            return ReadSlice({**evidence, "interaction": {"state": "skipped"}})
-
-        async def may_propose():
-            return bool(await current_actions())
-
-        proposal = await run(scope, evidence, seed["exploration"]["topic"], tuple(permitted), may_propose)
-        if (not isinstance(proposal, dict) or set(proposal) != {"action", "text"}
-                or not isinstance(proposal["action"], str) or proposal["action"] not in permitted
-                or not isinstance(proposal["text"], str) or proposal["action"] not in await current_actions()):
-            return ReadSlice({**evidence, "interaction": {"state": "skipped"}})
-        return ReadSlice(self._draft_checkpoint(checkpoint, engagement_proposal=proposal), resume_after=0)
+    _engagement_slice = bili_engagement.engagement_slice
 
     async def _slice(self, lease):
         seed = lease.payload
@@ -1632,141 +903,9 @@ class OwnerReadTasks:
                                            comment_proposal=proposal)
             return ReadSlice(draft, resume_after=0)
         if lease.checkpoint and "experience_evidence" in lease.checkpoint:
-            evidence = lease.checkpoint["experience_evidence"]
-            outcome = (await self.memory_handoff(message, seed["principal"], lease.task_id, evidence, can_read)
-                       if self.memory_handoff is not None else "disabled")
-            if not await can_read():
-                raise PermissionError("Exploration memory grant changed")
-            evidence = {**evidence, "experience": outcome}
-            if outcome in {"accepted", "duplicate"}:
-                if not plan or plan.get("kind") != "owner":
-                    await self._learn_from_reading(evidence, read_granted)
-            if evidence.get("authentication") == "anonymous":
-                target = evidence.get("source", {}).get("url")
-                if (outcome in {"accepted", "duplicate"} and target and self.card_indexed is not None
-                        and self.autonomous_comments is not None
-                        and await asyncio.to_thread(self.autonomous_comments.target_allowed,
-                                                    evidence.get("metadata", {}).get("author_id"))):
-                    revision = await asyncio.to_thread(self.autonomous_comments.revision)
-                    if revision is not None:
-                        card = sha256(key("bot-exploration", lease.task_id, target).encode()).hexdigest()
-                        return ReadSlice({"card_comment": card, "suggest_comment": evidence,
-                                          "revision": revision}, resume_after=0)
-                if (self.card_indexed is not None and outcome in {"accepted", "duplicate"} and target
-                        and callable(getattr(public_writer, "suggest_engagement", None))):
-                    actions = await asyncio.to_thread(self._engagement_revisions, seed["principal"], evidence)
-                    actions.pop("comment", None)
-                    if actions:
-                        card = sha256(key("bot-exploration", lease.task_id, target).encode()).hexdigest()
-                        return ReadSlice({"engagement_evidence": evidence, "engagement_revisions": actions,
-                                          "engagement_card": card}, resume_after=0)
-                if self.card_indexed is None and callable(getattr(public_writer, "suggest_engagement", None)):
-                    actions = await asyncio.to_thread(self._engagement_revisions, seed["principal"], evidence)
-                    if actions:
-                        return ReadSlice({"engagement_evidence": evidence, "engagement_revisions": actions},
-                                         resume_after=0)
-                elif self.card_indexed is None and self.autonomous_comments is not None:
-                    revision = await asyncio.to_thread(self.autonomous_comments.revision)
-                    if revision is not None:
-                        return ReadSlice({"suggest_comment": evidence, "revision": revision}, resume_after=0)
-            return ReadSlice(evidence)
+            return await bili_exploration.finish_experience(self, lease, message, read_granted, can_read, public_writer)
         if "summary_evidence" in checkpoint or "recommendation_evidence" in checkpoint:
-            if "recommendation_evidence" in checkpoint:
-                evidence = checkpoint["recommendation_evidence"]
-                if (plan and plan.get("kind") == "owner" and plan.get("deliver_on_complete")
-                        and self.recommendations is not None
-                        and await asyncio.to_thread(self.store.authorizes_effect, lease)):
-                    render = getattr(public_writer, "suggest_recommendation", None) if self.public_text is not None else None
-                    if callable(render) and "recommendation_draft" not in checkpoint:
-                        from fat_fish.tasks.recommendations import _fresh_video_candidate
-
-                        candidate = _fresh_video_candidate(evidence)
-                        if candidate is not None:
-                            plans = await asyncio.to_thread(self.store.recommendation_plans, seed["principal"])
-                            delivery = plans.get(seed["principal"])
-                            private = delivery is not None and delivery["config"].get("channel", "here") in {
-                                "here", "qq", "lark", "bilibili_dm",
-                            }
-
-                            def private_delivery_current():
-                                active = self.store.recommendation_plans(seed["principal"]).get(seed["principal"])
-                                return (active == delivery and active["config"].get("bot") == plan["bot"]
-                                        and active["config"].get("expires", 0) > self.store.clock()
-                                        and self.store.authorizes_effect(lease))
-
-                            async def can_render():
-                                return await can_read() and (
-                                    not private or await asyncio.to_thread(private_delivery_current)
-                                )
-
-                            if not await can_render():
-                                raise PermissionError("Recommendation grant changed")
-                            private_options = {}
-                            if private and evidence.get("status") == "partial":
-                                excerpt = await self._read_private_recommendation_subtitles(
-                                    candidate["target"], evidence, checkpoint.get("recommendation_subtitle_part"), can_render,
-                                )
-                                if not await can_render():
-                                    raise PermissionError("Private recommendation grant changed")
-                                if excerpt:
-                                    private_options["private_evidence"] = excerpt
-                            draft = await render(session_scope, candidate, can_render, private=private, **private_options)
-                            if not await can_render():
-                                raise PermissionError("Owner external read grant changed")
-                            return ReadSlice({**checkpoint, "recommendation_draft": draft,
-                                              "private_persona_plan_revision": delivery["revision"] if private and draft else None},
-                                             resume_after=0)
-                    draft = checkpoint.get("recommendation_draft") or checkpoint.get("prepared_recommendation_intro")
-                    queued = await asyncio.to_thread(self.recommendations.enqueue_exploration_candidate,
-                                            message, seed["principal"], lease.task_id, evidence,
-                                            interest_revision=plan["revision"], exploration_revision=plan.get("schedule"),
-                                            message_text=draft,
-                                            private_persona_plan_revision=checkpoint.get("private_persona_plan_revision"))
-                    if queued and evidence.get("status") == "partial" and await can_read():
-                        from fat_fish.tasks.recommendations import _natural_recommendation_text
-
-                        if preview := _natural_recommendation_text(draft):
-                            # This result is visible only in the originating owner's task scope.
-                            # Keep it out of the public evidence used by memory and engagement.
-                            return ReadSlice({**evidence, "recommendation_preview": preview})
-            else:
-                result = checkpoint["summary_evidence"]
-                if not permits_summary_evidence(result):
-                    return ReadSlice({**result, "summary": {"status": "unavailable", "reason": "public_evidence_unverified"}})
-                scope = SessionScope(session_scope.instance, session_scope.principal, session_scope.conversation,
-                                     lease.task_id + ":summary") if plan else session_scope
-                assess = (plan and plan.get("kind") == "owner" and plan.get("deliver_on_complete")
-                          and self.recommendations is not None and (result.get("source") or {}).get("kind") == "video")
-                options = {}
-                if assess:
-                    options["assess_recommendation"] = True
-                    if not plan.get("seed"):
-                        _, topics = await asyncio.to_thread(self._exploration_interests, "owner",
-                                                            plan["bot"], seed["principal"])
-                        if topics:
-                            options.update(recommendation_topic=plan.get("topic"), recommendation_topics=topics)
-                        else:
-                            assess = False
-                            options["assess_recommendation"] = False
-                summary = (await self.summarizer.summarize(scope, result, can_read, **options)
-                           if self.summarizer is not None else {"status": "unavailable", "reason": "runtime_disabled"})
-                if not await can_read():
-                    raise PermissionError("Owner external read grant changed")
-                evidence = {**result, "summary": summary}
-                if assess and summary.get("recommendation_eligible") is True:
-                    intro = summary.get("recommendation_text")
-                    evidence["summary"] = {key: value for key, value in summary.items() if key != "recommendation_text"}
-                    progress = {"recommendation_evidence": evidence, "prepared_recommendation_intro": intro}
-                    if part := checkpoint.get("recommendation_subtitle_part"):
-                        progress["recommendation_subtitle_part"] = part
-                    return ReadSlice(progress, resume_after=0)
-            if (plan and evidence.get("status") == "complete"
-                    and (evidence.get("reading_mode") != "public_subtitles"
-                         or evidence["summary"].get("status") == "generated")
-                    and any(service is not None for service in
-                            (self.memory_handoff, self.autonomous_comments, self.autonomous_likes, self.autonomous_favorites))):
-                return ReadSlice({"experience_evidence": evidence}, resume_after=0)
-            return ReadSlice(evidence)
+            return await bili_exploration.summarize_or_recommend(self, lease, message, session_scope, checkpoint, can_read, public_writer)
         if plan:
             return await self._explore_slice(lease, session_scope, can_read)
         if search := seed.get("search"):

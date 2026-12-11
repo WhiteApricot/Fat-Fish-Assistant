@@ -99,7 +99,7 @@ if __name__=='__main__':
     try:
         authenticated=None
         if args.update:
-            payload=json.load(sys.stdin)
+            payload=json.loads(sys.stdin.read().removeprefix('\ufeff'))
             password=payload.pop('password',None)
             if not isinstance(password,str) or not password:
                 raise DashboardLoginRequired('Missing password')

@@ -2,11 +2,14 @@
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-const [, , tools, bvid] = process.argv
-if (!path.isAbsolute(tools) || !/^BV[A-Za-z0-9]{10}$/.test(bvid ?? '')) process.exit(2)
+const [, , tools, videoId] = process.argv
+const byAid = /^av[1-9][0-9]{0,17}$/.test(videoId ?? '')
+if (!path.isAbsolute(tools) || (!byAid && !/^BV[A-Za-z0-9]{10}$/.test(videoId ?? ''))) process.exit(2)
+const identityKey = byAid ? 'aid' : 'bvid'
+const identityValue = byAid ? videoId.slice(2) : videoId
 
 const route = new URL('https://api.bilibili.com/x/web-interface/view')
-route.searchParams.set('bvid', bvid)
+route.searchParams.set(identityKey, identityValue)
 const fetch = globalThis.fetch
 let restricted = false
 globalThis.fetch = async (address, options = {}) => {
@@ -15,7 +18,7 @@ globalThis.fetch = async (address, options = {}) => {
   const query = request.searchParams
   const nav = request.pathname === '/x/web-interface/nav' && !request.search
   const exactVideo = request.pathname === '/x/web-interface/wbi/view' && query.size === 3 &&
-    query.get('bvid') === bvid && /^\d{1,14}$/.test(query.get('wts') ?? '') &&
+    query.get(identityKey) === identityValue && /^\d{1,14}$/.test(query.get('wts') ?? '') &&
     /^[a-f0-9]{32}$/.test(query.get('w_rid') ?? '')
   if (request.origin !== route.origin || request.username || request.password || request.hash ||
       (!nav && !exactVideo) || (options.method ?? 'GET').toUpperCase() !== 'GET' ||
@@ -32,9 +35,10 @@ try {
   if (restricted || [-412, -352, -799, -509, -10403, -101, -403, -105, 12015].includes(response?.code))
     process.exit(4)
   const video = response?.data
-  if (response?.code !== 0 || video?.bvid !== bvid || !Array.isArray(video.pages)) process.exit(3)
+  if (response?.code !== 0 || !/^BV[A-Za-z0-9]{10}$/.test(video?.bvid ?? '') || !Array.isArray(video.pages) ||
+      (byAid ? !Number.isSafeInteger(video.aid) || String(video.aid) !== identityValue : video.bvid !== videoId)) process.exit(3)
   // Keep the platform response inside this process and omit media links entirely.
-  const { title, owner, pubdate, aid, duration, pages, desc, stat } = video
+  const { bvid, title, owner, pubdate, aid, duration, pages, desc, stat } = video
   process.stdout.write(JSON.stringify({ code: 0, data: {
     bvid, title: typeof title === 'string' ? title.slice(0, 400) : null,
     owner: { name: typeof owner?.name === 'string' ? owner.name.slice(0, 400) : null, mid: owner?.mid },

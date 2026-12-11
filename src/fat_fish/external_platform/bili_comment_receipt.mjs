@@ -59,6 +59,8 @@ const receipt = found ? {
   oid: String(found.oid), type: found.type, reply: getId(found),
   root: String(found.root_str ?? found.root), parent: String(found.parent_str ?? found.parent),
   author: String(found.mid ?? found.member?.mid), body: found.content?.message,
+  ...(typeof found.member?.uname === 'string' && found.member.uname.length <= 64 &&
+     !/[\u0000-\u001f@＠]/u.test(found.member.uname) ? { author_name: found.member.uname } : {}),
   created: found.ctime, visibility: found.state,
   mentions: mentionIds,
   ...(nativeNames.size ? { mention_names: Object.fromEntries([...nativeNames].filter(([, name]) => name)) } : {}),

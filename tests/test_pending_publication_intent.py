@@ -451,7 +451,7 @@ class PendingPublicationIntentTests(unittest.IsolatedAsyncioTestCase):
             return path
 
         with patch("fat_fish.external_platform.publication_preview.render_publication_preview", side_effect=preview_file), patch(
-            "fat_fish.gateway.platform_gateway.generate_publication", new=AsyncMock(return_value="新版正文。"),
+            "fat_fish.gateway.bili_publication.generate_publication", new=AsyncMock(return_value="新版正文。"),
         ):
             original = await self.create_draft()
             self.assertEqual(self.gateway._bili_draft_quotes[(self.actor, self.room.storage_key)].native_id, "om_initial_pdf")

@@ -27,7 +27,7 @@ def _id(value):
     return str(value)
 
 
-def _components(event, legacy):
+def _components(event, is_onebot):
     mentions, media = [], []
     reply = quoted_sender = None
     for part in event.get_messages():
@@ -53,7 +53,7 @@ def _components(event, legacy):
             media.append(Media(kind.lower(), str(reference) if reference is not None else None,
                                content_type if isinstance(content_type, str) else None,
                                filename if isinstance(filename, str) else None))
-    if legacy:
+    if is_onebot:
         raw = getattr(event.message_obj, "raw_message", None)
         parts = raw.get("message") if isinstance(raw, dict) else None
         for part in parts if isinstance(parts, list) else ():
@@ -76,19 +76,19 @@ def convert(event):
     native_session = event.get_session_id() if hasattr(event, "get_session_id") else getattr(event, "session_id", peer)
     thread = "dm" if provider.platform == "bilibili" and kind is ChatKind.PRIVATE else _id(native_session or peer)
     conversation = Conversation(provider, _id(event.get_self_id()), kind, peer, thread)
-    legacy = event.get_platform_name() == ONEBOT_NAME
-    if legacy:
+    is_onebot = event.get_platform_name() == ONEBOT_NAME
+    if is_onebot:
         from fat_fish.integrations.forwards import recover_forward_components
 
         recover_forward_components(event)
-    mentions, reply, media, quoted_sender = _components(event, legacy)
+    mentions, reply, media, quoted_sender = _components(event, is_onebot)
     if provider.platform == "lark" and not reply:
         parent = getattr(getattr(event.message_obj, "raw_message", None), "parent_id", None)
         if isinstance(parent, str) and parent:
             reply = parent
     timestamp = float(getattr(event.message_obj, "timestamp", time.time()))
     text = event.message_str
-    if legacy:
+    if is_onebot:
         from fat_fish.integrations.qq_bili_card import normalize_cards
 
         text = normalize_cards(event)

@@ -48,7 +48,7 @@ class LinuxDeploymentTest(unittest.TestCase):
                 "dashboard": {"host": "127.0.0.1"}, "platform": [],
             }))
             (private / "instance-identity.json").write_text(json.dumps({"schema": 2, "mode": "verified"}))
-            with closing(sqlite3.connect(private / "ffa-mem0-identities.sqlite3")) as db:
+            with closing(sqlite3.connect(private / "ffa-identities-v2.sqlite3")) as db:
                 db.execute("CREATE TABLE fixture (id INTEGER)")
             marker = private / "RUNNING"
             marker.write_text("999999")

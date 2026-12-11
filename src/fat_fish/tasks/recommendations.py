@@ -43,7 +43,7 @@ def _clip(text, units):
 def _bounded_dm_text(receipt, target, synopsis):
     lines = [_clip(receipt.partition("\n")[0], 95)]
     if synopsis:
-        lines.append(_clip("内容概括（依据公开字幕）：" + synopsis, 145))
+        lines.append(_clip(synopsis, 145))
     return "\n".join((*lines, target))
 
 
@@ -71,9 +71,11 @@ def _canonical_video(target):
     return reference is not None and reference.kind == "video" and reference.url == target
 
 
-def _fresh_video_candidate(evidence):
+def _fresh_video_candidate(evidence, *, allow_private=False):
     source, metadata, summary = (evidence.get(field) for field in ("source", "metadata", "summary"))
-    if (evidence.get("authentication") != "anonymous" or evidence.get("origin") != "bot_exploration"
+    auth = evidence.get("authentication")
+    private = auth == "verified_bot" and evidence.get("reading_mode") == "account_subtitles"
+    if ((auth != "anonymous" and not (allow_private and private)) or evidence.get("origin") != "bot_exploration"
             or evidence.get("status") not in {"partial", "complete"}
             or not all(isinstance(item, dict) for item in (source, metadata, summary))
             or summary.get("status") != "generated" or summary.get("recommendation_eligible") is not True):
@@ -89,8 +91,12 @@ def _fresh_video_candidate(evidence):
     sources = []
     if summary.get("recommendation_title_basis") is True:
         sources.append("标题")
+    elif private:
+        sources.append("字幕" if evidence["status"] == "complete" else "部分字幕")
     elif evidence.get("reading_mode") == "public_subtitles" and evidence["status"] == "complete":
         sources.append("公开字幕")
+    elif evidence.get("reading_mode") == "public_visual_main" and evidence["status"] == "complete":
+        sources.append("画面")
     else:
         if evidence.get("text"):
             sources.append("部分字幕")
@@ -104,7 +110,7 @@ def _fresh_video_candidate(evidence):
         return None
     return {"target": target, "title": " ".join(title.split())[:100],
             "synopsis": " ".join(bili_plain_text(synopsis).split())[:360],
-            "basis": "、".join(sources)}
+            "basis": "、".join(sources), **({"private_evidence": True} if private else {})}
 
 
 async def _deliver_fresh_video(store, recipient, candidate, authorize, deliver, *, day, quota):
@@ -161,13 +167,9 @@ async def deliver_recommendation(store, memory, recipient, bot, topics, authoriz
         if not await allowed():
             await asyncio.to_thread(store.settle_recommendation, recipient, target, token, submitted=False)
             raise PermissionError("Recommendation evidence is no longer deliverable")
-        lines = [f"已读内容推荐 · {title}"]
+        lines = [f"你可能会喜欢《{title}》。"]
         if synopsis := getattr(evidence, "synopsis", None):
-            reference = resolve(target)
-            if reference and reference.kind == "video":
-                lines.append("内容概括（依据公开字幕）：" + synopsis)
-            else:
-                lines.append("内容概括：" + synopsis)
+            lines.append(synopsis)
         lines.extend((target, "分享这条：/bili share <渠道>"))
         receipt = "\n".join(lines)
         status = await deliver(receipt, token, allowed, evidence, runtime)
@@ -324,7 +326,7 @@ class ScheduledRecommendations:
                                       interest_revision, exploration_revision, message_text=None,
                                       private_persona_plan_revision=None):
         """Queue an explicitly qualified video without marking a partial reading as complete."""
-        candidate = _fresh_video_candidate(evidence)
+        candidate = _fresh_video_candidate(evidence, allow_private=True)
         if candidate is None or interest_revision is None or not candidate["synopsis"]:
             return None
         if draft := _natural_recommendation_text(message_text):
@@ -360,6 +362,13 @@ class ScheduledRecommendations:
             return None
         day = datetime.fromtimestamp(now, ZoneInfo(config["timezone"])).date().isoformat()
         channel, delivery_room, delivery_sender = self._delivery(config)
+        target = source_detail.get("fresh_video", {}).get("target")
+        if target and (target in self.store.recommendation_exclusions(recipient)
+                       or self.store.recommendation_day_reserved(recipient, day, quota=config.get("quota", 1))):
+            return None
+        if (source_detail.get("fresh_video", {}).get("private_evidence") is True
+                and channel not in _PRIVATE_PERSONA_CHANNELS):
+            return None
         if private_persona_plan_revision is not None and (
                 type(private_persona_plan_revision) is not int or plan["revision"] != private_persona_plan_revision
                 or channel not in _PRIVATE_PERSONA_CHANNELS):
@@ -401,7 +410,8 @@ class ScheduledRecommendations:
         candidate = spec.get("fresh_video")
         if candidate is not None and (
                 required_card is not None or not _canonical_video(candidate["target"])
-                or candidate.get("selected_persona") is True and channel not in _PRIVATE_PERSONA_CHANNELS):
+                or (candidate.get("selected_persona") is True or candidate.get("private_evidence") is True)
+                and channel not in _PRIVATE_PERSONA_CHANNELS):
             return ReadSlice({"status": "revoked"})
         delivery = self.tasks._source_message({
             "room": spec.get("room", seed["room"]), "sender": spec.get("sender", seed["sender"]),

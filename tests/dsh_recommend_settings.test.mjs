@@ -92,3 +92,11 @@ test("a daily recommendation defaults to one delivery and rejects invalid quotas
   assert.deepEqual(form.requests, [["daily-recommendation", "on",
     ["UTC", "20:40", "22:00", "permanent", "2", "3", "bilibili_dm", "2"]]]);
 });
+
+test("daily recommendation explains a window shorter than five minutes per round", async () => {
+  const form = recommendationForm({ enabled: true, permanent: true, timezone: "UTC", starts: "20:40", stops: "20:48",
+    quota: 2, videos_per_run: 1, send_quota: 1 });
+  await submit(form.render());
+  assert.deepEqual(form.requests, []);
+  assert.ok(nodes(form.render()).some(node => node.props?.role === "alert" && node.children[0].includes("每轮探索至少要留五分钟")));
+});

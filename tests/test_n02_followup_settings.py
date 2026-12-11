@@ -45,15 +45,15 @@ class FollowupSettingsTests(unittest.TestCase):
             change("bot", "42", "on")
             revision = change("bot", "42", "learn-on")["revision"]
             for source in ("https://example.com/one", "https://example.com/one"):
-                settings.learn_assistant_interests("42", source, ("动画",), authorize=lambda: True)
+                settings.learn_assistant_interests(source, ("动画",), authorize=lambda: True)
             self.assertEqual(settings.external_interest_topics("bot", "99", purpose="exploration"), ())
-            settings.learn_assistant_interests("42", "https://example.com/two", ("动画",), authorize=lambda: True)
+            settings.learn_assistant_interests("https://example.com/two", ("动画",), authorize=lambda: True)
             self.assertEqual(settings.external_interest_topics("bot", "99", purpose="exploration"), ("动画",))
             self.assertEqual(settings.external_interest_topics("user", "owner", purpose="recommendation"), ("手工",))
             self.assertEqual(change("bot", "42", "list")["revision"], revision)
             change("bot", "42", "remove", "动画")
             for source in ("https://example.com/three", "https://example.com/four"):
-                settings.learn_assistant_interests("42", source, ("动画",), authorize=lambda: True)
+                settings.learn_assistant_interests(source, ("动画",), authorize=lambda: True)
             self.assertEqual(settings.external_interest_topics("bot", "99", purpose="exploration"), ())
 
     def test_weekly_summary_evidence_uses_local_calendar_across_dst(self):
@@ -127,16 +127,13 @@ class FollowupSettingsTests(unittest.TestCase):
     def test_desktop_exploration_limits_default_and_read_back_without_account_metadata(self):
         def schedule(entry):
             return desktop_values(interests={}, interaction=False, exploration=entry,
-                                  recommendation=None, daily=None, watch=None, now=1)["schedule"]
+                                  recommendation=None, daily=None, now=1)["schedule"]
 
         self.assertEqual(schedule(None), {"enabled": False, "permanent": False, "quota": 1, "videos_per_run": 3})
         config = {"quota": 7, "expires": 100, "bot": "private-fixture", "timezone": "Asia/Taipei"}
         self.assertEqual(schedule({"enabled": True, "config": config}),
                          {"enabled": True, "permanent": False, "quota": 7, "videos_per_run": 3,
                           "expires": 100, "timezone": "Asia/Taipei"})
-        interim = schedule({"enabled": True, "config": {**config, "quota": 3, "attempt_quota": 5}})
-        self.assertEqual((interim["quota"], interim["videos_per_run"]), (5, 3))
-        self.assertNotIn("attempt_quota", interim)
         current = schedule({"enabled": True, "config": {**config, "videos_per_run": 1}})
         self.assertEqual((current["quota"], current["videos_per_run"]), (7, 1))
 
@@ -149,12 +146,12 @@ class FollowupSettingsTests(unittest.TestCase):
         disabled = SettingsRequest.parse({**request, "action": "off", "values": []})
         self.assertEqual(disabled.command, ("schedule", "owner", "off"))
         defaults = desktop_values(interests={}, interaction=False, exploration=None,
-                                  recommendation=None, daily=None, watch=None, now=1)
+                                  recommendation=None, daily=None, now=1)
         self.assertEqual(defaults["owner-exploration"], {"enabled": False, "permanent": False,
                                                         "quota": 2, "videos_per_run": 3})
         saved = desktop_values(interests={}, interaction=False, exploration=None,
                                owner_exploration={"enabled": False, "config": {"quota": 4, "videos_per_run": 2}},
-                               recommendation={"config": {"expires": 10}}, daily=None, watch=None, now=1)
+                               recommendation={"config": {"expires": 10}}, daily=None, now=1)
         self.assertEqual((saved["schedule"]["quota"], saved["owner-exploration"]["quota"]), (1, 4))
         self.assertFalse(saved["owner-exploration"]["enabled"])
         self.assertTrue(saved["recommend"]["enabled"])
@@ -172,16 +169,16 @@ class FollowupSettingsTests(unittest.TestCase):
         for revision in (2, 3):
             rec = {"config": {"expires": 10, "trigger": "exploration", "owner_schedule_revision": revision}}
             props = desktop_values(interests={}, interaction=False, exploration=None, owner_exploration=owner,
-                                   recommendation=rec, daily=None, watch=None, now=1)
+                                   recommendation=rec, daily=None, now=1)
             row = props["daily-recommendation"]
             self.assertEqual(row["enabled"], revision == 3)
-            self.assertFalse(row["legacy_active"])
+            self.assertFalse(row["separate_schedule_active"])
             self.assertEqual((row["channel"], row["quota"], row["videos_per_run"], row["send_quota"]),
                              ("bilibili_dm", 2, 3, 42))
 
         legacy = desktop_values(interests={}, interaction=False, exploration=None,
-                                recommendation={"config": {"expires": 10}}, daily=None, watch=None, now=1)
-        self.assertTrue(legacy["daily-recommendation"]["legacy_active"])
+                                recommendation={"config": {"expires": 10}}, daily=None, now=1)
+        self.assertTrue(legacy["daily-recommendation"]["separate_schedule_active"])
         self.assertFalse(legacy["daily-recommendation"]["enabled"])
 
     def test_danmaku_hotspots_count_full_accessible_snapshot_only_when_requested(self):

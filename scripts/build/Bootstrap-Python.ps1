@@ -6,6 +6,7 @@
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 . (Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'scripts/build/Receive-Download.ps1')
+. (Join-Path $PSScriptRoot 'Test-ManagedPython.ps1')
 [Console]::OutputEncoding=New-Object Text.UTF8Encoding($false)
 if(-not $Manifest){$Manifest=Join-Path $PSScriptRoot '..\..\manifests\python-runtime.json'}
 $spec=Get-Content -Raw -Encoding UTF8 -LiteralPath $Manifest|ConvertFrom-Json
@@ -49,8 +50,7 @@ if(Test-Path -LiteralPath $target){
  $existingPython=Join-Path $target 'tools\python.exe'
  if(-not(Test-Path -LiteralPath $receipt) -or (Get-Content -Raw -Encoding UTF8 -LiteralPath $receipt|ConvertFrom-Json).sha256 -ne $spec.sha256){throw 'Existing Python target is unmanaged or incompatible; no overwrite'}
  InstallPinnedSQLite $existingPython
- & $existingPython -I -c "import sys,venv,ensurepip,ssl,sqlite3; assert sys.version_info[:3]==(3,12,3); assert sqlite3.sqlite_version_info >= (3,51,3)"
- if($LASTEXITCODE -ne 0){throw 'Existing managed interpreter failed validation'}
+ if(-not (Test-FfaPython $existingPython -BootstrapModules -CurrentSQLite)){throw 'Existing managed interpreter failed validation'}
  $existingPython
  exit 0
 }
@@ -95,8 +95,7 @@ $stage=$target+'.staging-'+[guid]::NewGuid().ToString('N')
 [IO.Compression.ZipFile]::ExtractToDirectory($archive,$stage)
 $python=Join-Path $stage 'tools\python.exe'
 InstallPinnedSQLite $python
-& $python -I -c "import sys,venv,ensurepip,ssl,sqlite3; assert sys.version_info[:3]==(3,12,3); assert sqlite3.sqlite_version_info >= (3,51,3); print('Independent CPython 3.12.3 runtime verified')"
-if($LASTEXITCODE -ne 0){throw 'Python runtime probe failed'}
+if(-not (Test-FfaPython $python -BootstrapModules -CurrentSQLite)){throw 'Python runtime probe failed'}
 @{schema_version=1;sha256=$spec.sha256;version=$spec.version}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $stage 'ffa-bootstrap.json') -Encoding UTF8
 Move-Item -LiteralPath $stage -Destination $target
 Join-Path $target 'tools\python.exe'
