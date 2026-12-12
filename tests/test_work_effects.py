@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+import asyncio
 import unittest
 from unittest.mock import AsyncMock
 
@@ -192,6 +193,7 @@ class WorkEffectsTests(unittest.IsolatedAsyncioTestCase):
                 task = row["id"]
                 await service.receive(link, frame("task.event", task_id=task, seq=1,
                                                   state="running", result={"disposition": "started", "effect": "popup"}))
+                await asyncio.gather(*service.callbacks)
                 await deliver(service, runtime, task)
                 notify.assert_awaited_once_with(task)
                 await deliver_progress(service, runtime, task)
@@ -199,6 +201,8 @@ class WorkEffectsTests(unittest.IsolatedAsyncioTestCase):
                 await service.receive(link, frame("task.event", task_id=task, seq=2, state="succeeded", result={
                     "disposition": "selected", "effect": "popup", "button_index": 2, "button_label": "不可信输入",
                 }))
+                await asyncio.gather(*service.callbacks)
+                self.assertEqual(notify.await_count, 2)
                 active = None
                 with self.assertRaises(PermissionError):
                     await deliver(service, runtime, task)
