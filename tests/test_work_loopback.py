@@ -37,6 +37,14 @@ class WorkLoopbackTests(unittest.IsolatedAsyncioTestCase):
             settings["port"] = 0
             service = WorkService(private / "work", settings)
             tls = ssl.create_default_context(cafile=worker_settings["certificate"])
+            scan = service.transport.connect
+            release_scan = asyncio.Event()
+
+            async def delayed_scan(link):
+                await asyncio.wait_for(release_scan.wait(), timeout=5)
+                await scan(link)
+
+            service.transport.connect = delayed_scan
             port = await service.start()
             self.addAsyncCleanup(service.close)
             endpoint = f"wss://127.0.0.1:{port}/work/v1/connect"
@@ -60,7 +68,12 @@ class WorkLoopbackTests(unittest.IsolatedAsyncioTestCase):
                     person = Requester("p-normal", "a-normal", "room-normal", "member")
                     with self.assertRaises(PermissionError):
                         await service.submit(person, "member-denied", "effect.play", {"effect": "hearts"}, origin)
-                    request = await service.submit(admin, "admin-screen", "screen.capture", {}, origin)
+                    submission = asyncio.create_task(
+                        service.submit(admin, "admin-screen", "screen.capture", {}, origin))
+                    await asyncio.sleep(0)
+                    self.assertFalse(submission.done())
+                    release_scan.set()
+                    request = await asyncio.wait_for(submission, timeout=5)
                     submit = await ws.receive_json(timeout=3)
                     self.assertEqual(submit["params"], {"target": "shared"})
                     self.assertEqual(submit["authorization"]["role"], "global_admin")

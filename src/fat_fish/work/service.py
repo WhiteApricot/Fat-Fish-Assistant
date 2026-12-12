@@ -138,7 +138,7 @@ class WorkService:
                     args["title"] = "【选择将发回QQ群】" + args.get("title", "来自群友的消息")[:69]
                 elif origin.kind != "private" or origin.platform not in {"qq", "lark"}:
                     raise PermissionError("Interactive popup requires its initiating private chat")
-        link = self.transport.link
+        link = await self.transport.submission_link()
         if link is None or self.device_revoked() or (self.config_path and not self.transport.authorized(link)):
             raise ConnectionError("Worker offline")
         if action not in link.capabilities:

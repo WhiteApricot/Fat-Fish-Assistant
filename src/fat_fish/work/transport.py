@@ -34,6 +34,12 @@ class WorkTransport:
         self.current_credential = current_credential
         self.link = None
         self.runner = None
+        self._connecting = asyncio.Lock()
+
+    async def submission_link(self):
+        # Complete the reconnect scan before creating tasks on this connection.
+        async with self._connecting:
+            return self.link
 
     async def start(self, port, tls):
         app = web.Application(client_max_size=65536)
@@ -86,14 +92,15 @@ class WorkTransport:
                     or not isinstance(caps, list) or len(caps) > 128
                     or not all(isinstance(x, str) and len(x) < 65 for x in caps)):
                 raise ValueError("Invalid worker identity")
-            if self.credential() != expected or (self.link is not None and self.link.credential_hash != expected):
-                raise ValueError("Work credential changed during handshake")
-            link = Link(socket, self.worker_id, str(uuid4()), frozenset(caps) & CAPABILITIES, expected)
-            await link.send("hello.ok", worker_id=link.worker_id, reply_to=hello["message_id"])
-            previous, self.link = self.link, link
-            if previous is not None:
-                await previous.socket.close(code=1000)
-            await self.connect(link)
+            async with self._connecting:
+                if self.credential() != expected or (self.link is not None and self.link.credential_hash != expected):
+                    raise ValueError("Work credential changed during handshake")
+                link = Link(socket, self.worker_id, str(uuid4()), frozenset(caps) & CAPABILITIES, expected)
+                await link.send("hello.ok", worker_id=link.worker_id, reply_to=hello["message_id"])
+                previous, self.link = self.link, link
+                if previous is not None:
+                    await previous.socket.close(code=1000)
+                await self.connect(link)
             async for msg in socket:
                 if link is not self.link:
                     break

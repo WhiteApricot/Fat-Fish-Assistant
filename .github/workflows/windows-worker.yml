@@ -45,4 +45,6 @@ jobs:
       - name: Run Desktop Host bridge fixtures
         run: node --test worker/windows-worker/dsh-plugin/bridge.test.mjs
       - name: Validate shared Work frames
+        env:
+          PYTHONPATH: src
         run: python -m unittest discover -s tests -p test_work_wire_schema.py -v
