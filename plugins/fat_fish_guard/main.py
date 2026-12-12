@@ -68,6 +68,8 @@ class FatFishGuard(Star):
     @filter.on_llm_request(priority=99999)
     async def apply_personal_preference(self,event,request):
         import json
+        if event.get_extra("_ffa_background_request") is request:
+            return
 
         receipts = event.get_extra('_ffa_recent_command_receipts', ())
         if (receipts or event.get_extra("_ffa_timed_program_receipts")) and event.get_extra("_ffa_program_receipts_request") is not request:
@@ -173,13 +175,17 @@ class FatFishGuard(Star):
 
     @filter.on_llm_request(priority=100000)
     async def enable_durable_memory(self,event,request):
+        from fat_fish.commands.native_tools import begin_request, synthetic
+
         if event.get_extra('_ffa_platform_admission',None) is not None:
             allowed = event.get_extra('_ffa_platform_authorize')
             if not allowed or not await asyncio.to_thread(allowed):
                 raise asyncio.CancelledError('Fat-Fish-Assistant platform access revoked')
-            request.func_tool = None
-            event.set_extra("_ffa_native_tools", {})
+            await begin_request(self.context, event, request)
             return
+        if synthetic(event):
+            event.set_extra("_ffa_background_request", request)
+            request.func_tool = None
     @filter.on_llm_request(priority=-99999)
     async def enforce_private_persona(self,event,request):
         from fat_fish.integrations.forwards import MARKER

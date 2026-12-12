@@ -387,6 +387,9 @@ async def offer_management(event, request):
 def bind_native_tool(event, request, tool, allowed):
     bindings = dict(event.get_extra("_ffa_native_tools", {}))
     bindings[tool.name] = (tool, allowed)
+    turn = getattr(event, "_ffa_tool_turn", None)
+    if turn and turn.request is request:
+        turn.bindings[tool.name] = (tool, allowed)
     event.set_extra("_ffa_native_tools", bindings)
     request.func_tool.add_tool(tool)
 
@@ -405,8 +408,15 @@ def install_native_tool_boundary():
     permit = ContextVar("ffa_native_tool_permit", default=None)
 
     async def authorized(event, tool):
-        binding = event.get_extra("_ffa_native_tools", {}).get(tool.name)
+        from fat_fish.permissions.native_plugins import is_current
+        if event.get_extra("_ffa_native_grants") and not is_current(event):
+            return False
+        turn = getattr(event, "_ffa_tool_turn", None)
+        bindings = turn.bindings if turn else event.get_extra("_ffa_native_tools", {})
+        binding = bindings.get(tool.name)
         allowed = event.get_extra("_ffa_platform_authorize")
+        if turn and (allowed is not turn.authorize or event.unified_msg_origin != turn.origin):
+            return False
         return bool(binding and binding[0] is tool and allowed and await asyncio.to_thread(
             lambda: not event.get_extra("_ffa_reply_superseded", False) and allowed() and binding[1]()
         ))
@@ -418,6 +428,9 @@ def install_native_tool_boundary():
             permit.set(None)
             event = run_context.context.event
             if event.get_extra("_ffa_platform_admission") is None:
+                from fat_fish.commands.native_tools import synthetic
+                if synthetic(event):
+                    raise PermissionError("Unadmitted plugin event")
                 return await original.on_tool_start(run_context, tool, tool_args)
             if not await authorized(event, tool):
                 raise PermissionError("Tool outside its authenticated turn")
@@ -452,8 +465,9 @@ def install_native_tool_boundary():
                 permit.set([(run_context, tool)])
 
     async def execute(cls, tool, run_context, **tool_args):
+        from fat_fish.commands.native_tools import synthetic
         event = run_context.context.event
-        if event.get_extra("_ffa_platform_admission") is not None:
+        if event.get_extra("_ffa_platform_admission") is not None or synthetic(event):
             pending = permit.get()
             issued = pending.pop() if pending else None
             permit.set(None)
@@ -461,6 +475,14 @@ def install_native_tool_boundary():
                     or not await authorized(event, tool)):
                 yield CallToolResult(isError=True, content=[TextContent(type="text", text="本轮工具权限不足，请求未执行。")])
                 return
+        turn = getattr(event, "_ffa_tool_turn", None)
+        plugin = turn.plugins.get(tool.name) if turn else None
+        if plugin:
+            from fat_fish.permissions.native_plugins import call_scoped
+            iterator = original_execute(tool, run_context, **tool_args)
+            async for result in call_scoped(event, plugin, iterator):
+                yield result
+            return
         async for result in original_execute(tool, run_context, **tool_args):
             yield result
 

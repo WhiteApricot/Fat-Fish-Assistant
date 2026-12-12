@@ -259,7 +259,13 @@ class PlatformGateway:
                 self._room_signatures.pop(oldest)
                 self.participation.rooms.pop((oldest, 0), None)
         if message.text.lstrip().startswith("/"):
-            return room.bot in message.mentions
+            if room.bot in message.mentions:
+                return True
+            from fat_fish.permissions.native_plugins import command_allowed, grants
+            if admission.mode != "mention" and any(command_allowed(event, name) for name in grants(event)):
+                event.set_extra("_ffa_native_command_only", True)
+                return True
+            return False
         original = event.get_extra("_ffa_original_input")
         text = original.text if original else event.message_str
         if event.get_extra("_ffa_material", False) or sensitive_information(text):
@@ -271,6 +277,13 @@ class PlatformGateway:
                     and directory.room_membership_signature(room) == signature)
 
         event.set_extra("_ffa_canonical_group_current", current_group)
+        if admission.mode == "smart" and room.bot not in message.mentions:
+            from fat_fish.permissions.native_plugins import grants
+            if any(row.get("participate") is True for row in grants(event).values()):
+                # Let a native handler emit a ProviderRequest. Do not set a
+                # wake flag, which would trigger an implicit second opinion.
+                event.set_extra("_ffa_native_participation", True)
+                return True
         if admission.mode != "smart" or room.bot in message.mentions:
             event.set_extra("_ffa_canonical_group_context", self.participation.context(room.storage_key, 0))
             return True
@@ -2568,13 +2581,30 @@ class PlatformGateway:
         transport = event.get_extra("_ffa_bili_transport_live")
         fenced_send = getattr(event, "fenced_send", None)
 
+        from fat_fish.permissions.native_plugins import active_plugins, load_grants
+        grant_path = self.path.with_name("ffa-native-plugins.json")
+        original_grants = await asyncio.to_thread(load_grants, grant_path, message.conversation)
+        active = await active_plugins(self.context, event, original_grants)
+        event.set_extra("_ffa_native_selected", frozenset(active))
+
+        def unchanged():
+            return not original_grants or load_grants(grant_path, message.conversation) == original_grants
+
         def allowed():
             current = runtime.authorize(message)
             return (current is not None and current.principal_id == admission.principal_id
                     and current.role >= admission.role
                     and (not admission.room_moderator or current.room_moderator)
+                    and (not original_grants or (current.mode == admission.mode and unchanged()))
                     and current_context() and (transport is None or transport()))
 
+        def read_grants():
+            if not active:
+                return {}
+            current = load_grants(grant_path, message.conversation)
+            return {k: current[k] for k in active} if current == original_grants else {}
+
+        event.set_extra("_ffa_native_grants", read_grants)
         event.set_extra("_ffa_platform_authorize", allowed)
         event.set_extra("_ffa_source_recalled", source_recalled)
         filter_history = getattr(slot.provider, "filter_recalled_history", None)
@@ -3049,7 +3079,10 @@ class PlatformGateway:
                     event.stop_event()
                     completed = True
                     return None
-            result = await downstream()
+            from fat_fish.integrations.native_delivery import reply_scope
+            from fat_fish.permissions.native_plugins import origin
+            with reply_scope(event, allowed), origin(event, allowed):
+                result = await downstream()
             management = event.get_extra("_ffa_management_turn")
             if (not submitted and management is not None and event.get_extra("_ffa_unoffered_management")
                     and management.receipt is None and await asyncio.to_thread(allowed)):
@@ -3114,6 +3147,8 @@ class PlatformGateway:
             if turn is not None:
                 self.chat_turns.finish(turn)
             event.set_extra("_ffa_platform_authorize", None)
+            event.set_extra("_ffa_native_grants", None)
+            event.set_extra("_ffa_native_selected", None)
             event.set_extra("_ffa_management_turn", None)
             event.set_extra("_ffa_chat_turn", None)
             event.send = original_send

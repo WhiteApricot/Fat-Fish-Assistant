@@ -255,13 +255,31 @@ def apply_patches(target,spec):
         if hashlib.sha256(data).hexdigest()!=change['after']:raise ValueError('Patch result hash mismatch')
         path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(data)
 
+def selected_sources(sources, plugins):
+    """Allow explicit opt-in only for reviewed, pinned plugin source entries."""
+    names = set(DEFAULT_PLUGINS if plugins is None else plugins)
+    optional = names.difference(DEFAULT_PLUGINS)
+    for name in optional:
+        matches = [entry for entry in sources if entry['name'] == name]
+        if (len(matches) != 1 or not name.isascii() or not name.isidentifier()
+                or name.lower().startswith('fat_fish_')
+                or name.casefold() in {x.casefold() for x in (*DEFAULT_PLUGINS, 'astrbot_plugin_livingmemory')}
+                or matches[0].get('target') != 'plugins/' + name
+                or matches[0].get('optional_plugin') is not True
+                or len(matches[0].get('archive_sha256', '')) != 64):
+            raise ValueError('Unknown plugin selection')
+    if len({name.casefold() for name in names}) != len(names):
+        raise ValueError('Conflicting plugin names')
+    names.update(('astrbot', 'selfreply-decision', 'astrbot_plugin_livingmemory'))
+    return [entry for entry in sources if entry['name'] in names]
+
+
 def build_release(destination,cache,plugins=None,offline=False,progress=None,*,reuse=None):
     destination=external(destination)
     if destination.exists():raise ValueError('Release destination exists')
     plugins=DEFAULT_PLUGINS if plugins is None else plugins
-    if set(plugins)-set(DEFAULT_PLUGINS):raise ValueError('Unknown plugin selection')
     stage=destination.with_name(destination.name+'.staging-'+secrets.token_hex(5))
-    selected=[x for x in load('sources.json') if x['name'] in ['astrbot','selfreply-decision','astrbot_plugin_livingmemory',*plugins]]
+    selected=selected_sources(load('sources.json'), plugins)
     dashboard=load('dashboard.json')
     reusable_files=[]
     reusable_targets=set()

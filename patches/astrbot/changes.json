@@ -47,7 +47,7 @@
   {
     "path": "astrbot/core/pipeline/context_utils.py",
     "before": "55f64c4cc05781ba792f91641976e1ee3e2808888b0948932dc15e794ca245ed",
-    "after": "9e2024575de2bee83b10d7ade4ae2e13cc902fba50817eceaaf7379daf5c552e",
+    "after": "55b38d8e32965b19768b71149462bb7a7102d47b41028f5d3a6ddc7aaf5d60cd",
     "edits": [
       {
         "start": 0,
@@ -65,6 +65,16 @@
         "new": [
           "        except asyncio.CancelledError:\n",
           "            raise\n"
+        ]
+      },
+      {
+        "start": 153,
+        "end": 153,
+        "old": [],
+        "new": [
+          "    if hook_type == EventType.OnLLMRequestEvent and args:\n",
+          "        from fat_fish.commands.native_tools import finalize_request\n",
+          "        await finalize_request(event, args[0])\n"
         ]
       }
     ]
@@ -185,7 +195,7 @@
   {
     "path": "astrbot/core/pipeline/waking_check/stage.py",
     "before": "d880be8a1e23561f86c3883cedad65c7e7be34fc2eeccec647bd2ddfc1b55a65",
-    "after": "cecdb297f87c519a038a14fb3bba4509cb3321299b4a0b076bdcc20c9e233613",
+    "after": "07edb6454ebaf38a5d2d3235689898196f2dcdf5c1d008cc70197b1742431541",
     "edits": [
       {
         "start": 0,
@@ -239,13 +249,79 @@
         ]
       },
       {
+        "start": 155,
+        "end": 155,
+        "old": [],
+        "new": [
+          "        from fat_fish.permissions.native_plugins import command_allowed, filter_matches, reserved_command, visible_plugins\n",
+          "        event.plugins_name = visible_plugins(event, event.plugins_name)\n",
+          "        command_only = event.get_extra(\"_ffa_native_command_only\", False)\n",
+          "        native_command = None\n"
+        ]
+      },
+      {
         "start": 161,
         "end": 161,
         "old": [],
         "new": [
-          "            if event.get_extra('_ffa_platform_admission', None) is not None:\n",
-          "                if any(isinstance(f, (CommandFilter, CommandGroupFilter)) for f in handler.event_filters):\n",
-          "                    continue\n"
+          "            plugin_name = star_map[handler.handler_module_path].name\n",
+          "            command = [f for f in handler.event_filters if isinstance(f, (CommandFilter, CommandGroupFilter))]\n",
+          "            if command and reserved_command(event, plugin_name, command):\n",
+          "                command_only = True\n",
+          "            if command and not command_allowed(event, plugin_name):\n",
+          "                continue\n",
+          "            if command_only and not command:\n",
+          "                continue\n"
+        ]
+      },
+      {
+        "start": 178,
+        "end": 179,
+        "old": [
+          "                        if not filter.filter(event, self.ctx.astrbot_config):\n"
+        ],
+        "new": [
+          "                        if not filter_matches(event, plugin_name, filter, self.ctx.astrbot_config):\n"
+        ]
+      },
+      {
+        "start": 181,
+        "end": 182,
+        "old": [
+          "                    elif not filter.filter(event, self.ctx.astrbot_config):\n"
+        ],
+        "new": [
+          "                    elif not filter_matches(event, plugin_name, filter, self.ctx.astrbot_config):\n"
+        ]
+      },
+      {
+        "start": 221,
+        "end": 221,
+        "old": [],
+        "new": [
+          "                if command and not is_group_cmd_handler and event.get_extra(\"_ffa_platform_admission\") is not None:\n",
+          "                    if native_command is not None:\n",
+          "                        event.stop_event()\n",
+          "                        return\n",
+          "                    native_command = handler\n"
+        ]
+      },
+      {
+        "start": 236,
+        "end": 236,
+        "old": [],
+        "new": [
+          "        if command_only and native_command is None:\n",
+          "            event.stop_event()\n",
+          "            return\n",
+          "        if native_command is not None:\n",
+          "            if native_command not in activated_handlers:\n",
+          "                event.stop_event()\n",
+          "                return\n",
+          "            activated_handlers = [native_command]\n",
+          "            event.call_llm = True\n",
+          "        if event.get_extra(\"_ffa_native_participation\", False):\n",
+          "            event.is_at_or_wake_command = False\n"
         ]
       }
     ]
@@ -296,7 +372,7 @@
   {
     "path": "astrbot/core/platform/sources/aiocqhttp/aiocqhttp_platform_adapter.py",
     "before": "ea37f7677a08aa7ebcc982d9ac1b132d80b75d398d140a2531dcbc9c40f2387d",
-    "after": "aa94ebc30eed71322fed7ed459676baaceb59e755ca6372d6adb1d068aae27b3",
+    "after": "f275b39d0daae203c966bd0c547818f1247c48230a6766d0b689630e3c04db6a",
     "edits": [
       {
         "start": 87,
@@ -323,7 +399,58 @@
           "                from astrbot.core.fat_fish_gateway import gateway\n",
           "                await gateway.queue_onebot(self, event)\n"
         ]
+      },
+      {
+        "start": 113,
+        "end": 113,
+        "old": [],
+        "new": [
+          "        from fat_fish.integrations.native_delivery import route_session\n",
+          "        routed = await route_session(self, session, message_chain)\n",
+          "        if routed is not None:\n",
+          "            if not routed:\n",
+          "                raise PermissionError(\"Native session delivery rejected\")\n",
+          "            return\n"
+        ]
       }
     ]
+  },
+  {
+    "path": "astrbot/core/pipeline/process_stage/method/star_request.py",
+    "before": "3c08414eb8c824be672683df9c32e45bc2760b6f95b7be104b579a9f1f721d3a",
+    "edits": [
+      {
+        "start": 74,
+        "end": 75,
+        "old": [
+          "                async for ret in wrapper:\n"
+        ],
+        "new": [
+          "                from fat_fish.permissions.native_plugins import call_scoped\n",
+          "                async for ret in call_scoped(event, md.name, wrapper):\n"
+        ]
+      }
+    ],
+    "after": "3d50f23e6bea7ffeab31e96fa228c8532b0575bf8ad925d3108baccef40a822d"
+  },
+  {
+    "path": "astrbot/core/platform/sources/lark/lark_adapter.py",
+    "before": "6b959ccdae15e3097917d3ed2256ef1bdad2bb33763b52dd6c4d6ec40c5fdc7b",
+    "edits": [
+      {
+        "start": 547,
+        "end": 547,
+        "old": [],
+        "new": [
+          "        from fat_fish.integrations.native_delivery import route_session\n",
+          "        routed = await route_session(self, session, message_chain)\n",
+          "        if routed is not None:\n",
+          "            if not routed:\n",
+          "                raise PermissionError(\"Native session delivery rejected\")\n",
+          "            return\n"
+        ]
+      }
+    ],
+    "after": "fc73484abca24da4f7b533d446e1410ce78f54e79212bce8c67efea60833182c"
   }
 ]

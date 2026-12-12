@@ -228,7 +228,8 @@ class AstrBotCommunication:
 
         result = result.derive([part for part in result.chain if type(part).__name__ != "Reply"])
         if result.chain:
-            if not await self.context.send_native(self.routes[target], result):
+            from fat_fish.integrations.native_delivery import send_authorized
+            if not await send_authorized(self.context.send_native, self.routes[target], result):
                 raise ConnectionError("Native adapter rejected delivery")
             await AstrMessageEvent.send(event, result)
 
@@ -244,7 +245,8 @@ class AstrBotCommunication:
         chain.chain = [*(At(qq=subject) for subject in message.mentions), Plain(message.text)]
         if not allowed():
             raise NotSubmitted("Target authorization revoked")
-        if not await self.context.send_native(origin, chain):
+        from fat_fish.integrations.native_delivery import send_authorized
+        if not await send_authorized(self.context.send_native, origin, chain):
             raise ConnectionError("Native adapter rejected delivery")
 
     def observed_private_rooms(self, account):

@@ -1,0 +1,205 @@
+"""Scope, dispatch and revocation checks without an account or a real provider."""
+import asyncio
+from contextvars import copy_context
+from dataclasses import replace
+from importlib.util import find_spec
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+from fat_fish.communication.model import ChatKind, Conversation, ProviderId
+from fat_fish.core.identity import Role
+from fat_fish.gateway.platform_gateway import PlatformGateway
+from fat_fish.permissions.native_plugins import (
+    BASELINE, call_scoped, command_allowed, filter_matches, grants, is_current, load_grants,
+    origin, visible_plugins,
+)
+from fat_fish.permissions.service import Admission
+
+
+class NativePluginTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.scope = dict(platform="qq", instance="test", bot="900", kind="group", peer="42", thread="42")
+        self.room = Conversation(ProviderId("qq", "test"), "900", ChatKind.GROUP, "42", "42")
+        self.plugin = dict(**self.scope, admin=True, commands=True, participate=True)
+        self.rows = {"example": self.plugin, "other": dict(self.scope)}
+        self.admission = Admission("principal", Role.OWNER, "smart")
+        self.data = {"_ffa_platform_admission": self.admission, "_ffa_native_grants": lambda: self.rows,
+                     "_ffa_platform_authorize": lambda: True}
+        self.event = SimpleNamespace(role="member", message_str="hello", get_extra=self.data.get,
+                                     set_extra=self.data.__setitem__)
+
+    def test_scope_matches_all_fields_and_rejects_duplicate_or_invalid_grants(self):
+        with TemporaryDirectory() as d:
+            path = Path(d) / "grants.json"
+            self.assertEqual(load_grants(path, self.room), {})
+            path.write_text("{", encoding="utf-8")
+            self.assertEqual(load_grants(path, self.room), {})
+            for rows in ([self.plugin], [self.plugin, self.plugin], [None], []):
+                path.write_text(json.dumps({"plugins": {"example": rows}}), encoding="utf-8")
+                self.assertEqual(load_grants(path, self.room), {"example": self.plugin} if rows == [self.plugin] else {})
+            for k in self.scope:
+                for bad in (None, "other"):
+                    path.write_text(json.dumps({"plugins": {"example": [dict(self.plugin, **{k: bad})]}}),
+                                    encoding="utf-8")
+                    self.assertFalse(load_grants(path, self.room), k)
+
+    def test_native_command_requires_original_input_and_grant(self):
+        self.assertFalse(command_allowed(self.event, "example"))
+        self.data["_ffa_reply_is_command"] = True
+        self.assertTrue(command_allowed(self.event, "example"))
+        self.assertFalse(command_allowed(self.event, "other"))
+        self.data["_ffa_platform_admission"] = replace(self.admission, role=Role.MEMBER)
+        self.assertFalse(command_allowed(self.event, "example"))
+        self.plugin["commands"] = ["helpme"]
+        self.event.message_str = "/helpme arg"
+        self.assertTrue(command_allowed(self.event, "example"))
+        self.event.message_str = "helpme_extra"
+        self.assertFalse(command_allowed(self.event, "example"))
+        self.event.message_str = "helpme"
+        for field in ("_ffa_material", "_ffa_original_input"):
+            self.data[field] = True
+            self.assertFalse(command_allowed(self.event, "example"))
+            self.data.pop(field)
+        self.rows.clear()
+        self.assertFalse(command_allowed(self.event, "example"))
+
+    async def test_admin_role_is_per_handler_and_does_not_leak_across_yield(self):
+        checker = Mock()
+        checker.filter.side_effect = lambda event, _: event.role == "admin"
+        self.assertTrue(filter_matches(self.event, "example", checker, {}))
+        self.assertFalse(filter_matches(self.event, "other", checker, {}))
+
+        async def handler():
+            yield self.event.role
+            raise asyncio.CancelledError()
+
+        wrapped = call_scoped(self.event, "example", handler())
+        self.assertEqual(await anext(wrapped), "admin")
+        self.assertEqual(self.event.role, "member")
+        with self.assertRaises(asyncio.CancelledError):
+            await anext(wrapped)
+        self.assertEqual(self.event.role, "member")
+        self.data["_ffa_platform_admission"] = replace(self.admission, role=Role.MEMBER, room_moderator=True)
+        self.assertFalse(filter_matches(self.event, "example", checker, {}))
+
+    def test_origin_does_not_outlive_originating_turn(self):
+        with origin(self.event, self.data["_ffa_platform_authorize"]):
+            self.assertTrue(is_current(self.event))
+            self.assertFalse(is_current(SimpleNamespace(**vars(self.event))))
+            old = copy_context()
+        self.assertFalse(old.run(is_current, self.event))
+
+    async def test_revoked_turn_stops_before_command_callback(self):
+        self.data["_ffa_native_selected"] = {"example"}
+        self.event.stop_event = Mock()
+
+        async def handler():
+            yield "first"
+            self.fail("revoked plugin continued")
+
+        wrapped = call_scoped(self.event, "example", handler())
+        self.assertEqual(await anext(wrapped), "first")
+        self.data["_ffa_platform_authorize"] = lambda: False
+        with self.assertRaises(StopAsyncIteration):
+            await anext(wrapped)
+        self.event.stop_event.assert_called_once()
+
+    async def test_smart_plugin_receives_silent_turn_without_default_wake(self):
+        capture = object()
+        participation = Mock(rooms={(self.room.storage_key, 0): capture}, capture=lambda *a: capture,
+                             choose=AsyncMock(return_value=None))
+        directory = SimpleNamespace(room_membership_signature=lambda room: "stable")
+        gateway = SimpleNamespace(communication=lambda: SimpleNamespace(identities=directory),
+                                  _room_signatures={self.room.storage_key: "stable"}, participation=participation,
+                                  context=None)
+        message = SimpleNamespace(text="hello", conversation=self.room, mentions=())
+        self.assertTrue(await PlatformGateway._participate(gateway, message, self.admission, self.event))
+        self.assertFalse(self.data.get("_ffa_canonical_wake"))
+        participation.choose.assert_not_awaited()
+        self.assertEqual(set(visible_plugins(self.event, None)), BASELINE | {"example"})
+        self.assertEqual(visible_plugins(self.event, ["other"]), [])
+        self.rows.clear()
+        self.assertFalse(grants(self.event))
+        self.assertFalse(await PlatformGateway._participate(gateway, message, self.admission, self.event))
+
+    def test_unmanaged_event_keeps_host_selection(self):
+        self.data.clear()
+        self.assertIsNone(visible_plugins(self.event, None))
+        self.assertTrue(command_allowed(self.event, "example"))
+
+    @unittest.skipUnless(find_spec("astrbot"), "Requires patched AstrBot")
+    async def test_native_alias_filter_and_permission_with_real_waking_stage(self):
+        from astrbot.core.pipeline.waking_check.stage import WakingCheckStage, SessionPluginManager
+        from astrbot.core.star.filter.command import CommandFilter
+        from astrbot.core.star.filter.permission import PermissionType, PermissionTypeFilter
+        from astrbot.core.star.star_handler import star_handlers_registry, star_map
+
+        event = self.event
+        event._extras = self.data
+        event.get_extra = lambda key=None, default=None: self.data if key is None else self.data.get(key, default)
+        event.get_messages = lambda: [object()]
+        event.is_private_chat = lambda: False
+        event.get_platform_name = lambda: "aiocqhttp"
+        event.get_sender_id = lambda: "321"
+        event.get_group_id = lambda: "42"
+        event.is_admin = lambda: event.role == "admin"
+        event.get_message_str = lambda: event.message_str
+        event.stop_event = Mock()
+        stage = WakingCheckStage()
+        stage.ignore_bot_self_message = stage.disable_builtin_commands = stage.no_permission_reply = False
+        stage.ctx = SimpleNamespace(astrbot_config={"wake_prefix": ["/"]})
+        stage._umo_auto_name_recorder = Mock()
+        command = CommandFilter("example", alias={"probe"})
+        command.handler_params = {}
+        handler = SimpleNamespace(handler_module_path="example.main", handler_full_name="example.main.handle",
+                                  event_filters=[command, PermissionTypeFilter(PermissionType.ADMIN)])
+        async def filtered(event, handlers):
+            return handlers
+
+        with (patch.dict(star_map, {"example.main": SimpleNamespace(name="example")}),
+              patch.object(star_handlers_registry, "get_handlers_by_event_type", return_value=[handler]),
+              patch.object(SessionPluginManager, "filter_handlers_by_session", filtered)):
+            self.data["_ffa_reply_is_command"] = True
+            event.message_str = "/probe"
+            await stage.process(event)
+            self.assertEqual(self.data["activated_handlers"], [handler])
+            self.assertTrue(event.call_llm)
+            self.assertEqual(event.role, "member")
+            self.data.pop("activated_handlers")
+            event.message_str = "/probe"
+            self.plugin["admin"] = False
+            self.data["_session_isolated"] = True
+            self.assertFalse(filter_matches(event, "example", PermissionTypeFilter(
+                PermissionType.SHARED_GROUP_ADMIN), {}))
+            await stage.process(event)
+            event.stop_event.assert_called_once()
+            self.assertNotIn("activated_handlers", self.data)
+            # A plugin may omit its own admin filter on a destructive command.
+            # A denied /alias must not be handled by a listener or the fallback LLM.
+            event.stop_event.reset_mock()
+            handler.event_filters = [command]
+            self.data["_ffa_platform_admission"] = replace(self.admission, role=Role.MEMBER)
+            event.message_str = "/probe"
+            await stage.process(event)
+            event.stop_event.assert_called_once()
+            self.assertNotIn("activated_handlers", self.data)
+
+    @unittest.skipUnless(find_spec("astrbot"), "Requires pinned AstrBot")
+    async def test_disabled_and_ambiguous_participants_leave_smart_mode_unchanged(self):
+        from astrbot.core.star.session_plugin_manager import SessionPluginManager
+        from fat_fish.permissions.native_plugins import active_plugins
+
+        self.event.unified_msg_origin = "test:GroupMessage:42"
+        ctx = SimpleNamespace(get_config=lambda **k: {},
+                              get_registered_star=lambda name: SimpleNamespace(activated=True))
+        with patch.object(SessionPluginManager, "is_plugin_enabled_for_session", return_value=True) as enabled:
+            self.assertEqual(await active_plugins(ctx, self.event, self.rows), {"other", "example"})
+            self.rows["other"]["participate"] = True
+            self.assertEqual(await active_plugins(ctx, self.event, self.rows), set())
+            enabled.return_value = False
+            self.rows.pop("other")
+            self.assertEqual(await active_plugins(ctx, self.event, self.rows), set())

@@ -1,0 +1,169 @@
+"""Scope native AstrBot handlers to an admitted FFA event.
+
+The managed baseline already owns these seven plugins. New plugins opt in per
+account and conversation, independently of the host's own plugin_set.
+"""
+import asyncio
+import json
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+from fat_fish.permissions.service import PermissionService
+
+
+BASELINE = frozenset({
+    "fat_fish_guard", "fat_fish_forwards", "fat_fish_health", "fat_fish_reminders",
+    "astrbot_plugin_livingmemory", "astrbot_plugin_continuous_message", "meme_manager",
+})
+_current = ContextVar("ffa_native_origin", default=None)
+
+
+@contextmanager
+def origin(event, allowed):
+    bound = [event, allowed]
+    token = _current.set(bound)
+    try:
+        yield
+    finally:
+        bound.clear()
+        _current.reset(token)
+
+
+def is_current(event):
+    bound = _current.get()
+    return bool(bound and bound[0] is event and bound[1] is event.get_extra("_ffa_platform_authorize"))
+
+
+def load_grants(path, room):
+    if room.provider.platform not in {"qq", "lark"}:
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    plugins = data.get("plugins") if isinstance(data, dict) else None
+    if not isinstance(plugins, dict):
+        return {}
+    required = {"platform": room.provider.platform, "instance": room.provider.instance,
+                "bot": room.bot, "kind": room.kind.value, "peer": room.peer, "thread": room.thread}
+    result = {}
+    for name, rows in plugins.items():
+        if not name or name == "*" or not isinstance(rows, list):
+            continue
+        applicable = [row for row in rows if isinstance(row, dict)
+                      and all(row.get(k) == v for k, v in required.items())]
+        if len(applicable) == 1:
+            result[name] = applicable[0]
+    return result
+
+
+def grants(event):
+    read = event.get_extra("_ffa_native_grants")
+    return read() if callable(read) else {}
+
+
+async def active_plugins(context, event, configured):
+    """Reject stale rows before they can displace normal FFA participation."""
+    if not configured:
+        return set()
+    from astrbot.core.star.session_plugin_manager import SessionPluginManager
+
+    umo = event.unified_msg_origin
+    enabled = context.get_config(umo=umo).get("plugin_set", ["*"])
+    selected = set()
+    for name in configured:
+        plugin = context.get_registered_star(name)
+        if (plugin and plugin.activated and (enabled == ["*"] or name in enabled)
+                and await SessionPluginManager.is_plugin_enabled_for_session(umo, name)):
+            selected.add(name)
+    # Never hand one ambient message to two competing participation policies.
+    participants = {name for name in selected if configured[name].get("participate") is True}
+    if len(participants) > 1:
+        selected.difference_update(participants)
+    return selected
+
+
+def visible_plugins(event, enabled):
+    if event.get_extra("_ffa_platform_admission") is None:
+        return enabled
+    native = grants(event)
+    if event.get_extra("_ffa_native_participation"):
+        native = {name: row for name, row in native.items() if row.get("participate") is True}
+    names = BASELINE | native.keys()
+    return sorted(names if enabled is None else names.intersection(enabled))
+
+
+def filter_matches(event, plugin, matcher, config):
+    with as_handler(event, plugin):
+        # Native session isolation does not confer FFA administrator rights.
+        if (event.get_extra("_ffa_platform_admission") is not None
+                and getattr(getattr(matcher, "permission_type", None), "name", None) == "SHARED_GROUP_ADMIN"
+                and event.get_group_id() and not event.is_admin()):
+            return False
+        return matcher.filter(event, config)
+
+
+def reserved_command(event, name, command_filters):
+    """Identify a raw slash command before invoking any handler or custom filter."""
+    if not event.get_extra("_ffa_reply_is_command") or name not in grants(event):
+        return False
+    text = " ".join(event.message_str.strip().split())
+    return any(text == alias or text.startswith(alias + " ")
+               for matcher in command_filters for alias in matcher.get_complete_command_names())
+
+
+def command_allowed(event, name):
+    admission = event.get_extra("_ffa_platform_admission")
+    if admission is None:
+        return True
+    if (event.get_extra("_ffa_reply_is_command") is not True
+            or event.get_extra("_ffa_material") or event.get_extra("_ffa_original_input")):
+        return False
+    commands = grants(event).get(name, {}).get("commands")
+    if commands is True:
+        return PermissionService.is_global_admin(admission)
+    # Only exact top-level commands may be exposed to members. Never include
+    # an entire command group unless all subcommands are safe for this role.
+    words = event.message_str.strip().removeprefix("/").split()
+    return bool(words and isinstance(commands, list) and words[0] in commands)
+
+
+@contextmanager
+def as_handler(event, name):
+    admission = event.get_extra("_ffa_platform_admission")
+    if admission is None:
+        yield
+        return
+    old = event.role
+    try:
+        grant = grants(event).get(name, {})
+        event.role = ("admin" if grant.get("admin") is True
+                      and PermissionService.is_global_admin(admission) else "member")
+        yield
+    finally:
+        event.role = old
+
+
+async def call_scoped(event, name, iterator):
+    # Yield back to the Agent with the original role. A downstream hook or
+    # another listener must never inherit a command handler's admin status.
+    scoped = name in (event.get_extra("_ffa_native_selected") or ())
+    try:
+        while True:
+            if scoped:
+                authorize = event.get_extra("_ffa_platform_authorize")
+                if not authorize or not await asyncio.to_thread(authorize) or name not in grants(event):
+                    event.stop_event()
+                    return
+            try:
+                with as_handler(event, name):
+                    result = await anext(iterator)
+            except StopAsyncIteration:
+                break
+            if scoped and result is not None:
+                from astrbot.core.provider.entities import ProviderRequest
+                if isinstance(result, ProviderRequest):
+                    event.call_llm = True
+            yield result
+    finally:
+        await iterator.aclose()
