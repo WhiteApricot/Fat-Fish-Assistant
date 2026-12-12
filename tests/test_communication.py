@@ -489,7 +489,7 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
 
         slash = await self.event(owner, "/work agent codex --continue --effort low lab-codex 检查")
         self.assertEqual(1, len(slash.sent))
-        self.assertIn("完整编号", slash.sent[0])
+        self.assertIn("任务短号", slash.sent[0])
         service.transport.link.send.assert_awaited_once()
 
         short_goal = "复述 THREAD_MARKER_A，再加上 THREAD_MARKER_B"

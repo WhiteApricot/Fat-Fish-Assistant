@@ -50,7 +50,7 @@ class CodexAppEditCommandTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_app_edit_is_persistent_with_the_same_narrow_write_sandbox(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             cli = root / "codex.exe"
             cli.write_bytes(b"version-pinned test fixture executable")
             workspace, home = root / "isolated", root / "app-home"
@@ -94,7 +94,7 @@ class NativeCodexAppEditTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(cli.is_file() and git, "registered Windows Codex and Git are required")
 
         with tempfile.TemporaryDirectory(prefix="ffa-codex-app-edit-") as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             original, native_home, state = (root / name for name in ("original", "codex-home", "state"))
             for directory in (original, native_home, state):
                 directory.mkdir()

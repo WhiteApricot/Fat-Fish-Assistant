@@ -15,7 +15,7 @@ class Versions(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.base = Path(temp.name)
+        self.base = Path(temp.name).resolve()
         self.target = self.base / "入口 script.py"
         self.target.write_text("import sibling; print(sibling.value); raise SystemExit(7)")
         (self.base / "sibling.py").write_text("value = 35")

@@ -386,11 +386,12 @@ class EngineAuthorization(IsolatedAsyncioTestCase):
 
     async def test_dsh_write_checks_scope_approval_and_exact_current_bytes(self):
         with TemporaryDirectory() as folder:
-            path = Path(folder) / "sample.txt"
+            root = Path(folder).resolve()
+            path = root / "sample.txt"
             path.write_bytes(b"before\n")
             context = Context()
             context.request = AsyncMock(return_value=False)
-            tools = ProjectTools({}, {"edit_files": ["sample.txt"]}, Path(folder), context, edit=True)
+            tools = ProjectTools({}, {"edit_files": ["sample.txt"]}, root, context, edit=True)
             before = json.loads(await tools.invoke("read_file", {"file": "sample.txt"}))["sha256"]
             requested = {"file": "sample.txt", "expected_sha256": before, "content": "after\n"}
             with self.assertRaisesRegex(EngineError, "invalid_argument"):
@@ -412,7 +413,7 @@ class EngineAuthorization(IsolatedAsyncioTestCase):
             self.assertEqual(path.read_bytes(), b"changed while pending\n")
 
             context.request = AsyncMock(return_value=False)
-            full = ProjectTools({}, {"edit_files": ["sample.txt"]}, Path(folder), context,
+            full = ProjectTools({}, {"edit_files": ["sample.txt"]}, root, context,
                                 edit=True, review_edits=False)
             with self.assertRaisesRegex(EngineError, "target_changed"):
                 await full.invoke("write_file", requested)

@@ -13,7 +13,7 @@ from fat_fish_worker.retention import inventory
 class Retention(unittest.TestCase):
     def test_remove_only_confirmed_unreferenced_reports(self):
         with tempfile.TemporaryDirectory() as tmp:
-            state = Path(tmp)
+            state = Path(tmp).resolve()
             cache = Artifacts(state / "artifacts")
             store = Store(state / "worker.sqlite3")
             reports = []
