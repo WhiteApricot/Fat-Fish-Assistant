@@ -108,6 +108,10 @@ class IdentityDirectory:
             CREATE TABLE IF NOT EXISTS rooms (
                 address TEXT PRIMARY KEY, mode TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS trusted_qq_rooms (
+                address TEXT PRIMARY KEY REFERENCES rooms(address) ON DELETE CASCADE,
+                revision TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS account_members (
                 room TEXT NOT NULL REFERENCES rooms(address) ON DELETE CASCADE,
                 address TEXT NOT NULL REFERENCES accounts(address) ON DELETE CASCADE,
@@ -718,9 +722,11 @@ class IdentityDirectory:
         if room.kind is not ChatKind.GROUP or mode not in {None, "mention", "smart", "open"}:
             raise ValueError("Invalid group policy")
         with self.transaction(write=True) as db:
-            if self._lookup(db, actor)[1] != Role.OWNER:
+            _, role, principal = self._lookup_identity(db, actor)
+            if role != Role.OWNER:
                 raise PermissionError("Owner authorization required")
             db.execute("DELETE FROM rooms WHERE address=?", (room.storage_key,))
+            self._audit(db, "room-set", room.storage_key, actor=actor.storage_key, principal=principal)
             if mode is None:
                 return
             db.execute("INSERT INTO rooms VALUES (?,?)", (room.storage_key, mode))
@@ -730,12 +736,24 @@ class IdentityDirectory:
                     raise ValueError("Group member must be an authorized account on this provider")
                 db.execute("INSERT OR IGNORE INTO account_members(room,address) VALUES (?,?)", (room.storage_key, account.storage_key))
 
-    def change_room_mode(self, actor, room, mode):
+    @staticmethod
+    def _trusted_room_revision(db, room):
+        if room.kind is not ChatKind.GROUP or room.provider.platform != "qq":
+            return None
+        row = db.execute("SELECT revision FROM trusted_qq_rooms WHERE address=?",
+                         (room.storage_key,)).fetchone()
+        return row[0] if row else None
+
+    def change_room_mode(self, actor, room, mode, *, trust_revision=None):
         if room.kind is not ChatKind.GROUP or mode not in {"mention", "smart"}:
             raise ValueError("Invalid room mode")
         with self.transaction(write=True) as db:
             principal, role = self._lookup(db, actor)
-            if not principal or not self._room_admin(db, actor, room, role):
+            trusted = (trust_revision is not None and actor.provider == room.provider and role != Role.BLOCKED
+                       and trust_revision == self._trusted_room_revision(db, room)
+                       and not db.execute("SELECT 1 FROM account_room_blocks WHERE room=? AND address=?",
+                                          (room.storage_key, actor.storage_key)).fetchone())
+            if not principal or not (self._room_admin(db, actor, room, role) or trusted):
                 raise PermissionError("Room administrator required")
             db.execute("UPDATE rooms SET mode=? WHERE address=?", (mode, room.storage_key))
             self._audit(db, "room-mode-" + mode, room.storage_key, actor=actor.storage_key,
@@ -788,6 +806,48 @@ class IdentityDirectory:
             rooms = [json.loads(address) for (address,) in db.execute("SELECT address FROM rooms ORDER BY address")]
         return [room[4] for room in rooms if room[:2] == [address.platform, address.instance]]
 
+    def trusted_rooms_for_owner(self, actor, *, bot):
+        with self.transaction() as db:
+            if actor.provider.platform != "qq" or self._lookup(db, actor)[1] != Role.OWNER:
+                raise PermissionError("QQ owner authorization required")
+            rooms = [json.loads(address) for (address,) in db.execute(
+                "SELECT address FROM trusted_qq_rooms ORDER BY address")]
+        return [room[4] for room in rooms if room[:3] == ["qq", actor.provider.instance, bot]]
+
+    def trusted_room_status(self, actor, room):
+        with self.transaction() as db:
+            self._check_room_trust_owner(db, actor, room)
+            admitted = db.execute("SELECT 1 FROM rooms WHERE address=?", (room.storage_key,)).fetchone()
+            return bool(admitted), self._trusted_room_revision(db, room), self._room_admission_revision(db, room)
+
+    @staticmethod
+    def _room_admission_revision(db, room):
+        return db.execute("""SELECT MAX(rowid) FROM identity_audit WHERE target=?
+                             AND action IN ('room-open','room-close','room-set')""",
+                          (room.storage_key,)).fetchone()[0]
+
+    def change_room_trust(self, actor, room, *, trusted, expected):
+        with self.transaction(write=True) as db:
+            principal = self._check_room_trust_owner(db, actor, room)
+            current = self._trusted_room_revision(db, room)
+            if (not db.execute("SELECT 1 FROM rooms WHERE address=?", (room.storage_key,)).fetchone()
+                    or (current, self._room_admission_revision(db, room)) != expected
+                    or bool(current) == trusted):
+                raise PermissionError("Group admission or trust changed")
+            if trusted:
+                db.execute("INSERT INTO trusted_qq_rooms VALUES (?,?)", (room.storage_key, str(uuid4())))
+            else:
+                db.execute("DELETE FROM trusted_qq_rooms WHERE address=?", (room.storage_key,))
+            self._audit(db, "room-trust" if trusted else "room-untrust", room.storage_key,
+                        actor=actor.storage_key, principal=principal)
+
+    def _check_room_trust_owner(self, db, actor, room):
+        _, role, principal = self._lookup_identity(db, actor)
+        if (room.kind is not ChatKind.GROUP or room.provider.platform != "qq"
+                or actor.provider != room.provider or role != Role.OWNER):
+            raise PermissionError("QQ owner authorization required")
+        return principal
+
     def access(self, account, room):
         return self.access_identity(account, room)[:3]
 
@@ -805,16 +865,19 @@ class IdentityDirectory:
         return self.conversation_permissions(account, room)[:4]
 
     def conversation_permissions(self, account, room):
+        return self.conversation_policy(account, room)[:5]
+
+    def conversation_policy(self, account, room):
         with self.transaction() as db:
             principal, role, principal_id = self._lookup_identity(db, account)
             if principal_id is None or account.provider != room.provider or role == Role.BLOCKED:
-                return principal, role, None, principal_id, False
+                return principal, role, None, principal_id, False, None
             if room.kind is ChatKind.PRIVATE:
                 native = self._native_permission(account, room)
                 if native:
                     role = max(role, Role.MEMBER)
                 allowed = (role >= Role.MEMBER and account.subject == room.peer and native is not False)
-                return principal, role, "open" if allowed else None, principal_id, False
+                return principal, role, "open" if allowed else None, principal_id, False, None
             row = db.execute("""SELECT mode FROM rooms WHERE rooms.address=?
                               AND NOT EXISTS (SELECT 1 FROM account_room_blocks b
                                   WHERE b.room=rooms.address AND b.address=?)""",
@@ -822,4 +885,5 @@ class IdentityDirectory:
             moderator = self._room_admin(db, account, room, role)
             if moderator and self._native_permission(account, room):
                 role = max(role, Role.MEMBER)
-            return principal, role, row[0] if row else None, principal_id, moderator
+            trusted = self._trusted_room_revision(db, room) if row else None
+            return principal, role, row[0] if row else None, principal_id, moderator, trusted

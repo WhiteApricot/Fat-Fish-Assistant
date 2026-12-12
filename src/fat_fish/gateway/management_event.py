@@ -19,7 +19,7 @@ class _ManagementEvent:
     """Expose a command view to existing handlers during a natural-language turn."""
     def __init__(self, event, message):
         self._event = event
-        self.message_str = message.text
+        self.message_str = self.original_text = message.text
         self._extras = {"_ffa_message_event": message, "_ffa_natural": True}
         self.replies = []
 

@@ -1,10 +1,10 @@
 # 飞书延迟观测
 
-这是开发者专用的临时诊断工具。源码和测试矩阵长期保留在仓库供复验。正式安装、启动、更新和迁移使用各自的常规入口。发布运行树和源码交付归档排除此目录。
+用独立飞书测试应用测量发送、服务端处理和客户端显示之间的时间差。只在隔离的测试实例运行，使用合成消息和附件。测试记录放在仓库外。
 
 适用 AstrBot 4.29.3 对应的固定提交 `f61a7f42696da6df25dc7a249ec9b8d54ed9da18`、仓库现用 AstrBot 补丁及锁定 Lark SDK。更新宿主后应先复验探针捕获点。
 
-## 启动
+## 启动受管测试实例
 
 把本目录复制到本地测试根目录，在同一根目录下准备独立受管理实例、发布树和飞书测试应用。测试应用应使用独立凭据和连接。以本地测试根为当前目录打开 PowerShell，将 $source、$instance 和 $testPython 指向开发工作区、独立测试实例及该实例的 Python。
 
@@ -16,12 +16,18 @@
 
 启动器检查测试根目录、opt-in 标记和固定宿主提交，再进入受管理实例的生命周期流程。单独创建标记不会在普通启动中启用探针。在测试应用内完成主人初始化和测试群准入，使用合成附件及公开 URL。使用自己的独立验收记录，保存到仓库外。
 
-另开终端启动计时器。每个输入轮次使用唯一的合成编号，例如 CHAT-01。
+## 记录客户端时间
+
+另开 PowerShell，重新设置 `$localRoot`、`$instance`、`$probe` 和 `$testPython`。启动计时器。每个输入轮次使用唯一的合成编号，例如 CHAT-01。
 
     $client = Join-Path $localRoot 'latency-client.jsonl'
     $server = Join-Path $instance 'private/latency-traces.jsonl'
     python (Join-Path $probe 'client.py') --client $client window
+
+关闭计时窗口后执行以下命令。list 只显示已有 summary 的轮次，按时间和消息类型选取对应记录。
+
     & $testPython (Join-Path $probe 'client.py') list $server
+    $traceId = Read-Host '输入 list 显示的 32 位小写十六进制 Trace ID'
     & $testPython (Join-Path $probe 'client.py') --client $client link CHAT-01 $traceId
     & $testPython (Join-Path $probe 'client.py') --client $client show $server CHAT-01
 
@@ -56,4 +62,4 @@ T14 区分主模型、流式请求、搜索、链接、文件上传、删除及 
 
 ## 关闭和清理
 
-在独立测试实例的 private 目录创建 STOP 文件，等待进程退出和 RUNNING 消失。然后删除该实例的 private/ffa-lark-latency、private/latency-traces.jsonl、计时器的 latency-client.jsonl，以及本地探针副本和合成素材。需长期参考的脱敏结果可另外归档在本地。GitHub 中的探针源码和测试矩阵保留供下一次复验。
+在独立测试实例的 private 目录创建 STOP 文件，等待进程退出和 RUNNING 消失。然后删除该实例的 private/ffa-lark-latency、private/latency-traces.jsonl、计时器的 latency-client.jsonl，以及本地探针副本和合成素材。需长期参考的脱敏结果可另外归档在本地。

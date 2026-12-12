@@ -1,16 +1,23 @@
-# Fat-Fish-Assistant（肥鱼助手）
+# 肥鱼助手 · Fat-Fish-Assistant
 
-肥鱼助手通过 AstrBot 提供私聊和群聊，可按会话设置人格、使用长期记忆和提醒、处理引用和媒体，以及在授权范围内调用管理和联网搜索工具。
+肥鱼助手可以在 QQ 和飞书里聊天、记提醒、读文件。接入 B 站后，你还能让它找视频、整理动态、定时推荐内容。想从聊天里取电脑文件或查看屏幕，可以再安装 Windows Worker。
 
-接入 Bilibili 后，主人可以搜索和阅读公开内容、草拟动态和安排探索、推荐及周期总结。已绑定的主人也可以通过 B 站私信聊天。桌面设置见 [使用指南](docs/OPERATIONS.md#deepseek-harness-桌面管理)。
+## 第一次使用
 
-想先用起来，可以从快速开始选择 QQ 或飞书，完成接入后在机器人私聊发送 `/help`。
+1. Windows 10/11 x64 用户从[快速开始](docs/QUICK_START.md)安装。向导会要求填写机器人 QQ 号和模型密钥。
+2. 根据需要接入 [QQ](docs/SNOWLUMA_WINDOWS.md)、[飞书](docs/LARK.md)，也可以[同时使用两个平台](docs/DUAL_PLATFORM.md)。
+3. 在机器人私聊发 `/role` 看身份，发 `/help` 看当前能用的指令。需要管理权限时，按[账号与权限](docs/PERMISSIONS.md)验证主人身份。
 
-Windows 10/11 x64 提供桌面安装入口。Linux Core 可部署在 Ubuntu 24.04 x86_64。飞书使用 AstrBot 的 Lark 长连接，QQ 通过 SnowLuma 与 OneBot 接入。QQ 与飞书可以在同一实例中并行运行。
+| 想做的事 | 从这里开始 |
+| --- | --- |
+| 改聊天方式、设置提醒、了解记忆 | [聊天指令分类](docs/COMMAND_REFERENCE.md) · [长期记忆](docs/MEMORY.md) |
+| 管理群聊、调整桌面设置 | [设置与日常管理](docs/OPERATIONS.md) · [权限表](docs/PERMISSIONS.md) |
+| 查视频、发动态、看推荐 | [B 站指令](docs/commands/BILI.md) |
+| 从手机访问自己的电脑 | [连接 Windows 电脑](docs/WORK_WINDOWS.md) |
+| 备份换机或处理故障 | [迁移](docs/MIGRATION.md) · [排查问题](docs/TROUBLESHOOTING.md) · [数据与隐私](docs/DATA_AND_PRIVACY.md) |
 
-- [快速开始](docs/QUICK_START.md) · [Windows QQ 接入](docs/SNOWLUMA_WINDOWS.md) · [飞书接入](docs/LARK.md) · [双平台运行](docs/DUAL_PLATFORM.md) · [外部依赖](docs/DEPENDENCIES.md)
-- [功能总览](docs/FEATURES.md) · [聊天指令](docs/COMMAND_REFERENCE.md) · [账号与权限](docs/PERMISSIONS.md) · [长期记忆](docs/MEMORY.md)
-- [运维](docs/OPERATIONS.md) · [加密换机](docs/MIGRATION.md) · [故障排查](docs/TROUBLESHOOTING.md) · [数据与隐私](docs/DATA_AND_PRIVACY.md)
-- [第三方声明](THIRD_PARTY_NOTICES.md) · [项目许可](LICENSE)
+## 开发与部署
 
-[文档索引](docs/README.md) · [开发者入口](docs/developer/ARCHITECTURE.md) · [后续方向](docs/ROADMAP.md)
+[开发者入口](docs/developer/README.md)按改动目标列出源码和测试。服务端可部署在 Ubuntu 24.04 x86_64，参见[依赖与安装](docs/DEPENDENCIES.md)。Windows Worker 目前使用同机配对。
+
+[全部文档](docs/README.md) · [后续方向](docs/ROADMAP.md) · [第三方声明](THIRD_PARTY_NOTICES.md) · [许可](LICENSE)

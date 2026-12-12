@@ -16,7 +16,7 @@ from fat_fish.persona.chat_settings import ChatSettings
 from fat_fish.tasks.daily_summaries import DailySummaries
 
 
-class FollowupSettingsTests(unittest.TestCase):
+class DesktopPolicyTests(unittest.TestCase):
     def test_legacy_interaction_row_migrates_and_mode_changes_invalidate_revision(self):
         owner = Admission(authenticated=True, owner=True)
         with TemporaryDirectory() as root:
@@ -195,7 +195,7 @@ class FollowupSettingsTests(unittest.TestCase):
         self.assertEqual(fields, {"danmaku", "hotspots"})
 
 
-class FollowupInteractionTests(unittest.IsolatedAsyncioTestCase):
+class DesktopInteractionTests(unittest.IsolatedAsyncioTestCase):
     async def test_requested_video_waits_for_exact_indexed_card_before_drafting(self):
         import json
         from os import environ

@@ -119,7 +119,7 @@ class LinuxDeploymentTest(unittest.TestCase):
             membership = mount / "membership"
             membership.write_text("0::/system.slice/unrelated.service/ffa-host\n")
             with self.assertRaises(PermissionError):
-                configure_tool_budget("ffa-n02.service", mount=mount, membership=membership)
+                configure_tool_budget("ffa.service", mount=mount, membership=membership)
             self.assertEqual(control.read_text(), "unchanged")
             self.assertFalse((root / "ffa-tools").exists())
 

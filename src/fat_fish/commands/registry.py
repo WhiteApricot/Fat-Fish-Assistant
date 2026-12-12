@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from fat_fish.persona.persona_settings import PERSONA_ROUTES
+from fat_fish.work.effects import DANMAKU_ARGUMENT_LIMIT, DANMAKU_JSON_LIMIT
 
 
 def platform_name(value):
@@ -16,7 +17,7 @@ def platform_name(value):
 
 # Allowed argument counts include the subcommand itself.
 ROUTES = {
-    'help': {'': {0}, 'bili': {1, 2}, '*': {1}},
+    'help': {'': {0}, 'bili': {1, 2}, 'work': {1, 2, 3, 4}, '*': {1}},
     'role': {'': {0}, 'help': {1}, 'list': {1, 2}, 'add': {2, 3}, 'remove': {2, 3},
              'set': {3, 4}, 'grant': {5}, 'moderator-add': {2}, 'moderator-remove': {2}, 'global': {2, 3}, 'undo': {1}},
     'globaladmin': {'list': {1}, 'add': {2}, 'remove': {2}},
@@ -38,19 +39,26 @@ ROUTES = {
                  'select': {2, 3}, 'audio': {1}},
     'groupmode': {'': {0}, 'help': {1}, 'mention': {1}, 'smart': {1}},
     'groupsettings': {'': {0}, 'help': {1}, 'cooldown': {2}},
-    'whitelist': {'': {0}, 'help': {1}, 'add': {2}, 'remove': {2}, 'list': {1}},
+    'whitelist': {'': {0}, 'help': {1}, 'add': {2}, 'remove': {2}, 'list': {1}, 'trust': {2, 3}},
     'blacklist': {'': {0}, 'help': {1}, 'add': {2}, 'remove': {2}, 'list': {1}},
     'persona': PERSONA_ROUTES,
     'globalpersona': PERSONA_ROUTES,
     'privatepersona': {'': {0}, 'help': {1}, 'set': {2}, 'reset': {1}, 'undo': {1}},
     'grouppersona': {'': {0}, 'help': {1}, 'set': {2}, 'reset': {1}},
     'personal': {'': {0}, 'help': {1}, '简短': {1}, '标准': {1}, '详细': {1}},
+    'work': {'': {0}, 'help': {1}, 'status': {1}, 'screens': {1}, 'screenshot': {1, 2, 3},
+             'list': {2, 3}, 'find': {3}, 'get': {3}, 'save': {2, 3}, 'overwrite': {2, 3}, 'run': {2, 3},
+             'agent': {5}, 'effects': {2, 3}, 'effect': set(range(2, 13)), 'tasks': {1},
+             'computer': {4, 5}, 'edit': {3, 4, 5}, 'apply': {2}, 'show': {2}, 'cancel': {2}, 'fetch': {2}, 'answer': {3}},
 }
 ROUTES["bili"].update({
     "help": {1}, "policy": set(range(1, 11)), "recommend": set(range(1, 11)),
     "schedule": set(range(1, 12)), "daily-recommendation": set(range(1, 12)),
     "comments": {2, 3, 4}, "thread": {3, 4}, "subtitles": {2, 3, 4, 6},
 })
+
+ROUTES["work"].update({"agent": set(range(3, 15)), "edit": set(range(3, 15)),
+                       "models": {1, 2}, "project": set(range(2, 25))})
 
 LOOKUP_ACTIONS = {
     "help": {"", "*"}, "history": {"", "all"}, "reminder": {"", "list", "show", "audio"},
@@ -59,6 +67,7 @@ LOOKUP_ACTIONS = {
     "memory": {"search", "status"}, "groupmemory": {"search", "status"},
     "personal": {""}, "groupmode": {""}, "groupsettings": {""},
     "naturalcommand": {""}, "websearch": {""},
+    "work": {"", "tasks", "show"},
 }
 
 
@@ -72,7 +81,11 @@ def is_lookup(command):
                                                      ("recommend", "status"), ("results",)} or command.args[:1] == ("status",)
                                     or len(command.args) == 2 and command.args[0] in {"access", "interest"}):
         return True
+    if command.name == "work" and command.args[:1] == ("effects",) and command.args[-1:] == ("status",):
+        return True
     if command.name == "websearch" and command.args == ("sources",):
+        return True
+    if command.name == "whitelist" and command.args == ("trust", "list"):
         return True
     if command.name in {"naturalcommand", "websearch"} and command.args == ("global",):
         return True
@@ -120,11 +133,17 @@ class CommandRegistry:
     def proposal(self, name, args):
         if not isinstance(name, str) or name not in self.registrations or not isinstance(args, list):
             return None
-        if len(args) > 12 or any(not isinstance(arg, str) or not arg.strip() or len(arg) > 2000
-                                 or any(ch in arg for ch in "\r\n\x00") for arg in args):
+        danmaku = name == "work" and args[:2] == ["effect", "danmaku"]
+        structured = danmaku and len(args) == 3 and isinstance(args[2], str) and args[2].lstrip().startswith("{")
+        max_args = DANMAKU_ARGUMENT_LIMIT if danmaku else 24 if name == "work" and args[:1] == ["project"] else 12
+        if len(args) > max_args or any(
+            not isinstance(arg, str) or not arg.strip() or any(ch in arg for ch in "\r\n\x00")
+            or len(arg) > (DANMAKU_JSON_LIMIT if structured and index == 2 else 2000)
+            for index, arg in enumerate(args)
+        ):
             return None
         routes = self.registrations[name].routes
-        if len(args) not in routes.get(args[0] if args else "", routes.get("*", ())):
+        if not danmaku and len(args) not in routes.get(args[0] if args else "", routes.get("*", ())):
             return None
         return Command(name, tuple(arg.strip() for arg in args))
 

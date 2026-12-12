@@ -190,14 +190,15 @@ class ChatSettings:
     def undo_preference(self, command, message, admission, permissions, allowed):
         command = "webresearch" if command == "websearch" else command
         private = message.conversation.kind is ChatKind.PRIVATE
-        if not private and not permissions.can_moderate(admission):
+        trusted_local = not private and admission.trusted_room
+        if not private and not permissions.can_manage_group_settings(admission):
             return "此操作需要本群管理权限。"
         room = message.conversation.storage_key
         key = admission.principal_id if private else room
         field = {"personal": "preferences", "groupsettings": "cooldowns"}.get(command, command)
         with self.lock:
             config = self.read()
-            if command in FEATURES and (admission.role < Role.MEMBER
+            if command in FEATURES and (admission.role < Role.MEMBER and not trusted_local
                     or config.get("global_features", {}).get(command) is not True):
                 return "当前无权修改此功能设置。"
             current = config.get(field, {}).get(key)
@@ -245,9 +246,9 @@ class ChatSettings:
         global_feature = name in FEATURES and payload.split()[:1] == ["global"]
         if global_feature and not permissions.is_global_admin(admission):
             return "只有主人和全局管理员可以设置全局开关。"
-        if name in FEATURES and admission.role < Role.MEMBER:
+        if name in FEATURES and admission.role < Role.MEMBER and (private or global_feature or not admission.trusted_room):
             return "此操作需要普通成员权限。"
-        if not private and not global_feature and not permissions.can_moderate(admission):
+        if not private and not global_feature and not permissions.can_manage_group_settings(admission):
             return "此操作需要本群管理权限。"
         with self.lock:
             if not allowed():

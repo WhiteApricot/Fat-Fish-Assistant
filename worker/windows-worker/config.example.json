@@ -1,0 +1,85 @@
+{
+  "result_retention_days": 30,
+  "roots": {
+    "project": "C:\\Work\\WorkerDemo",
+    "inbox": "C:\\Work\\WorkerInbox"
+  },
+  "git": "C:\\Program Files\\Git\\cmd\\git.exe",
+  "project_search": {
+    "semantic_search": false,
+    "roots": ["E:\\Research"],
+    "projects": {"training": "E:\\Research\\Training"},
+    "interpreters": {".py": {"executable": "C:\\Python312\\python.exe"}}
+  },
+  "workspaces": {"project": {"root": "C:\\Work\\WorkerDemo", "approval_mode": "review"}},
+  "windows": {
+    "shared": {
+      "executable": "C:\\Work\\DemoDashboard.exe",
+      "title": "Shared Dashboard",
+      "share_safe": true,
+      "share_region": [16, 48, 640, 360]
+    }
+  },
+  "scripts": {
+    "project-tests": {
+      "executable": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      "prefix": ["-NoProfile", "-NonInteractive", "-File"],
+      "path": "C:\\Work\\WorkerDemo\\run-tests.ps1",
+      "cwd": "C:\\Work\\WorkerDemo",
+      "executable_sha256": "replace-with-the-lowercase-sha256-of-powershell",
+      "sha256": "replace-with-the-lowercase-sha256-of-run-tests.ps1",
+      "kind": "powershell",
+      "parameters": {}
+    }
+  },
+  "effects": {"enabled": false},
+  "computer_windows": {
+    "editor": {
+      "executable": "C:\\Work\\DemoEditor.exe",
+      "title": "Worker Demo Editor",
+      "approval_mode": "review"
+    }
+  },
+  "engines": {
+    "dsh": {
+      "enabled": false,
+      "executable": "C:\\Program Files\\DeepSeek Harness\\DeepSeek Harness.exe",
+      "sha256": "replace-with-the-lowercase-sha256-of-the-dsh-executable",
+      "asar_sha256": "replace-with-the-lowercase-sha256-of-the-dsh-app.asar",
+      "model": "deepseek-flash",
+      "effort": "high",
+      "interactive_questions": true,
+      "desktop": {
+        "app_verified": false,
+        "port": 17322,
+        "token_file": "C:\\Work\\WorkerPrivate\\dsh-desktop-bridge.token",
+        "start_when_closed": false,
+        "home": "C:\\Users\\YourName\\.dsh"
+      },
+      "workspaces": {"project": "C:\\Work\\WorkerDemo"},
+      "edit_workspaces": ["project"],
+      "workspace_tools": {
+        "project": {
+          "read_files": ["README.md"],
+          "edit_files": ["README.md"],
+          "test_script": "project-tests",
+          "computer_window": "editor"
+        }
+      }
+    },
+    "codex": {
+      "enabled": false,
+      "distribution": "fixed",
+      "executable": "C:\\Work\\Codex\\codex.exe",
+      "sha256": "replace-with-the-lowercase-sha256-of-codex.exe",
+      "background_home": "C:\\Work\\CodexBackgroundProfile",
+      "model": "gpt-6.2-sol",
+      "effort": "medium",
+      "proxy_env": [],
+      "app_verified": false,
+      "codex_home": "C:\\Users\\YourName\\.codex",
+      "workspaces": {"project": "C:\\Work\\WorkerDemo"},
+      "edit_workspaces": ["project"]
+    }
+  }
+}

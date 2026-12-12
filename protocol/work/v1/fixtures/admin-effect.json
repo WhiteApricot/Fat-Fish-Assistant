@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "type": "task.submit",
+  "message_id": "34a97281-b9c2-44c0-9192-e1b6c6481fdc",
+  "connection_id": "c856cc2a-afea-4a6a-a7cb-aa952be119ce",
+  "task_id": "ac491c5f-f140-4b8c-ba9a-fc55c53c45dd",
+  "action": "effect.play",
+  "params": {
+    "effect": "hearts"
+  },
+  "authorization": {
+    "grant_id": "g1",
+    "policy_revision": 1,
+    "lease_seconds": 120,
+    "role": "global_admin"
+  },
+  "limits": {
+    "timeout_seconds": 15,
+    "output_bytes": 0
+  },
+  "submit_by": "2026-12-11T08:00:00Z"
+}

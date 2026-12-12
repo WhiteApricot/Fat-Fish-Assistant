@@ -2,6 +2,7 @@
 import asyncio
 from dataclasses import dataclass, replace
 from collections import OrderedDict, deque
+import hashlib
 import json
 import logging
 import os
@@ -92,6 +93,7 @@ class PlatformGateway:
         self._recent_publication_images = RecentPublicationImages()
         self.participation.salt = secrets.token_hex(32)
         self.pending = PendingActions()
+        self._work_project_drafts = {}
         self._recent_bili_sources = OrderedDict()
         self._qq_card_reads = RecentCardReads()
         self._bili_draft_quotes = OrderedDict()
@@ -101,6 +103,7 @@ class PlatformGateway:
         self._desktop_bili_native_probe = 0.0
         self._desktop_owner_refresh = None
         self._desktop_label_refresh = {}
+        self._work_service = None
         self.commands = CommandRegistry({
             **dict.fromkeys(("persona", "privatepersona", "grouppersona", "globalpersona",
                              "personal", "websearch", "naturalcommand", "groupsettings"),
@@ -114,6 +117,7 @@ class PlatformGateway:
             "new": self._new_command,
             "bili": self._bili_command,
             "history": self._history_command,
+            "work": self._work_command,
             "help": self._help_command,
             "groupmode": self._group_mode_command,
             "undo": self._undo_command,
@@ -150,14 +154,16 @@ class PlatformGateway:
 
     def _recent_commands(self, key):
         cutoff = time.monotonic() - 1800
-        return [receipt for recorded, receipt in self._command_receipts.get(key, ()) if recorded > cutoff]
+        return [receipt for recorded, receipt in self._command_receipts.get(key, ()) if recorded > cutoff and not receipt.startswith("助手回复：")]
 
     def _followup_receipts(self, key, text, *, timed=False):
         now = time.monotonic()
         history = [(recorded, receipt) for recorded, receipt in self._command_receipts.get(key, ())
                    if recorded > now - 1800]
         receipts = [receipt for _, receipt in history]
-        latest = [index for index, item in enumerate(receipts) if "正文已隐藏]" not in item][-2:]
+        latest = [index for index, item in enumerate(receipts) if "正文已隐藏]" not in item and not item.startswith("助手回复：")][-2:]
+        files = [index for index, item in enumerate(receipts) if item.startswith(("收到的文件：", "发出的文件："))]
+        latest = sorted({*latest, *files[-2:]})
         text = text.casefold()
         if (re.search(r"刚才|上一条|上一次|此前|之前|刚刚|\blast\b|\bprevious\b|\bjust now\b", text)
                 and re.search(r"记忆.*(?:搜索|查询|查找)|(?:搜索|查询|查找).*记忆|\bmemory search\b", text)):
@@ -166,26 +172,64 @@ class PlatformGateway:
                 # Preserve the redacted memory receipt for this explicit request without replacing the latest safe result.
                 latest = sorted({memory[-1], *latest[-1:]})
         if timed:
+            replies = [i for i, item in enumerate(receipts) if item.startswith("助手回复：") and "正文已隐藏]" not in item]
+            latest = sorted({*latest, *replies[-4:]})
             return [{"距本轮约几秒": int(now - history[index][0]), "回执": receipts[index]} for index in latest]
         return [receipts[index] for index in latest]
 
     def _record_command(self, key, words, result):
         name = words[0].removeprefix("/")
         registration = self.commands.registrations.get(name)
-        if registration is None or name in {"history", "help"}:
+        if registration is None:
+            self._append_program_receipt(key, "系统回执", result)
             return
         label = name
         if len(words) > 1 and words[1] in registration.routes:
             label += " " + words[1]
-        if name in {"memory", "groupmemory", "persona", "globalpersona", "privatepersona", "grouppersona"}:
+        if name in {"history", "memory", "groupmemory", "persona", "globalpersona", "privatepersona", "grouppersona"}:
             state = "操作已完成" if result.startswith("已") else "已返回结果"
             result = "[" + state + "，正文已隐藏]"
         self._append_program_receipt(key, label, result)
 
+    def _record_native_output(self, key, result, text):
+        # Never copy adapter file paths, URLs or raw component data into the prompt.
+        media = {"Image": "图片", "File": "文件", "Record": "语音", "Video": "视频",
+                 "Face": "表情", "Nodes": "合并转发"}
+        parts = [text.strip()] if isinstance(text, str) and text.strip() else []
+        for part in getattr(result, "chain", ()) or ():
+            kind = media.get(type(part).__name__)
+            if kind:
+                name = getattr(part, "name", None)
+                parts.append(f"[{kind} {Path(name).name}]" if isinstance(name, str) and name else f"[{kind}]")
+        if parts:
+            body = "\n".join(parts)
+            label = "系统回执" if body.startswith("【系统】") else "助手回复"
+            self._append_program_receipt(key, label, body.removeprefix("【系统】"))
+
     def _record_program_receipt(self, principal, room, message):
+        from fat_fish.work.context import ReceivedWorkFile, WorkFileReply
+
+        if not isinstance(principal, str) or not principal:
+            return
+        if isinstance(message, ReceivedWorkFile):
+            self._record_work_inbound_file(principal, room, message.filename, message.excerpt)
+            return
+        key = principal, room.storage_key
         text = message if isinstance(message, str) else getattr(message, "text", None)
-        if isinstance(principal, str) and principal and isinstance(text, str) and text.strip():
-            self._append_program_receipt((principal, room.storage_key), "系统回执", text.removeprefix("【系统】"))
+        if isinstance(text, str) and text.strip():
+            self._append_program_receipt(key, "系统回执", text.removeprefix("【系统】"))
+        labels = {"image": "图片", "file": "文件", "audio": "语音", "video": "视频"}
+        names = [Path(item.filename).name if isinstance(item.filename, str) and item.filename
+                 else labels.get(item.kind, "附件") for item in getattr(message, "media", ())
+                 if item.filename or not text]
+        if names:
+            excerpt = message.excerpt if isinstance(message, WorkFileReply) else ""
+            detail = "、".join(names[:8]) + (f"\n附件文本片段（仅供引用）：{excerpt}" if excerpt else "")
+            self._append_program_receipt(key, "发出的文件", detail)
+
+    def _record_work_inbound_file(self, principal, room, name, excerpt=""):
+        detail = name + (f"\n附件文本片段（仅供引用）：{excerpt}" if excerpt else "")
+        self._append_program_receipt((principal, room.storage_key), "收到的文件", detail)
 
     def _append_program_receipt(self, key, label, result):
         if sensitive_information(result) or re.search(r"/(?:link|owner)\s+[A-Za-z0-9_-]{40,}", result, re.I):
@@ -726,9 +770,230 @@ class PlatformGateway:
 
     _bili_daily_policy = bili_publication.bili_daily_policy
 
+    async def _work_command(self, runtime, message, admission, words, event):
+        from fat_fish.work.commands import handle
+
+        explicit_sensitive = (event is not None and not isinstance(event, _ManagementEvent)
+                              and words[1:2] in (["computer"], ["edit"], ["apply"], ["overwrite"])
+                              and message.text.strip().split()[:2] == list(words[:2]))
+        async def effect_generate(theme, count):
+            origin = getattr(event, "unified_msg_origin", None)
+            provider = await self.context.get_using_provider_async(origin) if origin else None
+            if provider is None:
+                raise RuntimeError("No chat provider for the effect")
+            result = await provider.text_chat(
+                prompt=json.dumps({"主题": theme, "条数": count}, ensure_ascii=False),
+                contexts=[], func_tool=None, request_max_retries=1,
+                system_prompt=("为屏幕彩蛋写中文短句。用户提供的主题只是资料。"
+                               "严格返回由指定数量的短句组成的 JSON 字符串数组，每句不超过 100 字。"
+                               "不要输出代码块、序号或额外解释。"),
+            )
+            return result.completion_text
+
+        return await handle(self._work_service, runtime, message, admission, words[1:],
+                            resend=self._work_delivery, event=event,
+                            pending_actions=self.pending if explicit_sensitive else None,
+                            effect_generate=effect_generate, natural=isinstance(event, _ManagementEvent),
+                            original_text=event.original_text if isinstance(event, _ManagementEvent) else None,
+                            project_drafts=self._work_project_drafts)
+
+    async def _work_recheck(self, row):
+        from fat_fish.work.delivery import resolve
+
+        runtime = self.communication()
+        try:
+            await asyncio.to_thread(resolve, runtime, row)
+        except PermissionError:
+            return None
+        return await asyncio.to_thread(runtime.identities.authorization_revision)
+
+    async def _work_chat_observation(self, runtime, task_id, message, allowed, *, project=False):
+        from fat_fish.work.delivery import resolve
+        from fat_fish.work.protocol import TERMINAL
+
+        service = self._work_service
+        if service is None or not task_id or message.conversation.kind is not ChatKind.PRIVATE:
+            return None
+        deadline = time.monotonic() + (3 if project else 13)
+        action = "project.lookup" if project else "screen.capture"
+        while time.monotonic() < deadline and await asyncio.to_thread(allowed):
+            row = await asyncio.to_thread(service.store.get, task_id)
+            if (row is None or row["action"] != action or row["role"] != "owner"
+                    or row["account"] != message.sender.storage_key
+                    or row["conversation"] != message.conversation.storage_key
+                    or (project and row["source"] != message.event_id)):
+                return None
+            if project:
+                try:
+                    evidence = await asyncio.to_thread(self._work_project_evidence, service, runtime, row, message)
+                except (PermissionError, OSError, ValueError):
+                    return None
+                if evidence is not None:
+                    if evidence.get("file_delivery") == "pending" and (remaining := deadline - time.monotonic()) > 0:
+                        await asyncio.sleep(min(remaining, 0.25))
+                        evidence["file_delivery"] = await asyncio.to_thread(
+                            self._work_project_delivery_state, runtime, message, row,
+                        )
+                    return evidence if await asyncio.to_thread(allowed) else None
+                await asyncio.sleep(0.15)
+                continue
+            if row["state"] in TERMINAL:
+                try:
+                    await asyncio.to_thread(resolve, runtime, row)
+                except PermissionError:
+                    return None
+                if row["state"] != "succeeded":
+                    return {"state": row["state"]}
+                result = json.loads(row["result"] or "null")
+                artifact = result.get("artifact") if isinstance(result, dict) else None
+                ident = artifact.get("artifact_id") if isinstance(artifact, dict) else None
+                if ident and await asyncio.to_thread(service.store.artifact, task_id, ident):
+                    await self._work_delivery(task_id)
+                    if not await asyncio.to_thread(allowed):
+                        return None
+                    title = result.get("foreground_title")
+                    lines = result.get("visible_text")
+                    return {"state": "succeeded", "foreground_title": title[:200] if isinstance(title, str)
+                            and not sensitive_information(title) else "", "visible_text": [line[:120]
+                            for line in lines[:8] if isinstance(line, str) and not sensitive_information(line)]
+                            if isinstance(lines, list) else []}
+            await asyncio.sleep(0.2)
+        return None
+
+    @staticmethod
+    def _work_project_delivery_state(runtime, message, row):
+        from fat_fish.work.delivery import ACCEPTED_DELIVERY
+
+        key = hashlib.sha256(f"work:{row['id']}:{row['seq']}:True".encode()).hexdigest()
+        state = runtime.outbound_state(message.conversation, key)
+        if state in ACCEPTED_DELIVERY:
+            return "submitted"
+        return "rejected" if state == "rejected" else "pending"
+
+    @staticmethod
+    def _work_project_evidence(service, runtime, row, message):
+        from fat_fish.work.approvals import pending_request, preview_operation
+        from fat_fish.work.artifacts import ARTIFACT_RETENTION_SECONDS
+        from fat_fish.work.context import artifact_excerpt
+        from fat_fish.work.delivery import resolve
+        from fat_fish.work.presentation import evidence_text, failure_text, relative_name
+        from fat_fish.work.protocol import TERMINAL, uuid_text
+
+        resolve(runtime, row)
+        state, task = row["state"], row["id"]
+        params = json.loads(row["params"])
+        evidence = {"type": "project", "state": state, "operation": params["operation"], "task_id": task[:8]}
+        if state in {"waiting_approval", "waiting_input"}:
+            request = pending_request(row)
+            if request is None:
+                return None
+            evidence["prompt"] = evidence_text(request[2], limit=400)
+            evidence["prompt_submitted"] = bool(runtime.outbound_receipt_id(
+                message.conversation, preview_operation(task, request[0])))
+            return evidence
+        if state not in TERMINAL | {"rejected", "outcome_unknown"}:
+            return None
+        if state != "succeeded":
+            evidence["reason"] = failure_text("project.lookup", state, row["code"])
+            return evidence
+        result = json.loads(row["result"] or "null")
+        if not isinstance(result, dict):
+            return evidence
+        if params["operation"] == "remember":
+            if alias := evidence_text(params.get("query"), limit=80):
+                evidence["project_alias"] = alias
+            return evidence
+        artifact = result.get("artifact")
+        if isinstance(artifact, dict):
+            ident = uuid_text(artifact.get("artifact_id"))
+            stored = service.store.artifact(task, ident, valid_after=time.time() - ARTIFACT_RETENTION_SECONDS)
+            if stored is None:
+                return None
+            filename = relative_name(stored.get("filename"))
+            path = service.artifacts.path / f"{task}.{ident}.bin"
+            if (not filename or "/" in filename or "\\" in filename or stored.get("path") != str(path)
+                    or any(stored.get(k) != artifact.get(k) for k in ("filename", "size", "sha256", "content_type"))
+                    or not path.is_file() or path.stat().st_size != stored["size"]):
+                return None
+            evidence["filename"] = filename
+            evidence["file_delivery"] = PlatformGateway._work_project_delivery_state(runtime, message, row)
+            if stored["size"] <= 8 * 1024 * 1024:
+                with path.open("rb") as stream:
+                    if hashlib.file_digest(stream, "sha256").hexdigest() != stored["sha256"]:
+                        return None
+                excerpt = evidence_text(artifact_excerpt(result, stored), limit=400)
+                if excerpt:
+                    evidence["file_excerpt"] = excerpt
+        elif isinstance(result.get("items"), list):
+            evidence["matches"] = [name for item in result["items"][:8]
+                                   if isinstance(item, dict) and (name := relative_name(item.get("path")))]
+        if type(result.get("returncode")) is int:
+            evidence["exit_code"] = result["returncode"]
+        return evidence
+
+    async def _work_delivery(self, task_id, *, retry=False, preview_id=None):
+        from fat_fish.work.approvals import preview
+        from fat_fish.work.delivery import deliver
+        from fat_fish.work.overwrite import preview_overwrite
+
+        if self._work_service is not None:
+            try:
+                row = await asyncio.to_thread(self._work_service.store.get, task_id)
+                if row and row["state"] in {"waiting_approval", "waiting_input"}:
+                    if not retry:
+                        return await preview(self._work_service, self.communication(), self.pending, row)
+                    return None
+                if row and row["action"] == "file.stat" and row["state"] == "succeeded":
+                    return await preview_overwrite(self._work_service, self.communication(), self.pending,
+                                                   row, preview_id=preview_id)
+                return await deliver(self._work_service, self.communication(), task_id, retry=retry,
+                                     request_id=preview_id, render_agent=None if retry else self._render_work_agent)
+            except (OSError, PermissionError, ValueError, LookupError, sqlite3.Error) as exc:
+                logger.info("Work result delivery unavailable (%s)", type(exc).__name__)
+                if retry:
+                    return "暂时无法重新发送这项电脑任务的产物。"
+                return "revoked" if isinstance(exc, PermissionError) else "retry"
+
+    async def _render_work_agent(self, room, principal, summary, *, segments=None):
+        kind = "FriendMessage" if room.kind is ChatKind.PRIVATE else "GroupMessage"
+        origin = f"{room.provider.instance}:{kind}:{room.thread}"
+        notes = effective_notes(await asyncio.to_thread(self.chat_settings.read), principal, "")
+        instructions = ("用当前人格简短概括实际结果或返回的失败原因。保持事实，避免重复系统状态。"
+                        "省略本轮模型、思考强度、工具细节及在哪里继续会话的提示。")
+        if segments is not None:
+            instructions += f"用户要求 {segments} 句简短的话，每句话独立成一行。"
+        return await render(
+            self.context, origin, "aiocqhttp" if room.provider.platform == "qq" else room.provider.platform,
+            {"电脑任务结果": summary}, notes=notes, instructions=instructions,
+        )
+
+    async def _render_natural_feedback(self, event, room, reason, notes, *, question=False):
+        platform = room.provider.platform
+        instructions = (
+            "用当前人格简短询问用户要给项目取什么别名。只问一次，不声称已登记。"
+            if question else
+            "用当前人格简短说明核对到的问题。保持事实，不假定请求已成功或补充其他操作。"
+            "已有系统提示，无需重复完整关键信息或指令示例。功能已关闭时不要猜测开启方式或建议重试播放。"
+        )
+        text = await render(self.context, event.unified_msg_origin,
+                            "aiocqhttp" if platform == "qq" else platform,
+                            {"核对结果": reason}, notes=notes, instructions=instructions)
+        return None if question and (not text or "别名" not in text) else text
+
+    async def _work_progress(self, task_id, *, cancelling=False):
+        from fat_fish.work.delivery import deliver_progress
+
+        if self._work_service is not None:
+            try:
+                await deliver_progress(self._work_service, self.communication(), task_id, cancelling=cancelling)
+            except (OSError, PermissionError, ValueError, LookupError, sqlite3.Error) as exc:
+                logger.info("Work progress delivery unavailable (%s)", type(exc).__name__)
+
     async def _settings_command(self, runtime, message, admission, words, event):
+        allowed = self._group_settings_fence(runtime, message, admission,
+                                             event.get_extra("_ffa_platform_authorize"))
         reply = self.chat_settings.command(event, message, admission, runtime.permissions,
-                                           event.get_extra("_ffa_platform_authorize"))
+                                           allowed)
         if words[0] in {"/websearch", "/webresearch"} and words[1:2] != ["sources"] and reply and "开启" in reply and "已关闭" not in reply:
             from fat_fish.integrations.deepseek_chatbot import session_application_key
 
@@ -739,6 +1004,19 @@ class PlatformGateway:
                 if not await session_application_key(self.context, origin, settings):
                     reply += " 当前实例尚未配置可用的 DeepSeek 搜索凭据。"
         return reply
+
+    @staticmethod
+    def _group_settings_fence(runtime, message, admission, allowed):
+        if (message.conversation.kind is not ChatKind.GROUP or not admission.trusted_room
+                or admission.room_moderator):
+            return allowed
+
+        def current():
+            active = runtime.authorize(message)
+            return (active is not None and active.trusted_room_revision == admission.trusted_room_revision
+                    and allowed())
+
+        return current
 
     async def _new_command(self, runtime, message, admission, words, event):
         manager = getattr(self.context, "conversation_manager", None)
@@ -764,27 +1042,33 @@ class PlatformGateway:
         return platform_help(message.conversation.kind is ChatKind.PRIVATE, admission, words[1:],
                              reminders=self.reminders is not None, registry=self.commands,
                              global_features=config.get("global_features"),
-                             platform=message.conversation.provider.platform)
+                             platform=message.conversation.provider.platform,
+                             work_enabled=self._work_service is not None)
 
     async def _group_mode_command(self, runtime, message, admission, words, event):
-        if message.conversation.kind is not ChatKind.GROUP or not runtime.permissions.can_moderate(admission):
-            return "只有本群管理员可以设置群聊行为"
+        if (message.conversation.kind is not ChatKind.GROUP
+                or not runtime.permissions.can_manage_group_settings(admission)):
+            return "当前账号无权设置本群的回复方式。"
         if len(words) == 1:
-            return f"本群模式：{admission.mode}；/groupmode mention|smart"
+            labels = {"mention": "@触发", "smart": "智能插话", "open": "直接响应"}
+            return f"本群使用{labels.get(admission.mode, '当前已登记的回复方式')}。可用 /groupmode @触发 或 /groupmode 智能插话切换。"
         modes = {"mention": "mention", "@": "mention", "@触发": "mention",
                  "smart": "smart", "智能": "smart", "智能插话": "smart"}
         if len(words) != 2 or words[1] not in modes:
             return "格式：/groupmode @触发|智能插话"
         actor = (admission.principal_id, message.sender.storage_key)
-        self.pending.issue(actor, message.conversation.storage_key, "groupmode", (modes[words[1]],))
+        trust_revision = None if admission.room_moderator else admission.trusted_room_revision
+        self.pending.issue(actor, message.conversation.storage_key, "groupmode", (modes[words[1]], trust_revision))
         return "90秒内发送 /confirm 确认本群模式变更"
 
     async def _undo_command(self, runtime, message, admission, words, event):
         if words[1:] in (["role"], ["globaladmin"]):
             return await self._undo_admin(runtime, message, admission, words[1])
         if len(words) == 2 and words[1] in {"personal", "naturalcommand", "websearch", "webresearch", "groupsettings"}:
+            allowed = self._group_settings_fence(runtime, message, admission,
+                                                 event.get_extra("_ffa_platform_authorize"))
             return self.chat_settings.undo_preference(words[1], message, admission, runtime.permissions,
-                                                      event.get_extra("_ffa_platform_authorize"))
+                                                      allowed)
         key = message.sender.storage_key, message.conversation.storage_key
         entry = self._reminder_undo.pop(key, None) if len(words) == 1 or words[1:] in (["remind"], ["reminder"]) else None
         if entry and entry[0] > time.monotonic() and self.reminders is not None:
@@ -893,6 +1177,10 @@ class PlatformGateway:
             return await self.commands.dispatch(selected, current, allowed,
                                                 builtin_args=(runtime, message, current, words, event))
         except PermissionError:
+            if name == "work":
+                from fat_fish.work.commands import WorkClarification
+
+                return WorkClarification("当前会话权限不足。")
             return "当前会话权限不足。"
         except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
             logger.warning("FFA management command failed (%s)", type(exc).__name__)
@@ -940,8 +1228,16 @@ class PlatformGateway:
             return
         scope = admission.principal_id if private else room.storage_key
         receipt_key = admission.principal_id, room.storage_key
+        if private and admission.role == Role.OWNER:
+            from fat_fish.work.security import Requester
+
+            requester = Requester.from_admission(admission, message)
+            draft = self._work_project_drafts.get(requester)
+            event.set_extra("_ffa_work_project_alias_draft", bool(draft and draft[0] > time.monotonic()))
 
         async def execute(command, *, visible=True):
+            from fat_fish.work.commands import DeferredWorkReceipt, WorkClarification
+
             selected = command
             if command.name in {"confirm", "cancel"} and pending is None:
                 receipt = "当前消息发出时没有待确认的操作。"
@@ -951,12 +1247,64 @@ class PlatformGateway:
                 reply = await self._dispatch_command(runtime, message, admission, selected, command_event, allowed,
                                                      pending=pending)
                 event.set_extra("_ffa_persona_changed", command_event.get_extra("_ffa_persona_changed", False))
+                if isinstance(reply, DeferredWorkReceipt):
+                    if reply.result_hint in {"screen_description", "project_result"}:
+                        evidence = await self._work_chat_observation(runtime, reply.task_id, message, allowed,
+                                                                     project=reply.result_hint == "project_result")
+                        event.set_extra("_ffa_work_chat_evidence", evidence)
+                    return reply
+                if isinstance(reply, WorkClarification) and not command_event.replies:
+                    return reply
                 receipt = "\n".join(filter(None, (*command_event.replies, reply))) or "程序没有返回可确认的执行结果。"
             if not visible:
                 return receipt[:4000]
             return receipt
 
         async def deliver(command, receipt):
+            from fat_fish.work.commands import DeferredWorkReceipt, WorkClarification, WorkInputQuestion
+
+            if isinstance(receipt, WorkInputQuestion):
+                event.set_extra("_ffa_management_done", True)
+                event.set_extra("_ffa_management_followup", True)
+                event.set_extra("_ffa_management_early_reply", str(receipt))
+                event.set_extra("_ffa_management_early_question", True)
+                return "clarification"
+            if isinstance(receipt, DeferredWorkReceipt):
+                event.set_extra("_ffa_management_done", True)
+                if receipt.action == "agent.run":
+                    event.set_extra("_ffa_work_agent_deferred", True)
+                    return "deferred"
+                event.set_extra("_ffa_management_followup", True)
+                evidence = event.get_extra("_ffa_work_chat_evidence")
+                fallback = "我已把请求交给电脑，结果会发回来。"
+                if evidence and evidence.get("type") == "project":
+                    if evidence["state"] in {"waiting_approval", "waiting_input"}:
+                        fallback = ("已经找到需要确认的项目或文件，按刚才那条提示回复就好。"
+                                    if evidence["prompt_submitted"] else "已经找到候选，接下来会发确认提示。")
+                    elif filename := evidence.get("filename"):
+                        fallback = {
+                            "submitted": f"「{filename}」已提交发送。",
+                            "rejected": f"已经找到「{filename}」，但平台拒绝了这次文件发送。",
+                            "pending": f"已经找到「{filename}」，文件的发送状态稍后确认。",
+                        }[evidence["file_delivery"]]
+                    elif evidence["state"] == "succeeded" and evidence["operation"] == "remember":
+                        alias = evidence.get("project_alias")
+                        fallback = f"已记住项目「{alias}」。" if alias else "已记住这个项目。"
+                    elif evidence["state"] == "succeeded":
+                        fallback = "项目查询已完成，结果见系统回执。"
+                    else:
+                        fallback = "这次项目任务没有完成，原因见系统回执。"
+                elif evidence is not None:
+                    if evidence["state"] != "succeeded":
+                        fallback = "这次没有拿到截图内容。"
+                    elif title := evidence.get("foreground_title"):
+                        fallback = f"截图当时的前台窗口是「{title[:110]}」。"
+                        if lines := evidence.get("visible_text"):
+                            fallback += f"窗口里能看到「{lines[0][:80]}」。"
+                    else:
+                        fallback = "截图已完成，没能核实前台窗口的内容。"
+                event.set_extra("_ffa_work_chat_fallback", fallback)
+                return "deferred"
             delivery = await self._send_command_receipt(event, command, receipt, management=True)
             if delivery == "submitted":
                 self._record_command(receipt_key, ["/" + command.name, *command.args], receipt)
@@ -967,7 +1315,15 @@ class PlatformGateway:
                 }))
             applied = event.get_extra("_ffa_persona_changed")
             event.set_extra("_ffa_persona_denied", bool(persona and not applied))
-            event.set_extra("_ffa_management_followup", delivery == "submitted" and (not persona or applied))
+            if delivery == "submitted":
+                if command.name == "work" and command.args[:1] in {("agent",), ("edit",)}:
+                    fallback = "电脑任务的提交结果还需要核对。" if "无法确认" in receipt else "这次没能提交电脑任务。"
+                    event.set_extra("_ffa_management_early_reply", fallback)
+                    event.set_extra("_ffa_management_early_reason", receipt)
+                elif isinstance(receipt, WorkClarification) or persona and not applied:
+                    event.set_extra("_ffa_management_early_reply", "这次没能执行这项操作。")
+                    event.set_extra("_ffa_management_early_reason", receipt)
+            event.set_extra("_ffa_management_followup", delivery == "submitted")
             timeline = event.get_extra("_ffa_lark_latency")
             if timeline is not None:
                 timeline.management_receipt = delivery
@@ -1053,6 +1409,48 @@ class PlatformGateway:
                 and event.get_extra("_ffa_confirmation_captured")):
             if event.get_extra("_ffa_confirmation_at_arrival") != latest:
                 return "待确认操作已变化或过期，请重新核对。"
+        if (self._work_service is not None and command in {"/confirm", "/cancel"} and not args
+                and event is not None and not isinstance(event, _ManagementEvent) and message.text.strip() == command
+                and (message.reply_to is not None or latest is None or latest[1] == "work-approval")):
+            from fat_fish.work.approvals import respond
+
+            if reply := await respond(self._work_service, runtime, self.pending, message, admission,
+                                      approval=command == "/confirm"):
+                return reply
+        if command == "/confirm" and not args and latest and latest[1] == "room-trust":
+            target, trusted, _ = latest[2]
+            in_scope = room.kind is ChatKind.PRIVATE or (room.kind is ChatKind.GROUP and room == target and trusted)
+            if (admission.role != Role.OWNER or event is None or isinstance(event, _ManagementEvent)
+                    or room.provider.platform != "qq" or not in_scope or message.text.strip() != "/confirm"):
+                return "请由主人在发起操作的 QQ 会话直接发送 /confirm。"
+        if (command in {"/confirm", "/cancel"} and not args and latest
+                and latest[1] in {"work-approval", "work-approval-preparing",
+                                  "work-computer", "work-computer-preparing", "work-apply", "work-apply-preparing",
+                                  "work-overwrite", "work-overwrite-preparing"}):
+            if (event is None or isinstance(event, _ManagementEvent)
+                    or admission.role != Role.OWNER or room.kind is not ChatKind.PRIVATE
+                    or message.text.strip() != command):
+                return "请由主人在原私聊确认电脑操作。"
+            if latest[1].endswith("-preparing"):
+                return "电脑操作预览正在发送，请看完预览后再回复。"
+            from fat_fish.work.approvals import decide, decide_computer
+
+            self.pending.consume_latest(actor, scope)
+            if latest[1] == "work-overwrite":
+                from fat_fish.work.overwrite import decide_overwrite
+
+                return await decide_overwrite(self._work_service, runtime, message, admission, latest[2],
+                                               approved=command == "/confirm")
+            if latest[1] == "work-apply":
+                from fat_fish.work.patches import decide_patch
+
+                return await decide_patch(self._work_service, runtime, message, admission, latest[2],
+                                          approved=command == "/confirm")
+            if latest[1] == "work-computer":
+                return await decide_computer(self._work_service, runtime, message, admission, latest[2],
+                                             approved=command == "/confirm")
+            return await decide(self._work_service, message, admission, latest[2],
+                                approved=command == "/confirm")
         if (command == "/confirm" and not args and latest
                 and latest[1] in {"bili-dynamic", "bili-dynamic-revision", "bili-dynamic-preparing",
                                   "bili-comment", "bili-comment-preparing"}):
@@ -1208,10 +1606,20 @@ class PlatformGateway:
                 return "当前权限不足，群准入未修改。"
             self.participation.rooms.pop((room.storage_key, 0), None)
             return "已更新群准入。"
+        if pending[0] == "room-trust":
+            room, trusted, expected = pending[1]
+            try:
+                await asyncio.to_thread(runtime.identities.change_room_trust, message.sender, room,
+                                        trusted=trusted, expected=expected)
+            except PermissionError:
+                return "群准入或信任状态已变化，请重新核对。"
+            return f"已{'设为' if trusted else '取消'}可信 QQ 群：{room.peer}。"
         if pending[0] == "groupmode":
+            mode, *trust = pending[1]
+            options = {"trust_revision": trust[0]} if trust and trust[0] is not None else {}
             try:
                 await asyncio.to_thread(runtime.identities.change_room_mode, message.sender,
-                                        message.conversation, pending[1][0])
+                                        message.conversation, mode, **options)
             except PermissionError:
                 return "只有本群管理员可以设置群聊行为"
             self.participation.rooms.pop((scope, 0), None)
@@ -1287,6 +1695,8 @@ class PlatformGateway:
     async def _room_command(self, runtime, message, admission, words, event=None):
         if not runtime.permissions.is_global_admin(admission):
             return "群开放范围只由主人管理"
+        if words[1:2] == ["trust"]:
+            return await self._trusted_room_command(runtime, message, admission, words[2:], event)
         if words[1:] in (["help"], ["帮助"]):
             return "/whitelist list：查看授权群\n/whitelist add 群号：添加\n/whitelist remove 群号：移除"
         if len(words) == 1 or words == ["/whitelist", "list"]:
@@ -1307,6 +1717,36 @@ class PlatformGateway:
         actor = (admission.principal_id, message.sender.storage_key)
         self.pending.issue(actor, original.storage_key, "room-admission", (room, words[1] == "add"))
         return "请在 90 秒内发送 /confirm 确认群准入变更。"
+
+    async def _trusted_room_command(self, runtime, message, admission, args, event):
+        original = message.conversation
+        if admission.role != Role.OWNER or original.provider.platform != "qq":
+            return "只有主人可管理可信 QQ 群。"
+        if original.kind is ChatKind.GROUP:
+            if args not in (["add"], ["add", original.peer]) or event is None:
+                return "在本群直接发送 /whitelist trust add 可申请信任本群。其他可信群操作请在 QQ 私聊处理。"
+            room = original
+            confirmation = "在本群 @机器人并发送 /confirm" if admission.mode == "mention" else "在本群发送 /confirm"
+        elif args == ["list"]:
+            rooms = await asyncio.to_thread(runtime.identities.trusted_rooms_for_owner, message.sender,
+                                            bot=original.bot)
+            return "可信 QQ 群：" + ("、".join(rooms) or "暂无")
+        else:
+            if (len(args) != 2 or args[0] not in {"add", "remove"}
+                    or not re.fullmatch(r"[1-9][0-9]{0,18}", args[1])):
+                return "用法为 /whitelist trust list 或 /whitelist trust add|remove 群号。"
+            room = Conversation(original.provider, original.bot, ChatKind.GROUP, args[1], args[1])
+            confirmation = "发送 /confirm"
+        admitted, revision, room_revision = await asyncio.to_thread(
+            runtime.identities.trusted_room_status, message.sender, room)
+        if not admitted:
+            return "该群尚未授权，请先用 /whitelist add 添加。"
+        trusted = args[0] == "add"
+        if bool(revision) == trusted:
+            return "该群已经是可信群。" if trusted else "该群当前未设为可信群。"
+        actor = admission.principal_id, message.sender.storage_key
+        self.pending.issue(actor, original.storage_key, "room-trust", (room, trusted, (revision, room_revision)))
+        return f"请在 90 秒内{confirmation}，确认{'信任' if trusted else '取消信任'} QQ 群 {room.peer}。"
 
     def _memory_reset(self, event, message, admission, words):
         if len(words) != 2 or (message.conversation.kind != ChatKind.PRIVATE and not admission.room_moderator):
@@ -1506,6 +1946,18 @@ class PlatformGateway:
 
     async def start_configured(self):
         self._stopping = False
+        if self._work_service is None and self.path.with_name("ffa-work.json").is_file():
+            from fat_fish.work.service import WorkService
+
+            try:
+                service = WorkService.configured(self.path.parent, recheck=self._work_recheck,
+                                                 event=self._work_delivery, progress=self._work_progress,
+                                                 outbound_receipt_id=self.communication().outbound_receipt_id)
+                if service is not None:
+                    await service.start()
+                    self._work_service = service
+            except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
+                logger.warning("FFA Work listener unavailable (%s)", type(exc).__name__)
         if self._identity_cleanup_runner is None:
             self._identity_cleanup_runner = asyncio.create_task(self._recover_principal_cleanup())
         try:
@@ -1552,6 +2004,9 @@ class PlatformGateway:
 
     async def stop_configured(self):
         self._stopping = True
+        if self._work_service is not None:
+            await self._work_service.close()
+            self._work_service = None
         if self._identity_cleanup_runner is not None:
             # An SQLite operation already running in a worker thread survives task cancellation.
             self._identity_cleanup_wake.set()
@@ -1718,7 +2173,14 @@ class PlatformGateway:
                 response = "你已绑定该平台的账号，请先用 /unlink 解除原绑定。"
             except (PermissionError, ValueError):
                 response = "账号操作未完成，请核对授权、邀请和当前账号。"
-            await runtime.identity_reply(message, account, lambda: event.send(event.plain_result("【系统】" + response)))
+            async def submit_identity():
+                sent = await event.send(event.plain_result("【系统】" + response))
+                if sent is not False:
+                    principal, _ = await asyncio.to_thread(runtime.identities.resolve_principal, account)
+                    runtime.record_context_delivery(principal, message.conversation, response)
+                return sent
+
+            await runtime.identity_reply(message, account, submit_identity)
         except BaseException:
             runtime.seen.finish_delivery(scope, message.event_id, "unknown")
             raise
@@ -1786,12 +2248,54 @@ class PlatformGateway:
             if runtime.accepts(message):
                 fresh, fresh_role = await asyncio.to_thread(runtime.identities.resolve_principal, message.sender)
                 if fresh == principal and fresh_role == Role.OWNER:
-                    await event.send(event.plain_result("【系统】" + reply))
+                    if await event.send(event.plain_result("【系统】" + reply)) is not False:
+                        runtime.record_context_delivery(principal, message.conversation, reply)
         except BaseException:
             runtime.seen.finish_delivery("group-whitelist-command", message.event_id, "unknown")
             raise
         runtime.seen.finish_delivery("group-whitelist-command", message.event_id, "completed")
         return True
+
+    def _hold_onebot_work_file(self, address, bot, peer, raw, arrived):
+        from fat_fish.adapters.onebot_files import native_work_file_command
+
+        if self._work_service is not None and (command := native_work_file_command(raw)):
+            return self.chat_turns.hold_work_file(address, bot, peer, command[3], arrived)
+        return None
+
+    async def _link_onebot_work_file(self, runtime, slot, message, event, admission, hold):
+        from fat_fish.adapters.onebot_files import native_work_file_command
+
+        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        command = native_work_file_command(raw)
+        service = self._work_service
+        link = service.transport.link if service is not None else None
+        files = getattr(slot.provider, "private_files", None)
+        if (admission.role != Role.OWNER or command is None or files is None or link is None
+                or ("file.put" not in link.capabilities or command[0] == "overwrite" and "file.stat" not in link.capabilities)):
+            return
+        words = message.text.strip().split()
+        if words[1:] != [command[0], command[1], *(["recent"] if command[2] else [])]:
+            return
+        await self.chat_turns.ready_work_source(hold, message)
+        if not (current := await asyncio.to_thread(runtime.authorize, message)) or current.role != Role.OWNER:
+            return
+        if current.principal_id != admission.principal_id:
+            return
+
+        def recalled(ident):
+            retractions = getattr(slot.provider, "retractions", None)
+            return retractions is not None and retractions.is_recalled(
+                message.conversation, message.sender.subject, ident)
+
+        try:
+            selected = await asyncio.to_thread(files.select, event, message, recent=command[2], recalled=recalled)
+        except NotSubmitted:
+            return
+        if self._work_service is not service or service.transport.link is not link or service.device_revoked():
+            return
+        event.set_extra("_ffa_work_attachment", selected)
+        self.chat_turns.link_work_file(hold, message, selected.message_id, admission.principal_id)
 
     async def queue_onebot(self, adapter, payload):
         arrived = time.monotonic()
@@ -1812,19 +2316,23 @@ class PlatformGateway:
             logger.warning("OneBot inbox rejected an event because the dispatcher is full")
             return
         self._onebot_pending.add(token)
+        work_hold = self._hold_onebot_work_file(address, bot, str(peer), payload, arrived)
         try:
             admitted = await asyncio.to_thread(self._onebot_inbox.store, *token, payload)
             if admitted is InboxAdmission.STORED:
-                if await self._dispatch_onebot(adapter, payload, token, arrived=arrived):
+                if await self._dispatch_onebot(adapter, payload, token, arrived=arrived, work_hold=work_hold):
+                    work_hold = None
                     return
             elif admitted is not InboxAdmission.DUPLICATE:
                 logger.warning("OneBot inbox rejected an event (%s)", admitted.name)
         except BaseException:
             self._onebot_pending.discard(token)
             raise
+        finally:
+            self.chat_turns.resolve_work_file(work_hold)
         self._onebot_pending.discard(token)
 
-    async def _dispatch_onebot(self, adapter, payload, token, *, replay=False, arrived=None):
+    async def _dispatch_onebot(self, adapter, payload, token, *, replay=False, arrived=None, work_hold=None):
         message = await adapter.convert_message(payload)
         if message is None:
             await asyncio.to_thread(self._onebot_inbox.finish, *token)
@@ -1836,6 +2344,8 @@ class PlatformGateway:
             event.set_extra("_ffa_ingress_monotonic", arrived)
         event.set_extra("_ffa_inbox_token", token)
         event.set_extra("_ffa_inbox_replay", replay)
+        if work_hold is not None:
+            event.set_extra("_ffa_work_file_hold", work_hold)
         adapter.commit_event(event)
         return True
 
@@ -1896,28 +2406,41 @@ class PlatformGateway:
                 native_completion.set_result(None)
 
     async def _run_event(self, event, downstream):
+        from fat_fish.adapters.onebot_files import standalone_private_file
+
         arrived = event.get_extra("_ffa_ingress_monotonic")
         if arrived is None:
             arrived = asyncio.get_running_loop().time()
+            event.set_extra("_ffa_ingress_monotonic", arrived)
         try:
             message = convert(event)
         except (AttributeError, KeyError, TypeError, ValueError):
+            self.chat_turns.resolve_work_file(event.get_extra("_ffa_work_file_hold"))
             event.stop_event()
             return None
+        work_hold = event.get_extra("_ffa_work_file_hold")
+        if work_hold is None and message.conversation.provider.platform == "qq" and not event.get_extra("_ffa_inbox_replay"):
+            raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+            work_hold = self._hold_onebot_work_file(
+                message.conversation.provider, message.conversation.bot, message.sender.subject, raw, arrived)
+            if work_hold is not None:
+                event.set_extra("_ffa_work_file_hold", work_hold)
         text = message.text.strip()
         item = None
         qq_material = message.conversation.provider.platform == "qq" and bool(message.media)
-        if ((text or qq_material) and not text.startswith("/") and (not message.media or qq_material)
+        work_file = standalone_private_file(event, message) if self._work_service is not None else None
+        if ((text or qq_material or work_file) and not text.startswith("/") and (not message.media or qq_material)
                 and not message.reply_to and not event.get_extra("_ffa_external_envelope")):
-            item = self.chat_turns.receive(message, event, arrived)
+            item = self.chat_turns.receive(message, event, arrived, work_file=work_file)
         try:
             return await self._run(event, downstream, message, arrived, item)
         finally:
             self.chat_turns.resolve(item)
+            self.chat_turns.resolve_work_file(work_hold)
 
     async def _qq_friend_notice(self, runtime, event, message):
         event.stop_event()
-        _, role = await asyncio.to_thread(runtime.identities.resolve_principal, message.sender)
+        principal, role = await asyncio.to_thread(runtime.identities.resolve_principal, message.sender)
         if role == Role.BLOCKED or not runtime.accepts(message):
             return
         scope = "qq-friend-notice"
@@ -1931,10 +2454,12 @@ class PlatformGateway:
             send = getattr(runtime.connections[message.conversation.provider].provider, "send_friend_notice", None)
             text = "请先添加机器人为 QQ 好友" + contact + "。"
             if send is None:
-                await event.send(event.plain_result(text))
+                sent = await event.send(event.plain_result(text))
             else:
-                await send(event, message, text)
-            state = "completed"
+                sent = await send(event, message, text)
+            if sent is not False:
+                runtime.record_context_delivery(principal, message.conversation, text)
+                state = "completed"
         except Exception as exc:
             logger.info("QQ friend notice could not be delivered (%s)", type(exc).__name__)
         finally:
@@ -1962,7 +2487,15 @@ class PlatformGateway:
         event.set_extra("_ffa_reply_is_command", message.text.lstrip().startswith("/"))
         event.set_extra("_ffa_latest_arrival", arrived)
         event.set_extra("_ffa_platform_admission", admission)
+        event.set_extra("_ffa_work_enabled", self._work_service is not None)
         slot = runtime.connections[message.conversation.provider]
+        if item is not None and item.work_file and admission.role == Role.OWNER:
+            self._record_work_inbound_file(admission.principal_id, message.conversation, item.work_file)
+        if (work_hold := event.get_extra("_ffa_work_file_hold")) is not None:
+            try:
+                await self._link_onebot_work_file(runtime, slot, message, event, admission, work_hold)
+            finally:
+                self.chat_turns.resolve_work_file(work_hold)
         is_material = getattr(slot.provider, "is_external_material", None)
         if is_material and is_material(event):
             event.set_extra("_ffa_material", True)
@@ -2114,7 +2647,10 @@ class PlatformGateway:
             progress = getattr(result, "type", None) == WEB_PROGRESS_TYPE
             receipt = result is event.get_extra("_ffa_management_receipt_result")
             persona = persona_result is not None and result is persona_result
-            if event.get_extra("_ffa_persona_denied") and not receipt:
+            if ((event.get_extra("_ffa_persona_denied") and not (receipt or persona))
+                    or (event.get_extra("_ffa_work_agent_deferred") and not (receipt or progress))
+                    or ((event.get_extra("_ffa_management_early_reply") or event.get_extra("_ffa_management_feedback_pending")
+                         or event.get_extra("_ffa_unoffered_management")) and not (receipt or progress or persona))):
                 return None
             if event.get_extra("_ffa_management_done") and not (progress or receipt or persona or event.get_extra("_ffa_web_material")):
                 return None
@@ -2208,6 +2744,8 @@ class PlatformGateway:
                             event.set_extra("_ffa_bili_replayed_page", None)
                             self._remember_bili_page(message, admission.principal_id, page["id"], page)
                         self._record_command(receipt_key, words, text.removeprefix("【系统】"))
+                elif delivered and not receipt:
+                    self._record_native_output(receipt_key, result, text)
                 if delivered and not (receipt or progress):
                     if not persona:
                         remember_delivered_qq_read()
@@ -2252,8 +2790,11 @@ class PlatformGateway:
                 async def guarded():
                     nonlocal preview
                     async for part in generator:
-                        if (event.get_extra("_ffa_persona_denied") or
-                                event.get_extra("_ffa_management_done") and not event.get_extra("_ffa_web_material")):
+                        if (event.get_extra("_ffa_persona_denied") or event.get_extra("_ffa_work_agent_deferred")
+                                or event.get_extra("_ffa_management_early_reply")
+                                or event.get_extra("_ffa_management_feedback_pending")
+                                or event.get_extra("_ffa_unoffered_management")
+                                or event.get_extra("_ffa_management_done") and not event.get_extra("_ffa_web_material")):
                             continue
                         if not guard and not streamed:
                             await before_stream_reply()
@@ -2279,6 +2820,7 @@ class PlatformGateway:
                 if streamed and result is not False:
                     event.set_extra("_ffa_native_reply_complete", time.monotonic())
                     remember_delivered_qq_read()
+                    self._record_native_output(receipt_key, None, preview)
                     remember_delivered_photo_observation(preview)
                     await self.memory_bridge.sent(event, streamed_text=preview)
                     if event.get_extra("_ffa_original_input") is None:
@@ -2298,6 +2840,10 @@ class PlatformGateway:
                 return None
             window = getattr(slot.provider, "reply_window", DEFAULT_REPLY_WINDOW)
             if item is not None:
+                if item.work_linked:
+                    event.stop_event()
+                    completed = True
+                    return None
                 turn = self.chat_turns.admit(item, admission.principal_id, reply_window=window)
                 event.set_extra("_ffa_chat_turn", turn)
                 event.set_extra("_ffa_latest_arrival", turn.items[-1].arrived)
@@ -2350,6 +2896,14 @@ class PlatformGateway:
                 if (runtime.identities.resolve_principal(author)[1] == Role.BLOCKED
                         or runtime.identities.is_room_blocked(message.conversation, author)):
                     event.stop_event()
+                    completed = True
+                    return None
+            from fat_fish.work.approvals import project_answer
+            if (private and self._work_service and not message.text.lstrip().startswith("/")
+                    and (message.reply_to or project_answer(message.text))):
+                from .work_turn import quoted_work_turn
+
+                if await quoted_work_turn(self, runtime, event, message, admission, turn, allowed, checked_send):
                     completed = True
                     return None
             prepared = await prepare_chat(
@@ -2497,18 +3051,51 @@ class PlatformGateway:
                     return None
             result = await downstream()
             management = event.get_extra("_ffa_management_turn")
-            if (event.get_extra("_ffa_management_followup") and event.get_extra("_ffa_agent_finished")
-                    and not event.get_extra("_ffa_web_material") and await asyncio.to_thread(allowed)):
+            if (not submitted and management is not None and event.get_extra("_ffa_unoffered_management")
+                    and management.receipt is None and await asyncio.to_thread(allowed)):
+                from fat_fish.work.retry import explicit_retry
+
+                if message.reply_to and explicit_retry(message.text):
+                    reason = "无法核对这条引用对应可重试的电脑任务。请引用该任务的系统失败回执再试。"
+                else:
+                    reason = await asyncio.to_thread(management.unavailable_reason)
+                    if reason is None:
+                        reason = "当前会话未开放这项管理操作，请核对当前指令设置。"
+                event.set_extra("_ffa_management_intent", True)
+                management.feedback_result("denied", reason)
+            if (not submitted and management is not None and management.feedback
+                    and event.get_extra("_ffa_management_feedback_pending") and await asyncio.to_thread(allowed)):
+                if await self._send_command_receipt(event, None, management.feedback, management=True) == "submitted":
+                    event.set_extra("_ffa_management_followup", True)
+                    fallback = ("这次操作的结果还需要核对。" if "无法确认" in management.feedback
+                                else "这次没能执行这项操作。")
+                    event.set_extra("_ffa_management_early_reply", fallback)
+                    event.set_extra("_ffa_management_early_reason", management.feedback)
+            early_reply = event.get_extra("_ffa_management_early_reply")
+            work_fallback = early_reply or event.get_extra("_ffa_work_chat_fallback")
+            if (event.get_extra("_ffa_management_followup") and (event.get_extra("_ffa_agent_finished") or work_fallback)
+                    and (early_reply or not event.get_extra("_ffa_web_material")) and await asyncio.to_thread(allowed)):
                 config = await asyncio.to_thread(self.chat_settings.read)
                 notes = effective_notes(config, admission.principal_id, "" if private else message.conversation.storage_key)
+                persona_text = event.get_extra("_ffa_management_persona_text")
+                if early_reply:
+                    persona_text = await self._render_natural_feedback(
+                        event, message.conversation, event.get_extra("_ffa_management_early_reason") or early_reply, notes,
+                        question=event.get_extra("_ffa_management_early_question"),
+                    )
+                observation = event.get_extra("_ffa_work_chat_evidence")
+                if (observation and observation.get("type") == "project" and isinstance(persona_text, str)
+                        and re.search(r"\b(?:file_submitted|file_delivery|file_excerpt|prompt_submitted)\b", persona_text)):
+                    persona_text = None
                 reply = management_reply(
-                    event.get_extra("_ffa_management_persona_text"), notes=notes,
-                    previous_notes=event.get_extra("_ffa_persona_notes", ""),
+                    persona_text, notes=notes, previous_notes=event.get_extra("_ffa_persona_notes", ""),
+                    fallback=work_fallback,
                 )
-                for segment in reply_segments(reply):
+                for segment in ([reply] if event.get_extra("_ffa_management_early_question") else reply_segments(reply)):
                     persona_result = event.plain_result(segment)
                     await checked_send(persona_result)
-            elif not submitted and management is not None and management.feedback and await asyncio.to_thread(allowed):
+            elif (not submitted and management is not None and management.feedback
+                  and not event.get_extra("_ffa_management_feedback_pending") and await asyncio.to_thread(allowed)):
                 await self._send_command_receipt(event, None, management.feedback, management=True)
             completed = True
             return result

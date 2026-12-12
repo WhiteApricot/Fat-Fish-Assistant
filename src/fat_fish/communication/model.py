@@ -131,6 +131,7 @@ class MessageEvent:
     quoted_sender: str | None = None
     adapter_id: str | None = None
     raw_payload_reference: str | None = None
+    native_chat_id: str | None = None
 
     def __post_init__(self):
         identifier(self.message_id)
@@ -146,6 +147,8 @@ class MessageEvent:
             identifier(self.quoted_sender)
         if self.adapter_id is not None:
             identifier(self.adapter_id)
+        if self.native_chat_id is not None:
+            identifier(self.native_chat_id)
         for mention in self.mentions:
             identifier(mention)
 

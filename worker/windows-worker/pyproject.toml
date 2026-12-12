@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fat-fish-windows-worker"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["aiohttp>=3.10.5,<4", "Pillow>=12.1,<14"]
+
+[project.scripts]
+ffa-worker = "fat_fish_worker.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+fat_fish_worker = ["search_bin/*", "overlay.ps1", "native_popup.ps1", "native_cua.ps1", "screen_ocr.ps1", "dsh_readonly.yml", "dsh_model_bridge.cjs"]

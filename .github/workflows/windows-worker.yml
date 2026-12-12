@@ -1,0 +1,48 @@
+name: Windows Worker offline tests
+
+on:
+  push:
+    paths:
+      - "worker/windows-worker/**"
+      - "protocol/work/**"
+      - ".github/workflows/windows-worker.yml"
+  pull_request:
+    paths:
+      - "worker/windows-worker/**"
+      - "protocol/work/**"
+      - ".github/workflows/windows-worker.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  worker:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install pinned dependencies and Worker
+        shell: python
+        run: |
+          import json, subprocess, sys
+          from pathlib import Path
+          versions = {item["name"]: item["version"] for item in
+                      json.loads(Path("manifests/core.json").read_text(encoding="utf-8"))}
+          packages = [f"{name}=={versions[name]}" for name in ("aiohttp", "pillow", "jsonschema")]
+          packages.append("pypdf==6.4.2")
+          subprocess.check_call([sys.executable, "-m", "pip", "install", *packages])
+          subprocess.check_call([sys.executable, "-m", "pip", "install", "--no-deps", "worker/windows-worker"])
+      - name: Run Worker-only tests
+        working-directory: worker/windows-worker
+        run: python -m unittest discover -s tests -v
+      - name: Run Desktop Host bridge fixtures
+        run: node --test worker/windows-worker/dsh-plugin/bridge.test.mjs
+      - name: Validate shared Work frames
+        run: python -m unittest discover -s tests -p test_work_wire_schema.py -v

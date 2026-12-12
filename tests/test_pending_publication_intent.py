@@ -58,7 +58,7 @@ class PendingPublicationIntentTests(unittest.IsolatedAsyncioTestCase):
         return pending
 
     async def create_delete_preview(self):
-        from test_dynamic_revision import detail
+        from test_bili_dynamic_revision import detail
 
         tool = self.gateway.path.parent / "bili.mjs"
         tool.touch()

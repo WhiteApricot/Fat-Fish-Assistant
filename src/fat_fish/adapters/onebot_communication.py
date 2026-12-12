@@ -7,9 +7,10 @@ from collections import OrderedDict
 from pathlib import Path
 from threading import Lock
 
-from fat_fish.communication.model import Capability, ChatKind, MessageRetraction, NotSubmitted
+from fat_fish.communication.model import Capability, ChatKind, MessageRetraction, NativeReplyReceipt, NotSubmitted
 from fat_fish.adapters.astrbot_communication import AstrBotCommunication, ONEBOT_NAME
-from fat_fish.adapters.onebot_retraction import OneBotRetractions, qq_id
+from fat_fish.adapters.onebot_files import PrivateFiles
+from fat_fish.adapters.onebot_retraction import OneBotRetractions, qq_id, signed_id
 
 
 logger = logging.getLogger(__name__)
@@ -19,12 +20,15 @@ class OneBotCommunication(AstrBotCommunication):
     native_platform = ONEBOT_NAME
     requires_native_access = True
 
-    capabilities = AstrBotCommunication.capabilities | {Capability.RETRACT, Capability.MEDIA, Capability.IMAGE}
+    capabilities = AstrBotCommunication.capabilities | {
+        Capability.RETRACT, Capability.MEDIA, Capability.IMAGE, Capability.QUOTE,
+    }
 
     def __init__(self, address, bot, context):
         super().__init__(address, bot, context)
         self.retractions = (OneBotRetractions(address, bot, context)
                             if context and context.private_dir and context.retract_native else None)
+        self.private_files = PrivateFiles()
         self._private_bili_cards = OrderedDict()
         self._private_bili_cards_lock = Lock()
 
@@ -42,6 +46,7 @@ class OneBotCommunication(AstrBotCommunication):
     def track_inbound(self, event, message):
         if self.retractions and not self.retractions.track(message):
             return False
+        self.private_files.capture(event, message)
         room = message.conversation
         card_link = event.get_extra("_ffa_qq_bili_card_link")
         if card_link and room.kind is ChatKind.PRIVATE:
@@ -104,14 +109,33 @@ class OneBotCommunication(AstrBotCommunication):
         return receipt
 
     async def send_checked(self, target, message, allowed):
+        from fat_fish.work.approvals import ApprovalPreview
+        from fat_fish.work.context import WorkAgentReply, WorkGroupPopup, WorkGroupScreenshot
+
+        if isinstance(message, ApprovalPreview) and message.actor is None:
+            return await self._send_work_preview(target, message, allowed)
+        if isinstance(message, WorkGroupPopup):
+            return await self._send_work_agent_reply(target, message, allowed, group=True)
+        if isinstance(message, WorkAgentReply):
+            return await self._send_work_agent_reply(target, message, allowed)
+        shared = isinstance(message, WorkGroupScreenshot)
+        if shared and (target.kind is not ChatKind.GROUP or message.text or message.reply_to or len(message.media) != 1
+                       or message.media[0].kind != "image"):
+            raise NotSubmitted("Invalid OneBot shared screenshot")
         if not message.media:
             return await super().send_checked(target, message, allowed)
+        if any(item.kind == "file" for item in message.media):
+            from fat_fish.adapters.onebot_files import upload_private_file
+
+            return await upload_private_file(self, target, message, allowed)
         from fat_fish.external_platform.image_publication import MAX_PUBLICATION_IMAGES
 
-        if (target.kind is not ChatKind.PRIVATE or self.outbound_origin(target) is None
+        expected_kind = ChatKind.GROUP if shared else ChatKind.PRIVATE
+        max_images = 1 if shared else MAX_PUBLICATION_IMAGES
+        if (target.kind is not expected_kind or self.outbound_origin(target) is None
                 or qq_id(target.peer) is None or qq_id(self.bot) is None or message.mentions
-                or len(message.media) > MAX_PUBLICATION_IMAGES or not await self.healthy()):
-            raise NotSubmitted("Invalid OneBot private image route")
+                or len(message.media) > max_images or not await self.healthy()):
+            raise NotSubmitted("Invalid OneBot image route")
         def read_images():
             images = []
             for image in message.media:
@@ -126,17 +150,75 @@ class OneBotCommunication(AstrBotCommunication):
 
         images = await asyncio.to_thread(read_images)
         adapter = self.context.platform_instance()
+        if shared and not await self.verify_work_group_member(message.actor, target):
+            raise NotSubmitted("QQ shared screenshot membership revoked")
         if adapter is None or not allowed():
             raise NotSubmitted("OneBot image delivery revoked")
         segments = [{"type": "text", "data": {"text": message.text}}] if message.text else []
         segments.extend({"type": "image", "data": {"file": "base64://" + base64.b64encode(data).decode("ascii")}}
                         for data in images)
+        action, key = ("send_group_msg", "group_id") if shared else ("send_private_msg", "user_id")
         receipt = await asyncio.wait_for(adapter.get_client().call_action(
-            "send_private_msg", user_id=int(target.peer), self_id=int(self.bot), message=segments,
+            action, **{key: int(target.peer)}, self_id=int(self.bot), message=segments,
         ), timeout=12)
         ident = receipt.get("message_id") if isinstance(receipt, dict) else None
         if isinstance(ident, bool) or not isinstance(ident, (str, int)) or not str(ident).lstrip("-").isdecimal():
             raise ConnectionError("OneBot image delivery receipt unavailable")
+
+    async def _send_work_agent_reply(self, target, message, allowed, *, group=False):
+        actor = message.actor
+        if (target.kind is not (ChatKind.GROUP if group else ChatKind.PRIVATE) or target.bot != self.bot or target.provider != self.address
+                or actor is None or actor.provider != self.address or (not group and actor.subject != target.peer)
+                or qq_id(target.peer) is None or qq_id(self.bot) is None or self.outbound_origin(target) is None
+                or not message.text or message.mentions or message.media or not await self.healthy()):
+            raise NotSubmitted("Invalid OneBot Work result route")
+        adapter = self.context.platform_instance()
+        if adapter is None:
+            raise NotSubmitted("OneBot adapter unavailable")
+        client = adapter.get_client()
+        quote = signed_id(message.reply_to)
+        if quote and self.retractions and self.retractions.is_recalled(target, actor.subject, quote):
+            quote = None
+        segments = []
+        if quote:
+            try:
+                raw = await asyncio.wait_for(client.call_action(
+                    "get_msg", message_id=int(quote), self_id=int(self.bot)), 2)
+            except Exception:
+                raw = None
+            sender = raw.get("sender") if isinstance(raw, dict) else None
+            if (isinstance(sender, dict) and signed_id(raw.get("message_id")) == quote
+                    and raw.get("message_type") == target.kind.value and qq_id(sender.get("user_id")) == actor.subject
+                    and (not group or qq_id(raw.get("group_id")) == target.peer)
+                    and (not self.retractions or not self.retractions.is_recalled(target, actor.subject, quote))):
+                segments.append({"type": "reply", "data": {"id": quote}})
+        segments.append({"type": "text", "data": {"text": message.text}})
+        if (group and not await self.verify_work_group_member(actor, target)) or not allowed():
+            raise NotSubmitted("OneBot Work result authorization revoked")
+        action, key = ("send_group_msg", "group_id") if group else ("send_private_msg", "user_id")
+        receipt = await asyncio.wait_for(client.call_action(
+            action, **{key: int(target.peer)}, self_id=int(self.bot), message=segments), 12)
+        ident = signed_id(receipt.get("message_id")) if isinstance(receipt, dict) else None
+        if ident is None:
+            raise ConnectionError("OneBot Work result receipt unavailable")
+        return NativeReplyReceipt(ident, True)
+
+    async def _send_work_preview(self, target, message, allowed):
+        if (target.kind is not ChatKind.PRIVATE or self.outbound_origin(target) is None
+                or qq_id(target.peer) is None or qq_id(self.bot) is None or message.mentions
+                or message.media or not await self.healthy()):
+            raise NotSubmitted("Invalid OneBot Work preview route")
+        adapter = self.context.platform_instance()
+        if adapter is None or not allowed():
+            raise NotSubmitted("OneBot Work preview revoked")
+        receipt = await asyncio.wait_for(adapter.get_client().call_action(
+            "send_private_msg", user_id=int(target.peer), self_id=int(self.bot),
+            message=[{"type": "text", "data": {"text": message.text}}],
+        ), timeout=12)
+        ident = signed_id(receipt.get("message_id")) if isinstance(receipt, dict) else None
+        if ident is None:
+            raise ConnectionError("OneBot Work preview receipt unavailable")
+        return NativeReplyReceipt(ident, True)
 
     async def send_friend_notice(self, event, message, text):
         raw = getattr(event.message_obj, "raw_message", None)
@@ -190,6 +272,22 @@ class OneBotCommunication(AstrBotCommunication):
                 or native.get("role") not in {"owner", "admin", "member"}):
             raise ValueError("Invalid QQ group membership evidence")
         return native["role"]
+
+    async def verify_work_group_member(self, actor, room):
+        if (actor is None or actor.provider != self.address or room.provider != self.address
+                or room.kind is not ChatKind.GROUP or room.bot != self.bot or self.outbound_origin(room) is None
+                or any(qq_id(value) is None for value in (self.bot, room.peer, actor.subject))
+                or not await self.healthy()):
+            return False
+        adapter = self.context.platform_instance()
+        if adapter is None:
+            return False
+        try:
+            await self._group_role(adapter.get_client(), room, actor.subject)
+        except Exception as exc:
+            logger.info("QQ Work membership unavailable (%s)", type(exc).__name__)
+            return False
+        return True
 
     async def refresh_delivery_access(self, account, room, identities, *, delegated=False):
         adapter = self.context.platform_instance()

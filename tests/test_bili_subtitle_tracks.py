@@ -11,7 +11,7 @@ from fat_fish.integrations.bilibili_read import read_target_subtitles
 
 
 @unittest.skipUnless(shutil.which("node"), "Requires the BiliWhale Node runtime")
-class BilibiliSubtitleCatalogueTests(unittest.IsolatedAsyncioTestCase):
+class SubtitleTrackTests(unittest.IsolatedAsyncioTestCase):
     async def test_inventory_and_late_window_are_bound_to_the_requested_track(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         cli = root / "bili.mjs"

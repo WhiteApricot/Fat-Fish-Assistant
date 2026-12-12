@@ -699,33 +699,44 @@ class ReadSchedulerTests(unittest.IsolatedAsyncioTestCase):
 
         for outcome in ("recovered", "failed_again", "first_success"):
             with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as root:
-                store = TaskStore(Path(root) / "queue.db")
+                now = 1_700_000_000.0
+                store = TaskStore(Path(root) / "queue.db", clock=lambda: now)
                 reads = []
-                attempted = asyncio.Event()
+                settled = asyncio.Event()
 
                 async def prepare(_):
                     reads.append("readiness")
                     attempts = reads.count("readiness")
-                    if attempts == 2 or outcome == "first_success":
-                        attempted.set()
                     if outcome == "failed_again" or (outcome == "recovered" and attempts == 1):
                         raise PermissionError("synthetic startup failure")
                     return True
 
                 async def handle(_):
+                    nonlocal now
                     reads.append("provider")
+                    # Advance past the retry deadline only after the queue has served a user task.
+                    now += 3
                     return ReadSlice({"status": "complete"})
 
                 task = store.submit("owner", "read", {}, priority=1, expires=store.clock() + 60)
                 executor = ReadExecutor(store, handle, prepare_runtime=prepare)
+                run_once = executor.run_once
+
+                async def observe_slice(**kwargs):
+                    claimed = await run_once(**kwargs)
+                    if claimed and len(reads) >= (2 if outcome == "first_success" else 3):
+                        settled.set()
+                    return claimed
+
                 scheduler = ReadScheduler(executor, poll_interval=.01)
-                with patch("fat_fish.tasks.scheduler._READINESS_RETRY_DELAY", .3):
+                with patch.object(executor, "run_once", observe_slice), \
+                        patch.object(store, "retry_readiness", wraps=store.retry_readiness) as retry:
                     scheduler.start()
                     try:
-                        await asyncio.wait_for(attempted.wait(), 3)
-                        await asyncio.sleep(.4)
+                        await asyncio.wait_for(settled.wait(), 10)
                     finally:
-                        await asyncio.wait_for(scheduler.close(), 3)
+                        await asyncio.wait_for(scheduler.close(), 5)
+                    self.assertEqual(retry.call_count, 0 if outcome == "first_success" else 1)
 
                 self.assertEqual(store.status("owner", task)["state"], "succeeded")
                 self.assertEqual(reads, ["readiness", "provider"] +

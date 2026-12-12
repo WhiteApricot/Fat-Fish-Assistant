@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "message_id": "34a97281-b9c2-44c0-9192-e1b6c6481fdc",
+  "connection_id": "c856cc2a-afea-4a6a-a7cb-aa952be119ce",
+  "task_id": "ac491c5f-f140-4b8c-ba9a-fc55c53c45dd",
+  "type": "task.query.result",
+  "found": false,
+  "reply_to": "a45aa99e-c9d1-485f-824e-af51a0582b07"
+}

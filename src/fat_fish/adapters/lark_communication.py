@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 from fat_fish.adapters.astrbot_communication import AstrBotCommunication
-from fat_fish.adapters.lark_forwards import message_type, read_forward
+from fat_fish.adapters.lark_forwards import get_items, message_type, read_forward
 from fat_fish.adapters.lark_latency import attach_native_ingress, ensure_trace, submitted, trace
 from fat_fish.adapters.lark_retraction import LarkRetractions
 from fat_fish.communication.model import Capability, ChatKind, DeliveryRejected, MessageRetraction, NativeReplyReceipt, NotSubmitted
@@ -20,6 +20,28 @@ def _explicit_rejection(response):
     code = getattr(response, "code", None)
     status = getattr(getattr(response, "raw", None), "status_code", None)
     return type(code) is int and code != 0 and (type(status) is not int or 200 <= status < 500)
+
+
+async def _upload_file(client, path, filename):
+    from lark_oapi.api.im.v1 import CreateFileRequest, CreateFileRequestBody
+
+    if filename is None:
+        filename = path.name
+    elif (not isinstance(filename, str) or not 0 < len(filename) <= 180
+          or filename in {".", ".."} or re.search(r"[\\/:\x00-\x1f\x7f]", filename)):
+        raise NotSubmitted("Invalid Lark attachment filename")
+
+    try:
+        with path.open("rb") as file:
+            body = CreateFileRequestBody.builder().file_type("stream").file_name(filename).file(file).build()
+            request = CreateFileRequest.builder().request_body(body).build()
+            response = await client.im.v1.file.acreate(request)
+    except Exception as error:
+        raise NotSubmitted("Lark file upload failed") from error
+    file_key = getattr(getattr(response, "data", None), "file_key", None)
+    if not response.success() or not file_key:
+        raise NotSubmitted("Lark file upload failed")
+    return file_key
 
 
 @contextmanager
@@ -95,7 +117,7 @@ def guard_stream(event, authorize):
 
 class LarkCommunication(AstrBotCommunication):
     capabilities = AstrBotCommunication.capabilities | {
-        Capability.MEDIA, Capability.IMAGE, Capability.FILE, Capability.RETRACT,
+        Capability.MEDIA, Capability.IMAGE, Capability.FILE, Capability.RETRACT, Capability.QUOTE,
     }
     guard_stream = staticmethod(guard_stream)
 
@@ -447,6 +469,10 @@ class LarkCommunication(AstrBotCommunication):
         return True
 
     async def send_checked(self, target, message, allowed):
+        from fat_fish.work.context import WorkAgentReply
+
+        if isinstance(message, WorkAgentReply):
+            return await self._send_work_reply(target, message, allowed)
         if not message.media:
             return await super().send_checked(target, message, allowed)
 
@@ -470,9 +496,7 @@ class LarkCommunication(AstrBotCommunication):
         if any(media.kind == "file" for media in message.media):
             if len(paths) != 1 or message.text or message.mentions:
                 raise NotSubmitted("Send one Lark file as a standalone message")
-            file_key = await LarkMessageEvent._upload_lark_file(client, path=str(paths[0]), file_type="stream")
-            if not file_key:
-                raise NotSubmitted("Lark file upload failed")
+            file_key = await _upload_file(client, paths[0], message.media[0].filename)
             msg_type, content = "file", {"file_key": file_key}
         else:
             chain = MessageChain()
@@ -511,9 +535,52 @@ class LarkCommunication(AstrBotCommunication):
             raise ConnectionError("Lark submission returned no verifiable message ID")
         return receipt
 
-    async def verify_private_file_quote(self, event, message):
-        from fat_fish.adapters.lark_forwards import get_items
+    async def _send_work_reply(self, target, message, allowed):
+        from lark_oapi.api.im.v1 import (
+            CreateMessageRequest, CreateMessageRequestBody, ReplyMessageRequest, ReplyMessageRequestBody,
+        )
 
+        actor = message.actor
+        if (target.kind is not ChatKind.PRIVATE or actor is None or actor.provider != self.address
+                or actor.subject != target.peer or self.outbound_origin(target) is None
+                or not message.text or message.media or message.mentions or not await self.healthy()):
+            raise NotSubmitted("Invalid Lark Work reply route")
+        adapter = self.context.platform_instance()
+        api = adapter.lark_api.im.v1.message
+        parent = message.reply_to
+        chat = message.native_chat_id
+        quote = False
+        if (isinstance(parent, str) and re.fullmatch(r"om_[A-Za-z0-9_-]{1,120}", parent)
+                and isinstance(chat, str) and re.fullmatch(r"oc_[A-Za-z0-9_-]{1,120}", chat)
+                and self.publication_image_visible(chat, parent)):
+            rows = await get_items(api, parent, 2)
+            quote = any(
+                row.message_id == parent and row.chat_id == chat and getattr(row, "deleted", False) is not True
+                and getattr(row.sender, "sender_type", None) == "user" and getattr(row.sender, "id", None) == actor.subject
+                for row in rows
+            ) and self.publication_image_visible(chat, parent)
+        content = json.dumps({"text": message.text}, ensure_ascii=False)
+        if quote:
+            body = ReplyMessageRequestBody.builder().content(content).msg_type("text").build()
+            request = ReplyMessageRequest.builder().message_id(parent).request_body(body).build()
+            submit = api.areply
+        else:
+            body = CreateMessageRequestBody.builder().receive_id(target.peer).msg_type("text").content(content).build()
+            request = CreateMessageRequest.builder().receive_id_type("open_id").request_body(body).build()
+            submit = api.acreate
+        if self.context.platform_instance() is not adapter or not await self.healthy() or not allowed():
+            raise NotSubmitted("Lark Work reply authorization revoked")
+        response = await asyncio.wait_for(submit(request), 12)
+        if not response.success():
+            if _explicit_rejection(response):
+                raise DeliveryRejected("Lark rejected the Work reply")
+            raise ConnectionError("Lark Work reply is unconfirmed")
+        ident = getattr(getattr(response, "data", None), "message_id", None)
+        if not isinstance(ident, str) or not re.fullmatch(r"om_[A-Za-z0-9_-]{1,120}", ident):
+            raise ConnectionError("Lark Work reply returned no verifiable message ID")
+        return NativeReplyReceipt(ident, True)
+
+    async def verify_private_file_quote(self, event, message):
         native = getattr(event.message_obj, "raw_message", None)
         chat = getattr(native, "chat_id", None)
         parent = message.reply_to
