@@ -55,11 +55,11 @@ jobs:
           from pathlib import Path
 
           versions = {entry["name"]: entry["version"] for entry in json.loads(Path("manifests/core.json").read_text(encoding="utf-8"))}
-          names = ("cryptography", "psutil", "tzdata", "tzlocal", "aiohttp", "pillow", "python-docx", "reportlab")
+          names = ("cryptography", "psutil", "tzdata", "tzlocal", "aiohttp", "pillow", "python-docx", "reportlab", "jsonschema")
           dependencies = [f"{name}=={versions[name]}" for name in names]
           subprocess.check_call([sys.executable, "-m", "pip", "install", *dependencies])
         shell: python
       - name: Run offline regressions
         run: python -m unittest discover -s tests -v
-      - name: Run Bilibili desktop settings regressions
-        run: node --test tests/dsh_recommend_settings.test.mjs
+      - name: Run desktop settings regressions
+        run: node --test tests/dsh_recommend_settings.test.mjs tests/desktop_work.test.mjs

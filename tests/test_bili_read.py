@@ -1123,7 +1123,7 @@ class BilibiliChatRoutingTests(unittest.IsolatedAsyncioTestCase):
     async def test_revoked_dynamic_read_cannot_reach_model(self):
         await self.check_dynamic_route(revoke=True)
 
-    async def test_explicit_complete_dynamic_hands_off_to_n01(self):
+    async def test_explicit_complete_dynamic_hands_off_to_dynamic_reader(self):
         await self.check_dynamic_route(revoke=False, complete=True)
 
     async def test_search_with_link_never_creates_card_even_with_full_result(self):

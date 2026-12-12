@@ -1,4 +1,5 @@
 """Convert authenticated AstrBot messages and wrap the native send surface."""
+import re
 import time
 
 from fat_fish.communication.model import (
@@ -82,10 +83,17 @@ def convert(event):
 
         recover_forward_components(event)
     mentions, reply, media, quoted_sender = _components(event, is_onebot)
-    if provider.platform == "lark" and not reply:
-        parent = getattr(getattr(event.message_obj, "raw_message", None), "parent_id", None)
-        if isinstance(parent, str) and parent:
+    native_chat = None
+    if provider.platform == "lark":
+        native = getattr(event.message_obj, "raw_message", None)
+        parent = getattr(native, "parent_id", None)
+        if not reply and isinstance(parent, str) and parent:
             reply = parent
+        chat = getattr(native, "chat_id", None)
+        if (kind is ChatKind.PRIVATE and getattr(native, "chat_type", None) == "p2p"
+                and getattr(native, "message_id", None) == event.message_obj.message_id
+                and isinstance(chat, str) and re.fullmatch(r"oc_[A-Za-z0-9_-]{1,120}", chat)):
+            native_chat = chat
     timestamp = float(getattr(event.message_obj, "timestamp", time.time()))
     text = event.message_str
     if is_onebot:
@@ -100,7 +108,7 @@ def convert(event):
                 text = command
     return MessageEvent(conversation, sender, _id(event.message_obj.message_id),
                         timestamp, text, mentions, reply, media,
-                        quoted_sender=quoted_sender, adapter_id=ADAPTER_ID)
+                        quoted_sender=quoted_sender, adapter_id=ADAPTER_ID, native_chat_id=native_chat)
 
 
 def create_provider(address, bot, context, config):

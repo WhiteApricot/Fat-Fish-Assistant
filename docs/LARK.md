@@ -4,13 +4,24 @@
 
 ## 安装与授权
 
-1. 在飞书开放平台创建企业自建应用，添加机器人能力。在 AstrBot Dashboard 的消息平台中手动添加飞书适配器，填写应用凭证，选择 `socket` 并启用。中国大陆飞书使用 `https://open.feishu.cn`。
-2. 在开放平台的「事件与回调」中选择长连接，在「应用订阅」添加接收消息事件 `im.message.receive_v1`。为应用开通单聊接收 `im:message.p2p_msg:readonly`、群内提及 `im:message.group_at_msg:readonly` 和机器人发送 `im:message:send_as_bot` 权限。保存订阅后发布版本，并将可用范围限定为需要使用的成员。[飞书事件配置](https://open.feishu.cn/document/ukTMukTMukTM/uYDNxYjL2QTM24iN0EjN/event-subscription-configure-)
-3. 停止肥鱼助手，按 schema 2 在安装实例的 `private/ffa-communication.json` 的 `providers` 数组中追加一条记录，以便肥鱼助手识别这个机器人。`provider` 为 `astrbot`，`platform` 为 `lark`，`instance` 为 Dashboard 中的平台实例 ID，`bot` 为机器人自身 `open_id`，`enabled` 为 `true`，`config` 为空对象。通过飞书机器人信息接口取得机器人的 `open_id`。App ID、用户的 `open_id` 和群 `chat_id` 各有自己的用途。[配置结构](../examples/config/ffa-communication.json)
-4. 保存配置，重新启动肥鱼助手，进入 Dashboard 确认聊天模型已设为默认模型。先向机器人私聊发送 `/help`，应收到指令说明。如未收到，检查应用是否已发布、测试账号是否在可用范围内，以及长连接是否启动。新身份目录可在飞书私聊用 `/owner` 按提示完成主人验证。已认证的同组织用户可直接开始私聊。已有 QQ 身份的用户可以通过邀请绑定共享个人记忆和偏好。[账号与权限](PERMISSIONS.md)
-5. 在群里 @机器人并发送 `/whitelist add`，再在同一群 @机器人发送 `/confirm`。获准群内未被封禁的成员可以按群回复模式与机器人对话。普通群消息和引用邻近历史能否读取，取决于飞书开通的相应权限。[飞书消息权限](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1)
+### 建立长连接
 
-下面是一条放入 `providers` 数组的飞书记录。将两个示例值换成实际 ID，保留已有 QQ 或其他连接记录。
+1. 在飞书开放平台创建企业自建应用，添加机器人能力。记下 App ID 和应用密钥。
+2. 打开 AstrBot Dashboard 的「消息平台」，添加飞书适配器。填写应用凭证，选择 `socket` 并启用。中国大陆飞书使用 `https://open.feishu.cn`。记下平台实例 ID，保持连接运行。
+3. 在开放平台的「事件与回调」选择长连接，在「应用订阅」添加 `im.message.receive_v1`。开通下表权限后，保存订阅并发布版本，把测试账号加入应用可用范围。[飞书事件配置](https://open.feishu.cn/document/ukTMukTMukTM/uYDNxYjL2QTM24iN0EjN/event-subscription-configure-)
+
+| 用途 | 应用权限 |
+| --- | --- |
+| 接收私聊 | `im:message.p2p_msg:readonly` |
+| 接收群内 @ 机器人的消息 | `im:message.group_at_msg:readonly` |
+| 以机器人身份回复 | `im:message:send_as_bot` |
+
+### 登记机器人
+
+通过飞书机器人信息接口取得**机器人自身的 `open_id`**。停止肥鱼助手，打开安装目录下的 `instance/private/ffa-communication.json`。确认 `schema` 为 `2`，在 `providers` 数组中追加下面的对象。已有记录时用逗号分隔，保留原有 QQ 配置。[完整文件结构](../examples/config/ffa-communication.json)
+
+- `instance` 填 AstrBot 的平台实例 ID。
+- `bot` 填机器人的 `open_id`。不要填 App ID、操作者的 `open_id` 或群 `chat_id`。
 
 ```json
 {
@@ -23,7 +34,13 @@
 }
 ```
 
-应用密钥只填在 AstrBot 的凭证配置中。沟通故障时可提供脱敏后的日志状态和错误码。
+应用密钥只填在 AstrBot 的凭证配置中。
+
+### 检查私聊和群聊
+
+1. 保存后重启肥鱼助手，在 Dashboard 确认默认聊天模型。用可用范围内的同组织账号私聊机器人，发送 `/help`。收不到指令说明时，检查已发布版本是否包含接收消息事件，再检查连接状态。
+2. 新实例在私聊发送 `/owner` 并按提示验证。已有 QQ 身份时，按[双平台绑定](DUAL_PLATFORM.md)共享记忆和偏好。
+3. 主人在群里原生 @机器人并发送 `/whitelist add`，再在原群 @机器人发送 `/confirm`。获准后试发「@机器人 你好」。读取普通群消息和附近历史需要额外的[飞书消息权限](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1)。
 
 ## 引用、合并转发与语音条
 
@@ -35,6 +52,7 @@
 
 - 普通文字收到后立即处理。同一会话内，同一发言者可在回复提交前补充文字，助手会用合并后的内容重新生成。管理写操作开始执行后，补充消息进入下一轮。飞书普通聊天从最近一条消息的接收时间起设定 3～5 秒的随机回复期限，模型处理同时进行。单轮最多开放合并 12 秒。显式命令直接执行。模型和平台接口耗时可能延后实际显示。
 - 自然语言管理的系统回执提交后，普通人格回应按句末标点与换行分条发送。操作状态以系统回执为准。 [聊天指令](COMMAND_REFERENCE.md)
+
 ## 流式回复、提醒与撤回
 
 - 在 AstrBot 启用聊天流式输出并授予飞书应用相应 CardKit 权限后，支持流式的回复可逐步填充卡片。卡片创建失败时可退回普通消息。已尝试提交的卡片若发生错误，可能留在会话中，服务记录发送结果以避免重复回复。

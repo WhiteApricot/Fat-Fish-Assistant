@@ -376,6 +376,20 @@ window.__ModuleLoader__.load({
     }
 
     const launchPlatforms=[["qq","QQ"],["lark","飞书"],["bilibili","Bilibili"]];
+    function WorkPanel({work,busy,submit}) {
+      if (!work) return null;
+      return h(Card,{title:"Work APP",hint:work.status,
+        action:h("div",{className:"fb-actions"},...[
+          ["start","启动本机 Work APP",work.canStart],
+          ["stop","关闭后台",work.canStop],
+          ["restart","重启后台",work.canRestart]
+        ].map(([key,label,allowed])=>h("button",{key,type:"button",className:"fb-btn",
+          disabled:busy||!allowed,onClick:()=>submit("chat","work-"+key,[])},label)))},
+        ...work.effects.map(({name,label,enabled})=>h("div",{key:name,className:"fb-row"},
+          h("span",null,label),toggle(label,enabled,busy,
+            flag=>submit("chat",flag?"effects-on":"effects-off",name?[name]:[])))),
+        work.effects[0]?.enabled===false?h("p",{className:"fb-muted"},"总开关已关闭，分项设置保留。"):null);
+    }
     function ChatPanel({values,busy,submit,host,lifecycle,ownerReady,qqReady,snowOffline,snowReady,platforms}) {
       const [selected,setSelected]=useState(null);
       const configured=platforms?.configured || [];
@@ -413,6 +427,7 @@ window.__ModuleLoader__.load({
             ...[["snowluma-start","后台启动 SnowLuma"],["astrbot","打开 AstrBot 设置"],["snowluma","打开 SnowLuma 设置"]]
               .map(([action,title])=>h("button",{key:action,type:"button",className:"fb-btn",disabled:operating,
                 onClick:()=>host(action)},title)))),
+        h(WorkPanel,{work:state?.work,busy,submit}),
         h(PlatformAccess,{state,busy,submit}),
         !state?h("p",{className:"fb-note"},"更新肥鱼助手后，可在这里修改全局聊天设置。"):null,
         h(Card,{title:"聊天时查阅网页",hint:"设置普通聊天能否按需查阅网页。",

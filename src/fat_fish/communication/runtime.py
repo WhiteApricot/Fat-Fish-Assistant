@@ -608,6 +608,9 @@ class CommunicationRuntime:
     def outbound_state(self, target, operation_id):
         return self.seen.delivery("outbound:" + target.storage_key, operation_id)
 
+    def outbound_receipt_id(self, target, operation_id):
+        return self.seen.delivery_receipt_id("outbound:" + target.storage_key, operation_id)
+
     def reconcile_send(self, actor, target, operation_id, evidence, *, verify):
         """Trusted host only: verifier returns delivered, rejected or no conclusive evidence."""
         admission = self.permissions.conversation(actor, target)

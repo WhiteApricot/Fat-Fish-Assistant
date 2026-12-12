@@ -16,7 +16,21 @@ class Input:
     message: object
     native: object
     parts: tuple
+    work_file: str | None = None
+    work_linked: bool = False
     resolved: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+@dataclass(eq=False)
+class WorkFileHold:
+    key: tuple
+    reference: str | None
+    arrived: float
+    resolved: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+def _private_peer(message):
+    return message.conversation.provider, message.conversation.bot, message.sender.subject
 
 
 class Turn:
@@ -41,7 +55,10 @@ class Turn:
     def pending(self):
         if asyncio.get_running_loop().time() >= self.limit:
             return ()
-        return self.coordinator.pending.get(self.key, ())
+        pending = tuple(self.coordinator.pending.get(self.key, ()))
+        if len(self.items) == 1 and self.items[0].work_file:
+            return (*pending, *self.coordinator.work_holds_for(self.items[0]))
+        return pending
 
     async def ready(self):
         self.check()
@@ -66,10 +83,11 @@ class ChatTurns:
         self.maximum = maximum
         self.active = {}
         self.pending = {}
+        self.work_holds = {}
 
-    def receive(self, message, native, arrived):
+    def receive(self, message, native, arrived, *, work_file=None):
         key = message.conversation.storage_key, message.sender.storage_key
-        item = Input(key, arrived, message, native, tuple(native.get_messages()))
+        item = Input(key, arrived, message, native, tuple(native.get_messages()), work_file=work_file)
         self.pending.setdefault(key, set()).add(item)
         return item
 
@@ -81,6 +99,61 @@ class ChatTurns:
         if not entries:
             self.pending.pop(item.key)
         item.resolved.set()
+
+    def hold_work_file(self, provider, bot, peer, reference, arrived):
+        key = provider, bot, peer
+        hold = WorkFileHold(key, reference, arrived)
+        self.work_holds.setdefault(key, set()).add(hold)
+        return hold
+
+    def resolve_work_file(self, hold):
+        if hold is None or hold.resolved.is_set():
+            return
+        entries = self.work_holds.get(hold.key)
+        if entries is not None:
+            entries.discard(hold)
+            if not entries:
+                self.work_holds.pop(hold.key)
+        hold.resolved.set()
+
+    def work_holds_for(self, item):
+        return tuple(hold for hold in self.work_holds.get(_private_peer(item.message), ())
+                     if item.arrived <= hold.arrived
+                     and hold.reference in {None, item.message.message_id})
+
+    async def ready_work_source(self, hold, message):
+        key = message.conversation.storage_key, message.sender.storage_key
+        candidates = [item for item in self.pending.get(key, ())
+                      if item.work_file and hold in self.work_holds_for(item)]
+        if candidates:
+            try:
+                async with asyncio.timeout_at(hold.arrived + self.maximum):
+                    await asyncio.gather(*(item.resolved.wait() for item in candidates))
+            except TimeoutError:
+                pass
+
+    def link_work_file(self, hold, message, reference, principal):
+        if hold is None or hold.resolved.is_set() or hold.reference not in {None, reference}:
+            return False
+        key = message.conversation.storage_key, message.sender.storage_key
+        turn = self.active.get(key)
+
+        def matches(item):
+            return (item.work_file and item.message.message_id == reference
+                    and hold in self.work_holds_for(item))
+
+        if turn is not None:
+            if (turn.committed or turn.superseded or turn.principal != principal
+                    or len(turn.items) != 1 or not matches(turn.items[0])):
+                return False
+            turn.native.set_extra("agent_stop_requested", True)
+            self._suppress(turn)
+            return True
+        for item in self.pending.get(key, ()):
+            if matches(item):
+                item.work_linked = True
+                return True
+        return False
 
     def admit(self, item, principal, *, reply_window=DEFAULT_REPLY_WINDOW):
         previous = self.active.get(item.key)
@@ -109,6 +182,10 @@ class ChatTurns:
         turn = self.active.get(key)
         if turn is None or not any(item.message.event_id == notice.event_id for item in turn.items):
             return
+        self._suppress(turn)
+
+    @staticmethod
+    def _suppress(turn):
         turn.superseded = True
         turn.native.set_extra("_ffa_reply_superseded", True)
         turn.native.stop_event()

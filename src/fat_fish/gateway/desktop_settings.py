@@ -97,6 +97,8 @@ def desktop_bili_values(self, principal, store):
     values["chat"] = {"platforms": platforms, "features": {name: settings.get("global_features", {}).get(name) is True
                                    for name in FEATURES},
                       "persona": settings.get("global_persona_notes", "")}
+    from . import desktop_work
+    values["chat"]["work"] = desktop_work.snapshot(self)
     return values
 
 
@@ -164,6 +166,9 @@ async def desktop_local_setting(self, runtime, request, account, principal, sour
                 await asyncio.to_thread(runtime.identities.provision, account, target, Role.VISITOR,
                                         expected=revision)
         return "名单已更新。"
+    if request.section == "chat" and command[0] == "work":
+        from . import desktop_work
+        return await asyncio.to_thread(desktop_work.apply, self, command, still_owner)
     if request.section == "chat":
         room = Conversation(account.provider, account.subject, ChatKind.PRIVATE, account.subject, account.subject)
         message = MessageEvent(room, account, request.request_id, 0, "/" + " ".join(command))
@@ -295,6 +300,9 @@ async def desktop_bili_settings(self, mailbox):
                 if values:
                     self._desktop_list_labels(runtime, values)
                 health = self._desktop_health_snapshot(runtime)
+                if values:
+                    work = values["chat"]["work"]
+                    health.update(work=work.get("health", "disabled"), work_detail=work["status"])
                 await asyncio.to_thread(mailbox.state, status, features, settings=values, health=health)
                 if request:
                     await asyncio.to_thread(mailbox.finish, request, accepted, receipt or "设置请求已处理。",

@@ -483,6 +483,32 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
         event.bot.call_action = AsyncMock(side_effect=[dict(raw, target_id=99), {"messages": []}])
         self.assertIsNone(await provider.verify_private_bot_quote(event, message))
 
+    async def test_sent_file_is_in_the_serialized_followup(self):
+        from astrbot.core.provider.entities import ProviderRequest
+        from plugins.fat_fish_guard.main import FatFishGuard
+        from fat_fish.gateway.platform_gateway import PlatformGateway
+        from fat_fish.communication.model import Media
+        from fat_fish.work.context import WorkFileReply
+        from collections import OrderedDict
+
+        gateway = PlatformGateway.__new__(PlatformGateway)
+        gateway._command_receipts = OrderedDict()
+        event = NativeEvent(platform="aiocqhttp")
+        room = convert(event).conversation
+        key = "owner", room.storage_key
+        gateway._record_program_receipt("owner", room, "正在检索")
+        gateway._record_program_receipt("owner", room, WorkFileReply(
+            "已完成", (Media("file", filename="人物关系.docx"),), excerpt="本篇选自《水浒传》。"))
+        req = ProviderRequest(prompt="这是什么书？")
+        event.set_extra("_ffa_timed_program_receipts", gateway._followup_receipts(key, req.prompt, timed=True))
+        for _ in range(2):
+            await FatFishGuard.apply_personal_preference(None, event, req)
+        message = json.dumps(await req.assemble_context(), ensure_ascii=False)
+        self.assertEqual(message.count("水浒传"), 1)
+        self.assertIn("人物关系.docx", message)
+        self.assertNotIn("水浒传", req.system_prompt)
+        self.assertIn("已完成", req.system_prompt)
+
     async def test_qq_private_quote_of_one_image_does_not_imply_two_images(self):
         from fat_fish.adapters.qq_quote import resolve_quote_thread
         from plugins.fat_fish_guard.main import FatFishGuard

@@ -1,0 +1,9 @@
+{
+  "name": "ffa-work-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./server.mjs",
+  "exports": {".": "./server.mjs", "./restricted": "./restricted.mjs", "./package.json": "./package.json"},
+  "dsh": {"bundle": {"patch": "./cordis.patch.yml"}}
+}

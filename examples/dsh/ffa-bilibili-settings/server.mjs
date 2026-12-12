@@ -184,6 +184,7 @@ export function healthView(probe, snapshot) {
       ready: "近期私信读取已验证账号。", disabled: "未配置账号或私信服务。"
     })[current?.bilibili] ?? "暂无近期账号回执。"),
     row("DeepSeek Harness 任务环境", current?.runtime ?? "unknown", runtimeHealthDetail(current)),
+    row("Work APP", current?.work ?? "unknown", current?.work_detail ?? "等待核心上报设备状态。"),
     row("SnowLuma 控制台", host?.snowluma ?? "unknown", ({
       ready: "本机管理页已响应。", offline: "SnowLuma 不在运行中。", degraded: "本机管理端口不可用。"
     })[host?.snowluma] ?? "暂未核验本机管理页。")

@@ -9,7 +9,19 @@
 3. 通过已安装的 DeepSeek Harness CLI 运行 dsh plugin --profile desktop add "link:<插件副本的绝对路径>"。重新打开 DeepSeek Harness 桌面后进入「Bilibili」管理账号和互动，或进入「聊天」修改全局聊天及肥鱼助手的自主兴趣。
 4. 如需在本页扫码或手动导入 Cookie，保留当前已审核的 BiliWhale 认证入口插件。两块界面使用同一份 Bot 凭据及 UID 复核。凭据由原认证入口写入，不进入本设置通道。
 
-## 操作
+## 启动核心和平台
+
+在「设置 → 聊天 → 服务与控制台」勾选已配置的平台，点击「启动所选」或「重启所选」。也可单独启动 QQ、飞书或 Bilibili。「关闭核心」会中断聊天平台连接。按钮需要下文的本机控制配置。
+
+## Work APP 与彩蛋
+
+先按 [Windows 使用说明](../../../docs/WORK_WINDOWS.md)配对同机 Worker。核心运行并确认主人身份后，在「设置 → 聊天 → Work APP」操作。
+
+- 设备离线且本机进程未运行时，点击「启动本机 Work APP」。看到「本机已启动，等待连接」时，等健康检查显示「设备已连接」。
+- 「关闭后台」和「重启后台」需要能核验本机进程且没有活动任务。任务状态未知时先刷新。找不到程序或配置时，检查核心进程的 `FFA_WORK_APP_PROGRAM` 和 `FFA_WORK_APP_HOME`，修改后重启核心。
+- 关闭「彩蛋总开关」会保留分项选择。爱心和烟花共用「动画」开关，弹窗、滚动弹幕和浮现文字可分别控制。主人私聊用 `/work effects status` 核对设置。
+
+## Bilibili 设置
 
 首次使用前，正在运行的肥鱼助手需要核实主人的 QQ 或飞书私聊。若启动后显示没有可用的主人会话，可在已绑定的主人私聊发一条消息，然后刷新设置页。
 
@@ -27,9 +39,13 @@
 
 「自主探索」「每日推荐」「自主日总结」各使用同样的滑动开关。关闭时停止对应活动。首次开启前先填写表单，随后用开关开启。开启后修改表单并点「保存更改」。
 
+## 健康检查
+
 通用健康检查位于「设置 → 聊天」底部，展示核心、聊天平台、任务环境和 SnowLuma 的运行状态。Bilibili 健康检查位于「设置 → Bilibili → 账号」底部，展示账号连接、读取环境和近期私信状态。「刷新状态」读取运行状态，检查失败时页面会保留已有结果及时间。更新本插件后须从系统托盘完全退出 DeepSeek Harness 再打开。 [开发者实现](../../../docs/developer/MANAGEMENT_RUNTIME.md#deepseek-harness-设置通道)
 
-「聊天」的启停和重启、AstrBot 与 SnowLuma 按钮需要在本机实例绑定文件加入 python（受管 Python 的绝对路径）、controls（本版本 fat_fish_management/desktop_controls.py 的绝对路径），并可选填写 snowlumaPort（默认为 5099）和 snowlumaRoot（登记了 SnowLuma 的肥鱼助手安装目录）。保存了启动记录时优先用其中的端口；配置安装目录后，按钮可以在打开前启动 SnowLuma。Core 离线时仍可提交启动请求。配置 QQ 和 SnowLuma 后，启动会先确保 SnowLuma 管理页可用。核心就绪后若 QQ 尚未连接，会打开 SnowLuma 管理页。Windows 若保留了配置的 AstrBot 管理端口，启动前会明确提示端口不可绑定。AstrBot 凭据由现有系统凭据管理器读取。
+## 本机控制配置
+
+即使环境变量已指定设置通道，本机控制仍需在插件副本的 `local-instance.json` 中配置。「聊天」的启停和重启、AstrBot 与 SnowLuma 按钮需要在本机实例绑定文件加入 python（受管 Python 的绝对路径）、controls（本版本 fat_fish_management/desktop_controls.py 的绝对路径），并可选填写 snowlumaPort（默认为 5099）和 snowlumaRoot（登记了 SnowLuma 的肥鱼助手安装目录）。保存了启动记录时优先用其中的端口；配置安装目录后，按钮可以在打开前启动 SnowLuma。Core 离线时仍可提交启动请求。配置 QQ 和 SnowLuma 后，启动会先确保 SnowLuma 管理页可用。核心就绪后若 QQ 尚未连接，会打开 SnowLuma 管理页。Windows 若保留了配置的 AstrBot 管理端口，启动前会明确提示端口不可绑定。AstrBot 凭据由现有系统凭据管理器读取。
 
 在其它 Windows 安装中，可用受管 Python 执行 `fat_fish_management/desktop_controls.py snowluma-credential --instance <实例目录>` 并在本机提示中输入一次官方管理页密码。Windows 加密保存后，DeepSeek Harness 可尝试自动填写。额外验证由官方登录页处理。
 

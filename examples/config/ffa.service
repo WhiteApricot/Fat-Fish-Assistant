@@ -1,4 +1,4 @@
-# Example managed Linux host. Install pinned FFA code and its locked venv at /opt/ffa.
+# Example managed Linux host. Place the source at /opt/ffa/source and the locked venv at /opt/ffa/venv.
 # Requires systemd 254+ and the Linux Core installer.
 [Unit]
 Description=肥鱼助手
@@ -12,7 +12,7 @@ Type=exec
 User=ffa
 Group=ffa
 WorkingDirectory=/var/lib/ffa/instance
-Environment=PYTHONPATH=/opt/ffa
+Environment=PYTHONPATH=/opt/ffa/source
 EnvironmentFile=-/etc/ffa/runtime.env
 Environment=PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
 StateDirectory=ffa

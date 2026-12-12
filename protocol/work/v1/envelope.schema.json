@@ -1,0 +1,552 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FFA Work v1 envelope",
+  "type": "object",
+  "required": [
+    "version",
+    "type",
+    "message_id"
+  ],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "type": {
+      "enum": [
+        "hello",
+        "hello.ok",
+        "heartbeat",
+        "capabilities.changed",
+        "task.submit",
+        "task.accepted",
+        "task.rejected",
+        "task.event",
+        "task.snapshot",
+        "task.ack",
+        "task.query",
+        "task.cancel",
+        "task.answer",
+        "task.approval",
+        "grant.renew",
+        "grant.revoke",
+        "grant.renewed",
+        "grant.revoked",
+        "task.control.ack",
+        "artifact.offer",
+        "artifact.ack",
+        "artifact.commit",
+        "error",
+        "task.query.result"
+      ]
+    },
+    "message_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "connection_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "reply_to": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "task_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "worker_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "action": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "params": {
+      "type": "object"
+    },
+    "capabilities": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128
+      },
+      "uniqueItems": true
+    },
+    "submit_by": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "authorization": {
+      "type": "object",
+      "required": [
+        "grant_id",
+        "policy_revision",
+        "lease_seconds",
+        "role"
+      ],
+      "properties": {
+        "grant_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "policy_revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "lease_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 120
+        },
+        "role": {
+          "enum": [
+            "owner",
+            "global_admin"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "limits": {
+      "type": "object",
+      "required": [
+        "timeout_seconds",
+        "output_bytes"
+      ],
+      "properties": {
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600
+        },
+        "output_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 268435456
+        }
+      },
+      "additionalProperties": false
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "answer": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "approved": {
+      "type": "boolean"
+    },
+    "state": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "transfer_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "artifact_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "size": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 268435456
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "filename": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255
+    },
+    "content_type": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "offset": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 268435456
+    },
+    "report_position": {
+      "type": "boolean"
+    },
+    "found": {
+      "type": "boolean"
+    },
+    "preference": {
+      "enum": [
+        "remember_project",
+        "register_script"
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "hello"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "worker_id",
+          "capabilities"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "hello.ok"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "worker_id",
+          "connection_id"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "task.submit"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "task_id",
+          "action",
+          "params",
+          "authorization",
+          "limits",
+          "submit_by"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "task.event"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "task_id",
+          "seq",
+          "state"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "task.snapshot"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "task_id",
+          "seq",
+          "state"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "task.ack"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "task_id",
+          "seq"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "task.accepted"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "task_id"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "task.rejected"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "task_id",
+          "code"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "task.query"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "task_id"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "task.cancel"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "task_id"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "task.answer"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "task_id",
+          "request_id",
+          "answer"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "task.approval"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "task_id",
+          "request_id",
+          "digest",
+          "approved"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "grant.renew"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "task_id",
+          "grant_id",
+          "policy_revision",
+          "lease_seconds"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "grant.revoke"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "task_id"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "artifact.offer"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "task_id",
+          "transfer_id",
+          "artifact_id",
+          "size",
+          "sha256",
+          "filename",
+          "content_type"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "artifact.ack"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "task_id",
+          "transfer_id",
+          "artifact_id",
+          "offset",
+          "state"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "artifact.commit"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "task_id",
+          "transfer_id",
+          "artifact_id"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "error"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "code"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "task.query.result"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "task_id",
+          "reply_to",
+          "found"
+        ],
+        "if": {
+          "properties": {
+            "found": {
+              "const": true
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "state",
+            "seq"
+          ]
+        },
+        "else": {
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "seq"
+                ]
+              },
+              {
+                "required": [
+                  "state"
+                ]
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "preference"
+        ]
+      },
+      "then": {
+        "properties": {
+          "type": {
+            "const": "task.approval"
+          },
+          "approved": {
+            "const": true
+          }
+        }
+      }
+    }
+  ]
+}

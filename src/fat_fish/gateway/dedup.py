@@ -165,6 +165,14 @@ class SeenMessages:
             row = cursor.fetchone()
             return row[0] if row else None
 
+    def delivery_receipt_id(self, scope, ident):
+        with self._database() as db, closing(db.execute("""
+            SELECT r.message_id FROM delivery d JOIN delivery_receipt r ON r.id=d.id
+            WHERE d.id=? AND d.state IN ('submitted','delivered')
+        """, (self._delivery_id(scope, ident),))) as cursor:
+            row = cursor.fetchone()
+            return row[0] if row else None
+
     def finish_delivery(self, scope, ident, state, *, expected="processing", receipt=None):
         key = self._delivery_id(scope, ident)
         def finish(db):

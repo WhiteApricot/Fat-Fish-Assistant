@@ -1,6 +1,7 @@
 """Exercise the pinned Lark adapter without a live Feishu connection."""
 import asyncio
 from contextlib import closing
+from importlib.util import find_spec
 import json
 from pathlib import Path
 import tempfile
@@ -23,6 +24,49 @@ except ModuleNotFoundError as exc:
     if exc.name != "astrbot":
         raise
     LarkPlatformAdapter = None
+
+
+@unittest.skipUnless(find_spec("lark_oapi"), "Requires pinned Lark SDK")
+class WorkLarkDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_work_reply_uses_original_private_chat_and_falls_back_when_parent_mismatches(self):
+        from fat_fish.work.approvals import ApprovalPreview
+        from fat_fish.work.context import task_reply
+        from fat_fish.work.service import Origin
+        from test_communication import NativeEvent
+
+        api = SimpleNamespace(aget=AsyncMock(), areply=AsyncMock(), acreate=AsyncMock())
+        adapter = SimpleNamespace(lark_api=SimpleNamespace(im=SimpleNamespace(v1=SimpleNamespace(message=api))))
+        address = ProviderId("lark", "lark-a")
+        provider = create_provider(address, "ou_bot", ProviderContext(lambda: adapter, AsyncMock()), {})
+        raw = SimpleNamespace(chat_type="p2p", chat_id="oc_work", message_id="om_original")
+        origin_event = convert(NativeEvent(instance=address.instance, sender="ou_alice", bot="ou_bot",
+                                           ident="om_original", raw=raw))
+        row = {"origin": json.dumps(vars(Origin.from_message(origin_event, native_quote=True)))}
+        reply = task_reply(row, origin_event.sender, origin_event.conversation, "【系统】请确认操作。", kind=ApprovalPreview)
+        self.assertEqual(("om_original", "oc_work"), (reply.reply_to, reply.native_chat_id))
+        returned = SimpleNamespace(success=lambda: True, data=SimpleNamespace(message_id="om_receipt"))
+        parent = SimpleNamespace(message_id="om_original", chat_id="oc_work", deleted=False,
+                                 sender=SimpleNamespace(sender_type="user", id="ou_alice"))
+        found = SimpleNamespace(success=lambda: True, data=SimpleNamespace(items=[parent]))
+        with patch.object(provider, "healthy", new=AsyncMock(return_value=True)), \
+             patch.object(api, "aget", new=AsyncMock(return_value=found)), \
+             patch.object(api, "acreate", new=AsyncMock(return_value=returned)) as send, \
+             patch.object(api, "areply", new=AsyncMock(return_value=returned)) as quote:
+            receipt = await provider.send_checked(origin_event.conversation, reply, lambda: True)
+            self.assertEqual("om_receipt", receipt.message_id)
+            self.assertTrue(receipt.verified)
+            request = quote.await_args.args[0]
+            self.assertEqual("om_original", request.message_id)
+            self.assertEqual({"text": reply.text}, json.loads(request.request_body.content))
+            send.assert_not_awaited()
+
+            parent.chat_id = "oc_other"
+            await provider.send_checked(origin_event.conversation, reply, lambda: True)
+            quote.assert_awaited_once()
+            self.assertEqual("ou_alice", send.await_args.args[0].request_body.receive_id)
+            with self.assertRaises(NotSubmitted):
+                await provider.send_checked(origin_event.conversation, reply, lambda: False)
+            send.assert_awaited_once()
 
 
 @unittest.skipIf(LarkPlatformAdapter is None, "Requires pinned AstrBot test runtime")
@@ -872,6 +916,7 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
             send.return_value = SimpleNamespace(success=lambda: True, data=SimpleNamespace(message_id="om_file_preview"))
             receipt = await provider.send_checked(room, Outgoing("", (Media("file", str(path)),)), lambda: True)
             self.assertEqual(send.await_args.args[0].request_body.msg_type, "file")
+            self.assertEqual(file.await_args.args[0].request_body.file_name, "sample.png")
             self.assertTrue(receipt.verified)
             self.assertEqual(receipt.message_id, "om_file_preview")
             send.reset_mock()
@@ -883,6 +928,43 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(NotSubmitted):
                 await provider.send_checked(room, Outgoing("", (Media("video", str(path)),)), lambda: True)
             send.assert_not_awaited()
+
+    async def test_outbound_file_preserves_display_name_over_cache_basename(self):
+        import httpx
+
+        adapter = self.adapter()
+        address = ProviderId("lark", "lark-a")
+        room = Conversation(address, "ou_bot", ChatKind.PRIVATE, "ou_alice", "ou_alice")
+        provider = create_provider(address, room.bot, ProviderContext(lambda: adapter, AsyncMock()), {})
+        upload = adapter.lark_api.im.v1
+        payload = b"# Worker attachment fixture\n"
+
+        async def accept_file(method, url, *, data, files, **kwargs):
+            self.assertEqual(method, "POST")
+            self.assertTrue(url.endswith("/open-apis/im/v1/files"))
+            self.assertEqual(data["file_type"], "stream")
+            self.assertEqual(data["file_name"], "agent-reply.md")
+            self.assertEqual(files["file"].read(), payload)
+            return httpx.Response(200, json={"code": 0, "msg": "success", "data": {"file_key": "file_report"}})
+
+        with tempfile.TemporaryDirectory() as directory, \
+             patch("lark_oapi.api.im.v1.resource.file.verify"), \
+             patch.object(httpx.AsyncClient, "request", new=AsyncMock(side_effect=accept_file)) as file, \
+             patch.object(upload.message, "acreate", new_callable=AsyncMock) as send:
+            path = Path(directory, "cached-artifact.bin")
+            path.write_bytes(payload)
+            send.return_value = SimpleNamespace(success=lambda: True, data=SimpleNamespace(message_id="om_report"))
+            media = Media("file", str(path), "text/markdown", "agent-reply.md")
+            receipt = await provider.send_checked(room, Outgoing("", (media,)), lambda: True)
+            request = send.await_args.args[0]
+            self.assertEqual(request.receive_id_type, "open_id")
+            self.assertEqual(json.loads(request.request_body.content), {"file_key": "file_report"})
+            self.assertEqual(receipt.message_id, "om_report")
+            invalid = Media("file", str(path), "text/markdown", "../agent-reply.md")
+            with self.assertRaises(NotSubmitted):
+                await provider.send_checked(room, Outgoing("", (invalid,)), lambda: True)
+            file.assert_awaited_once()
+            send.assert_awaited_once()
 
     async def test_cardkit_finalization_and_safe_fallback(self):
         adapter = self.adapter()

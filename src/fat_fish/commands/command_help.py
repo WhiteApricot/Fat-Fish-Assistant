@@ -58,6 +58,7 @@ DESCRIPTIONS = {
     "invite": "生成跨平台绑定邀请码", "link": "绑定到发起邀请的身份", "unlink": "申请解除平台绑定",
     "owner": "验证主人身份",
     "bili": "查看 B 站探索、推荐、阅读、发布与互动指令",
+    "work": "查看可以调用的 Windows 电脑功能",
 }
 
 
@@ -68,7 +69,8 @@ def platform_memory_help(*, private, preferences, can_change=True):
     return render_help("memory", actions)
 
 
-def platform_help(private, admission, args, *, reminders, registry, global_features=None, platform=None):
+def platform_help(private, admission, args, *, reminders, registry, global_features=None, platform=None,
+                  work_enabled=False):
     menus = {
         "help": (("", "列出当前会话的命令"), ("[命令]", "查看指定命令的子菜单")),
         "role": (("", "查看当前角色"),),
@@ -79,12 +81,15 @@ def platform_help(private, admission, args, *, reminders, registry, global_featu
     }
     admin = admission.role >= Role.ADMIN
     moderator = admission.room_moderator
+    trusted_group = not private and getattr(admission, "trusted_room", False)
+    group_settings = moderator or trusted_group
     for name in ("naturalcommand", "websearch"):
-        if admission.role >= Role.MEMBER and (private or moderator or admin):
+        if (admission.role >= Role.MEMBER and (private or moderator or admin)
+                or trusted_group):
             actions = (("", "查看当前会话的功能状态"),)
-            if private or moderator:
+            if private or group_settings:
                 actions += (("[on|off]", "开启或关闭当前会话的功能，需要先开启全局功能"),)
-            if name == "websearch" and (private or moderator):
+            if name == "websearch" and (private or group_settings):
                 actions += (("sources [on|off]", "查看或切换当前会话的网页检索来源显示"),)
             if admin:
                 actions += (("global", "查看全局状态"), ("global [on|off]", "开启或关闭全局功能"))
@@ -96,7 +101,7 @@ def platform_help(private, admission, args, *, reminders, registry, global_featu
                 ("addto [账号] [描述]", "为指定群成员创建自然语言提醒"),
                 ("addto-exact [账号] [时间] [循环] [事项]", "为指定群成员严格创建，时间和循环格式与 add-exact 相同"),
             )
-    if private or moderator:
+    if private or group_settings:
         menus["persona"] = PERSONA
         menus["privatepersona" if private else "grouppersona"] = PERSONA
     if private:
@@ -121,20 +126,30 @@ def platform_help(private, admission, args, *, reminders, registry, global_featu
             menus["role"] += (("grant [平台] [实例] [账号] [member|admin|blocked]", "授予成员、管理员或限制角色，管理员任免限主人，需确认"),)
             if admission.role == Role.OWNER:
                 menus["globaladmin"] += (("add [账号]", "授予全局管理员，需确认"), ("remove [账号]", "降为普通成员，需确认"))
+                if platform == "qq":
+                    menus["whitelist"] += (
+                        ("trust list", "查看本 QQ 实例的可信群"),
+                        ("trust add|remove [群号]", "修改已授权 QQ 群的信任状态，需确认"),
+                    )
     else:
         if admin:
             menus["whitelist"] = (("list", "查看授权群"),)
             if admission.role == Role.OWNER:
                 menus["whitelist"] += (("add", "在本群 @机器人申请群授权，需确认"), ("remove", "在本群 @机器人申请撤销授权，需确认"))
+                if platform == "qq":
+                    menus["whitelist"] += (
+                        ("trust add", "申请信任已授权的本群，并在本群确认。仅 @ 回复模式下，两条消息都需 @机器人"),
+                    )
             if platform != "qq":
                 menus["role"] += (
                     ("moderator-add [账号]", "任命本群 Bot 管理员，需确认，也可 @成员"),
                     ("moderator-remove [账号]", "撤销本群 Bot 管理员，需确认，也可 @成员"),
                 )
-        if moderator:
-            menus["role"] += (("list", "查看本群管理权限"),)
+        if group_settings:
             menus["groupmode"] = (("", "查看本群回复模式"), ("[mention|smart]", "选择仅 @回复或智能插话，需确认"))
             menus["groupsettings"] = (("", "查看插话冷却"), ("cooldown [秒数]", "设置 30 至 1800 秒的插话冷却"))
+        if moderator:
+            menus["role"] += (("list", "查看本群管理权限"),)
             menus["blacklist"] = BLOCKLIST
             menus["groupmemory"] = (
                 ("search [关键词]", "查询本群共享记忆"), ("remember [内容]", "写入本群共享记忆"),
@@ -144,6 +159,15 @@ def platform_help(private, admission, args, *, reminders, registry, global_featu
     rendered = {name: render_help(name, actions) for name, actions in menus.items()}
     rendered["memory"] = platform_memory_help(private=private, preferences=True,
                                              can_change=private or moderator)
+    trusted_work = (not private and platform == "qq" and getattr(admission, "trusted_room", False)
+                    and getattr(admission, "trusted_room_revision", None) and admission.role >= Role.VISITOR)
+    if work_enabled and ((private and admin) or trusted_work):
+        from fat_fish.work.commands import work_help
+
+        role = "trusted_group" if trusted_work else "owner" if admission.role == Role.OWNER else "global_admin"
+        if args and args[0].lower().removeprefix("/") == "work":
+            return work_help(role, list(args[1:]))
+        rendered["work"] = work_help(role, [])
     extensions = registry.help(admission)
     if args:
         if args[0].lower().removeprefix("/") == "bili" and len(args) <= 2:
