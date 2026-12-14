@@ -36,8 +36,9 @@ class PluginBehavior(unittest.TestCase):
             self.inspect("async def f(): await asyncio.create_task(eval(text))")
 
     def test_local_registry_names(self):
-        self.assertEqual(self.inspect("def build():\n llm_tools = [x]\n llm_tools.append(y)"), [])
-        for code in ("llm_tools.append(x)", "llm_tools = []", "def f(): global llm_tools; llm_tools = []",
+        self.assertEqual(self.inspect("def build():\n llm_tools = [x]\n llm_tools.append(y)\n from . import api"), [])
+        for code in ("def f():\n llm_tools = []\n from host import llm_tools\n llm_tools.append(y)",
+                     "llm_tools.append(x)", "llm_tools = []", "def f(): global llm_tools; llm_tools = []",
                      "def f(): self.llm_tools = []", "def f(): llm_tools[0] = []"):
             with self.assertRaises(ValueError):
                 self.inspect(code)

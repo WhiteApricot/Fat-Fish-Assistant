@@ -53,7 +53,9 @@ def _local_tool_lists(tree):
             # Only the same function's local list with a single binding.
             if sum(isinstance(n, ast.Name) and n.id == "llm_tools" and isinstance(n.ctx, ast.Store)
                    for n in ast.walk(scope)) != 1 or any(
-                    isinstance(n, (ast.Import, ast.ImportFrom, ast.ClassDef))
+                    isinstance(n, ast.ClassDef)
+                    or (isinstance(n, ast.arg) and n.arg == "llm_tools")
+                    or (isinstance(n, ast.alias) and (n.asname or n.name.split(".")[0]) in {"*", "llm_tools"})
                     or (n is not scope and isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)))
                     for n in ast.walk(scope)):
                 continue
