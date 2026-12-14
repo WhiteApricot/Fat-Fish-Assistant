@@ -195,6 +195,22 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
                            role="confirmed", source_ref=url, delivery_ref=origin,
                            authorization_ref="verified", card=ContentCard("Article", summary, url, expires))
 
+    async def test_url_keyword_finds_card_when_summary_index_misses(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+
+        self.runtime.authorize_source = lambda ref, principal: ref == "verified"
+        event = self.content_event("link-search", "介绍图书馆的活动")
+        url = "https://www.bilibili.com/opus/1234567890123456789"
+        await self.runtime.submit(replace(event, source_ref=url, card=replace(event.card, url=url)))
+        await self.evidence("Article\n介绍图书馆的活动\n" + url)
+        with patch.object(self.backend, "search_keywords", return_value=[]):
+            for query in ("1234567890123456789", "1234567890123456"):
+                hits = await self.runtime.recall(query, (self.scope,), require_keywords=True)
+                self.assertEqual([h.source_ref for h in hits], [url])
+            self.runtime.authorize_source = lambda *_: False
+            self.assertFalse(await self.runtime.recall("1234567890123456", (self.scope,), require_keywords=True))
+
     async def test_private_card_replaces_only_matching_public_read_receipt(self):
         from dataclasses import replace
 

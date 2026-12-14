@@ -2611,7 +2611,7 @@ class PlatformGateway:
         source_message = message
         qq_card_scope = None
         previous_qq_read = None
-        if message.conversation.kind is ChatKind.PRIVATE and message.conversation.provider.platform == "qq":
+        if message.conversation.kind is ChatKind.PRIVATE and message.conversation.provider.platform in {"qq", "lark"}:
             qq_card_scope = (admission.principal_id, message.sender.storage_key, message.conversation.storage_key)
             qq_card_turn, previous_qq_read = self._qq_card_reads.begin(qq_card_scope)
             if previous_qq_read is not None:
@@ -2619,8 +2619,12 @@ class PlatformGateway:
                     return (self._qq_card_reads.current(previous_qq_read)
                             and not (is_recalled and any(is_recalled(item) for item in previous_qq_read.inputs)))
 
-                event.set_extra("_ffa_qq_previous_card_read", (previous_qq_read.url, previous_qq_read_allowed))
-                event.set_extra("_ffa_qq_previous_read_retry_scope", previous_qq_read.retry_scope)
+                if previous_qq_read.comments:
+                    event.set_extra("_ffa_previous_dynamic_comments",
+                                    (previous_qq_read.url, previous_qq_read.comments, previous_qq_read_allowed))
+                else:
+                    event.set_extra("_ffa_qq_previous_card_read", (previous_qq_read.url, previous_qq_read_allowed))
+                    event.set_extra("_ffa_qq_previous_read_retry_scope", previous_qq_read.retry_scope)
 
         def remember_delivered_qq_read():
             if qq_card_scope is None:
@@ -2634,8 +2638,14 @@ class PlatformGateway:
             previous = previous_qq_read if followed_previous else None
             if not followed_previous or previous is not None and previous_qq_read_allowed():
                 verifier = event.get_extra("_ffa_qq_card_followup_authorized") if not followed_previous else None
+                if message.conversation.provider.platform == "lark":
+                    visible = getattr(slot.provider, "publication_image_visible", None)
+                    if not visible or not all(item.native_chat for item in inputs):
+                        return
+                    verifier = lambda: all(visible(item.native_chat, item.message_id) for item in inputs)
                 self._qq_card_reads.remember(qq_card_scope, qq_card_turn, url, inputs, previous,
-                                             source_allowed=verifier, retry_scope=retry_scope)
+                                             source_allowed=verifier, retry_scope=retry_scope,
+                                             comments=event.get_extra("_ffa_dynamic_comments", ()))
 
         publication_photo_candidate = None
 
@@ -3131,7 +3141,7 @@ class PlatformGateway:
                              and await asyncio.to_thread(read_mode, self.path.parent) == "daily")
             event.set_extra("_ffa_daily_natural", daily_natural)
             self._bind_management(runtime, message, admission, event, allowed, explicit_reminder, management_pending)
-            if qq_card_scope is not None:
+            if qq_card_scope is not None and message.conversation.provider.platform == "qq":
                 native_inputs = tuple(item.native for item in turn.items) if turn else (event,)
                 event.set_extra("_ffa_qq_card_links", tuple(dict.fromkeys(
                     link for native in native_inputs if (link := native.get_extra("_ffa_qq_bili_card_link")))))

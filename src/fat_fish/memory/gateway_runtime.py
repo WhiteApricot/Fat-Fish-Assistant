@@ -459,11 +459,14 @@ class GatewayMemory:
         scope = self.public_scope(self.bot_experience_subject(bot)) if exploration else self.scope(message.conversation, principal)
         return await runtime.indexed_read(scope, event_id, target)
 
-    async def read_completed(self, event, url, title, summary, excerpts, verify):
+    async def read_completed(self, event, url, title, summary, excerpts, verify, *, private_only=False):
         runtime = self.runtime
         if runtime is None:
             return
         message, admission, allowed = self._turn(event)
+        if private_only and (message.conversation.kind is not ChatKind.PRIVATE
+                             or getattr(admission, "role", None) != Role.OWNER):
+            return
         scope = self.scope(message.conversation, admission.principal_id)
         if not (await asyncio.to_thread(allowed) and await asyncio.to_thread(verify)
                 and await runtime.enabled(scope)):
@@ -477,12 +480,12 @@ class GatewayMemory:
                 role="confirmed", occurred_at=message.timestamp, source_ref=url, delivery_ref=source,
                 authorization_ref=self.authorization_ref(message), card=ContentCard(title, summary, url, excerpts=excerpts),
             ))
-            if status in {"accepted", "duplicate"} and await asyncio.to_thread(verify):
+            if not private_only and status in {"accepted", "duplicate"} and await asyncio.to_thread(verify):
                 callback = getattr(self, "requested_card", None)
                 if callback is not None:
                     await callback(message, admission.principal_id, url, receipt)
         # The personal public-experience scope retains its existing grant boundary.
-        if scope.kind == "private":
+        if not private_only and scope.kind == "private":
             public = self.public_scope(admission.principal_id)
             status = await runtime.submit(SourceEvent(
                 receipt, public, f"已阅读公开网页：{title} {url}", admission.principal_id,

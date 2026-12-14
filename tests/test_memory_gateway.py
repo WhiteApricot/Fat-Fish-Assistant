@@ -54,6 +54,44 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
                             "room" if group else "person", "thread")
         return Event(MessageEvent(room, Account(provider, "person"), "id", 12, text, reply_to=reply_to))
 
+    async def test_private_read_only_saves_owner_card_without_public_side_effects(self):
+        from unittest.mock import AsyncMock
+        from fat_fish.core.identity import Role
+
+        runtime = self.bridge.runtime
+        runtime.enabled = AsyncMock(return_value=True)
+        runtime.submit = AsyncMock(return_value="accepted")
+        runtime.set_grant = AsyncMock()
+        self.bridge.requested_card = AsyncMock()
+        url = "https://www.bilibili.com/video/BV11TCgz8EFb"
+        for platform in ("qq", "lark"):
+            for role, group, summary, verified in (
+                    (Role.MEMBER, False, "摘要", True), (Role.OWNER, True, "摘要", True),
+                    (Role.OWNER, False, None, True), (Role.OWNER, False, "摘要", False),
+                    (Role.OWNER, False, "摘要", True)):
+                event = self.event("阅读", platform=platform, group=group)
+                event.get_extra("_ffa_platform_admission").role = role
+                runtime.submit.reset_mock()
+                await self.bridge.read_completed(event, url, "标题", summary, (), lambda: verified,
+                                                 private_only=True)
+                if role == Role.OWNER and not group and summary and verified:
+                    runtime.submit.assert_awaited_once()
+                    item = runtime.submit.await_args.args[0]
+                    self.assertEqual((item.source_kind, item.scope.kind, item.scope.owner),
+                                     ("content_read", "private", "principal"))
+                    self.assertEqual(item.card.url, url)
+                    self.assertTrue(event.get_extra("_ffa_content_read_verified"))
+                else:
+                    runtime.submit.assert_not_awaited()
+        self.bridge.requested_card.assert_not_awaited()
+        runtime.set_grant.assert_not_awaited()
+        runtime.submit.reset_mock()
+        await self.bridge.read_completed(event, url, "标题", "公开摘要", (), lambda: True)
+        self.assertEqual([c.args[0].source_kind for c in runtime.submit.await_args_list],
+                         ["content_read", "public_activity"])
+        self.bridge.requested_card.assert_awaited_once()
+        runtime.set_grant.assert_awaited_once()
+
     async def test_panel_requires_explicit_verified_private_request(self):
         from fat_fish.memory.page_api import ManagedPage
 

@@ -34,6 +34,7 @@ class CardRead:
     expires: float
     source_allowed: Callable[[], bool] | None = None
     retry_scope: tuple | None = None
+    comments: tuple = ()
 
 
 class RecentCardReads:
@@ -54,10 +55,10 @@ class RecentCardReads:
     def current(self, read):
         return self.clock() < read.expires and (read.source_allowed is None or read.source_allowed())
 
-    def remember(self, scope, turn, url, inputs, previous=None, *, source_allowed=None, retry_scope=None):
+    def remember(self, scope, turn, url, inputs, previous=None, *, source_allowed=None, retry_scope=None, comments=()):
         reference = resolve(url)
         if (self.entries.get(scope, (None,))[0] is not turn or reference is None
-                or reference.kind != "video" or not inputs):
+                or reference.kind != ("dynamic" if comments else "video") or not inputs):
             return
         if previous:
             if reference.url != previous.url or not self.current(previous):
@@ -72,7 +73,7 @@ class RecentCardReads:
                 read = previous
         else:
             lifetime = 900 if retry_scope is not None else 120
-            read = CardRead(reference.url, tuple(inputs), self.clock() + lifetime, source_allowed, retry_scope)
+            read = CardRead(reference.url, tuple(inputs), self.clock() + lifetime, source_allowed, retry_scope, comments)
         self.entries[scope] = (turn, read)
 
 

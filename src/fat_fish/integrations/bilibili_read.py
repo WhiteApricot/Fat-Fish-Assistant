@@ -804,7 +804,7 @@ def project_thread_page(document, aid, root, page, *, comment_type=1):
         return None
     data = document.get("data")
     root_row = data.get("root") if isinstance(data, dict) else None
-    if (not isinstance(root_row, dict) or str(root_row.get("oid")) != aid
+    if (not isinstance(root_row, dict) or "replies" not in data or str(root_row.get("oid")) != aid
             or str(root_row.get("rpid_str", root_row.get("rpid"))) != root
             or type(root_row.get("type")) is not int or root_row["type"] != comment_type):
         return None

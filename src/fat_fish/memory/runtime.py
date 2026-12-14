@@ -806,6 +806,31 @@ class MemoryRuntime:
             except TimeoutError:
                 continue
 
+    def _source_candidates(self, db, scope, query, points, deadline):
+        """URL fragments are not indexed in the LivingMemory summary text."""
+        term = query.strip().lower()
+        if not self.allow_cards or not term.isascii() or len(term) < 6 or any(c.isspace() for c in term):
+            return points
+        links = db.execute("""SELECT c.operation, p.memory FROM content_card c
+            JOIN publication p ON p.operation=c.operation AND p.scope=c.scope
+            WHERE p.visible=1 AND c.scope=? AND instr(lower(c.url),?)>0
+            ORDER BY c.updated DESC LIMIT ?""", (scope, term, self.top_k)).fetchall()
+        if not links:
+            return points
+        remaining = {str(item["id"]): item for item in points}
+        matches = []
+        for operation, memory in links:
+            if time.monotonic() >= deadline:
+                break
+            if memory in remaining:
+                matches.append(remaining.pop(memory))
+            else:
+                # Verify the point still exists in the scoped backend. Policy,
+                # source, active version and expiry are checked in _read.
+                matches.extend(item for item in self.backend.scan(scope, operation)
+                               if str(item["id"]) == memory and item.get("indexed", True))
+        return [*matches, *remaining.values()]
+
     def _read(self, query, direct_scopes, principal, purpose, tenant, bot, deadline, keywords, automatic):
         with self._db() as db:
             shared = db.execute("""SELECT scope FROM scope_grant WHERE recipient=? AND purpose=? AND tenant=? AND bot=?
@@ -836,6 +861,8 @@ class MemoryRuntime:
             with self._db() as db:
                 if recipient is not None and not self._granted(db, scope, recipient, purpose):
                     continue
+                if keywords and not automatic:
+                    points = self._source_candidates(db, scope, query, points, deadline)
                 for item in points:
                     counts["candidates"] += 1
                     score = item.get("score")
