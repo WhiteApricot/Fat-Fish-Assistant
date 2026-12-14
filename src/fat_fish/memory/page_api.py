@@ -40,6 +40,7 @@ class Session:
     reference: str = ""
     deletion: tuple | None = None
     traces: dict = field(default_factory=dict)
+    seen: dict = field(default_factory=dict)
 
 
 class ManagedPage:
@@ -82,10 +83,15 @@ class ManagedPage:
                     body = await request.json()
                     if not isinstance(body, dict):
                         raise ValueError
-                result = await self.dispatch(suffix, request.username, body, **params)
+                if request.method == "GET" and hasattr(request, "query"):
+                    body = {k: request.query.get(k) for k in request.query.keys()}
+                if suffix == "session" or "session" in body:
+                    result = await self.dispatch(suffix, request.username, body, **params)
+                else:
+                    result = await self.dispatch_native(suffix, request.username, body, **params)
                 return {"status": "ok", "data": result}
             except PermissionError:
-                code, text = "forbidden", "未授权或授权已失效，请重新连接私聊。"
+                code, text = "forbidden", "请核对 AstrBot 登录、主人绑定和记忆开关。"
             except ValueError:
                 code, text = "invalid", "请核对输入，避免敏感信息、引用或空内容。"
             except LookupError:
@@ -97,6 +103,39 @@ class ManagedPage:
                 code, text = "not_ready", "记忆服务暂时不可用，请检查运行状态。"
             return {"status": "error", "code": code, "message": text}
         return handle
+
+    def dashboard_scope(self):
+        bridge = self.bridge()
+        if not bridge or not getattr(bridge, "gateway", None):
+            raise PermissionError
+        return bridge.dashboard_scope()
+
+    async def dispatch_native(self, path, username, data, **params):
+        from .native_page import native_result
+        if not username:
+            raise PermissionError
+        if path == "readiness":
+            return await self.dispatch(path, username, {})
+        bridge = self.bridge()
+        runtime = getattr(bridge, "runtime", None)
+        if not runtime or not runtime.ready or not await asyncio.to_thread(bridge.options):
+            raise RuntimeError
+        scope, ref = await asyncio.to_thread(self.dashboard_scope)
+        if scope.kind != "private" or not await runtime.enabled(scope):
+            raise PermissionError
+        token = ("dashboard", username)
+        now = time.monotonic()
+        session = self.sessions.get(token)
+        if (not session or session.scope != scope or session.runtime is not runtime
+                or session.reference != ref or session.deadline <= now):
+            session = Session(username, "", now + 600, runtime, scope, ref)
+            self.sessions[token] = session
+        session.deadline = now + 600
+        result = await native_result(self, path, session, data, params)
+        if (self.sessions.get(token) is not session or not await runtime.enabled(scope)
+                or (scope, ref) != await asyncio.to_thread(self.dashboard_scope)):
+            raise PermissionError
+        return result
 
     def approve(self, challenge, runtime, scope, reference):
         for session in self.sessions.values():

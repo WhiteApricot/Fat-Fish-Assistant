@@ -81,7 +81,7 @@ def platform_help(private, admission, args, *, reminders, registry, global_featu
         "confirm": (("", "确认同一会话中未过期的操作，有多项时按提示选择编号"),),
         "cancel": (("", "取消同一会话中待确认的操作"),),
         "history": (("", "查看最近一次指令回执"), ("all", "列出近期的指令回执")),
-        "undo": (("", "撤销最近可以撤销的操作"), ("[命令]", "指定操作类别，例如 remind、persona 或 websearch")),
+        "undo": (("", "只尝试撤销你在当前会话的最近一次操作，跳过查询"), ("[命令]", "指定操作类别，例如 remind、persona 或 websearch")),
     }
     menus["mode"] = (("", "查看当前模式"),)
     if private and admission.role == Role.OWNER:

@@ -70,6 +70,6 @@ LivingMemory 的适配和生命周期见[记忆运行接口](LIVING_MEMORY_RUNTI
 
 通过 AstrBot 市场安装的包按实例保存在 data/plugins。管理端在加载前核对 private/plugin-inventory.json、来源、文件和依赖。有冲突时查看预检结果，按提示在隔离副本复核。额外授权必须携带与收据 sha256 相同的 plugin_sha256，升级后重新核验。审核和回调授权不能隔离同进程 Python 代码，只安装可信来源。卸载保留插件数据。
 
-旧实例升级保留 data/plugin_data/fat_fish_reminders 和原任务标识，转发、提醒沿用历史停用状态。管理页直接打开健康概览时使用现有登录，桌面入口仍使用短时凭据。请通过受管发行切换，避免新旧插件同时运行。
+旧实例升级保留 data/plugin_data/fat_fish_reminders 和原任务标识，转发、提醒沿用历史停用状态。健康检查请使用 DSH。AstrBot 插件列表和详情隐藏核心登录页，桌面入口仍使用短时凭据。请通过受管发行切换，避免新旧插件同时运行。
 
 [市场安装、审核与回滚操作](MARKET.md)

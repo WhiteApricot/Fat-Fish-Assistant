@@ -43,6 +43,26 @@ class PageFixture(unittest.IsolatedAsyncioTestCase):
 
 
 class PageContract(PageFixture):
+    async def test_native_dashboard_without_chat_challenge(self):
+        self.page.dashboard_scope = lambda: (self.scope, "verified")
+        native = self.page.dispatch_native
+        with self.assertRaises(PermissionError):
+            await native("memories", "", {})
+        result = await self.call("memories/create", text="验收代号海星")
+        await self.wait_for_commit(result["operation"])
+        response = await native("memories", "admin", {"keyword": "海星"})
+        self.assertEqual(response["total"], 1)
+        item, = response["items"]
+        self.assertEqual(item["summary"], "验收代号海星")
+        detail = await native("memories/detail", "admin", {"memory_id": str(item["id"])})
+        self.assertEqual(detail["text"], item["summary"])
+        self.assertEqual((await native("stats", "admin", {}))["total_memories"], 1)
+        with self.assertRaises(LookupError):
+            await native("memories/batch-delete", "other", {"memory_ids": [item["id"]]})
+        self.page.dashboard_scope = lambda: (Scope("tenant", "bot", "group", "other"), "verified")
+        with self.assertRaises(PermissionError):
+            await native("memories", "admin", {})
+
     async def test_approval_required_and_revoked(self):
         with self.assertRaises(PermissionError):
             await self.page.dispatch("stats", "admin", {})

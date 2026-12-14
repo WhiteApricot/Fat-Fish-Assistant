@@ -207,9 +207,23 @@ class GatewayMemory:
     def authorization_ref(message):
         return key(message.conversation.storage_key, message.sender.subject)
 
+    def dashboard_scope(self):
+        identities = self.gateway.communication().identities
+        owner = identities.owner_account()
+        if not owner:
+            raise PermissionError
+        principal, role = identities.resolve_principal(owner)
+        if not principal or role != Role.OWNER:
+            raise PermissionError
+        scope = Scope("local", self.settings.get("bot_namespace", "ffa"), "private", principal)
+        return scope, key("dashboard-owner", owner.storage_key)
+
     def authorize_source(self, reference, principal):
         try:
             authority = json.loads(reference)
+            if len(authority) == 2 and authority[0] == "dashboard-owner":
+                scope, current = self.dashboard_scope()
+                return principal == scope.owner and current == reference
             if len(authority) == 5 and authority[0] in {"bot-exploration", "bot-interaction", "owner-bili-evidence"}:
                 purpose, bot, owner, room_key, subject = authority
                 expected = owner if purpose == "owner-bili-evidence" else self.bot_experience_subject(bot)

@@ -771,7 +771,12 @@ class MemoryRuntime:
             if not policy or not policy["enabled"]:
                 continue
             search = self.backend.search_keywords if keywords else self.backend.search
-            points = search(query, scope, self.top_k)
+            try:
+                points = search(query, scope, self.top_k)
+            except TimeoutError:
+                if keywords and evidence:
+                    break
+                raise
             recipient = None if scope in direct_scopes else principal
             with self._db() as db:
                 if recipient is not None and not self._granted(db, scope, recipient, purpose):
@@ -841,7 +846,11 @@ class MemoryRuntime:
                           (scope, recipient, purpose)).fetchone() is not None
 
     async def recall(self, query, scopes, *, principal=None, purpose=None, require_keywords=False, automatic=False):
-        if self.backend is None or self.stopping or not query or len(self.readers) >= self.recall_parallel:
+        if not query:
+            return []
+        if self.backend is None or self.stopping or len(self.readers) >= self.recall_parallel:
+            if require_keywords:
+                raise RuntimeError("Keyword search unavailable")
             return []
         direct_scopes = tuple(dict.fromkeys(scopes))[:self.scope_limit]
         keys = tuple(scope.namespace for scope in direct_scopes)
@@ -849,7 +858,9 @@ class MemoryRuntime:
                               and scope.owner == principal), None)
         tenant = private_scope.tenant if private_scope and purpose == "private_chat" else None
         bot = private_scope.bot if tenant is not None else None
-        deadline = time.monotonic() + self.recall_timeout
+        # Explicit searches visit direct and granted scopes serially. Keep the
+        # short automatic prompt budget independent of user-requested searches.
+        deadline = time.monotonic() + (3.0 if require_keywords else self.recall_timeout)
         query = query[:6000]
         keywords = tuple(query.casefold().split()) if require_keywords else ()
         task = asyncio.create_task(asyncio.to_thread(
@@ -859,6 +870,8 @@ class MemoryRuntime:
         try:
             return await asyncio.wait_for(asyncio.shield(task), max(0, deadline - time.monotonic()))
         except Exception:
+            if require_keywords:
+                raise
             return []
 
     def _finish_read(self, task):

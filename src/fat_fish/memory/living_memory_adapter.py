@@ -203,7 +203,7 @@ class LivingMemoryAdapter:
     def search_keywords(self, query, namespace, limit=5):
         if not query.strip() or limit <= 0:
             return []
-        return self._run(self._search_keywords, query, namespace, limit, timeout=.24)
+        return self._run(self._search_keywords, query, namespace, limit, timeout=2.0)
 
     @contextmanager
     def _session_scope(self, namespace):
@@ -215,12 +215,8 @@ class LivingMemoryAdapter:
             self.memory_scope.current_adapter_access.reset(token)
 
     async def _search_keywords(self, query, namespace, limit):
-        try:
-            with self._session_scope(namespace):
-                hits = await self.engine.bm25_retriever.search(query[:2000], limit * 4, session_id=namespace)
-        except Exception as exc:
-            log.debug("LivingMemory lexical candidates unavailable (%s)", type(exc).__name__)
-            hits = []
+        with self._session_scope(namespace):
+            hits = await self.engine.bm25_retriever.search(query[:2000], limit * 4, session_id=namespace)
         candidates = {}
         for hit in hits:
             record = self._record({"text": hit.content, "metadata": hit.metadata}, namespace)

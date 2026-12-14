@@ -3,7 +3,7 @@
     "name": "astrbot",
     "commit": "f61a7f42696da6df25dc7a249ec9b8d54ed9da18",
     "archive_sha256": "be20f687f9c0c5964bfaa806ed4ad6ec01c8db5d3f08f9c146d3fdd18839a33b",
-    "changes": 14,
+    "changes": 15,
     "repository": "https://github.com/AstrBotDevs/AstrBot",
     "url": "https://codeload.github.com/AstrBotDevs/AstrBot/zip/f61a7f42696da6df25dc7a249ec9b8d54ed9da18",
     "filename": "astrbot-f61a7f42696da6df25dc7a249ec9b8d54ed9da18.zip",
@@ -12,7 +12,7 @@
     "license_source": "https://github.com/AstrBotDevs/AstrBot/blob/f61a7f42696da6df25dc7a249ec9b8d54ed9da18/LICENSE",
     "strip_prefix": "AstrBot-f61a7f42696da6df25dc7a249ec9b8d54ed9da18/",
     "patches": "patches/astrbot/changes.json",
-    "patch_sha256": "a739fab1f3f7f3c138abe1d5cc2e8f6475637a1d451a1e2951430622aa476b57"
+    "patch_sha256": "2f931e06a46879dbf0aa38c5d75ebba31e2520022b4f241dbfe4b9ab82be1335"
   },
   {
     "name": "astrbot_plugin_continuous_message",
@@ -49,7 +49,7 @@
     "version": "2.16.2",
     "commit": "f6dda7022694d2d131deb302b050f132064ff9bd",
     "archive_sha256": "529e0ca35c80fe7f104e4f8f0168236630b36338a2c12fe3f82f8b8b555cab54",
-    "changes": 3,
+    "changes": 1,
     "repository": "https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory",
     "url": "https://codeload.github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory/zip/f6dda7022694d2d131deb302b050f132064ff9bd",
     "filename": "astrbot_plugin_livingmemory-f6dda7022694d2d131deb302b050f132064ff9bd.zip",
@@ -58,7 +58,7 @@
     "license_source": "https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory/blob/f6dda7022694d2d131deb302b050f132064ff9bd/LICENSE",
     "strip_prefix": "astrbot_plugin_livingmemory-f6dda7022694d2d131deb302b050f132064ff9bd/",
     "patches": "patches/astrbot_plugin_livingmemory/changes.json",
-    "patch_sha256": "2dd3992e216183135127789830c844701e4f5d748f67ee2f1ad48a9e225a40a4"
+    "patch_sha256": "51457ff3b96c59e90de79dffab12a227732a6be7fe432d8651e37b59daffe404"
   },
   {
     "name": "selfreply-decision",

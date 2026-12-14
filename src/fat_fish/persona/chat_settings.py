@@ -2,7 +2,7 @@
 from uuid import uuid4
 from copy import deepcopy
 import json
-from time import monotonic, time
+from time import time
 from threading import Lock
 import unicodedata
 
@@ -209,19 +209,13 @@ class ChatSettings:
                      and item["sender"] == message.sender.storage_key and item["trust"] == trust
                      and item["expires"] > time() and item["command"] == command), None)
 
-    def _latest(self, principal, room, persona):
+    def latest_setting_undo(self, principal, sender, room):
         with self.lock:
             for item in reversed(self.read().get("setting_undo", [])):
-                if (item["actor"] == principal and item["room"] == room and item["persona"] == persona
+                if (item["actor"] == principal and item["room"] == room and item["sender"] == sender
                         and item["expires"] > time()):
-                    return monotonic() + item["expires"] - time() - 1800, item["command"]
+                    return item["expires"] - 1800, item["command"]
         return None
-
-    def latest_persona_undo(self, principal, room):
-        return self._latest(principal, room, True)
-
-    def latest_preference_undo(self, principal, room):
-        return self._latest(principal, room, False)
 
     def _change_preference(self, config, message, admission, name, field, key, value):
         values = config.setdefault(field, {})

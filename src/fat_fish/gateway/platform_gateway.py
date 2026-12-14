@@ -133,6 +133,7 @@ class PlatformGateway:
         self._room_signatures = {}
         self._command_receipts = OrderedDict()
         self._reminder_undo = OrderedDict()
+        self._last_operation = OrderedDict()
         self.chat_turns = ChatTurns()
 
     async def render_reminder(self, room, principal, body):
@@ -989,6 +990,8 @@ class PlatformGateway:
             "用当前人格简短说明核对到的问题。保持事实，不假定请求已成功或补充其他操作。"
             "已有系统提示，无需重复完整关键信息或指令示例。功能已关闭时不要猜测开启方式或建议重试播放。"
         )
+        if event.get_extra("_ffa_daily_natural") and not question:
+            instructions = "这是用户唯一能看到的回复。用当前人格说明核对到的问题和必要的下一步，不要声称已成功。"
         text = await render(self.context, event.unified_msg_origin,
                             "aiocqhttp" if platform == "qq" else platform,
                             {"核对结果": reason}, notes=notes, instructions=instructions)
@@ -1109,7 +1112,9 @@ class PlatformGateway:
             return self.chat_settings.undo_preference(words[1], message, admission, runtime.permissions,
                                                       allowed)
         key = message.sender.storage_key, message.conversation.storage_key
-        entry = self._reminder_undo.pop(key, None) if len(words) == 1 or words[1:] in (["remind"], ["reminder"]) else None
+        if words[1:] not in (["remind"], ["reminder"]):
+            return "不支持撤销该类别的操作。可用 /help undo 查看用法。"
+        entry = self._reminder_undo.pop(key, None)
         if entry and entry[0] > time.monotonic() and self.reminders is not None:
             access = ReminderAccess(runtime, message.conversation)
             return await asyncio.to_thread(self.reminders.undo, message.sender.subject, access, entry[1])
@@ -1160,20 +1165,30 @@ class PlatformGateway:
         if name in {"confirm", "cancel"} and isinstance(event, _ManagementEvent):
             if pending is None or self.pending.peek(actor, scope) != pending:
                 return "待确认操作已变化，请重新核对。"
+        operation_key = actor, scope
+        implicit_undo = name == "undo" and not args
+        unavailable = "最近一次操作不可撤销、已过期或没有记录。未撤销更早的操作。"
         if name == "undo":
             persona_names = {"persona", "globalpersona", "privatepersona", "grouppersona"}
-            if not args:
-                recent_persona, recent_setting = await asyncio.gather(
-                    asyncio.to_thread(self.chat_settings.latest_persona_undo, admission.principal_id, scope),
-                    asyncio.to_thread(self.chat_settings.latest_preference_undo, admission.principal_id, scope),
-                )
+            if implicit_undo:
+                boundary = self._last_operation.get(operation_key)
+                if not boundary:
+                    return unavailable
+                started, monotonic_start = boundary
+                try:
+                    setting, identity = await asyncio.gather(
+                        asyncio.to_thread(self.chat_settings.latest_setting_undo, *actor, scope),
+                        asyncio.to_thread(runtime.identities.latest_undo, message.sender, scope),
+                    )
+                except (OSError, sqlite3.Error, TypeError, ValueError):
+                    return unavailable
                 reminder = self._reminder_undo.get((message.sender.storage_key, scope))
-                recent_reminder = (reminder[0] - 1800, "reminder") if reminder and reminder[0] > time.monotonic() else None
-                identity = await asyncio.to_thread(runtime.identities.latest_undo, message.sender, scope)
-                recent_identity = (time.monotonic() + identity[0] - time.time(), identity[1]) if identity else None
-                latest = max(filter(None, (recent_persona, recent_setting, recent_reminder, recent_identity)), default=None)
-                if latest and latest != recent_reminder:
-                    args = [latest[1]]
+                candidates = [row[1] for row in (setting, identity) if row and row[0] >= started]
+                if reminder and reminder[0] > time.monotonic() and reminder[0] - 1800 >= monotonic_start:
+                    candidates.append("reminder")
+                if len(candidates) != 1:
+                    return unavailable
+                args = candidates
             if len(args) == 1 and args[0] in persona_names:
                 name, args = args[0], ["undo"]
         words = ["/" + name, *args]
@@ -1193,6 +1208,14 @@ class PlatformGateway:
             if token is not None and not is_lookup(selected):
                 await asyncio.to_thread(self._onebot_inbox.mark_mutation, *token)
                 event.set_extra("_ffa_mutating_tool_started", True)
+            if implicit_undo and self._last_operation.get(operation_key) is not boundary:
+                return unavailable
+            if not is_lookup(selected):
+                # Mark even commands without an undo entry. Never search past them.
+                self._last_operation[operation_key] = (time.time(), time.monotonic())
+                self._last_operation.move_to_end(operation_key)
+                if len(self._last_operation) > 512:
+                    self._last_operation.popitem(last=False)
             return await self.commands.dispatch(selected, current, allowed,
                                                 builtin_args=(runtime, message, current, words, event))
         except PermissionError:
@@ -1208,11 +1231,10 @@ class PlatformGateway:
     async def _send_command_receipt(self, event, command, receipt, *, management=False, authorized=None, on_reply=None):
         split = command is not None and command.name in {"remind", "reminder"} and command.args[-1:] != ("help",)
         sent = False
-        mode = await asyncio.to_thread(read_mode, self.path.parent)
         for line in receipt.splitlines() if split else (receipt,):
             if not line.strip():
                 continue
-            result = event.plain_result(render_notice(system_text(line), mode))
+            result = event.plain_result(system_text(line))
             event.set_extra("_ffa_command_output", result)
             if management:
                 event.set_extra("_ffa_management_receipt_result", result)
@@ -1329,7 +1351,13 @@ class PlatformGateway:
                         fallback = "截图已完成，没能核实前台窗口的内容。"
                 event.set_extra("_ffa_work_chat_fallback", fallback)
                 return "deferred"
-            delivery = await self._send_command_receipt(event, command, receipt, management=True)
+            if event.get_extra("_ffa_daily_natural"):
+                delivery = "persona_pending"
+                pending_results = event.get_extra("_ffa_daily_results") or []
+                pending_results.append((command, receipt))
+                event.set_extra("_ffa_daily_results", pending_results)
+            else:
+                delivery = await self._send_command_receipt(event, command, receipt, management=True)
             if delivery == "submitted":
                 self._record_command(receipt_key, ["/" + command.name, *command.args], receipt)
             event.set_extra("_ffa_management_done", delivery != "not_submitted")
@@ -1339,7 +1367,7 @@ class PlatformGateway:
                 }))
             applied = event.get_extra("_ffa_persona_changed")
             event.set_extra("_ffa_persona_denied", bool(persona and not applied))
-            if delivery == "submitted":
+            if delivery in {"submitted", "persona_pending"}:
                 if command.name == "work" and command.args[:1] in {("agent",), ("edit",)}:
                     fallback = "电脑任务的提交结果还需要核对。" if "无法确认" in receipt else "这次没能提交电脑任务。"
                     event.set_extra("_ffa_management_early_reply", fallback)
@@ -1347,7 +1375,7 @@ class PlatformGateway:
                 elif isinstance(receipt, WorkClarification) or persona and not applied:
                     event.set_extra("_ffa_management_early_reply", "这次没能执行这项操作。")
                     event.set_extra("_ffa_management_early_reason", receipt)
-            event.set_extra("_ffa_management_followup", delivery == "submitted")
+            event.set_extra("_ffa_management_followup", delivery in {"submitted", "persona_pending"})
             timeline = event.get_extra("_ffa_lark_latency")
             if timeline is not None:
                 timeline.management_receipt = delivery
@@ -2252,7 +2280,7 @@ class PlatformGateway:
             except (PermissionError, ValueError):
                 response = "账号操作未完成，请核对授权、邀请和当前账号。"
             async def submit_identity():
-                sent = await event.send(event.plain_result(await self._notice(response)))
+                sent = await event.send(event.plain_result(system_text(response)))
                 if sent is not False:
                     if arm_preview is not None:
                         arm_preview()
@@ -2308,7 +2336,7 @@ class PlatformGateway:
             if runtime.accepts(message):
                 fresh, fresh_role = await asyncio.to_thread(runtime.identities.resolve_principal, message.sender)
                 if fresh == principal and fresh_role == Role.OWNER:
-                    if await event.send(event.plain_result(await self._notice(reply))) is not False:
+                    if await event.send(event.plain_result(system_text(reply))) is not False:
                         runtime.record_context_delivery(principal, message.conversation, reply)
         except BaseException:
             runtime.seen.finish_delivery("group-whitelist-command", message.event_id, "unknown")
@@ -2813,6 +2841,11 @@ class PlatformGateway:
                 delivered = response is not False if fenced_send is None else bool(getattr(response, "verified", False))
                 if fenced_send is not None and not delivered:
                     event.set_extra("_ffa_unverified_native_reply", True)
+                if delivered and persona and (results := event.get_extra("_ffa_daily_results")):
+                    self.pending.delivered(event)
+                    for command, body in results:
+                        self._record_command(receipt_key, ["/" + command.name, *command.args], body)
+                    event.set_extra("_ffa_daily_results", None)
                 if receipt:
                     event.set_extra("_ffa_management_receipt_acked", delivered)
                 text = result.get_plain_text() if hasattr(result, "get_plain_text") else result
@@ -3002,7 +3035,7 @@ class PlatformGateway:
                 prefix_size = 3 if words[1] == "addto" else 2
                 if len(words) <= prefix_size:
                     event.stop_event()
-                    await event.send(event.plain_result(await self._notice("请提供提醒的时间和事项。")))
+                    await event.send(event.plain_result(system_text("请提供提醒的时间和事项。")))
                     completed = True
                     return None
                 explicit_reminder = (words[1] + "-exact", *words[2:prefix_size])
@@ -3094,6 +3127,9 @@ class PlatformGateway:
             from fat_fish.gateway.pending_publication_intent import PENDING_PUBLICATION_ACTIONS
 
             management_pending = None if pending and pending[1] in PENDING_PUBLICATION_ACTIONS else pending
+            daily_natural = (not explicit_reminder and not message.text.lstrip().startswith("/")
+                             and await asyncio.to_thread(read_mode, self.path.parent) == "daily")
+            event.set_extra("_ffa_daily_natural", daily_natural)
             self._bind_management(runtime, message, admission, event, allowed, explicit_reminder, management_pending)
             if qq_card_scope is not None:
                 native_inputs = tuple(item.native for item in turn.items) if turn else (event,)
@@ -3149,8 +3185,8 @@ class PlatformGateway:
                 event.set_extra("_ffa_management_intent", True)
                 management.feedback_result("denied", reason)
             if (not submitted and management is not None and management.feedback
-                    and event.get_extra("_ffa_management_feedback_pending") and await asyncio.to_thread(allowed)):
-                if await self._send_command_receipt(event, None, management.feedback, management=True) == "submitted":
+                    and (daily_natural or event.get_extra("_ffa_management_feedback_pending")) and await asyncio.to_thread(allowed)):
+                if daily_natural or await self._send_command_receipt(event, None, management.feedback, management=True) == "submitted":
                     event.set_extra("_ffa_management_followup", True)
                     fallback = ("这次操作的结果还需要核对。" if "无法确认" in management.feedback
                                 else "这次没能执行这项操作。")
@@ -3158,6 +3194,16 @@ class PlatformGateway:
                     event.set_extra("_ffa_management_early_reason", management.feedback)
             early_reply = event.get_extra("_ffa_management_early_reply")
             work_fallback = early_reply or event.get_extra("_ffa_work_chat_fallback")
+            daily_results = event.get_extra("_ffa_daily_results")
+            preview = daily_results and event.get_extra("_ffa_arm_preview")
+            if daily_natural and (daily_results or early_reply):
+                reason = event.get_extra("_ffa_management_early_reason")
+                if preview:
+                    work_fallback = "请先核对一下，确认后我再操作。\n" + daily_results[-1][1]
+                elif reason:
+                    work_fallback = "我还需要你说清楚要做什么、具体参数和目标。" if reason.startswith("请明确") else "我核对了一下，" + reason
+                elif daily_results:
+                    work_fallback = "我核对了一下，" + " ".join(body.splitlines()[0][:180] for _, body in daily_results if body)
             if (event.get_extra("_ffa_management_followup") and (event.get_extra("_ffa_agent_finished") or work_fallback)
                     and (early_reply or not event.get_extra("_ffa_web_material")) and await asyncio.to_thread(allowed)):
                 config = await asyncio.to_thread(self.chat_settings.read)
@@ -3172,14 +3218,16 @@ class PlatformGateway:
                 if (observation and observation.get("type") == "project" and isinstance(persona_text, str)
                         and re.search(r"\b(?:file_submitted|file_delivery|file_excerpt|prompt_submitted)\b", persona_text)):
                     persona_text = None
+                if preview:
+                    persona_text = None
                 reply = management_reply(
                     persona_text, notes=notes, previous_notes=event.get_extra("_ffa_persona_notes", ""),
                     fallback=work_fallback,
                 )
-                for segment in ([reply] if event.get_extra("_ffa_management_early_question") else reply_segments(reply)):
+                for segment in ([reply] if daily_natural or event.get_extra("_ffa_management_early_question") else reply_segments(reply)):
                     persona_result = event.plain_result(segment)
                     await checked_send(persona_result)
-            elif (not submitted and management is not None and management.feedback
+            elif (not daily_natural and not submitted and management is not None and management.feedback
                   and not event.get_extra("_ffa_management_feedback_pending") and await asyncio.to_thread(allowed)):
                 await self._send_command_receipt(event, None, management.feedback, management=True)
             completed = True

@@ -1836,9 +1836,12 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.ids.observe(admin)
         self.ids.provision(owner, admin, Role.ADMIN)
         self.assertIn("授权群数量：0", (await self.event(admin, "/whitelist")).sent[0])
+        await self.event(admin, "/persona set 保留管理员规则")
         request = await self.event(admin, "/whitelist add 123")
         self.ids.provision(owner, admin, Role.MEMBER)
         self.assertIn("已更新", request.sent[0])
+        self.assertIn("不可撤销", (await self.event(admin, "/undo")).sent[0])
+        self.assertIn("保留管理员规则", (await self.event(admin, "/persona list")).sent[0])
         self.assertIn("已有变化", (await self.event(admin, "/undo whitelist")).sent[0])
         self.assertEqual(self.ids.rooms_for_admin(owner), ["123"])
 
@@ -2103,6 +2106,30 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已暂停", (await self.event(qq, "/memory off", group="123")).sent[0])
         self.assertIn("已开启", (await self.event(owner, "/memory on")).sent[0])
         self.assertIn("已暂停", (await self.event(qq, "/memory status", group="123")).sent[0])
+
+    async def test_implicit_undo_does_not_skip_nonreversible_or_expired_changes(self):
+        owner = Account(self.providers[0], "31")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        qq = Account(QQ, "42")
+        await self.bind(owner, qq)
+        await self.event(owner, "/persona set 保留规则")
+        await self.event(owner, "/mode developer")
+        self.assertIn("不可撤销", (await self.event(owner, "/undo")).sent[0])
+        self.assertIn("保留规则", (await self.event(owner, "/persona list")).sent[0])
+        await self.event(qq, "/persona edit 1 新规则")
+        self.assertIn("新规则", (await self.event(qq, "/persona list")).sent[0])
+        self.assertIn("已恢复", (await self.event(qq, "/undo")).sent[0])
+        self.assertIn("不可撤销", (await self.event(qq, "/undo")).sent[0])
+
+        await self.event(owner, "/persona edit 1 继续保留")
+        await self.event(owner, "/naturalcommand off")
+        config = self.gateway.chat_settings.read()
+        self.assertEqual(config["setting_undo"][-1]["command"], "naturalcommand")
+        config["setting_undo"][-1]["expires"] = 0
+        self.gateway.chat_settings.save(config)
+        self.assertIn("过期", (await self.event(owner, "/undo")).sent[0])
+        self.assertIn("继续保留", (await self.event(owner, "/persona list")).sent[0])
+        self.assertIn("已恢复", (await self.event(owner, "/undo persona")).sent[0])
 
     async def test_persona_shared_by_principal_and_stale_undo_is_rejected(self):
         owner = Account(self.providers[0], "31")

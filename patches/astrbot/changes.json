@@ -564,5 +564,34 @@
         ]
       }
     ]
+  },
+  {
+    "path": "astrbot/dashboard/services/plugin_service.py",
+    "before": "705f201812ce7d5bcb81ec1f53fbec55f27e7b61bf0cba2687f0e32a87ec5663",
+    "after": "b55a81144370974dd2ad2c57eb80dd0e4646c6e393696bb963028d29810912f6",
+    "edits": [
+      {
+        "start": 183,
+        "end": 184,
+        "old": [
+          "            pages = await discover_pages(plugin)\n"
+        ],
+        "new": [
+          "            # Modified by FFA: keep the desktop login bridge out of dashboard navigation.\n",
+          "            pages = [] if plugin.name == \"fat_fish_core\" else await discover_pages(plugin)\n"
+        ]
+      },
+      {
+        "start": 693,
+        "end": 694,
+        "old": [
+          "        pages = await serialize_pages(plugin)\n"
+        ],
+        "new": [
+          "        # Modified by FFA: keep the desktop login bridge out of dashboard navigation.\n",
+          "        pages = [] if plugin.name == \"fat_fish_core\" else await serialize_pages(plugin)\n"
+        ]
+      }
+    ]
   }
 ]

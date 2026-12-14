@@ -438,6 +438,31 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.runtime.evidence_active([old]))
         self.assertEqual(await self.runtime.correct(self.scope, old.memory_id, replacement), "duplicate")
 
+    async def test_explicit_search_waits_for_scoped_keyword_results(self):
+        import time
+
+        text = "project violet"
+        await self.runtime.submit(SourceEvent("entry", self.scope, text, "principal"))
+        await self.evidence(text)
+        shared = Scope("tenant", "bot", "public", "channel")
+        await self.runtime.set_enabled(shared, True)
+        await self.runtime.set_grant(shared, "owner", "principal", allowed=True, authorize=lambda *_: True)
+        calls = []
+
+        def slow_search(query, scope, limit):
+            calls.append(scope)
+            time.sleep(.15)
+            return self.backend.search(query, scope, limit)
+
+        options = dict(principal="principal", purpose="private_chat", require_keywords=True)
+        with patch.object(self.backend, "search_keywords", slow_search):
+            rows = await self.runtime.recall("violet", (self.scope,), **options)
+            self.assertEqual(calls, [self.scope.namespace, shared.namespace])
+            self.assertEqual([row.text for row in rows], [text])
+        with patch.object(self.backend, "search_keywords", side_effect=TimeoutError):
+            with self.assertRaises(TimeoutError):
+                await self.runtime.recall("violet", (self.scope,), **options)
+
     async def test_public_and_work_only_recalled_under_current_verified_grants(self):
         scopes = (Scope("tenant", "bot", "public", "channel"),
                   Scope("tenant", "bot", "work", "project"))
