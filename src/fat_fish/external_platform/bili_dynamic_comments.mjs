@@ -23,7 +23,8 @@ const rows = raw.data.replies === null ? [] : raw.data.replies
 if (!Array.isArray(rows) || rows.length > Number(limit)) process.exit(4)
 const items = rows.map(row => {
   if (String(row.oid) !== oid || String(row.type) !== type || typeof row.content?.message !== 'string') process.exit(4)
-  return { rpid: String(row.rpid_str ?? row.rpid), text: row.content.message.slice(0, 240), replies: row.rcount }
+  return { rpid: String(row.rpid_str ?? row.rpid), text: row.content.message.slice(0, 240), replies: row.rcount,
+    ...(Number.isSafeInteger(row.like) && row.like >= 0 ? { like_count: row.like } : {}) }
 })
 process.stdout.write(JSON.stringify({ ok: true, aid: oid, [video ? 'bvid' : 'dynamic_id']: dynamic, page: 1,
   sort: 'hot', total: raw.data.page.count, items }))

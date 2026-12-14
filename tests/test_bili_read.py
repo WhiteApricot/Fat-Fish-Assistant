@@ -801,6 +801,13 @@ globalThis.fetch = async (address, options) => {
         raw = {"ok": True, "dynamic_id": "1234", "aid": "9051", "page": 1, "sort": "hot", "total": 1,
                "items": [{"rpid": "73", "text": "fixture", "replies": 0}]}
         self.assertEqual(project_comment_page(raw, ref, coords["oid"], page=1, sort="hot")["status"], "sampled")
+        for likes in (0, 9, None, -1, False, "0", 2**53):
+            candidate = dict(raw, items=[dict(raw["items"][0], like_count=likes)])
+            comment = project_comment_page(candidate, ref, coords["oid"], page=1, sort="hot")["items"][0]
+            if type(likes) is int and likes in (0, 9):
+                self.assertEqual(comment["like_count"], likes)
+            else:
+                self.assertNotIn("like_count", comment)
         self.assertIsNone(project_comment_page({**raw, "dynamic_id": "2"}, ref, coords["oid"], page=1, sort="hot"))
         self.assertIsNone(project_comment_page({**raw, "aid": "1234"}, ref, coords["oid"], page=1, sort="hot"))
         item["basic"]["comment_type"] = 1

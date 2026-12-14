@@ -681,6 +681,8 @@ def project_comment_page(raw, reference, aid, *, page, sort):
         items.setdefault(reply, {
             "id": reply, "text": _SENSITIVE_URL.sub("[已隐藏授权链接]", body[:240]),
             "reply_count": replies, "pinned": row.get("tag") in ("置顶", "UP置顶"),
+            **({"like_count": row["like_count"]} if type(row.get("like_count")) is int
+               and 0 <= row["like_count"] < 2**53 else {}),
         })
     return {"status": "sampled" if items else "empty_page", "page": page, "sort": sort,
             "reported_total": raw["total"], "items": list(items.values())}
