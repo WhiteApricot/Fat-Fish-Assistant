@@ -45,7 +45,10 @@ def snowluma_status(record, protocol=None):
 
 
 def communication_health(protocol):
+    memory = protocol.get('memory_status', 'unknown')
     return {
+        'memory_status': memory,
+        'core_ready': protocol.get('core_loaded') is True and memory in ('ready', 'disabled'),
         'onebot': {'connected': protocol.get('connected') is True,
                    'reason': protocol.get('reason', 'not_observed')},
         'astrbot_connected': protocol.get('astrbot_connected'),

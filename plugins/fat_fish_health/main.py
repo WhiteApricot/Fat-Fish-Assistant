@@ -6,6 +6,7 @@ import time
 from astrbot.api.star import Star
 from astrbot.api import logger
 from fat_fish.adapters.connection_health import probe
+from fat_fish.memory.health import memory_status
 
 class FatFishHealth(Star):
     def __init__(self,context):
@@ -37,6 +38,11 @@ class FatFishHealth(Star):
                 status=await probe(self.context,bot_id)
                 guard=self.context.get_registered_star('fat_fish_guard')
                 status['core_loaded']=bool(guard and guard.activated and guard.star_cls is not None)
+                status['memory_status'] = await memory_status(self.root, guard, self.context)
+                status['core_ready'] = status['core_loaded'] and status['memory_status'] in ('ready','disabled')
+                if getattr(self,'last_memory_status',None) != status['memory_status']:
+                    self.last_memory_status = status['memory_status']
+                    logger.info('FFA Core memory status: ' + status['memory_status'])
                 record={'schema':2,'pid':os.getpid(),'time':time.time(),'deployment_id':deployment,**status}
                 writer = asyncio.create_task(asyncio.to_thread(self.write_status, record))
                 try:

@@ -107,6 +107,21 @@ def prepare_start(instance):
     return release, cfg
 
 
+def wait_core_health(instance, owner, timeout=120):
+    from fat_fish_management.connection_health import read_connection
+    from fat_fish_management.components import communication_health
+    deadline=time.monotonic()+timeout
+    while True:
+        if not owner.is_running():
+            raise RuntimeError('Chat exited during memory initialization')
+        health=communication_health(read_connection(instance))
+        if health['core_ready'] or time.monotonic() >= deadline:
+            label='就绪' if health['core_ready'] else '未就绪，进程保留运行'
+            print(f"[Fat-Fish-Assistant] Core {label}，长期记忆 {health['memory_status']}",file=sys.stderr,flush=True)
+            return health
+        time.sleep(1)
+
+
 def _start_locked(instance,python,cfg):
     port=cfg.get('dashboard',{}).get('port',6185)
     # A failed connection does not prove Windows will allow this address to bind.
@@ -133,10 +148,13 @@ def _start_locked(instance,python,cfg):
         try:
             with socket.create_connection(('127.0.0.1',port),timeout=.2):
                 owner=process(instance)
-                if owner is not None and (owner.pid==proc.pid or any(parent.pid==proc.pid for parent in owner.parents())):return
+                if owner is not None and (owner.pid==proc.pid or any(parent.pid==proc.pid for parent in owner.parents())):
+                    break
         except OSError:pass
         time.sleep(.5)
-    raise RuntimeError('Chat readiness timed out; use stop and inspect private logs')
+    else:
+        raise RuntimeError('Chat readiness timed out; use stop and inspect private logs')
+    return wait_core_health(instance,owner)
 
 def stop(instance,force=False):
     proc=process(instance)
@@ -290,7 +308,9 @@ if __name__=='__main__':
     p.add_argument('--simulate-failure',action='store_true')
     p.add_argument('--simulate-crash',action='store_true')
     a=p.parse_args();root=a.instance.resolve()
-    if a.command=='start':start(root,a.python.resolve())
+    if a.command=='start':
+        health=start(root,a.python.resolve())
+        print(json.dumps(health))
     elif a.command=='recover-lifecycle':
         with exclusive(root,'.start-lock'),exclusive(root):recover_stale(root)
     elif a.command=='stop':stop(root,a.force)

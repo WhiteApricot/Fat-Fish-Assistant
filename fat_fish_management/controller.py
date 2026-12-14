@@ -458,9 +458,10 @@ def component_status(root,record,name):
         result['program_present']=resolve(root,result['path']).is_dir()
     elif name=='core' and record.get('instance'):
         chat=component_status(root,record,'astrbot')
+        health=communication_health(read_protocol(root,record))
         result.update(running=chat['running'],dirty=chat.get('dirty',False),
                       maintenance_pending=chat.get('maintenance_pending',False),
-                      ready=read_protocol(root,record).get('core_loaded'))
+                      memory_status=health['memory_status'],ready=health['core_ready'])
         if result['running'] and result['ready'] is False:result['health_failed']=True
     elif name in {'embedding'}:
         if not record.get('instance'):
@@ -524,7 +525,12 @@ def operate(root,record,action,selected=None,*,include_external=True):
         results.append({'id':name,**result})
     if default_selection and include_external:
         results.append(official_operation(record,action))
-    return {'operations':results,'complete':not (default_selection and include_external)}
+    outcome={'operations':results,'complete':not (default_selection and include_external)}
+    if action=='start' and 'astrbot' in selected:
+        health=communication_health(read_protocol(root,record))
+        outcome.update(core_ready=health['core_ready'],memory_status=health['memory_status'])
+        outcome['complete'] &= health['core_ready']
+    return outcome
 
 def official_operation(record,action):
     status=snowluma_status(record)
@@ -587,8 +593,8 @@ def daily_start(root,record):
     if not connection['onebot']['connected']:
         operations.append(official_operation(record,'start'))
     return {'operations':operations,'dashboard':dashboard,'connection':connection,'warnings':warnings,
-            'core_ready':connection['core_loaded'],
-            'complete':connection['onebot']['connected'] and connection['core_loaded'] is True}
+            'core_ready':connection['core_ready'],'memory_status':connection['memory_status'],
+            'complete':connection['onebot']['connected'] and connection['core_ready']}
 
 def health_check(root,record,*,diagnose=False):
     result={'components':component_inventory(root,record)}

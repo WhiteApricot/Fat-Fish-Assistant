@@ -45,3 +45,5 @@ Bilibili 以核验后的目标地址精确定位已发布卡。公开互动只�
 受管样例以 `migration_settings.sqlite_journal_mode=wal` 启动插件，避开固定版 LivingMemory 在 Windows 上自动探测 `.wal_probe.db` 时遇到的文件锁问题。如果存储不适合 WAL，停止宿主后，在 `data/config/astrbot_plugin_livingmemory_config.json` 将该值设为 `delete`，重启并通过插件日志和 `/memory status` 查看状态。
 
 插件数据库和 FFA 治理数据库的日志模式分别配置。备份验证同一停机点的治理库、插件文档及索引，并使用匹配的发行描述符恢复。 [插件配置样例](../../examples/config/plugins/astrbot_plugin_livingmemory_config.json) · [SQLite 持久性与恢复](SQLITE_CLAIM_PERFORMANCE.md)
+
+启动和重启时，管理器会在确认进程和端口归属后再等最多 120 秒。实例心跳的 memory_status 为 ready 或明确 disabled，且 core_loaded 为真，才报告 core_ready。starting、unavailable 或缺失证据不会报告就绪。超时保留聊天进程，通信在线与记忆可用分别显示。心跳只检查记忆运行时、配置和本机服务健康，不生成向量或调用付费模型。
