@@ -14,19 +14,29 @@ from fat_fish.persona.persona_settings import PERSONA_HELP, edit_persona, effect
 
 SHARED_ASSISTANT = "assistant"
 FEATURES = {"naturalcommand": "自然语言指令", "webresearch": "联网搜索"}
+DAILY_COMMANDS = "日常模式下自然语言指令始终开启。如需关闭，请先由主人切换到开发者模式。"
+
+
+class LockedSetting(str):
+    """A refused setting change. Desktop callers must report it as rejected."""
 
 
 def feature_enabled(config, name, scope):
     if name == "websearch":
         name = "webresearch"
-    return config.get("global_features", {}).get(name, name == "naturalcommand" and getattr(config, "daily", False)) is True and config.get(name, {}).get(scope, True) is True
+    if name == "naturalcommand" and getattr(config, "daily", False):
+        return True
+    return config.get("global_features", {}).get(name) is True and config.get(name, {}).get(scope, True) is True
 
 
 class SettingsDocument(dict):
     """Default overrides are attributes, never serialized as explicit choices."""
 
     def features(self):
-        return {"naturalcommand": self.daily, **self.get("global_features", {})}
+        features = {"naturalcommand": False, **self.get("global_features", {})}
+        if self.daily:
+            features["naturalcommand"] = True
+        return features
 
 
 class ChatSettings:
@@ -246,6 +256,8 @@ class ChatSettings:
                     or field != "websearch_sources" and config.features().get(command) is not True):
                 return "当前无权修改此功能设置。"
             previous, expected = item["previous"]
+            if command == "naturalcommand" and config.daily:
+                return LockedSetting(DAILY_COMMANDS)
             if (config.get(field, {}).get(key) != expected or
                     config.get("preference_revisions", {}).get(field, {}).get(key) != item["revision"]):
                 return "权限或配置已变化，未覆盖现有状态。"
@@ -316,6 +328,13 @@ class ChatSettings:
                 label = FEATURES[name]
                 public_name = "websearch" if name == "webresearch" else name
                 global_values = config.features()
+                if name == "naturalcommand" and config.daily:
+                    action = payload.split()[1:] if global_feature else payload.split()
+                    if action == ["off"]:
+                        return LockedSetting(DAILY_COMMANDS)
+                    if action in ([], ["on"], ["help"]):
+                        return DAILY_COMMANDS
+                    return "日常模式下请用 /naturalcommand 查看开启状态。"
                 if global_feature:
                     args = payload.split()[1:]
                     if not args:

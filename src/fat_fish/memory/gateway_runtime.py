@@ -150,7 +150,9 @@ class GatewayMemory:
             root = self.gateway.path.with_name(MEMORY_DIRECTORY)
 
             async def factory():
-                return await open_living_memory(self.gateway.context, before_close=self._drain_engine)
+                backend = await open_living_memory(self.gateway.context, before_close=self._drain_engine)
+                backend.prompt_file = root / "extraction-prompt.txt"
+                return backend
 
             candidate = MemoryRuntime(
                 root / MEMORY_DATABASE, factory, top_k=settings.get("top_k", 5),

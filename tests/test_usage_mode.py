@@ -1,10 +1,12 @@
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
 from fat_fish.commands.usage_mode import read_mode, set_mode, render, system_text
-from fat_fish.persona.chat_settings import ChatSettings, feature_enabled
+from fat_fish.persona.chat_settings import ChatSettings, LockedSetting, feature_enabled
+from fat_fish.external_platform.dsh_bili_settings import SettingsRequest
 from fat_fish.permissions.native_plugins import load_grants
 from fat_fish.communication.model import Account, Conversation, ChatKind
 import test_communication as fixture
@@ -76,14 +78,55 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("确认测试写入", event.sent[0])
                 self.assertNotIn("【系统】", event.sent[0])
 
+    async def test_daily_blocks_commands_and_undo_without_overwriting_developer_settings(self):
+        owner = Account(fixture.QQ, "31")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        async def say(text):
+            return (await self.event(owner, text)).sent[0]
+        await say("/naturalcommand off")
+        await say("/naturalcommand on")
+        before = self.gateway.chat_settings.path.read_bytes()
+        await say("/mode daily")
+        for command in ("/naturalcommand off", "/naturalcommand global off", "/naturalcommand global",
+                        "/naturalcommand on", "/undo naturalcommand", "/help naturalcommand"):
+            with self.subTest(command=command):
+                self.assertIn("始终开启", await say(command))
+        self.assertEqual(self.gateway.chat_settings.path.read_bytes(), before)
+        await say("/mode developer")
+        self.assertIn("已撤销", await say("/undo naturalcommand"))
+        self.assertIn("关闭", await say("/naturalcommand"))
+
+    async def test_desktop_natural_commands_use_effective_mode(self):
+        owner = Account(self.providers[0], "31")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        principal = self.ids.principal_id(owner)
+        async def change(action):
+            request = SettingsRequest.parse({"id": "1" * 32, "section": "chat", "action": action,
+                                             "created_at": time.time(), "values": []})
+            return await self.gateway._desktop_local_setting(self.runtime, request, owner, principal, None)
+        def status():
+            return self.gateway._desktop_bili_values(principal, None)["chat"]["features"]
+        self.assertIn("关闭", await change("commands-off"))
+        self.assertFalse(status()["naturalcommand"])
+        set_mode(self.gateway.path.parent, "daily")
+        self.assertTrue(status()["naturalcommand"])
+        self.assertIsInstance(await change("commands-off"), LockedSetting)
+        self.assertIn("开启", await change("web-on"))
+        self.assertTrue(status()["webresearch"])
+        self.assertTrue(status()["naturalcommand"])
+        set_mode(self.gateway.path.parent, "developer")
+        self.assertFalse(status()["naturalcommand"])
+
     def test_explicit_preferences(self):
         path = self.gateway.chat_settings.path
         set_mode(path.parent, "daily")
         settings = ChatSettings(path)
         self.assertTrue(feature_enabled(settings.read(), "naturalcommand", "a"))
         settings.save({"global_features": {"naturalcommand": False}})
-        self.assertFalse(feature_enabled(settings.read(), "naturalcommand", "a"))
-        settings.save({"naturalcommand":{"a":False}})
+        self.assertTrue(feature_enabled(settings.read(), "naturalcommand", "a"))
+        settings.save({"global_features": {"naturalcommand": True}, "naturalcommand": {"a": False}})
+        self.assertTrue(feature_enabled(settings.read(), "naturalcommand", "a"))
+        set_mode(path.parent, "developer")
         self.assertFalse(feature_enabled(settings.read(), "naturalcommand", "a"))
         self.assertEqual(render("【系统】用户原文", "daily"), "【系统】用户原文")
         self.assertEqual(render(system_text("请确认"), "daily"), "请确认")

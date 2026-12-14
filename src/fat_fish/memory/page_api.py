@@ -18,7 +18,7 @@ RESTRICTIONS = {
     "usage": "上游用量是全局计数，无法按私聊授权隔离。",
     "traces": "上游追踪包含其他会话，请用检索测试查看当前命中。",
     "backups": "原生备份缺少治理库与授权记录，请使用整机备份。",
-    "prompts": "提取提示由肥鱼助手管理，上游编辑不会生效。",
+    "prompts": "仅可管理实际启用的事实提取提示。",
     "config": "修改模型和索引需先备份并离线重建。",
     "consolidation": "原生整理不能保留受管证据和操作收据。",
     "profiles": "上游画像缺少受管身份与审批记录，不能安全映射。",
@@ -131,7 +131,11 @@ class ManagedPage:
             session = Session(username, "", now + 600, runtime, scope, ref)
             self.sessions[token] = session
         session.deadline = now + 600
-        result = await native_result(self, path, session, data, params)
+        if path == "prompts" or path.startswith("prompts/"):
+            from .native_prompts import prompts
+            result = await asyncio.to_thread(prompts, runtime, path, data)
+        else:
+            result = await native_result(self, path, session, data, params)
         if (self.sessions.get(token) is not session or not await runtime.enabled(scope)
                 or (scope, ref) != await asyncio.to_thread(self.dashboard_scope)):
             raise PermissionError

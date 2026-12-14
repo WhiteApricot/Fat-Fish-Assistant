@@ -26,6 +26,9 @@ def display(row):
 
 async def native_result(page, path, session, data, params):
     from .native_graph import native_graph, native_id, native_recall
+    from .native_overview import OVERVIEW_PATHS, native_overview
+    if path in OVERVIEW_PATHS:
+        return await asyncio.to_thread(native_overview, path, session.runtime, session.scope)
     if path == "recall/test":
         result = await page._execute(path, session, data, params)
         result["k"] = max(1, min(50, int(data.get("k", 10))))
@@ -39,7 +42,7 @@ async def native_result(page, path, session, data, params):
         result = await page._execute(path, session, data, params)
         return dict(candidates=[dict(memory_id=native_id(x["id"]), text=x["text"]) for x in result["items"]],
                     injected=[])
-    if path not in {"memories", "stats", "graph/overview", "graph/query", "memories/detail",
+    if path not in {"memories", "graph/overview", "graph/query", "memories/detail",
                     "memories/update", "memories/batch-delete", "memories/export", "memories/<memory_id>/lineage"}:
         return await page._execute(path, session, data, params)
     query = str(data.get("keyword") or "").strip()[:256] if path == "memories" else ""
@@ -49,10 +52,6 @@ async def native_result(page, path, session, data, params):
         raise LookupError
     if path.startswith("graph/"):
         return native_graph(rows, data)
-    if path == "stats":
-        graph = native_graph(rows, {"full_graph": True})
-        return dict(total_memories=len(rows), graph_nodes=len(graph.get("nodes", [])),
-                    graph_edges=len(graph.get("edges", [])), sessions={"我的私聊": len(rows)})
     if path == "memories":
         if data.get("status") not in (None, "", "all", "active"):
             rows = []

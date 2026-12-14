@@ -60,6 +60,7 @@ class LivingMemoryAdapter:
     def __init__(self, engine, processor):
         self.engine = engine
         self.processor = processor
+        self.prompt_file = None
         self.loop = asyncio.get_running_loop()
         self.closed = False
         core_package = type(engine).__module__.rsplit(".", 2)[0]
@@ -98,9 +99,11 @@ class LivingMemoryAdapter:
             statement["speaker"] = speaker
         if known_facts:
             statement["known_facts"] = known_facts
+        from .native_prompts import effective
+        instructions = await asyncio.to_thread(effective, self.prompt_file) if self.prompt_file else EXTRACTION_PROMPT
         async with asyncio.timeout(12):
             response = await self.processor._call_llm_with_retry(
-                json.dumps(statement, ensure_ascii=False), EXTRACTION_PROMPT, max_retries=1,
+                json.dumps(statement, ensure_ascii=False), instructions, max_retries=1,
             )
         response = response.strip()
         if response.startswith("```json") and response.rstrip().endswith("```"):

@@ -395,6 +395,7 @@ window.__ModuleLoader__.load({
       const configured=platforms?.configured || [];
       const selection=selected ?? platforms?.enabled ?? [];
       const operating=lifecycle?.state==="running";
+      const daily=usageMode==="daily";
       const [persona,setPersona] = useState(null);
       const state=values?.chat;
       const value=persona ?? state?.persona ?? "";
@@ -439,11 +440,12 @@ window.__ModuleLoader__.load({
         h(Card,{title:"聊天时查阅网页",hint:"设置普通聊天能否按需查阅网页。",
           action:toggle("聊天时查阅网页",state?.features?.webresearch===true,busy||!state,flag=>submit("chat",flag?"web-on":"web-off"))}),
         h("div",{style:{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(min(100%,290px),1fr))",gap:"12px"}},
-          h(Card,{title:"自然语言指令",hint:"允许直接用一句话提出操作请求。",
-            action:toggle("自然语言指令",state?.features?.naturalcommand===true,busy||!state,flag=>submit("chat",flag?"commands-on":"commands-off"))}),
-          usageMode ? h(Card,{title:"开发者模式",hint:"关闭后使用日常模式，精简帮助并默认启用自然语言指令。已明确关闭的设置保持不变。",
-            action:toggle("开发者模式",usageMode==="developer",busy||operating,
-              flag=>host(flag?"mode-developer":"mode-daily"))}) : null),
+          h(Card,{title:"自然语言指令",hint:daily?"日常模式下始终开启。":"允许直接用一句话提出操作请求。",
+            action:toggle("自然语言指令",daily||state?.features?.naturalcommand===true,busy||!state||usageMode!=="developer",
+              flag=>usageMode==="developer"&&submit("chat",flag?"commands-on":"commands-off"))}),
+          h(Card,{title:"开发者模式",hint:"关闭后使用日常模式，精简帮助并始终开启自然语言指令。",
+            action:toggle("开发者模式",usageMode==="developer",busy||operating||!usageMode,
+              flag=>host(flag?"mode-developer":"mode-daily"))})),
         h(Card,{title:"全局聊天偏好",hint:"适用于所有平台的聊天风格和表达偏好。"},
           h("form",{onSubmit:async e=>{e.preventDefault();if(await submit("chat","persona",[value.trim()]))setPersona(null);}},
             label("聊天偏好",h("textarea",{rows:3,maxLength:300,disabled:busy||!state,value,onChange:e=>setPersona(e.target.value)}),true),
@@ -564,7 +566,8 @@ window.__ModuleLoader__.load({
       const read = (refreshHost=false) => {
         if (!request.current) {
           request.current=api(endpoint,undefined,7000,refreshHost).then(current=>{
-            setData(current);
+            // Host actions invalidate the probe until the next health refresh.
+            setData(previous=>({...current,usageMode:current.usageMode ?? previous?.usageMode}));
             setConnectionError(settingsConnectionError(current));
             return current;
           }).finally(()=>{request.current=null;});
@@ -655,15 +658,28 @@ window.__ModuleLoader__.load({
         reloadRequired:!!data && !data.health && !data.state?.health && !connectionError, refreshing,refresh:refreshHealth});
       if (chat) return h("div",{className:"fb-page"},h("style",null,styles),
         h("header",{className:"fb-head"},h("h2",null,"聊天"),h("p",{className:"fb-muted"},"管理肥鱼助手在各平台共用的聊天设置。")),
-        notice,h(ChatPanel,{values,busy,submit,pluginReview:data?.pluginReview,usageMode:data?.usageMode,lifecycle:data?.lifecycle,ownerReady:!!data?.state?.status&&!data.state.status.owner,qqReady:data?.health?.components?.some(item=>item.name==="QQ"&&item.status==="ready"),
+        notice,h(ChatPanel,{values,busy,submit,pluginReview:data?.pluginReview,usageMode:pending?.usageMode ?? data?.usageMode,lifecycle:data?.lifecycle,ownerReady:!!data?.state?.status&&!data.state.status.owner,qqReady:data?.health?.components?.some(item=>item.name==="QQ"&&item.status==="ready"),
           platforms:data?.platforms,snowOffline:snowOffline&&qqExpected,snowReady:snowStatus==="ready",host:async (action,values=[])=>{
+          const mode=action==="mode-developer"?"developer":action==="mode-daily"?"daily":null;
+          if (mode) {
+            if (sent.current) return false;
+            sent.current=true;
+            setPending({section:"host",action,values,usageMode:mode});
+          }
           setError("");setReceipt("");
           try {
             const requestAction=["start","restart"].includes(action)?action+"-selected":action;
             const result=await api(endpoint,{section:"host",action:requestAction,values});
+            if (mode) {
+              if (request.current) await request.current.catch(()=>null);
+              setData(previous=>({...previous,usageMode:mode}));
+            }
             setReceipt(result.message); return true;
           }
           catch(err) { setError(err.message); return false; }
+          finally {
+            if (mode) { sent.current=false;setPending(null); }
+          }
         }}),healthPanel);
       const tabs=[["account","账号"],["interests","兴趣"],["schedules","日程"],["interaction","互动"]];
       const interactionMode=values?.interaction?.mode || (values?.interaction?.enabled?"restricted":"off");

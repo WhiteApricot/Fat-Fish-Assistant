@@ -94,6 +94,9 @@ def platform_help(private, admission, args, *, reminders, registry, global_featu
         if (admission.role >= Role.MEMBER and (private or moderator or admin)
                 or trusted_group):
             actions = (("", "查看当前会话的功能状态"),)
+            if daily and name == "naturalcommand":
+                menus[name] = (("", "日常模式下始终开启，切换到开发者模式后可调整"),)
+                continue
             if private or group_settings:
                 actions += (("[on|off]", "开启或关闭当前会话的功能，需要先开启全局功能"),)
             if name == "websearch" and (private or group_settings):
@@ -182,9 +185,12 @@ def platform_help(private, admission, args, *, reminders, registry, global_featu
             return work_help(role, list(args[1:]))
         rendered["work"] = work_help(role, [])
     extensions = registry.help(admission)
+    descriptions = DESCRIPTIONS
+    if daily:
+        descriptions = {**DESCRIPTIONS, "naturalcommand": "查看自然语言指令状态（日常模式始终开启）"}
     if not args and daily:
         names = ("new", "remind", "memory", "naturalcommand", "mode")
-        return "\n".join([*(f"/{name} — {DESCRIPTIONS[name]}" for name in names if name in rendered),
+        return "\n".join([*(f"/{name} — {descriptions[name]}" for name in names if name in rendered),
                           "/help all — 查看当前可用的全部命令"])
     if list(args) == ["all"]:
         args = []
@@ -197,4 +203,4 @@ def platform_help(private, admission, args, *, reminders, registry, global_featu
         name = {"reminder": "remind", "webresearch": "websearch", "comfirm": "confirm"}.get(name, name)
         return extensions.get(name) or rendered.get(name) or "当前会话没有此命令帮助。"
     names = (*rendered, "bili") if private else tuple(rendered)
-    return "\n".join([*(f"/{name} — {DESCRIPTIONS[name]}" for name in names), *extensions.values()])
+    return "\n".join([*(f"/{name} — {descriptions[name]}" for name in names), *extensions.values()])

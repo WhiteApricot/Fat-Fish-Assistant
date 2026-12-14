@@ -8,6 +8,8 @@ import time
 from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, key
 from fat_fish.core.identity import Role
 from fat_fish.gateway.management_event import DesktopSettingEvent
+from fat_fish.permissions.service import Admission as ChatAdmission
+from fat_fish.persona.chat_settings import LockedSetting
 
 
 logger = logging.getLogger(__name__)
@@ -94,8 +96,8 @@ def desktop_bili_values(self, principal, store):
                 "blocked": [account.subject for account in runtime.identities.accounts_with_role(address, Role.BLOCKED)][:100],
             })
     values["reply-policy"] = interaction.replies()
-    values["chat"] = {"platforms": platforms, "features": {name: settings.get("global_features", {}).get(name) is True
-                                   for name in FEATURES},
+    effective = settings.features()
+    values["chat"] = {"platforms": platforms, "features": {name: effective.get(name) is True for name in FEATURES},
                       "persona": settings.get("global_persona_notes", "")}
     from . import desktop_work
     values["chat"]["work"] = desktop_work.snapshot(self)
@@ -174,7 +176,7 @@ async def desktop_local_setting(self, runtime, request, account, principal, sour
         message = MessageEvent(room, account, request.request_id, 0, "/" + " ".join(command))
         return await asyncio.to_thread(
             self.chat_settings.command, SimpleNamespace(set_extra=lambda *_: None), message,
-            SimpleNamespace(role=Role.OWNER, principal_id=principal), runtime.permissions, still_owner,
+            ChatAdmission(principal, Role.OWNER, "private"), runtime.permissions, still_owner,
         )
     if request.section in {"bot", "mine"}:
         kind = "bot" if request.section == "bot" else "user"
@@ -270,8 +272,8 @@ async def desktop_bili_settings(self, mailbox):
                 if request and principal is not None and request.section in local_sections:
                     try:
                         receipt = await self._desktop_local_setting(runtime, request, owner, principal, source)
-                        accepted = True
-                        outcome = DesktopSettingEvent(True, "applied")
+                        accepted = not isinstance(receipt, LockedSetting)
+                        outcome = DesktopSettingEvent(accepted, "applied" if accepted else "mode_locked")
                     except (ValueError, PermissionError):
                         receipt = "设置未保存。请检查账号是否已验证，以及当前权限或设置是否已变化。"
                         outcome.code = "not_authorized"
