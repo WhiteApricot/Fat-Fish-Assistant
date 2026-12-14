@@ -1,6 +1,7 @@
-"""Preflight uses package data only. Never import plugin code or run pip."""
+"""Preflight uses package data only. Never import plugin code or install into the host."""
 import ast
 import importlib.metadata
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -13,6 +14,27 @@ RISK = {"exec", "eval", "system", "Popen", "create_subprocess_shell", "run_until
 REGISTRIES = {"star_registry", "star_map", "star_handlers_registry", "sys.modules", "llm_tools"}
 
 
+def _registry_fallbacks(tree):
+    """Only a failed import's own name can be rebound without touching the host."""
+    for block in ast.walk(tree):
+        if not isinstance(block, ast.Try):
+            continue
+        if not any(isinstance(stmt, ast.ImportFrom) and not stmt.level
+                   and stmt.module == "astrbot.core.star.star_handler"
+                   and any(item.name == "star_handlers_registry" and not item.asname
+                           for item in stmt.names) for stmt in block.body):
+            continue
+        for handler in block.handlers:
+            if not isinstance(handler.type, ast.Name) or handler.type.id != "ImportError":
+                continue
+            for stmt in handler.body:
+                if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                        and isinstance(stmt.targets[0], ast.Name)
+                        and stmt.targets[0].id == "star_handlers_registry"
+                        and isinstance(stmt.value, ast.Constant) and stmt.value.value is None):
+                    yield stmt
+
+
 def source_key(value):
     if not value:
         return "upload"
@@ -22,21 +44,29 @@ def source_key(value):
     return "https://" + url.netloc.lower() + url.path.removesuffix("/").removesuffix(".git")
 
 
-def dependencies(path, wheelhouse=None):
+def dependencies(path, wheelhouse=None, *, download=False):
     from fat_fish_management.plugin_wheels import resolve
     if not path.exists():
         return {}, {}
     lines = []
     testing = False
+    test_label = False
     for raw in path.read_text(encoding="utf-8-sig").splitlines():
+        if raw.strip().casefold().startswith(("# 测试框架", "# test framework")):
+            test_label = True
+            continue
         if raw.strip().casefold() in {"# 测试依赖", "# test dependencies"}:
             testing = True
         elif raw.strip().casefold() in {"# 运行依赖", "# runtime dependencies"}:
             testing = False
         elif not testing:
-            lines.append(raw.split("#", 1)[0].strip())
+            line = raw.split("#", 1)[0].strip()
+            if line:
+                if not (test_label and re.match(r"^pytest(?:-asyncio)?(?:[<>=!~; ]|$)", line, re.I)):
+                    lines.append(line)
+                test_label = False
     try:
-        return resolve([line for line in lines if line], wheelhouse)
+        return resolve(lines, wheelhouse, download=download)
     except ValueError as exc:
         raise ValueError(f"requirements.txt 依赖检查失败，未修改宿主环境。{exc}") from exc
 
@@ -50,7 +80,7 @@ def verify_dependencies(row):
             raise ValueError(f"{key} 依赖版本已变更，请重新安装")
 
 
-def inspect_package(directory, source="", installed=None, *, wheelhouse=None):
+def inspect_package(directory, source="", installed=None, *, wheelhouse=None, download=False):
     import yaml
     from packaging.specifiers import SpecifierSet
     files = fingerprint(directory, staged=True)
@@ -66,7 +96,7 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None):
     from fat_fish_management.plugin_wheels import DIRECTORY, stage
     if (directory / DIRECTORY).exists():
         raise ValueError("插件包含保留的依赖目录")
-    lock, selected = dependencies(directory / "requirements.txt", wheelhouse)
+    lock, selected = dependencies(directory / "requirements.txt", wheelhouse, download=download)
     owned = (installed or {}).get(name, {}).get("modules", [])
     wheels, modules = stage(directory, selected, owned)
     if wheels:
@@ -78,6 +108,7 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None):
         if Path(file).suffix != ".py" or "tests" in Path(file).parts or Path(file).name.startswith("test_"):
             continue
         tree = ast.parse((directory / file).read_bytes(), filename=file)
+        fallbacks = set(_registry_fallbacks(tree))
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):
                 symbol = ast.unparse(node.func)
@@ -85,7 +116,12 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None):
                 action = None
                 if key == "call_action" and node.args and isinstance(node.args[0], ast.Constant):
                     action = node.args[0].value
-                if (symbol in {"context.send_message", "self.context.send_message", "asyncio.create_task"}
+                if symbol == "platform.system" and not node.args and not node.keywords:
+                    continue
+                if (symbol.endswith((".context.send_message", "._context.send_message"))
+                        or symbol in {"context.send_message",
+                               "asyncio.create_task", "loop.create_task",
+                               "star_handlers_registry.get_handlers_by_event_type"}
                         or key == "add_job" or action in ("get_group_member_info", "get_msg", "get_forward_msg", "send_poke")):
                     review.append({"file": file, "line": node.lineno, "capability": action or key})
                     continue
@@ -96,8 +132,13 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None):
                     if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
                         (commands if key == "command" else routes).add(arg.value)
             elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                if node in fallbacks:
+                    continue
                 for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
-                    if any(reg in ast.unparse(target) for reg in REGISTRIES):
+                    if any((isinstance(part, ast.Name) and part.id in REGISTRIES)
+                           or (isinstance(part, ast.Attribute) and
+                               (part.attr in REGISTRIES or ast.unparse(part) in REGISTRIES))
+                           for part in ast.walk(target)):
                         raise ValueError(f"{file}:{node.lineno} 写入宿主注册表，请隔离复核")
     for other, row in (installed or {}).items():
         if other == name:

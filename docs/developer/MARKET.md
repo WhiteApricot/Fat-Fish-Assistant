@@ -49,11 +49,20 @@ python fat_fish_management/manage.py plugin-revoke --instance $instance --plugin
 
 ## 维护实现
 
-[事务](../../fat_fish_management/plugin_transaction.py)持有实例插件锁，通过准备日志、目录切换、原生加载和原子发布收据完成变更。启动、热导入、备份及恢复检查 [收据](../../fat_fish_management/plugin_inventory.py) 与逐文件摘要。代码目录除 Python 字节码缓存外应保持只读，插件数据使用 data/plugin_data。包内自写文件可能使再次校验失败。
+AstrBot 4.29.3 负责仓库下载、ZIP 解包、元数据读取、版本检查、安装、覆盖替换、注册、加载失败时的原生恢复、启停与卸载。原生安装方法的函数体保持上游实现。单项和批量更新沿用 AstrBot 的仓库安装与覆盖替换流程，避免直接更新在检查前删掉原目录。默认保留用户数据，永久删除不经市场入口执行。
 
-[兼容规则](../../fat_fish_management/plugin_compatibility.py)检查元数据、宿主版本、依赖、部分字面量路由、命令与调用。标为测试依赖的段落不纳入运行锁，测试目录不用于判定初始化副作用。动态注册与间接调用可能漏检。[依赖解析](../../fat_fish_management/plugin_wheels.py)优先复用已满足要求的宿主依赖，缺失项可从实例 private/plugin-wheels 中读取经管理员核验的纯 Python wheel，安装在该包目录内。不会在线下载或执行构建脚本。没有合适 wheel、版本不兼容、模块冲突或需要二进制安装时中止。模块仍共用 Python 进程。审核与别名校验见[提案处理](../../fat_fish_management/plugin_overlay.py)。
+[受管事务](../../fat_fish_management/plugin_transaction.py)在原生操作前后校验来源、权限提案和[收据](../../fat_fish_management/plugin_inventory.py)。实例保留独立的配置和版本快照，支持进程中断恢复和手工回退。代码目录除 Python 缓存外应保持只读。插件数据请使用 data/plugin_data。
 
-回归入口为 [事务测试](../../tests/test_market_transaction.py)和[兼容测试](../../tests/test_plugin_compatibility.py)。合成样本不能替代真实市场插件的端到端验收。
+[暂存处理](../../fat_fish_management/plugin_normalize.py)仅在副本中丢弃 __pycache__ 下的 pyc，处理带 BOM 的 UTF-16 依赖清单，保留带空格或连字符的显示名并生成模块标识。原始 ZIP 和已安装插件不会被原地改写。标识冲突、原生二进制及不受支持的包仍会拒绝。
+
+### 安装依赖
+
+- 在运行中的原生管理器里调用 AstrBot 的 plan_missing_requirements_install。复用宿主版本，另行核对额外依赖、版本冲突和模块来源。只在明确标注的测试段或测试框架条目中排除测试依赖。
+- 优先使用实例 private/plugin-wheels 缓存。普通安装缺少依赖时通过当前解释器的 [pip download](../../fat_fish_management/plugin_download.py) 从 PyPI 获取兼容的纯 Python wheel。缺失的传递依赖也逐项核对，禁止源码构建、任意外链和覆盖核心包。设置 PIP_NO_INDEX=1 可关闭下载。plugin-inspect 及 plugin-approve 始终离线。
+- 原生安装器默认写入共享 Python 环境或桌面共享目录。肥鱼助手把通过检查的依赖放在插件目录内的 _ffa_wheels，依赖摘要进入收据。Python 进程仍然共享。二进制、平台专用 wheel、超出限制的依赖、冲突版本和缺少 pip 的运行环境可能需要人工处理。暂不支持任意私有镜像、系统库、浏览器安装及跨插件同名模块的不同版本。
+- [静态检查](../../fat_fish_management/plugin_compatibility.py)识别部分能力和注册表写入，动态调用可能漏检。受管审核和别名处理见[本机提案](../../fat_fish_management/plugin_overlay.py)。
+
+回归参考 [事务](../../tests/test_market_transaction.py)、[依赖](../../tests/test_plugin_download.py)、[规范化](../../tests/test_plugin_normalize.py)和[行为](../../tests/test_plugin_behavior.py)测试。
 
 ### 桌面复核提示
 

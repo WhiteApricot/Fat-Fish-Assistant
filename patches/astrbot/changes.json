@@ -456,7 +456,7 @@
   {
     "path": "astrbot/core/star/star_manager.py",
     "before": "6146ef6162716a6aa64cae5bf13bd93bcdd6c681a45e35ffd017f690715255fd",
-    "after": "e2929195ec173c3c576f64821ecd3889a69c54fe04f8ae93571f285402474a44",
+    "after": "136f798b1010b2070f73bd05a0a6ab40b05457f3d5f1b5f6f5520125b550c6a5",
     "edits": [
       {
         "start": 2,
@@ -472,7 +472,7 @@
         "end": 357,
         "old": [],
         "new": [
-          "        if market.check_import(plugin_label, plugin_dir_path):\n",
+          "        if market.check_import(plugin_label, plugin_dir_path, activate=False):\n",
           "            return\n"
         ]
       },
@@ -481,12 +481,8 @@
         "end": 443,
         "old": [],
         "new": [
-          "        if not reserved and market.check_import(root_dir_name, Path(requirements_path).parent):\n",
-          "            try:\n",
-          "                return __import__(path, fromlist=[module_str])\n",
-          "            except ModuleNotFoundError:\n",
-          "                # Match the native second import without pip or host path changes.\n",
-          "                return __import__(path, fromlist=[module_str])\n"
+          "        if not reserved:\n",
+          "            market.check_import(root_dir_name, Path(requirements_path).parent)\n"
         ]
       },
       {
@@ -510,39 +506,35 @@
         ]
       },
       {
-        "start": 1640,
-        "end": 1640,
+        "start": 1619,
+        "end": 1619,
         "old": [],
         "new": [
-          "        market.source_key(repo_url)\n"
+          "    @market.repository\n"
         ]
       },
       {
-        "start": 1654,
-        "end": 1655,
+        "start": 1694,
+        "end": 1695,
         "old": [
-          "                    plugin_path, ignore_version_check=ignore_version_check\n"
+          "        async with self._pm_lock:\n"
         ],
         "new": [
-          "                    plugin_path, ignore_version_check=ignore_version_check, source=repo_url\n"
+          "        async with self._pm_lock, market.transaction(\n",
+          "            self, expected=plugin_name, remove=True, purge=delete_config or delete_data\n",
+          "        ):\n"
         ]
       },
       {
-        "start": 1695,
-        "end": 1695,
-        "old": [],
-        "new": [
-          "            if os.environ.get(\"FEIYU_RUNTIME_ROOT\"):\n",
-          "                return await market.apply(self, expected=plugin_name, remove=True, purge=delete_config or delete_data)\n"
-        ]
-      },
-      {
-        "start": 1745,
+        "start": 1744,
         "end": 1745,
-        "old": [],
+        "old": [
+          "        async with self._pm_lock:\n"
+        ],
         "new": [
-          "            if os.environ.get(\"FEIYU_RUNTIME_ROOT\"):\n",
-          "                return await market.apply(self, expected=dir_name, remove=True, purge=delete_config or delete_data)\n"
+          "        async with self._pm_lock, market.transaction(\n",
+          "            self, expected=dir_name, remove=True, purge=delete_config or delete_data\n",
+          "        ):\n"
         ]
       },
       {
@@ -551,15 +543,7 @@
         "old": [],
         "new": [
           "        if os.environ.get(\"FEIYU_RUNTIME_ROOT\"):\n",
-          "            source = repo_url or plugin.repo\n",
-          "            market.source_key(source)\n",
-          "            async with self._pm_lock:\n",
-          "                with tempfile.TemporaryDirectory(dir=get_astrbot_system_tmp_path()) as stage:\n",
-          "                    path = await self._updater.install(\n",
-          "                        source, proxy, download_url=download_url, target_dir=Path(stage) / \"plugin\"\n",
-          "                    )\n",
-          "                    await market.apply(self, staged=path, source=source, expected=plugin_name)\n",
-          "            return\n"
+          "            return await market.update(self, plugin, proxy, download_url, repo_url)\n"
         ]
       },
       {
@@ -572,22 +556,11 @@
         ]
       },
       {
-        "start": 2037,
-        "end": 2038,
-        "old": [
-          "        self, plugin_path: str, ignore_version_check: bool = False\n"
-        ],
-        "new": [
-          "        self, plugin_path: str, ignore_version_check: bool = False, source: str = \"\"\n"
-        ]
-      },
-      {
-        "start": 2054,
-        "end": 2054,
+        "start": 2036,
+        "end": 2036,
         "old": [],
         "new": [
-          "        if os.environ.get(\"FEIYU_RUNTIME_ROOT\"):\n",
-          "            return await market.apply(self, staged=plugin_path, source=source)\n"
+          "    @market.installation\n"
         ]
       }
     ]

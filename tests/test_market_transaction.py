@@ -1,5 +1,6 @@
 """Native lifecycle with synthetic modules, no credentials or platform."""
 import os
+import shutil
 import json
 import tempfile
 import unittest
@@ -41,6 +42,23 @@ class Manager:
         return True, ""
 
 
+async def simulate_native(manager, **options):
+    """Exercise the receipt context around an upstream lifecycle test double."""
+    async with market.transaction(manager, **options) as staged:
+        target = manager.plugin_store_path / "demo"
+        if manager.plugin:
+            await manager._terminate_plugin(manager.plugin)
+        manager._cleanup_plugin_state("demo")
+        if target.exists():
+            shutil.rmtree(target)
+        if staged:
+            shutil.move(str(staged), target)
+            ok, reason = await manager.load("demo")
+            if not ok:
+                raise ValueError(reason)
+            return {"name": "demo", "repo": manager.plugin.repo}
+
+
 class Market(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -60,7 +78,7 @@ class Market(unittest.IsolatedAsyncioTestCase):
                                      FEIYU_SOURCE_ROOT=str(self.release / "src")))
 
     async def install(self):
-        return await market.apply(self.manager, staged=self.package)
+        return await simulate_native(self.manager, staged=self.package)
 
     async def test_update_restart_uninstall_reinstall(self):
         await self.install()
@@ -73,8 +91,8 @@ class Market(unittest.IsolatedAsyncioTestCase):
         copy_plugin_resources(self.manager.plugin_store_path, new, self.release, self.root)
         self.assertEqual((new / "demo/main.py").read_text(), "version = 2")
         with self.assertRaises(ValueError):
-            await market.apply(self.manager, expected="demo", remove=True, purge=True)
-        await market.apply(self.manager, expected="demo", remove=True)
+            await simulate_native(self.manager, expected="demo", remove=True, purge=True)
+        await simulate_native(self.manager, expected="demo", remove=True)
         self.assertEqual(market.inventory(self.root), {})
         self.assertFalse((self.manager.plugin_store_path / "demo").exists())
         await self.install()
@@ -115,7 +133,7 @@ class Market(unittest.IsolatedAsyncioTestCase):
         await self.install()
         before = self.manager.plugin
         with self.assertRaises(ValueError):
-            await market.apply(self.manager, staged=self.package, source="https://example.org/other")
+            await simulate_native(self.manager, staged=self.package, source="https://example.org/other")
         self.assertIs(before, self.manager.plugin)
 
     async def test_first_load_failure(self):

@@ -1,5 +1,8 @@
 """Native market changes. AstrBot owns the async manager lock, we own disk recovery."""
 import asyncio
+from contextlib import ExitStack, asynccontextmanager
+from contextvars import ContextVar
+from functools import wraps
 import json
 import os
 from pathlib import Path
@@ -7,6 +10,7 @@ import secrets
 import shutil
 
 from fat_fish_management.lifecycle_lock import exclusive
+from fat_fish_management.plugin_normalize import normalized_package
 from fat_fish_management import plugin_wheels, plugin_overlay
 from fat_fish_management.plugin_compatibility import inspect_package, verify_dependencies, source_key
 from fat_fish_management.plugin_inventory import (
@@ -21,7 +25,7 @@ def live_root(manager):
     return instance
 
 
-def check_import(name, directory):
+def check_import(name, directory, *, activate=True):
     """Only bundled plugins may use the release dependency policy."""
     instance = Path(os.environ["FEIYU_RUNTIME_ROOT"])
     if name in PROTECTED:
@@ -30,12 +34,18 @@ def check_import(name, directory):
         return False
     directory = Path(directory)
     records = inventory(instance)
+    actual = None
     journal = instance / "private/plugin-journal.json"
     row = records.get(name)
     if journal.exists():
         change = json.loads(journal.read_text())
         if change["name"] == name:
             row = change["candidate"]
+            previous = change["previous"]
+            if previous and row:
+                actual = fingerprint(directory)
+                if actual != row["files"] and actual == previous["files"]:
+                    row = previous
     if not row:
         # Optional pinned plugins are part of the verified release.
         if (Path(os.environ["FEIYU_SOURCE_ROOT"]).parent / "plugins" / name).is_dir():
@@ -43,13 +53,16 @@ def check_import(name, directory):
         raise ValueError("缺少插件安装收据")
     plugin_overlay.require_review(instance, row)
     verify_dependencies(row)
-    if fingerprint(directory) != row["files"]:
+    if (actual or fingerprint(directory)) != row["files"]:
         raise ValueError("插件文件或依赖与安装收据不符，请重新安装")
-    plugin_wheels.activate(directory, row)
+    if activate:
+        if actual is not None:
+            plugin_wheels.deactivate(directory)
+        plugin_wheels.activate(directory, row)
     return True
 
 
-def prepare(instance, name, candidate):
+def prepare(instance, name, candidate, *, native=False):
     identifier(name)
     journal = instance / "private/plugin-journal.json"
     if journal.exists():
@@ -74,8 +87,10 @@ def prepare(instance, name, candidate):
         candidate = {**candidate, "previous": token if previous else None}
     change = {"name": name, "token": token, "previous": previous, "candidate": candidate}
     atomic_json(backup / "receipt.json", change)
+    if previous and native:
+        shutil.copytree(target, backup / "plugin", ignore=shutil.ignore_patterns("__pycache__"))
     atomic_json(journal, change)
-    if previous:
+    if previous and not native:
         target.rename(backup / "plugin")
     return change
 
@@ -124,9 +139,52 @@ def recover(instance):
     complete(instance, {**change, "candidate": previous})
 
 
-async def apply(manager, *, staged=None, source="", expected=None, remove=False, purge=False):
+# The upstream manager owns download, extraction, locking, installation, reload
+# and uninstall. Carry only the expected origin across its private staging call.
+_origin = ContextVar("ffa_market_source", default=None)
+_expected = ContextVar("ffa_market_update", default=None)
+
+
+def repository(native):
+    @wraps(native)
+    async def wrapped(manager, repo_url, *args, **kwargs):
+        source_key(repo_url)
+        token = _origin.set((asyncio.current_task(), repo_url))
+        try:
+            return await native(manager, repo_url, *args, **kwargs)
+        finally:
+            _origin.reset(token)
+    return wrapped
+
+
+async def update(manager, plugin, proxy, download_url, repo_url):
+    # Upstream updater.update deletes the installed directory before preflight.
+    # Its install_plugin supports replacements and first stages the same archive.
+    token = _expected.set((asyncio.current_task(), plugin.name))
+    try:
+        await manager.install_plugin(repo_url or plugin.repo, proxy=proxy, download_url=download_url)
+    finally:
+        _expected.reset(token)
+
+
+def installation(native):
+    @wraps(native)
+    async def wrapped(manager, plugin_path, ignore_version_check=False):
+        task = asyncio.current_task()
+        origin, expected = _origin.get(), _expected.get()
+        async with transaction(
+            manager, staged=plugin_path,
+            source=origin[1] if origin and origin[0] is task else "",
+            expected=expected[1] if expected and expected[0] is task else None,
+        ) as directory:
+            return await native(manager, str(directory), ignore_version_check=ignore_version_check)
+    return wrapped
+
+
+@asynccontextmanager
+async def transaction(manager, *, staged=None, source="", expected=None, remove=False, purge=False):
     instance = live_root(manager)
-    with exclusive(instance, ".plugin-lock"):
+    with exclusive(instance, ".plugin-lock"), ExitStack() as staging:
         records = inventory(instance)
         if (instance / "private/plugin-journal.json").exists():
             raise ValueError("请先恢复中断的插件事务")
@@ -136,10 +194,19 @@ async def apply(manager, *, staged=None, source="", expected=None, remove=False,
         if remove:
             name = identifier(expected)
         else:
-            directory = Path(staged)
-            candidate = await asyncio.to_thread(
-                inspect_package, directory, source, records, wheelhouse=instance / "private/plugin-wheels"
-            )
+            def preflight():
+                directory = staging.enter_context(normalized_package(Path(staged), instance / "private"))
+                return directory, inspect_package(
+                    directory, source, records, wheelhouse=instance / "private/plugin-wheels", download=True,
+                )
+
+            worker = asyncio.create_task(asyncio.to_thread(preflight))
+            try:
+                directory, candidate = await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                # A thread cannot be cancelled. Keep the private copy and lock until it stops.
+                await asyncio.gather(worker, return_exceptions=True)
+                raise
             name = candidate["name"]
             plugin_overlay.request_review(instance, candidate)
             if expected is not None and expected != name:
@@ -153,31 +220,20 @@ async def apply(manager, *, staged=None, source="", expected=None, remove=False,
             raise ValueError("不能替换宿主或发行组件")
         if name in records and candidate and records[name]["source"] != candidate["source"]:
             raise ValueError("插件来源变化，请先卸载原版本并复核授权")
-        if plugin:
-            await manager._terminate_plugin(plugin)
-        manager._cleanup_plugin_state(name)
-        plugin_wheels.deactivate(instance / "data/plugins" / name)
+        change = prepare(instance, name, candidate, native=True)
         try:
-            change = prepare(instance, name, candidate)
+            yield directory if candidate else None
             if candidate:
-                target = instance / "data/plugins" / name
-                shutil.copytree(directory, target)
-                ok, error = await manager.load(specified_dir_name=name)
                 loaded = manager.context.get_registered_star(name)
-                if (not ok or not loaded or loaded.root_dir_name != name or loaded.name != name
+                if (not loaded or loaded.root_dir_name != name or loaded.name != name
                         or (plugin and getattr(plugin, "activated", True) is False and loaded.activated)):
-                    raise ValueError(error or "插件注册失败")
-                readme = next((target / key for key in ("README.md", "readme.md") if (target / key).is_file()), None)
-                result = {"name": name, "repo": loaded.repo,
-                          "readme": readme.read_text(encoding="utf-8", errors="replace") if readme else None}
-            else:
-                result = None
-            manager.failed_plugin_dict.pop(name, None)
-            manager._rebuild_failed_plugin_info()
+                    raise ValueError("插件注册失败或启停状态不符")
+            elif (instance / "data/plugins" / name).exists():
+                raise ValueError("原生卸载未移除插件目录")
             complete(instance, change)
             if remove:
+                plugin_wheels.deactivate(instance / "data/plugins" / name)
                 plugin_overlay.forget(instance, name)
-            return result
         except BaseException:
             loaded = manager.context.get_registered_star(name)
             if loaded:
@@ -212,11 +268,7 @@ def quarantine(instance, name):
 
 
 def inspect_offline(instance, package):
-    from tempfile import TemporaryDirectory
-    fingerprint(package, staged=True)
-    with TemporaryDirectory() as parent:
-        staged = Path(parent) / "plugin"
-        shutil.copytree(package, staged)
+    with normalized_package(package, instance / "private") as staged:
         return inspect_package(staged, installed=inventory(instance), wheelhouse=instance / "private/plugin-wheels")
 
 
