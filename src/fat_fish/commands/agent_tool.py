@@ -39,7 +39,7 @@ INTENT_GUIDANCE = (
     '查看功能状态用 naturalcommand 或 websearch 的空参数，当前会话启停用 ["on"] 或 ["off"]，'
     '只有明确要求全局范围时才用 ["global"] 或 ["global","on/off"]。'
     '查询自己的角色用 role 空参数，查询群管理员用 ["list","群号"]，在当前群可省略群号。'
-    '主人明确要求把当前 QQ 群设为可信群时，调用 whitelist ["trust","add"]，由系统发出确认。'
+    '主人明确要求把当前 QQ 群设为可信群时，调用 whitelist ["trust","add"]。主人明确要求取消本群信任时调用 whitelist ["trust","remove"]，保留群白名单。由系统发出确认。'
     '指定群及账号的管理员变更用 role ["add/remove","账号","群号"] 或 ["set","账号","角色","群号"]。'
     "当前群的成员和群号不能互换；群中任免管理员优先用 moderator-add 或 moderator-remove 加目标账号。"
     "私聊只说管理员而未给群号时澄清；全局管理员必须明确要求全局权限。"

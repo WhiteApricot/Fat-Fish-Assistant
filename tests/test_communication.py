@@ -1925,6 +1925,29 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("设为可信", (await post("/confirm", target=other, mention=False))[0])
         self.assertTrue(self.runtime.permissions.conversation(member, other).trusted_room)
 
+        remove = "/whitelist trust remove"
+        self.assertIn(remove, (await post("/whitelist help"))[0])
+        private_help = (await self.event(owner, "/whitelist help")).sent[0]
+        self.assertIn(remove, private_help)
+        self.assertIn(request, private_help)
+        for actor in (member, admin):
+            self.assertIn("主人", (await post(remove, actor=actor))[0])
+        self.assertIn("QQ 私聊", (await post(f"{remove} {other.peer}"))[0])
+        self.assertIn("没有待确认", (await post("/confirm"))[0])
+        self.assertIn("/confirm", (await post("/groupmode smart", actor=member))[0])
+        self.assertIn("保留群白名单", (await post(remove))[0])
+        self.assertIn("没有待确认", (await post("/confirm", target=other))[0])
+        self.assertTrue(self.runtime.permissions.conversation(member, room).trusted_room)
+        self.assertIn("保留群白名单", (await post("/confirm"))[0])
+        self.assertEqual((True, None), self.ids.trusted_room_status(owner, room)[:2])
+        self.assertIn("管理员", (await post("/confirm", actor=member))[0])
+        self.assertIn("无权", (await post("/groupmode smart", actor=member))[0])
+        self.assertEqual("mention", self.runtime.permissions.conversation(member, room).mode)
+        self.assertIn("90 秒", (await post(f"{remove} {other.peer}", target=other, mention=False))[0])
+        self.assertIn("保留群白名单", (await post("/confirm", target=other, mention=False))[0])
+        self.assertEqual((True, None), self.ids.trusted_room_status(owner, other)[:2])
+        self.assertEqual("smart", self.runtime.permissions.conversation(member, other).mode)
+
     async def test_owner_opens_current_group_and_visitors_chat_until_blacklisted(self):
         owner, visitor = (Account(self.providers[0], subject) for subject in ("31", "ou_visitor"))
         self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))

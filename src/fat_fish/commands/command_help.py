@@ -129,7 +129,8 @@ def platform_help(private, admission, args, *, reminders, registry, global_featu
                 if platform == "qq":
                     menus["whitelist"] += (
                         ("trust list", "查看本 QQ 实例的可信群"),
-                        ("trust add|remove [群号]", "修改已授权 QQ 群的信任状态，需确认"),
+                        ("trust add [群号]", "信任已授权的 QQ 群，需确认"),
+                        ("trust remove [群号]", "仅取消信任，保留群白名单，需确认"),
                     )
     else:
         if admin:
@@ -139,6 +140,7 @@ def platform_help(private, admission, args, *, reminders, registry, global_featu
                 if platform == "qq":
                     menus["whitelist"] += (
                         ("trust add", "申请信任已授权的本群，并在本群确认。仅 @ 回复模式下，两条消息都需 @机器人"),
+                        ("trust remove", "仅取消本群信任，保留群白名单，需在本群确认。仅 @ 回复模式下，两条消息都需 @机器人"),
                     )
             if platform != "qq":
                 menus["role"] += (

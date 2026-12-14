@@ -1431,8 +1431,8 @@ class PlatformGateway:
                                       approval=command == "/confirm"):
                 return reply
         if command == "/confirm" and not args and latest and latest[1] == "room-trust":
-            target, trusted, _ = latest[2]
-            in_scope = room.kind is ChatKind.PRIVATE or (room.kind is ChatKind.GROUP and room == target and trusted)
+            target, _, _ = latest[2]
+            in_scope = room.kind is ChatKind.PRIVATE or (room.kind is ChatKind.GROUP and room == target)
             if (admission.role != Role.OWNER or event is None or isinstance(event, _ManagementEvent)
                     or room.provider.platform != "qq" or not in_scope or message.text.strip() != "/confirm"):
                 return "请由主人在发起操作的 QQ 会话直接发送 /confirm。"
@@ -1626,7 +1626,9 @@ class PlatformGateway:
                                         trusted=trusted, expected=expected)
             except PermissionError:
                 return "群准入或信任状态已变化，请重新核对。"
-            return f"已{'设为' if trusted else '取消'}可信 QQ 群：{room.peer}。"
+            if not trusted:
+                return f"已取消对 QQ 群 {room.peer} 的信任，保留群白名单。"
+            return f"已设为可信 QQ 群：{room.peer}。"
         if pending[0] == "groupmode":
             mode, *trust = pending[1]
             options = {"trust_revision": trust[0]} if trust and trust[0] is not None else {}
@@ -1736,8 +1738,9 @@ class PlatformGateway:
         if admission.role != Role.OWNER or original.provider.platform != "qq":
             return "只有主人可管理可信 QQ 群。"
         if original.kind is ChatKind.GROUP:
-            if args not in (["add"], ["add", original.peer]) or event is None:
-                return "在本群直接发送 /whitelist trust add 可申请信任本群。其他可信群操作请在 QQ 私聊处理。"
+            if (args[:1] not in (["add"], ["remove"]) or args[1:] not in ([], [original.peer])
+                    or event is None):
+                return "在本群发送 /whitelist trust add 可申请信任，/whitelist trust remove 可取消信任并保留白名单。其他群请在 QQ 私聊处理。"
             room = original
             confirmation = "在本群 @机器人并发送 /confirm" if admission.mode == "mention" else "在本群发送 /confirm"
         elif args == ["list"]:
@@ -1759,7 +1762,8 @@ class PlatformGateway:
             return "该群已经是可信群。" if trusted else "该群当前未设为可信群。"
         actor = admission.principal_id, message.sender.storage_key
         self.pending.issue(actor, original.storage_key, "room-trust", (room, trusted, (revision, room_revision)))
-        return f"请在 90 秒内{confirmation}，确认{'信任' if trusted else '取消信任'} QQ 群 {room.peer}。"
+        action = f"信任 QQ 群 {room.peer}" if trusted else f"取消信任 QQ 群 {room.peer}，保留群白名单"
+        return f"请在 90 秒内{confirmation}，确认{action}。"
 
     def _memory_reset(self, event, message, admission, words):
         if len(words) != 2 or (message.conversation.kind != ChatKind.PRIVATE and not admission.room_moderator):

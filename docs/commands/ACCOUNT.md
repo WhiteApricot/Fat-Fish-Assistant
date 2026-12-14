@@ -16,7 +16,8 @@
 1. 全局管理员在同平台私聊发 `/whitelist list` 查看授权群，`/whitelist add 群号` 后确认开通，`/whitelist remove 群号` 后确认关闭。主人也可以在目标群直接 @机器人发 `/whitelist add` 或 `/whitelist remove`，再 @机器人发 `/confirm`。不要引用消息或带附件。
 2. 本群管理员用 `/groupmode` 查模式，`/groupmode mention` 设为只在被 @ 时回复，`/groupmode smart` 允许主动插话，切换需确认。`/groupsettings` 查冷却时间，`/groupsettings cooldown 120` 让两次插话至少间隔两分钟，可填 30 至 1800 秒。
 3. 如果希望全群都能调整模式、冷却、群人格和会话开关，主人可在已授权的 QQ 群发 `/whitelist trust add` 并在群内确认。仅 @ 模式下两条都要 @机器人。**电脑功能启用时，成员也能将共享截图发到群里、在电脑主屏播放彩蛋。** 请先检查[电脑共享范围](WORK.md)。
-4. 主人也可用 QQ 私聊 `/whitelist trust add 群号` 并确认。`/whitelist trust list` 查可信群，`/whitelist trust remove 群号` 确认后撤销信任，保留普通群准入。
+4. 主人可在本群发送 `/whitelist trust remove`，再发送 `/confirm`，取消群信任并保留白名单。可在命令末尾加本群群号。仅 @ 模式下两条都要 @机器人。撤销后普通成员不能再调整群模式，已设置的模式保持不变。`/whitelist remove` 会撤销整个群的准入。
+5. 主人也可用 QQ 私聊 `/whitelist trust add 群号` 并确认。`/whitelist trust list` 查可信群，`/whitelist trust remove 群号` 确认后撤销信任，保留普通群准入。
 
 ## 管理成员
 
