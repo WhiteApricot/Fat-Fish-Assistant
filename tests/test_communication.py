@@ -155,6 +155,57 @@ def create_test_provider(address, bot, context, config):
     return provider
 
 
+class MemoryRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from fat_fish.memory.gateway_runtime import GatewayMemory
+        self.bridge = GatewayMemory(SimpleNamespace(path=Path("gateway.json")))
+        self.bridge.options = Mock(return_value={"enabled": True})
+        self.bridge._turn = Mock(return_value=(Mock(), Mock(), lambda: True))
+        self.bridge.scope = Mock(return_value=SimpleNamespace(kind="private"))
+        self.runtime = AsyncMock(ready=True)
+        self.runtime.enabled.return_value = True
+        self.factory = self.enterContext(patch("fat_fish.memory.gateway_runtime.MemoryRuntime",
+                                               return_value=self.runtime))
+        self.addAsyncCleanup(self.bridge.close)
+
+    async def status(self):
+        return await self.bridge.command(None, Mock(), Mock(), ["memory", "status"])
+
+    async def test_command_retries_once_after_backoff(self):
+        self.runtime.start.side_effect = [ConnectionError(), None]
+        await self.bridge.start()
+        self.assertIn("不可用", await self.status())
+        self.factory.assert_called_once()
+        self.bridge._retry_at = 0
+        results = await asyncio.gather(self.status(), self.status())
+        self.assertEqual(results, ["长期记忆已开启。"] * 2)
+        self.assertEqual(self.factory.call_count, 2)
+        self.runtime.close.assert_awaited_once()
+
+    async def test_close_cancels_background_recovery(self):
+        self.runtime.start.side_effect = ConnectionError()
+        await self.bridge.start()
+        self.bridge._retry_at = 0
+        self.runtime.start.side_effect = asyncio.Event().wait
+        event = Mock()
+        event.get_extra.return_value = None
+        request = SimpleNamespace(system_prompt="")
+        await self.bridge.augment(event, request)
+        self.assertIn("长期记忆不可用或已暂停", request.system_prompt)
+        await asyncio.sleep(0)
+        self.assertEqual(self.factory.call_count, 2)
+        await self.bridge.close()
+        self.assertIn("不可用", await self.status())
+        self.assertEqual(self.factory.call_count, 2)
+        self.assertEqual(self.runtime.close.await_count, 2)
+
+    async def test_disabled_configuration_stays_idle(self):
+        self.bridge.options.return_value = {}
+        await self.bridge.start()
+        self.assertIn("不可用", await self.status())
+        self.factory.assert_not_called()
+
+
 class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         tmp = tempfile.TemporaryDirectory()

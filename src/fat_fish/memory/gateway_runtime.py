@@ -105,6 +105,9 @@ class GatewayMemory:
         self.gateway = gateway
         self.runtime = None
         self.settings = {}
+        self._startup = None
+        self._retry_at = None
+        self._closed = False
 
     def options(self):
         path = self.gateway.path.with_name(MEMORY_CONFIG)
@@ -116,14 +119,32 @@ class GatewayMemory:
             return {}
         return settings
 
+    def _schedule_start(self, *, initial=False):
+        if self._closed or self.runtime is not None:
+            return None
+        if self._startup is not None and not self._startup.done():
+            return self._startup
+        if self._retry_at is None:
+            if not initial:
+                return None
+        elif time.monotonic() < self._retry_at:
+            return None
+        self._startup = asyncio.create_task(self._initialize())
+        return self._startup
+
     async def start(self):
-        if self.runtime is not None:
-            return
+        task = self._schedule_start(initial=True)
+        if task is not None:
+            await task
+
+    async def _initialize(self):
+        self._retry_at = None
         candidate = None
         try:
             settings = self.options()
             if not settings:
                 return
+            self._retry_at = 0.0
             from fat_fish.memory.living_memory_adapter import open_living_memory
 
             root = self.gateway.path.with_name(MEMORY_DIRECTORY)
@@ -139,10 +160,11 @@ class GatewayMemory:
             )
             self.settings = settings
             await candidate.start()
-            if not candidate.ready:
+            if self._closed or not candidate.ready:
                 await candidate.close()
                 return
             self.runtime = candidate
+            self._retry_at = None
             logger.info("FFA LivingMemory ready")
         except asyncio.CancelledError:
             if candidate is not None:
@@ -152,8 +174,15 @@ class GatewayMemory:
             logger.warning("FFA memory unavailable (%s)", type(exc).__name__)
             if candidate is not None:
                 await candidate.close()
+        finally:
+            if self._retry_at is not None:
+                self._retry_at = time.monotonic() + 5
 
     async def close(self):
+        self._closed = True
+        if self._startup is not None and not self._startup.done():
+            self._startup.cancel()
+            await asyncio.gather(self._startup, return_exceptions=True)
         runtime, self.runtime = self.runtime, None
         if runtime is not None:
             await runtime.close()
@@ -503,6 +532,8 @@ class GatewayMemory:
             message, admission, allowed = self._turn(event)
             if not await asyncio.to_thread(allowed):
                 return
+            if runtime is None:
+                self._schedule_start()
             scope = self.scope(message.conversation, admission.principal_id)
             event.set_extra("_ffa_memory_request", request)
             prompt = request.system_prompt or ""
@@ -628,6 +659,9 @@ class GatewayMemory:
         return True
 
     async def command(self, event, message, admission, words):
+        task = self._schedule_start()
+        if task is not None:
+            await asyncio.shield(task)
         runtime = self.runtime
         if runtime is None:
             return "长期记忆当前不可用。"
