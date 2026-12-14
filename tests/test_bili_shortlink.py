@@ -10,6 +10,18 @@ from fat_fish.integrations import bili_shortlink, web_search
 
 
 class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
+    def test_share_domain_is_claimed_before_generic_web_and_validated(self):
+        url = "https://bili2233.cn/Example"
+        self.assertEqual(bili_shortlink.canonical_shortlink(url + "/?tracking=1#share"), url)
+        route = web_search.platform_read_gateway().route(url, public_only=True)
+        self.assertEqual(route.platform, "bilibili")
+        self.assertIsNone(route.reference)
+        for invalid in ("http://bili2233.cn/First", "https://user@bili2233.cn/First",
+                        "https://bili2233.cn:8080/First", "https://bili2233.cn/a/b",
+                        "https://bili2233.cn.invalid/First"):
+            self.assertIsNone(bili_shortlink.canonical_shortlink(invalid))
+        self.assertFalse(web_search.bilibili_read.claims("https://bili2233.cn.invalid/First"))
+
     async def test_expansion_keeps_credentials_and_destination_out_of_transport(self):
         resolver = SimpleNamespace(close=AsyncMock())
         calls = []
@@ -95,6 +107,7 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
         module.FunctionTool = FunctionTool
         module.ToolSet = list
         short = "https://b23.tv/First"
+        shared = "https://bili2233.cn/First"
         canonical = "https://www.bilibili.com/opus/123"
         evidence = json.dumps({
             "source": {"url": canonical}, "status": "partial", "text": "", "metadata": {},
@@ -102,6 +115,7 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
         direct = "https://www.bilibili.com/video/BV1K3s66sEaw"
         for mode, text in (
             ("accepted", f"请阅读 {short}"),
+            ("shared", f"【示例标题-哔哩哔哩】 {shared}\n请阅读"),
             ("revoked", f"请阅读 {short}"),
             ("unresolved", f"请阅读 {short}"),
             ("coalesced", f"{direct}\n这是个啥啊"),
@@ -115,7 +129,7 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
             request = SimpleNamespace(func_tool=None, system_prompt="")
 
             async def expand(url, allowed):
-                self.assertEqual(url, short)
+                self.assertEqual(url, shared if mode == "shared" else short)
                 self.assertTrue(allowed())
                 if mode == "revoked":
                     state["_ffa_reply_superseded"] = True
@@ -130,8 +144,8 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
                 tool = web_search.offer_search(event, request, {}, may_search=lambda: True, resolved_key="fixture")
                 await web_search.read_requested_page(event, request, tool)
                 generic_web.assert_not_called()
-            if mode in {"accepted", "coalesced", "explicit"}:
-                target = canonical if mode == "accepted" else direct
+            if mode in {"accepted", "shared", "coalesced", "explicit"}:
+                target = canonical if mode in {"accepted", "shared"} else direct
                 read.assert_awaited_once_with(bili_shortlink.resolve(target), include_comments=False,
                                               owner_dynamic=False, public_only=True)
             elif mode in {"revoked", "unresolved"}:

@@ -28,6 +28,7 @@ from fat_fish.external_platform.tool_scratch import tool_scratch
 
 
 READ_CAPABILITIES = frozenset({ReadCapability.PUBLIC, ReadCapability.ACCOUNT})
+SHORT_HOSTS = frozenset({"b23.tv", "bili2233.cn"})
 MAX_PUBLIC_SUBTITLE_PART_SECONDS = 300
 MAX_PUBLIC_SUBTITLE_TOTAL_SECONDS = 900
 MAX_PUBLIC_SUBTITLE_PARTS = 4
@@ -80,7 +81,8 @@ def resolve(url):
 
 def claims(url):
     try:
-        return urlsplit(url).hostname in {"bilibili.com", "www.bilibili.com", "b23.tv", "m.bilibili.com", "t.bilibili.com"}
+        return urlsplit(url).hostname in {"bilibili.com", "www.bilibili.com", "m.bilibili.com", "t.bilibili.com",
+                                         *SHORT_HOSTS}
     except ValueError:
         return False
 

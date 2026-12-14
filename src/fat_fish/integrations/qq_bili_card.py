@@ -79,11 +79,15 @@ class RecentCardReads:
 def _public_url(value):
     if not isinstance(value, str) or len(value) > 2048:
         return None
+    from fat_fish.integrations.bili_shortlink import canonical_shortlink
+
+    if short := canonical_shortlink(value):
+        return short
     try:
         url = urlsplit(value)
         if url.scheme not in {"http", "https"} or url.username or url.password or url.port:
             return None
-        if url.hostname == "b23.tv" and _SHORT.fullmatch(url.path):
+        if url.scheme == "http" and url.hostname == "b23.tv" and _SHORT.fullmatch(url.path):
             return "https://b23.tv" + url.path.rstrip("/")
     except ValueError:
         return None

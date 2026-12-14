@@ -93,6 +93,29 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await resolve_quote_thread(event, reply), ("", []))
                 event.bot.call_action.assert_awaited_once_with("get_msg", message_id=-42)
 
+    async def test_qq_miniapp_shortlink_is_normalized_before_chat_merge(self):
+        from astrbot.api.message_components import Json
+        from fat_fish.integrations.qq_bili_card import card_link
+
+        def raw(url):
+            payload = {"meta": {"detail_1": {"url": "https://example.test/mini", "qqdocurl": url}}}
+            return {"message": [{"type": "json", "data": {"data": json.dumps(payload)}}]}
+
+        for invalid in ("https://bili2233.cn.evil.test/Ab123", "https://bili2233.cn@evil.test/Ab123",
+                        "http://bili2233.cn/Ab123", "https://bili2233.cn/Ab123/extra"):
+            self.assertIsNone(card_link(raw(invalid)))
+        link = "https://bili2233.cn/Ab123"
+        envelope = raw(link + "?share_source=qq&tracking=unused")
+        native = Json(data=envelope["message"][0]["data"]["data"])
+        card = NativeEvent(platform="aiocqhttp", text="[QQ小程序]", parts=[native], raw=envelope)
+        message = convert(card)
+        self.assertEqual(card.get_extra("_ffa_qq_bili_card_link"), link)
+        self.assertIsInstance(card.parts[0], Plain)
+        self.assertNotIn("tracking", message.text)
+        card.parts.append(Plain("说说这段视频"))
+        await prepare_media(card, lambda: True)
+        self.assertEqual([item.text for item in card.parts], [link, "说说这段视频"])
+
     async def test_qq_quote_reuses_only_authorized_original_bili_card(self):
         from fat_fish.adapters.onebot_communication import OneBotCommunication
         from fat_fish.core.identity import Role
