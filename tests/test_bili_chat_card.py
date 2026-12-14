@@ -6,6 +6,26 @@ from fat_fish.integrations.bili_chat_card import card_text, DeepSeekChatBot, Dee
 
 
 class BiliChatCardTests(unittest.IsolatedAsyncioTestCase):
+    def test_partial_video_requires_bound_safe_description_or_interaction(self):
+        from fat_fish.integrations import bilibili_read
+        from fat_fish.integrations.bili_chat_card import partial_video_material
+
+        ref = bilibili_read.resolve("https://www.bilibili.com/video/BV1FAke00000")
+        base = {"status": "partial", "authentication": "anonymous",
+                "source": {"kind": "video", "url": ref.url, "native_id": ref.native_id},
+                "metadata": {"title": "只有标题不够", "aid": "9", "first_cid": "16"}}
+        sample = {"status": "sampled", "authentication": "anonymous", "comment_target": {"oid": "9", "type": 1},
+                  "items": [{"id": "1", "text": "第一次见到这种修书手法"}, {"id": "2", "text": "password: secret"}]}
+        self.assertEqual(partial_video_material(ref, dict(base, comments=sample)), {"评论样本": ["第一次见到这种修书手法"]})
+        for change in ({}, {"description": "暂无简介。"}, {"description": "https://example.com/"},
+                       {"description": "我女儿的私人情况"}, {"description": "提交的简介", "source": {}},
+                       {"description": "可用的简介内容", "authentication": "unknown"},
+                       {"comments": dict(sample, authentication="verified_bot")},
+                       {"comments": dict(sample, comment_target={"oid": "8", "type": 1})},
+                       {"danmaku": dict(sample, cid="17")}, {"comments": dict(sample, status="blocked")}):
+            with self.subTest(change=change):
+                self.assertEqual(partial_video_material(ref, {**base, **change}), {})
+
     async def test_summary_uses_verified_body_beyond_the_excerpt(self):
         body = "出门时晴天。午后突然下雨，最后改去图书馆看书。"
         data = {"choices": [{"finish_reason": "stop", "message": {

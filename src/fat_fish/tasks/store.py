@@ -950,6 +950,8 @@ class TaskStore:
         if account_current is not None and not account_current(seed):
             return {"state": "expired", "result": {"reason": "platform_account_changed"}}
         scope = {"purpose": "exploration"} if "exploration" in seed else {}
+        if seed.get("slash_notice") is True:
+            scope["slash_notice"] = True
         if row["state"] in {"leased", "cancelling"} and row["lease_until"] <= now:
             return {**scope, "state": row["state"], "result": {"reason": "waiting_for_verified_teardown"}}
         return {**scope, "state": row["state"], "result": json.loads(row["result"]) if row["result"] else None}

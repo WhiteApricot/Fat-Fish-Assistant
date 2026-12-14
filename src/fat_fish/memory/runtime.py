@@ -127,6 +127,7 @@ class SourceEvent:
     delivery_ref: str | None = None
     authorization_ref: str | None = None
     card: ContentCard | None = None
+    preserve_card_scopes: tuple[str, ...] = ()
 
 
 _SCHEMA = """
@@ -374,6 +375,14 @@ class MemoryRuntime:
             operation = _key(scope, event.event_id, self.cutover_at)
             if event.card is not None:
                 card = event.card
+                # Check inside the same write transaction, including an in-flight full read.
+                if event.preserve_card_scopes and db.execute("""
+                    SELECT 1 FROM content_card c JOIN job j USING(operation)
+                    LEFT JOIN publication p USING(operation)
+                    WHERE c.url=? AND c.scope IN (SELECT value FROM json_each(?))
+                    AND (p.visible=1 OR j.state IN ('pending','applying','receipt')) LIMIT 1
+                """, (card.url, json.dumps(event.preserve_card_scopes))).fetchone():
+                    return "duplicate"
                 card_id = _key(scope, "web", card.url, self.cutover_at)
                 excerpts = json.dumps(card.excerpts, ensure_ascii=False)
                 provenance = json.dumps(card.provenance, ensure_ascii=False, sort_keys=True) if card.provenance else None

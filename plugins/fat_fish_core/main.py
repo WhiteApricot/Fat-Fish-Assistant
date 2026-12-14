@@ -315,9 +315,9 @@ class FatFishGuard(Star):
         key = await session_application_key(self.context, event.unified_msg_origin, settings) if enabled else ""
         on_read = None
         if self.memory_bridge.settings.get("content_cards") is True:
-            async def on_read(url, title, summary, excerpts, verify, *, private_only=False, shareable=False):
+            async def on_read(url, title, summary, excerpts, verify, *, private_only=False, shareable=False, partial=False):
                 await self.memory_bridge.read_completed(event, url, title, summary, excerpts, verify,
-                                                        private_only=private_only, shareable=shareable)
+                                                        private_only=private_only, shareable=shareable, partial=partial)
 
         if enabled:
             await prepare_bili_video_intent(self.context, event, request)

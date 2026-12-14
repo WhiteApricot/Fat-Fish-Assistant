@@ -978,12 +978,14 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
                     logger.info("FFA video account_allowed=%s intent=%s auth=%s cues=%d",
                                 bool(account), intent, track.get("authentication", payload.get("authentication")),
                                 len(track.get("sample") or []))
-                    if (account and on_read and allowed() and part_number == 1
-                            and (explicit_read or (follows_card and intent in {"read", "content"}))):
-                        from .bili_chat_card import account_track_text, card_text
+                    capture_video = (on_read and part_number == 1
+                                     and (explicit_read or (follows_card and intent in {"read", "content"})))
 
-                        def still_private():
-                            return allowed() and account == os.getenv("FFA_BILI_BOT_UID")
+                    def still_private():
+                        return allowed() and account == os.getenv("FFA_BILI_BOT_UID")
+
+                    if account and capture_video and allowed():
+                        from .bili_chat_card import account_track_text, card_text
 
                         try:
                             transcript = account_track_text(reference, payload)
@@ -998,6 +1000,35 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
                                                   private_only=True)
                         except Exception as exc:
                             logger.warning("FFA private subtitle receipt failed (%s)", type(exc).__name__)
+                    if (capture_video and allowed() and payload.get("status") == "partial"
+                            and not _has_bili_subtitle_evidence(payload)):
+                        from .bili_chat_card import card_text, partial_video_material
+                        from fat_fish.memory.experience import sensitive_information
+
+                        try:
+                            for document in (public_video_metadata, payload):
+                                if not document:
+                                    continue
+                                private = document.get("authentication") == "verified_bot"
+                                if private and not account:
+                                    continue
+                                material = partial_video_material(reference, document)
+                                if not material:
+                                    continue
+                                verify = still_private if private else allowed
+                                title = document.get("metadata", {}).get("title")
+                                if not isinstance(title, str) or not title.strip() or sensitive_information(title):
+                                    title = "B 站视频"
+                                summary, _ = await card_text(
+                                    json.dumps(material, ensure_ascii=False), video=True, key=key,
+                                    allowed=verify, partial_basis="、".join(material),
+                                )
+                                if summary and verify():
+                                    options = {"private_only": True} if private else {}
+                                    await on_read(reference.url, title[:80], summary, (), verify, partial=True, **options)
+                                break
+                        except Exception as exc:
+                            logger.warning("FFA partial video receipt failed (%s)", type(exc).__name__)
                 body = payload.get("text")
                 if (route.platform == "bilibili" and on_read is not None and explicit_read and allowed()
                         and reference.kind == "dynamic" and payload.get("status") == "complete"

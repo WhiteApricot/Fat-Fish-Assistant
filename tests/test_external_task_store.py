@@ -1434,7 +1434,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
             read.assert_not_awaited()
             feed.assert_not_awaited()
 
-    async def test_exploration_without_subtitles_summarizes_public_context_without_creating_card(self):
+    async def test_exploration_without_subtitles_creates_partial_card_without_engagement(self):
         import json
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch
@@ -1493,7 +1493,8 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(comment_sample.await_args.kwargs["expanded"])
         self.assertTrue(danmaku_sample.await_args.kwargs["expanded"])
         self.assertEqual(frames.await_args.kwargs["public_workspace"].name, "ffa-public-exploration")
-        memory.assert_not_awaited()
+        memory.assert_awaited_once()
+        self.assertEqual(result["experience"], "accepted")
         write_interaction.submit.assert_not_awaited()
 
     async def test_exploration_stops_probing_on_platform_restriction_or_revocation(self):
@@ -1661,17 +1662,13 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                 tasks._learn_from_reading = AsyncMock()
                 task = tasks.submit_exploration(event, "owner", url, deliver_on_complete=enabled)
                 expected = enabled and eligible
-                for _ in range(2 + 2 * expected + (coverage == "complete")):
+                for _ in range(3 + 2 * expected):
                     self.assertTrue(await tasks.scheduler.executor.run_once())
                 result = tasks.status(event, "owner", task)["result"]
                 self.assertEqual(result["status"], coverage)
                 self.assertEqual(model.summarize.call_args.kwargs.get("assess_recommendation", False), enabled)
-                if coverage == "complete":
-                    self.assertEqual(result["experience"], "accepted")
-                    memory.assert_awaited_once()
-                else:
-                    self.assertNotIn("experience", result)
-                    memory.assert_not_awaited()
+                self.assertEqual(result["experience"], "accepted")
+                memory.assert_awaited_once()
                 if expected:
                     draft.assert_awaited_once()
                     offer.assert_called_once()
@@ -1839,7 +1836,7 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(track.await_count, 1)
                     restarted = OwnerReadTasks(path, lambda: runtime, lambda: config, summarizer=model,
                                                memory_handoff=memory)
-                    for _ in range({"all": 4, "missing": 6, "stale": 2, "cooldown": 2}[case]):
+                    for _ in range({"all": 4, "missing": 7, "stale": 2, "cooldown": 2}[case]):
                         self.assertTrue(await restarted.scheduler.executor.run_once())
                     result = restarted.status(event, "owner", task)["result"]
                 self.assertEqual([call.args[1]["cid"] for call in track.await_args_list], ["21", "22"])
@@ -1848,7 +1845,11 @@ class OwnerReadTaskTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result["experience"], "accepted")
                     self.assertIn("P2：\nsecond subtitle", result["text"])
                 else:
-                    memory.assert_not_awaited()
+                    if case == "missing":
+                        memory.assert_awaited_once()
+                        self.assertEqual(result["experience"], "accepted")
+                    else:
+                        memory.assert_not_awaited()
                     if case == "stale":
                         model.summarize.assert_not_awaited()
                         self.assertEqual(result["subtitle_read"], "source_unverified")

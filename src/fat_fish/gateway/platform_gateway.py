@@ -571,6 +571,7 @@ class PlatformGateway:
                         from fat_fish.external_platform.bili_search import RETRYABLE_SEARCH_ERRORS
 
                         result = status.get("result") or {}
+                        slash_notice = status.get("slash_notice") is True or message.text.lstrip().startswith("/")
                         if result.get("error") in RETRYABLE_SEARCH_ERRORS:
                             latest = await asyncio.to_thread(tasks.latest_discovery, message, principal)
                             if latest and latest["id"] == task_id:
@@ -600,9 +601,14 @@ class PlatformGateway:
                             )
                         else:
                             text = self._format_bili_discovery(status)
-                            reading_result = (status.get("purpose") == "exploration"
-                                              and result.get("status") in {"complete", "partial", "batch_complete"})
-                            body = text if reading_result or result.get("purpose") == "chat_media" else system_text(text)
+                            reading_result = (status["state"] == "succeeded" and status.get("purpose") == "exploration"
+                                              and result.get("status") in {"complete", "partial", "batch_complete"}
+                                              and not slash_notice)
+                            if reading_result or result.get("purpose") == "chat_media":
+                                body = text
+                            else:
+                                # Daily mode strips SystemText at the transport boundary.
+                                body = str(system_text(text)) if slash_notice else system_text(text)
                             delivered = await runtime.send(message.sender, target, Outgoing(body),
                                                            operation, recheck=allowed)
                         if delivered:

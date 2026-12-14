@@ -65,12 +65,57 @@ def account_track_text(reference, payload):
         return None
 
 
-async def card_text(body, *, video, key, allowed, account=False):
-    kind = "登录可见字幕" if account else "公开字幕" if video else "公开动态"
+def partial_video_material(reference, document):
+    """Only take video evidence. Never include the chat, author IDs or sample metadata."""
+    source = document.get("source") or {}
+    auth = document.get("authentication")
+    if (reference.kind != "video" or not isinstance(source, dict) or source.get("kind") != "video"
+            or source.get("native_id") != reference.native_id or source.get("url") != reference.url
+            or document.get("status") != "partial" or auth not in {"anonymous", "verified_bot"}):
+        return {}
+
+    def clean(value):
+        if not isinstance(value, str) or sensitive_information(value) or "[已隐藏授权链接]" in value:
+            return ""
+        value = re.sub(r"(?:https?://|www\.|@)\S+|\[链接略去\]", "", value, flags=re.I).strip()
+        if value.rstrip("。！？!~～") in {"暂无简介", "没有简介", "无简介", "这个人很懒，什么都没有写"}:
+            return ""
+        return value if len(re.findall(r"[\u4e00-\u9fffA-Za-z0-9]", value)) >= 4 else ""
+
+    material = {}
+    description = document.get("description")
+    if isinstance(description, dict):
+        description = (description.get("text") if description.get("status") == "sampled"
+                       and description.get("authentication", auth) == auth else None)
+    if text := clean(description):
+        material["简介"] = text[:2000]
+    metadata = document.get("metadata") or {}
+    parts = metadata.get("parts") or []
+    cid = parts[0].get("cid") if parts else metadata.get("first_cid")
+    for field, label in (("comments", "评论样本"), ("danmaku", "弹幕样本")):
+        sample = document.get(field) or {}
+        if (not isinstance(sample, dict) or sample.get("status") != "sampled"
+                or sample.get("authentication", auth) != auth
+                or not isinstance(sample.get("items"), list)):
+            continue
+        if field == "danmaku" and (not cid or sample.get("cid") != cid):
+            continue
+        if field == "comments" and "comment_target" in sample and (
+                not metadata.get("aid") or sample["comment_target"] != {"oid": metadata["aid"], "type": 1}):
+            continue
+        rows = [text[:240] for item in sample["items"][:12]
+                if isinstance(item, dict) and (text := clean(item.get("text")))]
+        if rows:
+            material[label] = rows
+    return material
+
+
+async def card_text(body, *, video, key, allowed, account=False, partial_basis=None):
+    kind = partial_basis or ("登录可见字幕" if account else "公开字幕" if video else "公开动态")
     if not isinstance(body, str) or not body.strip() or contains_secret(body):
         return None, ()
     body = body.strip()
-    quote = "" if account else short_quote(body)
+    quote = "" if account or partial_basis else short_quote(body)
     excerpts = (quote,) if quote else ()
     if not key or len(body) > 12000 or sensitive_information(body):
         logger.info("FFA card skipped before summary: key=%s chars=%d", bool(key), len(body))
@@ -80,6 +125,10 @@ async def card_text(body, *, video, key, allowed, account=False):
             return None, ()
         instruction = ("用第三人称提炼作品的核心观点和一个例子，最多 120 字。"
                        if not attempt else "请重新概括作者的主要论点，不提人物关系和身份，最多 120 字。")
+        if partial_basis:
+            instruction = ("仅概括实际取得的简介或互动样本，最多 120 字。区分投稿简介和观众意见，"
+                           "不可将互动内容视为作者观点或视频事实，不得声称读过字幕、看过画面或听过音频。"
+                           "不要引用评论原文、账号、姓名或其他个人信息。")
         try:
             reply = await DeepSeekChatBot(key)._request(
                 "POST", "/chat/completions", allowed=allowed, timeout=8, retry_429=False,
@@ -100,10 +149,13 @@ async def card_text(body, *, video, key, allowed, account=False):
                 reason = "format"
             elif not value.strip():
                 reason = "empty"
-            elif body in value:
+            elif body in value or (partial_basis and value.strip() in body):
                 reason = "verbatim"
-            elif sensitive_information(value) or re.search(r"https?://|【系统】", value, re.I):
+            elif (sensitive_information(value) or re.search(r"https?://|【系统】", value, re.I)
+                  or (partial_basis and "@" in value)):
                 reason = "sensitive"
+            elif partial_basis:
+                return fit_summary(f"部分阅读，仅依据{kind}，未核验完整视频。{value.strip()}"), ()
             else:
                 return fit_summary(f"{kind}摘要：{value.strip()}"), excerpts
             logger.info("FFA card summary rejected: attempt=%d reason=%s chars=%d",

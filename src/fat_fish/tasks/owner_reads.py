@@ -763,6 +763,9 @@ class OwnerReadTasks:
                 yield task, message, principal
 
     def _enqueue(self, message, principal, target, *, priority=2, discovery_origin=None, **options):
+        if discovery_origin is not None and message.text.lstrip().startswith("/"):
+            # Recovery reconstructs the event without its original message text.
+            options["slash_notice"] = True
         return self.store.submit(
             self.namespace(message, principal), message.event_id,
             {"room": message.conversation.storage_key, "sender": message.sender.subject,

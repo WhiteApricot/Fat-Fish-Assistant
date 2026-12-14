@@ -537,6 +537,26 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
                 (_, _, saved), = await self.bridge.recommend_read_experiences(
                     "42", ("受限素材",), shared_readings=True)
                 self.assertIn("视频讲解。" * 35, saved.synopsis)
+                partial = dict(doc, status="partial", reading_mode="public_context_sample",
+                               description="模组的测试版本", text="", summary={
+                                   "status": "generated", "text": "内容概括：作者发布了测试版整合包。"})
+                self.assertEqual(await self.bridge.exploration_completed(
+                    message, "principal", "weaker", partial, allowed), "duplicate")
+                partial["source"] = dict(doc["source"], native_id="BV1WUCkzQEv9",
+                                         url="https://www.bilibili.com/video/BV1WUCkzQEv9")
+                self.assertEqual(await self.bridge.exploration_completed(
+                    message, "principal", "empty", dict(partial, description=""), allowed), "insufficient_evidence")
+                self.assertEqual(await self.bridge.exploration_completed(
+                    message, "principal", "partial", partial, allowed), "accepted")
+                for _ in range(100):
+                    found = await runtime.recall("BV1WUCkzQEv9", (user,), require_keywords=True,
+                                                 reading_scopes=self.bridge.reading_scopes(user))
+                    if found:
+                        break
+                    await asyncio.sleep(.02)
+                self.assertEqual(len(found), 1)
+                self.assertIn("部分阅读", found[0].text)
+                self.assertIn("测试版整合包", found[0].text)
                 self.assertEqual(await runtime.recall("受限素材", (user,), require_keywords=True), [])
                 current.role = Role.MEMBER
                 self.assertFalse(await runtime.evidence_active(limited))

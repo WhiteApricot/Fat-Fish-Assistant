@@ -238,6 +238,27 @@ class TimedRecommendationTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(draft.encode("utf-16-le")), 250)
         self.assertLess(len((draft + "\n" + self.target).encode("utf-16-le")), 600)
 
+    async def test_expired_delivery_preserves_reading_without_drafting_or_sending(self):
+        from fat_fish.tasks.bili_exploration import summarize_or_recommend
+        from fat_fish.gateway.bili_results import format_bili_discovery
+
+        self.configure("here")
+        self.now += 3 * 86400
+        lease = SimpleNamespace(payload={"principal": self.recipient, "exploration": {
+            "kind": "owner", "deliver_on_complete": True, "bot": "42"}})
+        writer = SimpleNamespace(suggest_recommendation=AsyncMock())
+        self.tasks.memory_handoff = AsyncMock()
+        evidence = dict(self.partial_candidate(), reading_mode="public_context_sample",
+                        summary={"status": "generated", "text": "内容概括：作者介绍了动画。"})
+        step = await summarize_or_recommend(self.tasks, lease, self.source, None,
+            {"recommendation_evidence": evidence}, AsyncMock(return_value=True), writer)
+        result = step.document["experience_evidence"]
+        self.assertEqual(result["recommendation_skipped"], "expired")
+        text = format_bili_discovery({"state": "succeeded", "purpose": "exploration", "result": result})
+        self.assertIn("推荐计划已到期", text)
+        writer.suggest_recommendation.assert_not_awaited()
+        self.runtime.send.assert_not_awaited()
+
     async def test_private_persona_draft_is_fenced_by_exact_private_delivery_plan(self):
         public_dispatch = AsyncMock(return_value="submitted")
         service = self.configure("here", dispatch=public_dispatch)

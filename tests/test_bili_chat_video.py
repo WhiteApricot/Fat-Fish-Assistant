@@ -467,6 +467,52 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(read_meta.await_count, 2)
             self.assertTrue(all(call.kwargs == {"public_only": True} for call in read_meta.await_args_list))
 
+    async def test_partial_video_card_only_uses_verified_material_on_explicit_read(self):
+        from fat_fish.integrations.bili_chat_card import DeepSeekChatBot
+
+        module = ModuleType("astrbot.core.agent.tool")
+        module.FunctionTool, module.ToolSet = SimpleNamespace, list
+        public = dict(PUBLIC_META, authentication="anonymous", description="这段视频介绍了修复古书的工序。")
+        bot = dict(PUBLIC_META, authentication="verified_bot", danmaku={
+            "status": "sampled", "cid": "16", "items": [
+                {"text": "修书的工序好细致", "author": "隐藏账号"}, {"text": "我女儿的情况"},
+            ],
+        })
+        reply = {"choices": [{"finish_reason": "stop", "message": {
+            "content": json.dumps({"summary": "围绕古书修复展开。"})}}]}
+        for intent, overview, basis in (
+            ("content", public, "简介"), ("read", dict(public, description="-"), "弹幕样本"),
+            ("chat", public, None), ("evidence", public, None),
+        ):
+            with self.subTest(intent=intent, basis=basis):
+                text = f"帮我看看这个视频 {TARGET} 私聊代号松果"
+                source = SimpleNamespace(text=text, conversation=SimpleNamespace(storage_key="qq", kind=ChatKind.PRIVATE))
+                state = {"_ffa_message_event": source, "_ffa_platform_admission": SimpleNamespace(
+                    principal_id="owner", role=Role.OWNER), "_ffa_bili_video_intent": (intent, frozenset(), False)}
+                event = SimpleNamespace(message_str=text, get_extra=state.get, set_extra=state.__setitem__)
+                request = SimpleNamespace(func_tool=None, system_prompt="")
+                receipt = AsyncMock()
+                with patch.dict(sys.modules, {module.__name__: module}), patch.dict(os.environ, FFA_BILI_BOT_UID="42"), \
+                        patch.object(web_search, "bind_native_tool"), patch.object(
+                            bilibili_read, "read_target", side_effect=[json.dumps(overview), json.dumps(bot)]
+                        ), patch.object(DeepSeekChatBot, "_request", return_value=reply) as summarizer:
+                    tool = web_search.offer_search(event, request, {}, may_search=lambda: True,
+                                                   resolved_key="fixture", on_read=receipt)
+                    await web_search.read_requested_page(event, request, tool)
+                if not basis:
+                    receipt.assert_not_awaited()
+                    summarizer.assert_not_awaited()
+                    continue
+                receipt.assert_awaited_once()
+                self.assertEqual(receipt.await_args.args[0], TARGET)
+                self.assertIn(f"部分阅读，仅依据{basis}，未核验完整视频。", receipt.await_args.args[2])
+                self.assertEqual(receipt.await_args.args[3], ())
+                self.assertTrue(receipt.await_args.kwargs["partial"])
+                self.assertEqual(bool(receipt.await_args.kwargs.get("private_only")), basis == "弹幕样本")
+                prompt = str(summarizer.await_args.kwargs["json_body"])
+                for secret in ("松果", "隐藏账号", "我女儿"):
+                    self.assertNotIn(secret, prompt)
+
     async def test_explicit_read_passes_verified_bot_failure_without_discarding_public_metadata(self):
         class FunctionTool:
             def __init__(self, name, **options):

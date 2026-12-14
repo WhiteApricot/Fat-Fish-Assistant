@@ -415,7 +415,8 @@ class GatewayMemory:
         if runtime is None or self.settings.get("content_cards") is not True or not bot:
             return "disabled"
         auth = result.get("authentication")
-        if (result.get("origin") != "bot_exploration" or result.get("status") != "complete"
+        partial = result.get("status") == "partial"
+        if (result.get("origin") != "bot_exploration" or result.get("status") not in {"complete", "partial"}
                 or auth not in ("anonymous", "verified_bot")):
             return "insufficient_evidence"
         metadata, source = result.get("metadata", {}), result.get("source", {})
@@ -426,7 +427,14 @@ class GatewayMemory:
         mode = result.get("reading_mode")
         visual = not private and mode == "public_visual_main" and _short_visual_main(result)
         summary_doc = result.get("summary")
-        if reference.kind == "video" and ((not visual and mode != ("account_subtitles" if private else "public_subtitles"))
+        if partial:
+            if (reference.kind != "video" or mode != ("account_subtitles" if private else "public_context_sample")
+                    or not _card_synopsis(summary_doc) or not any((
+                        str(result.get("description") or "").strip(), str(result.get("text") or "").strip(),
+                        (result.get("comments") or {}).get("items"), (result.get("danmaku") or {}).get("items"),
+                        (result.get("vision") or {}).get("observations")))):
+                return "insufficient_evidence"
+        elif reference.kind == "video" and ((not visual and mode != ("account_subtitles" if private else "public_subtitles"))
                 or not isinstance(summary_doc, dict) or summary_doc.get("status") != "generated"):
             return "insufficient_evidence"
         if not await authorize():
@@ -434,7 +442,7 @@ class GatewayMemory:
         origin = self.scope(message.conversation, principal)
         if private and origin.kind != "private":
             return "denied"
-        scope = self._reading_scope() if private else self.public_scope(self.bot_experience_subject(bot))
+        scope = self._reading_scope() if private or partial else self.public_scope(self.bot_experience_subject(bot))
         subject = scope.owner
         if not await runtime.enabled(scope):
             return "disabled"
@@ -446,7 +454,9 @@ class GatewayMemory:
         if not isinstance(label, str) or len(label.encode()) > 400 or sensitive_information(label):
             label = "B 站公开内容"
         label = " ".join(label.split())
-        if reference.kind == "video" and visual:
+        if partial:
+            summary = "部分阅读，仅依据可用资料，未核验完整视频。"
+        elif reference.kind == "video" and visual:
             summary = f"肥鱼助手从四个代表画面核验了《{label}》的主要场景，未核验完整画面、音频或互动区。来源：{reference.url}"
         elif reference.kind == "video":
             count = len(result.get("subtitle_parts") or ())
@@ -461,11 +471,14 @@ class GatewayMemory:
         receipt = hashlib.sha256(key("bot-exploration", task, reference.url).encode()).hexdigest()
         auth_ref = (key("ffa-reader", "account-read", bot, principal, message.conversation.storage_key, message.sender.subject)
                     if private else key("bot-exploration", bot, principal, message.conversation.storage_key, message.sender.subject))
+        if partial and not private:
+            auth_ref = key("ffa-reader", "public", "", principal, message.conversation.storage_key, message.sender.subject)
         return await runtime.submit(SourceEvent(
             receipt, scope, summary, subject, source_kind="content_read", role="confirmed",
             occurred_at=time.time(), source_ref=reference.url, delivery_ref=receipt, authorization_ref=auth_ref,
+            preserve_card_scopes=self._preserve_readings(origin) if partial else (),
             card=ContentCard(label, summary, reference.url,
-                             provenance=None if private else preferred_card_provenance(reference, result, scope.kind)),
+                             provenance=None if private or partial else preferred_card_provenance(reference, result, scope.kind)),
         ))
 
     async def flush_publication_experiences(self, ledger_path):
@@ -543,7 +556,11 @@ class GatewayMemory:
         scope = self.public_scope(self.bot_experience_subject(bot)) if exploration else self._reading_scope()
         return await runtime.indexed_read(scope, event_id, target)
 
-    async def read_completed(self, event, url, title, summary, excerpts, verify, *, private_only=False, shareable=False):
+    def _preserve_readings(self, origin):
+        return tuple(s.namespace for s in self.reading_scopes(origin) if s.kind == "public")
+
+    async def read_completed(self, event, url, title, summary, excerpts, verify, *, private_only=False,
+                             shareable=False, partial=False):
         runtime = self.runtime
         if runtime is None:
             return
@@ -580,11 +597,12 @@ class GatewayMemory:
         status = await runtime.submit(SourceEvent(
             receipt, target, summary, target.owner, source_kind="content_read", role="confirmed",
             occurred_at=message.timestamp, source_ref=url, delivery_ref=source, authorization_ref=auth,
+            preserve_card_scopes=self._preserve_readings(scope) if partial else (),
             card=ContentCard(title, summary, url, excerpts=() if private_only else excerpts),
         ))
         logger.info("FFA reading card handoff: audience=%s status=%s", audience, status)
         callback = getattr(self, "requested_card", None)
-        if (not private_only and public and anonymous_bili and callback and status in {"accepted", "duplicate"}
+        if (not partial and not private_only and public and anonymous_bili and callback and status in {"accepted", "duplicate"}
                 and await asyncio.to_thread(verify) and await asyncio.to_thread(allowed)):
             await callback(message, admission.principal_id, url, receipt)
 

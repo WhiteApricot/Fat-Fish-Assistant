@@ -590,9 +590,15 @@ async def summarize_or_recommend(self, lease, message, session_scope, checkpoint
     seed = lease.payload
     plan = seed.get("exploration")
     skip_top_level_comment = False
+    # Expired delivery permission must not cancel an independently authorised read.
+    expired = False
+    if plan and plan.get("deliver_on_complete") and self.recommendations is not None:
+        plans = await asyncio.to_thread(self.store.recommendation_plans, seed["principal"])
+        delivery = plans.get(seed["principal"])
+        expired = bool(delivery and delivery["config"]["expires"] <= self.store.clock())
     if "recommendation_evidence" in checkpoint:
         evidence = checkpoint["recommendation_evidence"]
-        if (plan and plan.get("kind") == "owner" and plan.get("deliver_on_complete")
+        if (not expired and plan and plan.get("kind") == "owner" and plan.get("deliver_on_complete")
                 and self.recommendations is not None
                 and await asyncio.to_thread(self.store.authorizes_effect, lease)):
             render = getattr(public_writer, "suggest_recommendation", None) if self.public_text is not None else None
@@ -653,7 +659,7 @@ async def summarize_or_recommend(self, lease, message, session_scope, checkpoint
                 if preview := _natural_recommendation_text(draft):
                     # This result is visible only in the originating owner's task scope.
                     # Keep it out of the public evidence used by memory and engagement.
-                    return ReadSlice(self._compact_exploration({**evidence, "recommendation_preview": preview}))
+                    evidence = {**evidence, "recommendation_preview": preview}
     else:
         result = checkpoint["summary_evidence"]
         private = result.get("authentication") == "verified_bot" and (
@@ -663,7 +669,7 @@ async def summarize_or_recommend(self, lease, message, session_scope, checkpoint
             return ReadSlice({**result, "summary": {"status": "unavailable", "reason": "public_evidence_unverified"}})
         scope = SessionScope(session_scope.instance, session_scope.principal, session_scope.conversation,
                              lease.task_id + ":summary") if plan else session_scope
-        assess = (plan and plan.get("kind") == "owner" and plan.get("deliver_on_complete")
+        assess = (not expired and plan and plan.get("kind") == "owner" and plan.get("deliver_on_complete")
                   and self.recommendations is not None and (result.get("source") or {}).get("kind") == "video")
         options = {}
         if assess:
@@ -695,6 +701,12 @@ async def summarize_or_recommend(self, lease, message, session_scope, checkpoint
             if part := checkpoint.get("recommendation_subtitle_part"):
                 progress["recommendation_subtitle_part"] = part
             return ReadSlice(progress, resume_after=0)
+    if expired:
+        evidence = {**evidence, "recommendation_skipped": "expired"}
+    if (plan and evidence.get("status") == "partial" and self.memory_handoff is not None
+            and evidence.get("reading_mode") in {"account_subtitles", "public_context_sample"}
+            and (evidence.get("summary") or {}).get("status") == "generated"):
+        return ReadSlice({"experience_evidence": evidence}, resume_after=0)
     if (plan and evidence.get("status") == "complete"
             and (evidence.get("reading_mode") not in {"public_subtitles", "account_subtitles"}
                  or evidence["summary"].get("status") == "generated")
@@ -714,6 +726,9 @@ async def finish_experience(self, lease, message, read_granted, can_read, public
     if not await can_read():
         raise PermissionError("Exploration memory grant changed")
     evidence = {**evidence, "experience": outcome}
+    if evidence.get("status") == "partial":
+        # Never grant public engagement or infer new interests from a partial read.
+        return ReadSlice(self._compact_exploration(evidence))
     if outcome in {"accepted", "duplicate"}:
         if not plan or plan.get("kind") != "owner":
             await self._learn_from_reading(evidence, read_granted)
