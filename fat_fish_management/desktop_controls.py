@@ -89,6 +89,8 @@ def desktop_health(instance, requested_port, installation):
 
     writer = process(instance)
     protocol = read_connection(instance) if writer is not None else {}
+    from fat_fish_management.components import communication_health
+    core = communication_health(protocol)
     port = requested_port
     if installation is not None:
         recorded = snowluma.launcher_record(installation).get("port")
@@ -109,6 +111,7 @@ def desktop_health(instance, requested_port, installation):
     profile = Path(env.get("FFA_BILI_WHALE_PROFILE_DIR") or ".")
     ffmpeg = shutil.which("ffmpeg", path=str(instance / "bin") + os.pathsep + env.get("PATH", ""))
     return {"pid": writer.pid if writer else None, "dashboard": dashboard,
+            "memory_status": core["memory_status"], "core_ready": core["core_ready"],
             "platforms": read_selection(instance)[2],
             "bili_data": profile.is_absolute() and profile.is_dir() and os.access(profile, os.W_OK),
             "bili_media": ffmpeg is not None,
@@ -221,6 +224,8 @@ def main():
                         result = "snow_login"
                     except (OSError, RuntimeError, ValueError):
                         result = "snow_unavailable"
+        if args.action in {"start", "restart"}:
+            print("DESKTOP_MEMORY:" + read_connection(instance).get("memory_status", "unknown"), flush=True)
         if result:
             print("DESKTOP_RESULT:" + result, flush=True)
         return

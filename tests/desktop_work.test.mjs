@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import test from "node:test";
 import {runInNewContext} from "node:vm";
-import {healthView} from "../examples/dsh/ffa-bilibili-settings/server.mjs";
+import {healthView, lifecycleResult} from "../examples/dsh/ffa-bilibili-settings/server.mjs";
 
 const source = readFileSync(new URL("../examples/dsh/ffa-bilibili-settings/client.js", import.meta.url), "utf8");
 const h = (tag, props, ...children) => ({tag, props, children});
@@ -48,4 +48,35 @@ test("Work health ignores a status from a different process", () => {
     .components.find(row => row.name === "Work APP");
   assert.equal(health(1).status, "ready");
   assert.equal(health(2).status, "unknown");
+});
+
+test("memory health gates core readiness while keeping legacy host support", () => {
+  const rows = host => healthView({data:{pid:1, ...host}}, {pid:1}).components;
+  const core = host => rows(host).find(row => row.name === "肥鱼助手核心");
+  const memory = host => rows(host).find(row => row.name === "长期记忆");
+  assert.equal(core({}).status, "ready");
+  assert.equal(memory({}).status, "unknown");
+  for (const memory_status of ["ready", "starting", "unavailable", "disabled", "unknown"]) {
+    const host = {memory_status, core_ready: true};
+    assert.equal(memory(host).status, memory_status);
+    assert.ok(core(host).detail.includes(memory(host).detail));
+    assert.equal(core(host).status, ["ready","disabled"].includes(memory_status) ? "ready" : "degraded");
+    assert.equal(core({...host, core_ready:false}).status, "degraded");
+  }
+  assert.equal(memory({pid:null, memory_status:"ready"}).status, "unknown");
+  assert.equal(memory({memory_status:"constructor"}).status, "unknown");
+  assert.equal(core({dashboard:false, core_ready:true, memory_status:"ready"}).status, "degraded");
+});
+
+test("service results keep login hints and independently report memory readiness", () => {
+  for (const action of ["start","restart"]) {
+    const result = lifecycleResult(action, 0, "DESKTOP_RESULT:snow_login\r\nDESKTOP_MEMORY:unavailable\r\n");
+    assert.equal(result.detail, "snow_login");
+    assert.equal(result.state, "done");
+    assert.match(result.memoryMessage, /长期记忆暂不可用/);
+    assert.match(lifecycleResult(action, 0, "DESKTOP_MEMORY:starting").memoryMessage, /尚未就绪/);
+    assert.equal(lifecycleResult(action, 0, "DESKTOP_RESULT:snow_login").memoryMessage, undefined);
+    assert.equal(lifecycleResult(action, 1, "DESKTOP_MEMORY:ready").state, "failed");
+  }
+  assert.equal(lifecycleResult("stop", 0, "DESKTOP_MEMORY:ready").memoryMessage, undefined);
 });

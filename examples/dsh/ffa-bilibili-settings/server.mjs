@@ -163,17 +163,46 @@ export function biliHealthView(probe, snapshot) {
   ]};
 }
 
+const memoryDetails = Object.freeze({
+  ready: "长期记忆已就绪。",
+  starting: "长期记忆正在启动，尚未就绪。",
+  unavailable: "长期记忆暂不可用，请检查记忆配置和向量服务。",
+  disabled: "长期记忆已停用。",
+  unknown: "长期记忆状态待确认。"
+});
+
+export function lifecycleResult(action, code, output) {
+  const detail = hostResult(output);
+  const result = { action, state: code === 0 ? "done" : "failed", detail, detailMessage: hostErrors[detail] };
+  if (action === "start" || action === "restart") {
+    const marker = output.match(/^DESKTOP_MEMORY:([a-z_]+)\s*$/m)?.[1];
+    if (Object.hasOwn(memoryDetails, marker)) {
+      result.memoryMessage = (action === "start" ? "上次启动检查时，" : "上次重启检查时，") + memoryDetails[marker];
+    }
+  }
+  return result;
+}
+
 export function healthView(probe, snapshot) {
   const host = probe?.data;
   const running = host && Number.isInteger(host.pid) && host.pid > 0;
   const current = running && snapshot?.pid === host.pid ? snapshot : null;
+  const reportsMemory = running && Object.hasOwn(host, "memory_status");
+  const memory = reportsMemory && typeof host.memory_status === "string" && Object.hasOwn(memoryDetails, host.memory_status)
+    ? host.memory_status : "unknown";
+  const settingsReady = current && host.dashboard !== false;
+  const coreReady = settingsReady && (!Object.hasOwn(host, "core_ready") || host.core_ready === true)
+    && (!reportsMemory || memory === "ready" || memory === "disabled");
+  const coreDetail = settingsReady ? (coreReady ? "核心设置服务和管理端口已就绪。" : "设置服务已响应，核心尚未完全就绪。")
+    : running ? "进程已启动，等待核心状态。" : host ? "核心未运行。" : "暂未取得本机状态。";
   const row = (name, status, detail) => ({name, status, detail});
   const enabled = host?.platforms?.enabled;
   const platform = (id, name, status, detail) => Array.isArray(enabled) && !enabled.includes(id)
     ? row(name, "disabled", "未选择启动。") : row(name, status, detail);
   return {checked_at: probe?.checkedAt ?? null, components: [
-    row("肥鱼助手核心", current && host.dashboard !== false ? "ready" : running ? "degraded" : host ? "offline" : "unknown",
-        current && host.dashboard !== false ? "核心设置服务和管理端口已就绪。" : running ? "进程已启动，等待核心状态。" : host ? "核心未运行。" : "暂未取得本机状态。"),
+    row("肥鱼助手核心", coreReady ? "ready" : running ? "degraded" : host ? "offline" : "unknown",
+        coreDetail + (reportsMemory ? memoryDetails[memory] : "")),
+    row("长期记忆", memory, memoryDetails[memory]),
     platform("qq", "QQ", current?.qq_configured === false ? "disabled" : host?.qq ?? "unknown",
         current?.qq_configured === false ? "未启用。" : host?.qq === "ready" ? "QQ 已连接，机器人账号核验通过。"
           : host?.qq === "offline" ? "QQ 当前未连接。" : "等待近期连接和账号核验。"),
@@ -208,9 +237,7 @@ async function hostAction(directory, requestAction, values) {
     child.stdout.on("data", chunk => { output = (output + chunk).slice(-2048); });
     child.on("error", () => { lifecycle = { action, state: "failed" }; hostProbe = null; });
     child.on("close", code => {
-      const state = code === 0 ? "done" : "failed";
-      const detail = hostResult(output);
-      lifecycle = { action, state, detail, detailMessage: hostErrors[detail] };
+      lifecycle = lifecycleResult(action, code, output);
       hostProbe = null;
     });
     return "已提交服务操作。页面会显示启动、重启或关闭结果。";
