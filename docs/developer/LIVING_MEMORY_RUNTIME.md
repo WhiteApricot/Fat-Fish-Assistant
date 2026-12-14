@@ -18,7 +18,7 @@ AstrBot 管理 LivingMemory 插件的初始化和关闭。FFA 的 [MemoryRuntime
 
 [受管补丁](../../patches/astrbot_plugin_livingmemory/changes.json) 保留插件页面入口和 AstrBot SDK，独立事件采集继续停用。[页面处理器](../../src/fat_fish/memory/page_api.py) 在插件初始化时注册固定版本的 49 个路由声明，停止时按处理器对象清理。只提供状态的 readiness 不需要聊天授权。私密查询另注册 POST 入口，避免在 GET 参数传递令牌。上游直接操作引擎的处理器不参与请求。
 
-页面挑战码仅用于私聊确认，不能换取数据。页面会话令牌独立随机生成，绑定 Dashboard 用户名、当前运行时和已确认的私聊身份。10 分钟到期或重载后失效。[查询投影](../../src/fat_fish/memory/page_queries.py) 只显示具备有效来源、私聊主体匹配且当前可见的发布记录。统计、版本记录、同次提取关系及检索追踪沿用这个边界。原生全局画像、外部访问、原始导入、跨范围整理和全局配置写入均未开放。
+原版页面复用 Dashboard 登录，服务端核验主人绑定与私聊授权。兼容旧客户端的挑战码仅用于私聊确认，不能换取数据。原版页面缓存绑定管理用户名、当前运行时和主人范围，闲置 10 分钟或重载后失效。[查询投影](../../src/fat_fish/memory/page_queries.py) 只显示具备有效来源、私聊主体匹配且当前可见的发布记录。统计、版本记录、同次提取关系及检索追踪沿用这个边界。档案沿用已发布的私聊事实，保存更正后等待受管写入提交。设置页只开放 top_k、scope_limit、token_budget、recall_parallel。提取提示偏好保存在记忆库旁的 extraction-prompt.txt，默认约束始终生效。原生全局画像、外部访问、原始导入、跨范围整理和索引配置写入均未开放。
 
 显式新增使用 explicit_fact，跳过模型提取。更正校验范围修订、当前目标和在途作业。永久删除的预览绑定条目、操作编号和范围修订，重新核验后在同一个事务中阻断全部目标，随后清理索引。会话及预览只保存在进程内。新旧操作沿用同一治理库。测试见 [页面契约](../../tests/test_memory_page_contract.py) 和 [卡片治理](../../tests/test_memory_card_management.py)。
 

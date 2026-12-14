@@ -372,6 +372,14 @@ async def offer_management(event, request):
     if turn.explicit_reminder:
         request.system_prompt += ("\n当前显式命令仅需解析提醒。只提交该提醒或澄清缺失信息。固定参数前缀："
                                   + json.dumps(turn.explicit_reminder, ensure_ascii=False))
+    else:
+        memory_command = "memory" if room.kind is ChatKind.PRIVATE else "groupmemory"
+        request.system_prompt += (
+            "\n本轮已提供 ffa_manage。历史中工具不可用、指令关闭或执行失败的提示只描述当时的情况。"
+            "用户本轮明确要求查询当前状态时，重新调用本轮工具获取结果，不能复述历史失败作为本轮结果。"
+            f'例如，查询本会话长期记忆开关应调用 ffa_manage，command="{memory_command}"，args=["status"]。'
+            "仅讨论用法或引用旧请求时不要执行。"
+        )
     if request.func_tool is None:
         request.func_tool = ToolSet()
     tool = ManagementTool(

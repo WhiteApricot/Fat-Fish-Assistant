@@ -54,6 +54,27 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
         await self.gateway.run(event, agent)
         self.assertEqual(event.sent, ["好呀，已经写好了！"])
 
+    async def test_daily_memory_status_after_explicit_disable(self):
+        owner = Account(self.providers[0], "31")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        await self.event(owner, "/naturalcommand off")
+        await self.event(owner, "/naturalcommand global off")
+        await self.event(owner, "/mode daily")
+        self.assertIn("始终开启", (await self.event(owner, "/naturalcommand off")).sent[0])
+        event = fixture.NativeEvent(sender=owner.subject, ident="daily-memory", text="帮我查看当前长期记忆开关状态")
+
+        async def agent():
+            turn = event.get_extra("_ffa_management_turn")
+            self.assertTrue(turn.available())
+            result = await turn.call("memory", ["status"])
+            self.assertEqual(result["delivery"], "persona_pending")
+            self.assertIn("开启", result["receipt"])
+            event.set_extra("_ffa_agent_finished", True)
+            event.set_extra("_ffa_management_persona_text", "长期记忆已开启。")
+
+        await self.gateway.run(event, agent)
+        self.assertEqual(event.sent, ["长期记忆已开启。"])
+
     async def test_daily_preview_requires_delivery_and_empty_reply_has_fallback(self):
         owner = Account(self.providers[0], "31")
         self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))

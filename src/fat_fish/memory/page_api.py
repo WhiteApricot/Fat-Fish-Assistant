@@ -19,10 +19,11 @@ RESTRICTIONS = {
     "traces": "上游追踪包含其他会话，请用检索测试查看当前命中。",
     "backups": "原生备份缺少治理库与授权记录，请使用整机备份。",
     "prompts": "仅可管理实际启用的事实提取提示。",
-    "config": "修改模型和索引需先备份并离线重建。",
+    "config": "设置页仅开放检索参数。修改模型和索引需先备份并离线重建。",
     "consolidation": "原生整理不能保留受管证据和操作收据。",
-    "profiles": "上游画像缺少受管身份与审批记录，不能安全映射。",
+    "profiles": "仅支持当前主人私聊中有可核验证据的档案。",
     "external": "独立外部接口未绑定聊天身份，已关闭。",
+    "memories/update": "此处仅可更正普通记忆正文。记忆卡需从原来源更新，请保留其他字段。",
     "memories/import": "原始导入无法验证来源及所属身份，请逐条新增个人事实。",
     "memories/export": "仅导出当前页的脱敏清单，省略正文、来源地址与内部编号。",
     "memories/resummarize": "摘要需重新读取来源才能修订。",
@@ -77,7 +78,7 @@ class ManagedPage:
             from astrbot.api.web import request
             try:
                 body = {}
-                if request.method == "POST":
+                if request.method in {"POST", "PUT", "PATCH"}:
                     if len(await request.body()) > 16384:
                         raise ValueError
                     body = await request.json()
@@ -131,7 +132,13 @@ class ManagedPage:
             session = Session(username, "", now + 600, runtime, scope, ref)
             self.sessions[token] = session
         session.deadline = now + 600
-        if path == "prompts" or path.startswith("prompts/"):
+        if path == "profiles" or path.startswith("profiles/"):
+            from .native_profiles import native_profiles
+            result = await native_profiles(self, path, session, data, params)
+        elif path == "config" or path.startswith("config/"):
+            from .native_settings import native_settings
+            result = await native_settings(self, path, session, data, params)
+        elif path == "prompts" or path.startswith("prompts/"):
             from .native_prompts import prompts
             result = await asyncio.to_thread(prompts, runtime, path, data)
         else:

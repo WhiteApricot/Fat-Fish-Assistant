@@ -3,7 +3,7 @@ import asyncio
 import json
 from datetime import datetime
 
-from .page_queries import publications
+from .page_queries import job_status, publications
 
 
 def display(row):
@@ -18,6 +18,7 @@ def display(row):
             f"记忆卡 · {card['title']} · 版本 {card['version']} · {card['url']}"
             + (f" · 版本记录 {versions}" if versions else ""))
     kind = "FACT" if row["kind"] == "explicit_fact" else "GENERAL"
+    meta.update(memory_type=kind, status="active")
     return dict(id=ident, memory_id=ident, text=row["text"], content=row["text"],
                 summary=row["text"], session_id="我的私聊", origin=row["kind"],
                 memory_type=kind, status="active", created_at=created, updated_at=created,
@@ -42,7 +43,7 @@ async def native_result(page, path, session, data, params):
         result = await page._execute(path, session, data, params)
         return dict(candidates=[dict(memory_id=native_id(x["id"]), text=x["text"]) for x in result["items"]],
                     injected=[])
-    if path not in {"memories", "graph/overview", "graph/query", "memories/detail",
+    if path not in {"channels", "memories", "graph/overview", "graph/query", "memories/detail",
                     "memories/update", "memories/batch-delete", "memories/export", "memories/<memory_id>/lineage"}:
         return await page._execute(path, session, data, params)
     query = str(data.get("keyword") or "").strip()[:256] if path == "memories" else ""
@@ -50,6 +51,10 @@ async def native_result(page, path, session, data, params):
     by_id = {str(native_id(r["id"])): r for r in rows}
     if len(rows) != len(by_id):
         raise LookupError
+    if path == "channels":
+        latest = max((r["occurred"] for r in rows if r["occurred"] is not None), default=None)
+        return dict(channels=[dict(scope="我的私聊", platform="FFA", channel_id="我的私聊",
+                                   memory_count=len(rows), latest_create_time=latest)])
     if path.startswith("graph/"):
         return native_graph(rows, data)
     if path == "memories":
@@ -77,6 +82,8 @@ async def native_result(page, path, session, data, params):
             raise ValueError
         targets = []
         for ident in map(str, ids):
+            if ident not in by_id:
+                raise LookupError
             row = by_id[ident]
             if session.seen.get(ident) != (row["operation"], row["revision"]):
                 raise LookupError
@@ -86,18 +93,44 @@ async def native_result(page, path, session, data, params):
         result = await page._execute(path, session, dict(targets=targets, confirmation=preview["confirmation"]), params)
         return dict(deleted_count=result["count"], failed_ids=[])
     ident = str(params.get("memory_id") or data.get("memory_id"))
+    if ident not in by_id:
+        raise LookupError
     row = by_id[ident]
     if path == "memories/update":
         if session.seen.get(ident) != (row["operation"], row["revision"]):
             raise LookupError
         value = data.get("value")
         if data.get("field") == "structured" and isinstance(value, dict):
+            shown = display(row)
+            if (value.get("topics") or value.get("key_facts") or
+                    value.get("type", shown["memory_type"]) != shown["memory_type"] or
+                    value.get("status", "active") != "active" or
+                    value.get("importance", shown["importance"]) != shown["importance"]):
+                raise NotImplementedError
             value = value.get("content")
         elif data.get("field") != "content":
             raise NotImplementedError
         if not isinstance(value, str) or value.strip() == row["text"]:
             raise NotImplementedError
-        return await page._execute(path, session, dict(row, text=value), params)
+        result = await page._execute(path, session, dict(row, text=value), params)
+        await wait_committed(session, result["operation"])
+        return dict(status="committed")
     item = await page._execute("memories/detail", session, row, {})
     session.seen[ident] = (item["operation"], item["revision"])
+    if path.endswith("/lineage"):
+        card = item.get("card")
+        return dict(memory=display(item), sources=[dict(content=card["title"] + " · " + card["url"])] if card else [])
     return display(item)
+
+
+async def wait_committed(session, operation):
+    # A native save triggers an immediate reload. Do not acknowledge queued
+    # changes until the same publication used for chat is actually committed.
+    async with asyncio.timeout(10):
+        while True:
+            state = await asyncio.to_thread(job_status, session.runtime, session.scope, operation)
+            if state == "committed":
+                return
+            if state not in {"pending", "applying", "receipt"}:
+                raise LookupError
+            await asyncio.sleep(.08)

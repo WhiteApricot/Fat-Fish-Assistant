@@ -63,6 +63,28 @@ class PageContract(PageFixture):
         with self.assertRaises(PermissionError):
             await native("memories", "admin", {})
 
+    async def test_native_edit_reaches_chat_and_rejects_stale_edits(self):
+        self.page.dashboard_scope = lambda: (self.scope, "verified")
+        native = self.page.dispatch_native
+        result = await self.call("memories/create", text="海星")
+        await self.wait_for_commit(result["operation"])
+        item, = (await native("memories", "admin", {}))["items"]
+        key = dict(memory_id=item["id"], field="structured")
+        with self.assertRaises(NotImplementedError):
+            await native("memories/update", "admin", dict(key, value=dict(content="更正", status="archived")))
+        lineage = await native("memories/<memory_id>/lineage", "admin", {}, memory_id=str(item["id"]))
+        self.assertEqual(lineage["memory"]["text"], "海星")
+        await native("memories/update", "admin", dict(key, value=dict(content="青桔")))
+        with self.assertRaises(LookupError):
+            await native("memories/update", "admin", dict(key, value=dict(content="过期编辑")))
+        self.assertEqual((await native("channels", "admin", {}))["channels"][0]["memory_count"], 1)
+        hits = await self.runtime.recall("青桔", (self.scope,), require_keywords=True)
+        self.assertEqual([h.text for h in hits], ["青桔"])
+        self.assertFalse(await self.runtime.recall("海星", (self.scope,), require_keywords=True))
+        current, = (await native("memories", "admin", {}))["items"]
+        await native("memories/batch-delete", "admin", {"memory_ids": [current["id"]]})
+        self.assertFalse(await self.runtime.recall("青桔", (self.scope,), require_keywords=True))
+
     async def test_approval_required_and_revoked(self):
         with self.assertRaises(PermissionError):
             await self.page.dispatch("stats", "admin", {})

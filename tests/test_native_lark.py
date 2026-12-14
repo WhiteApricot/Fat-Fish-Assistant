@@ -266,6 +266,20 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cleaned[2].model_dump(), {"role": "assistant", "content": "已存的普通答复"})
         self.assertEqual(cleaned[3], history[-1])
 
+    def test_history_marks_capability_refusals_as_past_only(self):
+        from astrbot.core.agent.message import Message, TextPart
+        from fat_fish.integrations.deepseek_tool_output import clean_assistant_history
+
+        text = "本轮无法使用该工具，请求未执行。"
+        user = Message(role="user", content=text)
+        history = [user, Message(role="assistant", content=text),
+                   Message(role="assistant", content=[TextPart(text=text)])]
+        cleaned = clean_assistant_history(history)
+        self.assertIs(cleaned[0], user)
+        self.assertIn("上次请求未执行", cleaned[1].content)
+        self.assertEqual(cleaned[1].content, cleaned[2].content[0].text)
+        self.assertEqual(history[1].content, text)
+
     async def test_agent_capabilities_are_independent_at_native_tool_boundary(self):
         from astrbot.core import astr_main_agent
         from fat_fish.commands.agent_tool import ManagementTurn, install_native_tool_boundary, offer_management
