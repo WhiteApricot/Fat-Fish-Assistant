@@ -816,6 +816,9 @@ class MemoryRuntime:
         scores = []
         # A UTF-8 byte is a conservative upper bound for text tokens. Hosts also budget prompt markup.
         remaining = self.token_budget
+        # Direct scopes precede grants. Suppress only a matching read receipt
+        # after its private card has actually qualified for this answer.
+        private_reads = set()
         for scope in scopes:
             if time.monotonic() >= deadline or len(evidence) >= self.top_k:
                 break
@@ -851,6 +854,10 @@ class MemoryRuntime:
                             or (row["kind"] != "content_read" and any(word not in value.casefold() for word in keywords))
                             or not self._source_allowed(row["authorization_ref"], row["principal"])):
                         continue
+                    if (row["kind"] == "public_activity" and row["scope_kind"] == "public"
+                            and row["source_ref"] in private_reads and value.startswith("已阅读公开网页：")
+                            and len(value.splitlines()) == 1):
+                        continue
                     card = None
                     if row["kind"] == "content_read":
                         if not self.allow_cards:
@@ -864,10 +871,19 @@ class MemoryRuntime:
                         value = f'{card["title"]}\n{card["summary"]}\n{card["url"]}'.strip()
                         if len(value.encode()) > remaining:
                             value = card["summary"].encode()[:remaining].decode(errors="ignore")
-                        excerpt = next((part for part in json.loads(card["excerpts"])
-                                        if any(term in part.casefold() for term in query.casefold().split())), "")
-                        if excerpt and len((value + "\n" + excerpt).encode()) <= remaining:
-                            value += "\n" + excerpt
+                        excerpts = [part for part in json.loads(card["excerpts"]) if part and part not in value]
+                        terms = query.casefold().split()
+                        excerpt = next((part for part in excerpts if any(term in part.casefold() for term in terms)), "")
+                        # A natural follow-up often contains no whitespace or literal
+                        # quote. The card already passed the semantic threshold.
+                        if not excerpt and automatic and excerpts:
+                            excerpt = excerpts[0]
+                        if excerpt:
+                            addition = ("\n摘录：" if automatic else "\n") + excerpt
+                            if len((value + addition).encode()) <= remaining:
+                                value += addition
+                            elif automatic and len((card["summary"] + addition).encode()) <= remaining:
+                                value = card["summary"] + addition
                         if (not value or len(value.encode()) > remaining or time.monotonic() >= deadline
                                 or any(word not in value.casefold() for word in keywords)):
                             continue
@@ -890,6 +906,8 @@ class MemoryRuntime:
                                              recorded_platform=_recorded_platform(source) if source_direct else None,
                                              extraction_platform=extraction_platform,
                                              dashboard_corrected=bool(correction)))
+                    if card is not None and row["scope_kind"] == "private" and recipient is None:
+                        private_reads.add(card["url"])
                     remaining -= len(value.encode())
                     if len(evidence) >= self.top_k:
                         break

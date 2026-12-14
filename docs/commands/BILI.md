@@ -17,6 +17,7 @@
 | 搜索 | `/bili search 海洋摄影`，等结果回到原私聊。`/bili results` 重看，`/bili results next` 翻页，`/bili results retry` 重试，`/bili results cancel` 停止 |
 | 找相似视频或作者 | `/bili related 视频链接`、`/bili creator 42`。UID 也可换成作者主页、视频或动态链接。有下一页时用 `/bili creator next`，最多三批 |
 | 阅读视频、动态或专栏 | `/bili read 链接`。`/bili status 任务号` 查进度，`/bili cancel 任务号` 取消。`/bili feedback 链接 喜欢这期的摄影技巧` 把评价提交到本人私聊记忆 |
+| 查看动态评论 | 在同一条聊天消息中发送动态链接并问「评论里都说啥呢？」。肥鱼助手会读取首屏公开热评，回答范围仅限这次取得的样本 |
 | 看评论和楼中楼 | `/bili comments 视频任务号 1 hot` 查第一页热评，`time` 按时间。`/bili thread 评论任务号 根评论编号 1` 查回复。可省略页码和排序 |
 | 看字幕 | `/bili subtitles 视频任务号` 默认第一分 P。`/bili subtitles 视频任务号 2 list` 查第二分 P 的语言，`/bili subtitles 视频任务号 2 zh-CN 10 30` 读第 10 至 30 秒，语言请按列表填写 |
 

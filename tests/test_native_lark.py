@@ -618,6 +618,26 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
             await call(question, "ffa_read_url")
             self.assertEqual(callback.await_args.args[:4], (url, "Fixture", None, ()))
 
+            root = "https://example.com"
+            result["content"] = json.dumps({"answer": "Yes", "source_summary": "Verified root summary"})
+            for target, reported in ((root + "/", root), (root, root + "/"), (root + "/", root + "/")):
+                callback.reset_mock()
+                page_call["page"]["url"] = reported
+                await call("请完整阅读这个网页，并用一句话概括它是干什么的 " + target, "ffa_read_url", proactive=True)
+                callback.assert_awaited_once()
+                self.assertEqual(callback.await_args.args[:4], (root, "Fixture", "Verified root summary", ()))
+            for target, reported in ((url + "/", url), (root + "/", root + "?v=1"),
+                                     (root + "/", root + "#other"), (root + "/", root + ".org"),
+                                     (root + "//", root), (root + "/", "http://example.com")):
+                callback.reset_mock()
+                page_call["page"]["url"] = reported
+                await call("Please read " + target, "ffa_read_url", proactive=True)
+                callback.assert_not_awaited()
+            page_call["page"]["url"] = root
+            del page_call["signature"]
+            await call("Please read " + root + "/", "ffa_read_url", proactive=True)
+            self.assertEqual(callback.await_args.args[:4], (root, "Fixture", None, ()))
+
 
     async def test_native_web_failure_is_reported_without_repeat(self):
         from fat_fish.integrations.deepseek_chatbot import DeepSeekError

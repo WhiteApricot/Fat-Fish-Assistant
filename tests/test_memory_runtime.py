@@ -195,6 +195,47 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
                            role="confirmed", source_ref=url, delivery_ref=origin,
                            authorization_ref="verified", card=ContentCard("Article", summary, url, expires))
 
+    async def test_private_card_replaces_only_matching_public_read_receipt(self):
+        from dataclasses import replace
+
+        self.runtime.authorize_source = lambda ref, principal: ref == "verified"
+        origin = self.content_event("read-card", "松塔的介绍")
+        url = origin.source_ref
+        origin = replace(origin, card=replace(origin.card, excerpts=("松塔成熟时会张开鳞片。",)))
+        await self.runtime.submit(origin)
+        await self.evidence("Article\n松塔的介绍\n" + url)
+        public = Scope("tenant", "bot", "public", "principal")
+        await self.runtime.set_enabled(public, True)
+        await self.runtime.set_grant(public, "principal", "principal", allowed=True, authorize=lambda *_: True)
+        receipt = "已阅读公开网页：松塔 " + url
+        for event, text, ref in (("receipt", receipt, url), ("comment", "松塔的公开评论", url),
+                                 ("second", receipt + "2", url + "2")):
+            self.assertEqual(await self.runtime.submit(SourceEvent(
+                event, public, text, "principal", source_kind="public_activity", source_ref=ref,
+                role="confirmed", authorization_ref="verified")), "accepted")
+        for _ in range(100):
+            if len(await self.runtime.recall("松塔", (public,), require_keywords=True)) == 3:
+                break
+            await asyncio.sleep(.02)
+        self.assertEqual(len(self.backend.points), 4)
+        params = dict(principal="principal", purpose="private_chat")
+        hits = await self.runtime.recall("松塔", (self.scope,), require_keywords=True, **params)
+        self.assertEqual([hit.event_id for hit in hits], ["read-card", "comment", "second"])
+        self.assertTrue(await self.runtime.evidence_active(hits))
+        for _, point in self.backend.points.values():
+            point["score_details"] = {"semantic_score": .85}
+        hits = await self.runtime.recall("刚刚看的内容具体说了什么？", (self.scope,), automatic=True, **params)
+        self.assertEqual([hit.event_id for hit in hits], ["read-card", "comment", "second"])
+        self.assertIn("摘录：松塔成熟时会张开鳞片。", hits[0].text)
+        self.assertLessEqual(sum(len(hit.text.encode()) for hit in hits), self.runtime.token_budget)
+        card = next(point for _, point in self.backend.points.values() if point.get("metadata", {}).get("card_id"))
+        card["score_details"]["semantic_score"] = .1
+        fallback = await self.runtime.recall("松塔", (self.scope,), automatic=True, **params)
+        self.assertEqual(fallback[0].event_id, "receipt")
+        self.runtime.allow_cards = False
+        fallback = await self.runtime.recall("松塔", (self.scope,), require_keywords=True, **params)
+        self.assertEqual(fallback[0].event_id, "receipt")
+
     async def test_private_feedback_uses_card_source_without_changing_card_anchor(self):
         self.runtime.authorize_source = lambda ref, principal: ref == "verified" and principal == "principal"
         origin = self.content_event("read", "已读正文")
