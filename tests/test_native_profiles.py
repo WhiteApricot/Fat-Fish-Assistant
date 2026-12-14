@@ -87,3 +87,25 @@ class ProfileTests(PageFixture):
         hit, = await self.runtime.recall("海豹", (self.scope,))
         self.assertIsNone(hit.recorded_platform)
         self.assertEqual(_memory_search_source(hit), "管理面板更正，原记录平台无法确认")
+
+    async def test_legacy_upgrade_requires_exact_source_and_preserves_extraction(self):
+        from fat_fish.communication.model import key
+
+        original = key(key("lark", "fixture", "bot", "private", "peer", "dm"), "peer")
+        editor = key("dashboard-owner", "fixture")
+        self.page.dashboard_scope = lambda: (self.scope, editor)
+        self.runtime.authorize_source = lambda ref, principal: ref in {"verified", original, editor}
+        old, = (await self.call("memories"))["items"]
+        record = await self.detail()
+        record["profile"]["basic"]["事实"] = "我喜欢海豚"
+        await self.native("profiles/update", id=record["id"], profile=record["profile"])
+        # Reconstruct a pre-upgrade database with the original hidden publication.
+        with self.runtime._db(True) as db:
+            db.execute("UPDATE job SET kind='chat', authorization_ref=? WHERE operation=?",
+                       (original, old["operation"]))
+            db.execute("INSERT OR REPLACE INTO publication(scope,memory,operation,direct,visible) VALUES(?,?,?,0,0)",
+                       (self.scope.namespace, old["id"], old["operation"]))
+        self.runtime._init()
+        hit, = await self.runtime.recall("海豚", (self.scope,))
+        self.assertIsNone(hit.recorded_platform)
+        self.assertEqual(hit.extraction_platform, "lark")
