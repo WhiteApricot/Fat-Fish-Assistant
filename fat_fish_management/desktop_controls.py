@@ -91,6 +91,8 @@ def desktop_health(instance, requested_port, installation):
     protocol = read_connection(instance) if writer is not None else {}
     from fat_fish_management.components import communication_health
     core = communication_health(protocol)
+    from fat_fish.commands.usage_mode import read_mode
+    from fat_fish_management.plugin_overlay import review_summary
     port = requested_port
     if installation is not None:
         recorded = snowluma.launcher_record(installation).get("port")
@@ -111,6 +113,8 @@ def desktop_health(instance, requested_port, installation):
     profile = Path(env.get("FFA_BILI_WHALE_PROFILE_DIR") or ".")
     ffmpeg = shutil.which("ffmpeg", path=str(instance / "bin") + os.pathsep + env.get("PATH", ""))
     return {"pid": writer.pid if writer else None, "dashboard": dashboard,
+            "usage_mode": read_mode(instance / "private"),
+            "plugin_review": review_summary(instance),
             "memory_status": core["memory_status"], "core_ready": core["core_ready"],
             "platforms": read_selection(instance)[2],
             "bili_data": profile.is_absolute() and profile.is_dir() and os.access(profile, os.W_OK),
@@ -168,7 +172,7 @@ def enroll_snowluma(instance, port):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("start", "restart", "stop", "astrbot", "snowluma", "snowluma-credential", "snowluma-start", "health"))
+    parser.add_argument("action", choices=("mode-daily", "mode-developer", "start", "restart", "stop", "astrbot", "snowluma", "snowluma-credential", "snowluma-start", "health"))
     parser.add_argument("--instance", required=True, type=Path)
     parser.add_argument("--snowluma-port", type=int, default=5099)
     parser.add_argument("--snowluma-root", type=Path)
@@ -183,6 +187,10 @@ def main():
 
     instance = args.instance.resolve(strict=True)
     require_verified_instance(instance)
+    if args.action in {"mode-daily", "mode-developer"}:
+        from fat_fish.commands.usage_mode import set_mode
+        set_mode(instance / "private", args.action.split("-", 1)[1])
+        return
     if args.action == "health":
         print(json.dumps(desktop_health(instance, args.snowluma_port, args.snowluma_root)))
         return

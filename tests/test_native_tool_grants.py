@@ -110,14 +110,14 @@ class PluginToolTests(unittest.IsolatedAsyncioTestCase):
         from astrbot.core.provider.func_tool_manager import FunctionToolManager
         from astrbot.core.star.star_handler import EventType
         from fat_fish.commands.agent_tool import install_native_tool_boundary
-        from plugins.fat_fish_guard.main import FatFishGuard
+        from plugins.fat_fish_core.main import FatFishGuard
 
         if "finalize_request" not in inspect.getsource(context_utils.call_event_hook):
             self.skipTest("Requires candidate host")
         mock_guard = object.__new__(FatFishGuard)
         mock_guard.context = self.context
         event = self.event
-        event.plugins_name = ["fat_fish_guard", "sample_plugin"]
+        event.plugins_name = ["fat_fish_core", "sample_plugin"]
         event.trace = SimpleNamespace(record=Mock())
         event.is_stopped = lambda: False
         event.set_extra("_ffa_native_selected", ["sample_plugin"])

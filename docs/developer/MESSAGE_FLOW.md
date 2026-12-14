@@ -31,7 +31,7 @@ QQ 消息由 SnowLuma 经反向 OneBot WebSocket 送到 AstrBot。飞书消息�
 
 普通非流式回复先领取持久化发送记录，再等待以入站时间为基准的剩余节奏窗口。等待结束后复核权限和 Turn。发送完成时间在原生发送成功返回时保存，发生在送达账本收尾和记忆交接之前。流式路径在首次提交前应用节奏窗口。如果发送途中进程退出，数据库中的 `processing` 记录无法说明平台是否已接收消息。恢复时保留这条记录，暂停自动重发，以免重复送达。
 
-[Gateway](../../src/fat_fish/gateway/platform_gateway.py) · [插话决策](../../src/fat_fish/participation/participation.py) · [Guard](../../plugins/fat_fish_guard/main.py)
+[Gateway](../../src/fat_fish/gateway/platform_gateway.py) · [插话决策](../../src/fat_fish/participation/participation.py) · [Guard](../../plugins/fat_fish_core/main.py)
 
 ### 并发写入与事务
 

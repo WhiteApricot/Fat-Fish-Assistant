@@ -1750,6 +1750,45 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([message.text for _, message in provider.deliveries], ["时间到了。", "记得去做。"] * 2)
         self.assertEqual([message.mentions for _, message in provider.deliveries], [(owner.subject,), ()] * 2)
 
+    async def test_explicit_memory_lifecycle_and_ambiguous_confirmation(self):
+        owner = Account(self.providers[0], "31")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        receipt = await self.event(owner, "/memory remember 我喜欢 茉莉花茶")
+        self.assertIn("已提交", receipt.sent[0])
+        await self.wait_for_memory(owner, "茉莉花茶")
+        room = Conversation(owner.provider, "900", ChatKind.PRIVATE, "31", "31")
+        bridge = self.gateway.memory_bridge
+        actor = self.ids.principal_id(owner), owner.storage_key
+        scope = bridge.scope(room, actor[0])
+        evidence = await bridge.runtime.recall("茉莉花茶", (scope,))
+        ident = evidence[0].memory_id
+        request = await self.event(owner, "/memory delete " + ident)
+        self.assertIn("/confirm", request.sent[0])
+        self.assertTrue(await bridge.runtime.evidence_active(evidence))
+        await self.event(owner, "/memory reset")
+        choices = self.gateway.pending.choices(actor, room.storage_key)
+        self.assertEqual(set(choices.values()), {"delete-memory", "reset-memory"})
+        self.assertIn("请指定", (await self.event(owner, "/confirm")).sent[0])
+        for key, kind in choices.items():
+            if kind == "reset-memory":
+                self.assertIn("已取消", (await self.event(owner, "/cancel " + key)).sent[0])
+            else:
+                self.assertIn("停止召回", (await self.event(owner, "/confirm " + key)).sent[0])
+        self.assertFalse(await bridge.runtime.evidence_active(evidence))
+        self.assertIn("没有待确认", (await self.event(owner, "/confirm")).sent[0])
+
+    async def test_natural_remember_respects_disabled_memory(self):
+        owner = Account(QQ, "31")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        await self.event(owner, "/memory off")
+        request = await self.event(owner, "记住我喜欢核桃茶", proposal=("memory", "remember", "我喜欢核桃茶"))
+        self.assertIn("已暂停", request.sent[0])
+        self.assertIn("已暂停", (await self.event(owner, "/memory")).sent[0])
+        await self.event(owner, "/memory on")
+        request = await self.event(owner, "记住我喜欢核桃茶", proposal=("memory", "remember", "我喜欢核桃茶"))
+        self.assertIn("已提交", request.sent[0])
+        await self.wait_for_memory(owner, "核桃茶")
+
     async def test_memory_capture_and_matching_help(self):
         owner = Account(self.providers[0], "31")
         self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
@@ -1782,7 +1821,7 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.ids.observe(member)
         self.ids.provision(owner, member, Role.MEMBER)
         reply = await self.event(owner, "/whitelist add 123")
-        self.assertIn("已更新", (await self.event(owner, "/confirm")).sent[0])
+        self.assertIn("已更新", reply.sent[0])
         room = Conversation(owner.provider, "900", ChatKind.GROUP, "123", "123")
         other = Conversation(owner.provider, "900", ChatKind.GROUP, "124", "124")
         self.assertEqual(self.runtime.permissions.conversation(owner, room).mode, "mention")
@@ -1791,7 +1830,7 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.runtime.permissions.conversation(member, room, mentions=()))
         self.assertIsNone(self.runtime.permissions.conversation(member, other))
 
-    async def test_global_admin_whitelist_is_revalidated_at_confirmation(self):
+    async def test_global_admin_whitelist_immediate_and_undo_revalidates_permission(self):
         owner, admin = (Account(self.providers[0], subject) for subject in ("31", "32"))
         self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
         self.ids.observe(admin)
@@ -1799,8 +1838,9 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("授权群数量：0", (await self.event(admin, "/whitelist")).sent[0])
         request = await self.event(admin, "/whitelist add 123")
         self.ids.provision(owner, admin, Role.MEMBER)
-        self.assertIn("权限不足", (await self.event(admin, "/confirm")).sent[0])
-        self.assertEqual(self.ids.rooms_for_admin(owner), [])
+        self.assertIn("已更新", request.sent[0])
+        self.assertIn("已有变化", (await self.event(admin, "/undo whitelist")).sent[0])
+        self.assertEqual(self.ids.rooms_for_admin(owner), ["123"])
 
     async def test_trusted_qq_group_controls_stay_in_scope_and_revoked_confirmation_cannot_reuse_a_new_grant(self):
         owner, admin, member = (Account(QQ, subject) for subject in ("31", "32", "33"))
@@ -1847,18 +1887,18 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
             self.runtime, convert(settings_event), policy, lambda: True)
         self.assertTrue(settings_fence())
 
-        self.assertIn("/confirm", await issue("/groupmode smart"))
+        self.assertIn("已更新", await issue("/groupmode smart"))
         await issue(f"/whitelist trust remove {room.peer}", group="", actor=owner)
-        await issue("/confirm", group="", actor=owner)
+        self.assertIn("没有待确认", await issue("/confirm", group="", actor=owner))
         await issue(f"/whitelist trust add {room.peer}", group="", actor=owner)
         await issue("/confirm", group="", actor=owner)
         current = self.runtime.permissions.conversation(member, room)
         self.assertNotEqual(policy.trusted_room_revision, current.trusted_room_revision)
         self.assertFalse(settings_fence())
-        self.assertIn("管理员", await issue("/confirm"))
-        self.assertEqual("mention", self.runtime.permissions.conversation(member, room).mode)
-        await issue("/groupmode smart")
-        self.assertIn("已更新", await issue("/confirm"))
+        self.assertIn("已有变化", await issue("/undo groupmode"))
+        self.assertEqual("smart", self.runtime.permissions.conversation(member, room).mode)
+        self.assertIn("已使用", await issue("/groupmode smart"))
+        self.assertIn("没有待确认", await issue("/confirm"))
         self.assertEqual("smart", self.runtime.permissions.conversation(member, room).mode)
 
         self.ids.change_room_block(owner, room, member, blocked=True)
@@ -1934,17 +1974,17 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("主人", (await post(remove, actor=actor))[0])
         self.assertIn("QQ 私聊", (await post(f"{remove} {other.peer}"))[0])
         self.assertIn("没有待确认", (await post("/confirm"))[0])
-        self.assertIn("/confirm", (await post("/groupmode smart", actor=member))[0])
+        self.assertIn("已更新", (await post("/groupmode smart", actor=member))[0])
         self.assertIn("保留群白名单", (await post(remove))[0])
         self.assertIn("没有待确认", (await post("/confirm", target=other))[0])
-        self.assertTrue(self.runtime.permissions.conversation(member, room).trusted_room)
-        self.assertIn("保留群白名单", (await post("/confirm"))[0])
+        self.assertFalse(self.runtime.permissions.conversation(member, room).trusted_room)
+        self.assertIn("没有待确认", (await post("/confirm"))[0])
         self.assertEqual((True, None), self.ids.trusted_room_status(owner, room)[:2])
-        self.assertIn("管理员", (await post("/confirm", actor=member))[0])
+        self.assertIn("已有变化", (await post("/undo groupmode", actor=member))[0])
         self.assertIn("无权", (await post("/groupmode smart", actor=member))[0])
-        self.assertEqual("mention", self.runtime.permissions.conversation(member, room).mode)
-        self.assertIn("90 秒", (await post(f"{remove} {other.peer}", target=other, mention=False))[0])
-        self.assertIn("保留群白名单", (await post("/confirm", target=other, mention=False))[0])
+        self.assertEqual("smart", self.runtime.permissions.conversation(member, room).mode)
+        self.assertIn("保留群白名单", (await post(f"{remove} {other.peer}", target=other, mention=False))[0])
+        self.assertIn("没有待确认", (await post("/confirm", target=other, mention=False))[0])
         self.assertEqual((True, None), self.ids.trusted_room_status(owner, other)[:2])
         self.assertEqual("smart", self.runtime.permissions.conversation(member, other).mode)
 
@@ -1955,9 +1995,9 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
             return await self.event(account, text, group="oc_team", mentions=("900", *mentions))
 
         self.assertEqual((await group(visitor, "hello")).sent, [])
-        self.assertIn("/confirm", (await group(owner, "/whitelist add")).sent[0])
+        self.assertIn("已更新群准入", (await group(owner, "/whitelist add")).sent[0])
         self.assertIn("没有待确认", (await self.event(owner, "/confirm")).sent[0])
-        self.assertIn("已更新群准入", (await group(owner, "/confirm")).sent[0])
+        self.assertIn("没有待确认", (await group(owner, "/confirm")).sent[0])
         self.assertEqual((await group(visitor, "hello")).sent, ["response"])
         self.assertIn("访客", (await group(visitor, "/role")).sent[0])
         self.assertIn("已更新", (await group(owner, "/blacklist add", visitor.subject)).sent[0])
@@ -1966,9 +2006,9 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("/blacklist", (await group(owner, "/role add ou_visitor")).sent[0])
         self.assertEqual((await group(visitor, "hello")).sent, ["response"])
         await group(owner, "/whitelist remove")
-        await self.event(owner, "/whitelist add oc_other")
-        self.assertIn("没有待确认", (await group(owner, "/confirm")).sent[0])
-        self.assertIn("已更新群准入", (await self.event(owner, "/confirm")).sent[0])
+        self.assertIn("已更新群准入", (await self.event(owner, "/whitelist add oc_other")).sent[0])
+        self.assertEqual((await group(owner, "/confirm")).sent, [])
+        self.assertIn("没有待确认", (await self.event(owner, "/confirm")).sent[0])
 
     async def bind(self, actor, target):
         reply = await self.event(actor, "/invite")
@@ -2152,7 +2192,7 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((command.name, command.args), ("sample", ("show",)))
         self.assertEqual(admission.role, Role.OWNER)
 
-    async def test_natural_administration_changes_state_only_after_valid_confirmation(self):
+    async def test_natural_administration_immediate_settings_and_confirmed_grants(self):
         from unittest.mock import AsyncMock
 
         owner, member = (Account(self.providers[0], subject) for subject in ("31", "32"))
@@ -2165,12 +2205,12 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
             return (await self.event(account, text, proposal=(command, *args))).sent[0]
 
         self.assertIn("群开放范围", await natural(member, "开放群123", "whitelist", "add", "123"))
-        self.assertIn("/confirm", await natural(owner, "开放群123", "whitelist", "add", "123"))
-        self.assertIsNone(self.runtime.permissions.conversation(owner, room))
-        self.assertIn("已取消", await natural(owner, "取消刚才的操作", "cancel"))
+        self.assertIn("已更新", await natural(owner, "开放群123", "whitelist", "add", "123"))
+        self.assertIsNotNone(self.runtime.permissions.conversation(owner, room))
+        self.assertIn("已撤销", await natural(owner, "撤销白名单", "undo", "whitelist"))
         self.assertIn("没有待确认", await natural(owner, "确定", "confirm"))
         await natural(owner, "开放群123", "whitelist", "add", "123")
-        self.assertIn("已更新", await natural(owner, "确定", "confirm"))
+        self.assertIn("没有待确认", await natural(owner, "确定", "confirm"))
         self.assertEqual(self.runtime.permissions.conversation(owner, room).mode, "mention")
         self.assertEqual(await natural(owner, "把那个群改一下", "clarify"), "response")
         self.assertIn("关闭", await natural(owner, "关闭自然语言管理", "naturalcommand", "off"))
@@ -2183,8 +2223,8 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ids.resolve(member)[1], Role.MEMBER)
         await natural(owner, "确定", "confirm")
         self.assertEqual(self.ids.resolve(member)[1], Role.ADMIN)
-        self.assertIn("/confirm", await natural(owner, "撤销全局管理员授权", "undo", "globaladmin"))
-        self.assertEqual(self.ids.resolve(member)[1], Role.ADMIN)
+        self.assertIn("已撤销", await natural(owner, "撤销全局管理员授权", "undo", "globaladmin"))
+        self.assertEqual(self.ids.resolve(member)[1], Role.MEMBER)
         await natural(owner, "确定", "confirm")
         self.assertEqual(self.ids.resolve(member)[1], Role.MEMBER)
         clock = 1000
@@ -2192,7 +2232,7 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         await natural(owner, "关闭群123", "whitelist", "remove", "123")
         clock += 90
         self.assertIn("没有待确认", await natural(owner, "确定", "confirm"))
-        self.assertEqual(self.runtime.permissions.conversation(owner, room).mode, "mention")
+        self.assertIsNone(self.runtime.permissions.conversation(owner, room))
         self.assertIn("已更新群准入", (await self.event(owner, "/history all")).sent[0])
 
     async def test_main_private_scoped_role_requires_confirmation(self):
@@ -2601,7 +2641,7 @@ class PersonaScopeTests(unittest.TestCase):
                 self.assertIn("已恢复", command(prefix + " undo", group=group))
                 self.assertIn("编辑内容", command(prefix + " list", group=group))
                 self.assertIn("已保存", command(prefix + " reset", group=group))
-                with patch("fat_fish.persona.chat_settings.monotonic", return_value=float("inf")):
+                with patch("fat_fish.persona.chat_settings.time", return_value=float("inf")):
                     self.assertIn("没有可撤销", command(prefix + " undo", group=group))
 
             command("/persona add 第一群", group="123")

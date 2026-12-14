@@ -12,7 +12,13 @@ AstrBot 管理 LivingMemory 插件的初始化和关闭。FFA 的 [MemoryRuntime
 
 调用以 `run_coroutine_threadsafe` 回到 AstrBot 异步循环。适配器为引擎文档保存 `ffa_id`、`ffa_scope_id`、`ffa_operation_id` 与到期字段。普通事实提取会检查模型输出形状和敏感内容，直接写入的卡片投影沿用治理库的来源标识。召回要求作用域匹配以及真实向量索引成员关系。删除只作用于指定作用域内对应的文档和索引记录。
 
-受管补丁跳过插件独立事件采集和 Dashboard 路由注册，避免绕开 FFA 的权限和发布状态。AstrBot 可以列出 LivingMemory 的页面入口，受管部署没有提供其管理路由。对外查询、修改和清理使用 FFA 指令；这样无论来自普通聊天、B 站或网页，都会使用相同的治理记录。 [受管补丁](../../patches/astrbot_plugin_livingmemory/changes.json) · [适配器](../../src/fat_fish/memory/living_memory_adapter.py)
+## 原生管理页
+
+[受管补丁](../../patches/astrbot_plugin_livingmemory/changes.json) 保留插件页面入口和 AstrBot SDK，独立事件采集继续停用。[页面处理器](../../src/fat_fish/memory/page_api.py) 在插件初始化时注册固定版本的 49 个路由声明，停止时按处理器对象清理。只提供状态的 readiness 不需要聊天授权。私密查询另注册 POST 入口，避免在 GET 参数传递令牌。上游直接操作引擎的处理器不参与请求。
+
+页面挑战码仅用于私聊确认，不能换取数据。页面会话令牌独立随机生成，绑定 Dashboard 用户名、当前运行时和已确认的私聊身份。10 分钟到期或重载后失效。[查询投影](../../src/fat_fish/memory/page_queries.py) 只显示具备有效来源、私聊主体匹配且当前可见的发布记录。统计、版本记录、同次提取关系及检索追踪沿用这个边界。原生全局画像、外部访问、原始导入、跨范围整理和全局配置写入均未开放。
+
+显式新增使用 explicit_fact，跳过模型提取。更正校验范围修订、当前目标和在途作业。永久删除的预览绑定条目、操作编号和范围修订，重新核验后在同一个事务中阻断全部目标，随后清理索引。会话及预览只保存在进程内。新旧操作沿用同一治理库。测试见 [页面契约](../../tests/test_memory_page_contract.py) 和 [卡片治理](../../tests/test_memory_card_management.py)。
 
 ## 持久作业与范围
 

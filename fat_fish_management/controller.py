@@ -51,6 +51,9 @@ PRE_NORMALIZATION_PATCHES = {'astrbot': '690344201ffa2b36c23a67e612eb3eaeb3ce6ff
 
 # Previously shipped descriptors for these same pinned upstream revisions.
 P3_PATCH_TRANSITIONS = {
+    'astrbot_plugin_livingmemory': {
+        'db7e9353b6d2318a523e5e4549b320f696b600f0cf1f3813e7f41a3cb4213f63': 1,
+    },
     'astrbot': {
         'dd56fd48672960996e2354068f9bc1b18cf19b251051bad21c74039607e853cf': 10,
         '4ceaa69c97a195cd093de050e9b247025672d45197aad61d7f523add71773183': 11,

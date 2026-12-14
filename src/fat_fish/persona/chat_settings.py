@@ -1,5 +1,5 @@
 """Scoped chat preferences and persona instructions."""
-from collections import OrderedDict
+from uuid import uuid4
 from copy import deepcopy
 import json
 from time import monotonic, time
@@ -19,21 +19,29 @@ FEATURES = {"naturalcommand": "自然语言指令", "webresearch": "联网搜索
 def feature_enabled(config, name, scope):
     if name == "websearch":
         name = "webresearch"
-    return config.get("global_features", {}).get(name, False) is True and config.get(name, {}).get(scope, True) is True
+    return config.get("global_features", {}).get(name, name == "naturalcommand" and getattr(config, "daily", False)) is True and config.get(name, {}).get(scope, True) is True
+
+
+class SettingsDocument(dict):
+    """Default overrides are attributes, never serialized as explicit choices."""
+
+    def features(self):
+        return {"naturalcommand": self.daily, **self.get("global_features", {})}
 
 
 class ChatSettings:
     def __init__(self, path):
         self.path = path
         self.lock = Lock()
-        self.persona_undo = OrderedDict()
-        self.preference_undo = OrderedDict()
 
     def read(self):
         try:
-            return json.loads(self.path.read_text(encoding="utf-8"))
+            settings = SettingsDocument(json.loads(self.path.read_text(encoding="utf-8")))
         except FileNotFoundError:
-            return {}
+            settings = SettingsDocument()
+        from fat_fish.commands.usage_mode import read_mode
+        settings.daily = read_mode(self.path.parent) == "daily"
+        return settings
 
     def save(self, config):
         temp = self.path.with_suffix(".tmp")
@@ -49,13 +57,11 @@ class ChatSettings:
                 revisions.pop(principal, None)
             config.get("persona_entries", {}).pop("private:" + principal, None)
             config.get("external_interests", {}).get("user", {}).pop(principal, None)
+            for item in list(config.get("setting_undo", [])):
+                if item["actor"] == principal:
+                    config["setting_undo"].remove(item)
             if self.path.exists():
                 self.save(config)
-            for entries in (self.persona_undo, self.preference_undo):
-                for key in tuple(entries):
-                    if key[0] == principal:
-                        del entries[key]
-
 
     def configure_external_interest(self, kind, subject, action, topic, *, source, authorize):
         """Record explicit preferences in the existing persona configuration."""
@@ -180,48 +186,83 @@ class ChatSettings:
         event.set_extra("_ffa_websearch_show_sources", config.get("websearch_sources", {}).get(group or subject, True))
         event.set_extra("_ffa_webresearch", lambda: feature_enabled(self.read(), "webresearch", group or subject))
 
-    def latest_persona_undo(self, principal, room):
+    @staticmethod
+    def _record(config, message, admission, command, field, key, previous, revision, *, persona=False):
+        # Persist together with the setting. Never copy credentials into recovery history.
+        now = time()
+        items = [item for item in config.get("setting_undo", []) if item["expires"] > now
+                 and (item["field"], item["key"]) != (field, key)
+                 and (item["actor"], item["room"], item["command"]) !=
+                     (admission.principal_id, message.conversation.storage_key, command)]
+        if not persona or not contains_secret(json.dumps(previous, ensure_ascii=False)):
+            items.append(dict(id=uuid4().hex, actor=admission.principal_id, sender=message.sender.storage_key,
+                              room=message.conversation.storage_key, command=command, field=field, key=key,
+                              previous=previous, revision=revision, expires=now + 1800, persona=persona,
+                              trust=None if admission.room_moderator else admission.trusted_room_revision))
+        config["setting_undo"] = items[-512:]
+
+    @staticmethod
+    def _find(config, message, admission, command):
+        trust = None if admission.room_moderator else admission.trusted_room_revision
+        return next((item for item in reversed(config.get("setting_undo", []))
+                     if item["actor"] == admission.principal_id and item["room"] == message.conversation.storage_key
+                     and item["sender"] == message.sender.storage_key and item["trust"] == trust
+                     and item["expires"] > time() and item["command"] == command), None)
+
+    def _latest(self, principal, room, persona):
         with self.lock:
-            for (actor, conversation, scope), entry in reversed(self.persona_undo.items()):
-                if actor == principal and conversation == room and entry[0] > monotonic():
-                    return entry[0] - 1800, "globalpersona" if scope == "global" else "persona"
+            for item in reversed(self.read().get("setting_undo", [])):
+                if (item["actor"] == principal and item["room"] == room and item["persona"] == persona
+                        and item["expires"] > time()):
+                    return monotonic() + item["expires"] - time() - 1800, item["command"]
         return None
+
+    def latest_persona_undo(self, principal, room):
+        return self._latest(principal, room, True)
+
+    def latest_preference_undo(self, principal, room):
+        return self._latest(principal, room, False)
+
+    def _change_preference(self, config, message, admission, name, field, key, value):
+        values = config.setdefault(field, {})
+        previous = values.get(key)
+        if previous == value:
+            return
+        values[key] = value
+        revisions = config.setdefault("preference_revisions", {}).setdefault(field, {})
+        revisions[key] = revisions.get(key, 0) + 1
+        self._record(config, message, admission, name, field, key, [previous, value], revisions[key])
+        self.save(config)
 
     def undo_preference(self, command, message, admission, permissions, allowed):
         command = "webresearch" if command == "websearch" else command
         private = message.conversation.kind is ChatKind.PRIVATE
-        trusted_local = not private and admission.trusted_room
-        if not private and not permissions.can_manage_group_settings(admission):
-            return "此操作需要本群管理权限。"
-        room = message.conversation.storage_key
-        key = admission.principal_id if private else room
-        field = {"personal": "preferences", "groupsettings": "cooldowns"}.get(command, command)
         with self.lock:
             config = self.read()
-            if command in FEATURES and (admission.role < Role.MEMBER and not trusted_local
-                    or config.get("global_features", {}).get(command) is not True):
-                return "当前无权修改此功能设置。"
-            current = config.get(field, {}).get(key)
-            undo_key = admission.principal_id, room, command
-            entry = self.preference_undo.get(undo_key)
-            if (not allowed() or not entry or monotonic() >= entry[0] or current != entry[2]
-                    or entry[3] != config.get("preference_revisions", {}).get(field, {}).get(key)):
+            item = self._find(config, message, admission, command)
+            if not item or not allowed():
                 return "权限或配置已变化，未覆盖现有状态。"
-            if entry[1] is None:
+            field, key = item["field"], item["key"]
+            if field == "global_features":
+                if not permissions.is_global_admin(admission):
+                    return "只有主人和全局管理员可以设置全局开关。"
+            elif not private and not permissions.can_manage_group_settings(admission):
+                return "此操作需要本群管理权限。"
+            elif command in FEATURES and ((admission.role < Role.MEMBER and (private or not admission.trusted_room))
+                    or field != "websearch_sources" and config.features().get(command) is not True):
+                return "当前无权修改此功能设置。"
+            previous, expected = item["previous"]
+            if (config.get(field, {}).get(key) != expected or
+                    config.get("preference_revisions", {}).get(field, {}).get(key) != item["revision"]):
+                return "权限或配置已变化，未覆盖现有状态。"
+            if previous is None:
                 config[field].pop(key, None)
             else:
-                config[field][key] = entry[1]
+                config[field][key] = previous
             config["preference_revisions"][field][key] += 1
+            config["setting_undo"].remove(item)
             self.save(config)
-            self.preference_undo.pop(undo_key)
             return f"已撤销最近的 {command} 操作，恢复了此前设置。"
-
-    def latest_preference_undo(self, principal, room):
-        with self.lock:
-            for (actor, conversation, command), entry in reversed(self.preference_undo.items()):
-                if actor == principal and conversation == room and entry[0] > monotonic():
-                    return entry[0] - 1800, command
-        return None
 
     def command(self, event, message, admission, permissions, allowed):
         words = message.text.strip().split(maxsplit=1)
@@ -263,8 +304,7 @@ class ChatSettings:
                     return f"当前会话网页检索来源显示：{state}。"
                 if args not in (["on"], ["off"]):
                     return "用法：/websearch sources [on|off]"
-                values[key] = args == ["on"]
-                self.save(config)
+                self._change_preference(config, message, admission, name, "websearch_sources", key, args == ["on"])
                 state = "开启" if values[key] else "关闭"
                 return f"当前会话网页检索来源显示已{state}。"
             if name == "personal":
@@ -281,7 +321,7 @@ class ChatSettings:
             elif name in FEATURES:
                 label = FEATURES[name]
                 public_name = "websearch" if name == "webresearch" else name
-                global_values = config.get("global_features", {})
+                global_values = config.features()
                 if global_feature:
                     args = payload.split()[1:]
                     if not args:
@@ -289,8 +329,7 @@ class ChatSettings:
                         return f"全局{label}：{state}。使用 /{public_name} global on|off。"
                     if args not in (["on"], ["off"]):
                         return f"用法：/{public_name} global [on|off]"
-                    config.setdefault("global_features", {})[name] = args == ["on"]
-                    self.save(config)
+                    self._change_preference(config, message, admission, name, "global_features", name, args == ["on"])
                     return f"已{'开启' if args == ['on'] else '关闭'}全局{label}。"
                 if global_values.get(name) is not True:
                     return f"全局{label}已关闭。请联系主人或全局管理员开启。"
@@ -331,12 +370,13 @@ class ChatSettings:
                 entries = config.setdefault("persona_entries", {})
                 prior = entries.get(scope)
                 note = target.get(field, "")
-                undo_key = actor, message.conversation.storage_key, scope
+                command = "globalpersona" if scope == "global" else "persona"
                 if args == ["undo"]:
-                    saved = self.persona_undo.get(undo_key)
-                    if not saved or monotonic() >= saved[0] or prior != saved[3]:
+                    saved = self._find(config, message, admission, command)
+                    if (not saved or not prior or prior.get("revision") != saved["revision"]
+                            or prior.get("note") != note or saved["key"] != scope):
                         return "没有可撤销的人格修改，或人格已被更新。"
-                    _, previous, previous_note, _ = saved
+                    previous, previous_note = saved["previous"]
                     target[field] = previous_note
                     entries[scope] = {
                         "rows": previous["rows"] if previous else [],
@@ -344,33 +384,25 @@ class ChatSettings:
                         "next_id": prior["next_id"],
                         "revision": prior["revision"] + 1,
                     }
+                    config["setting_undo"].remove(saved)
                     self.save(config)
-                    self.persona_undo.pop(undo_key)
                     event.set_extra("_ffa_persona_changed", True)
                     return "已恢复上一次修改前的人格要求。"
                 entry, result = edit_persona(config, scope, note, args)
                 if entry is None:
                     return result
+                if entry["note"] == note:
+                    return "人格要求未变化。"
+                if not prior or prior.get("note") != note:
+                    from fat_fish.persona.persona_settings import persona_catalog
+                    prior = persona_catalog(config, scope, note)
                 entry["revision"] = (prior or {}).get("revision", 0) + 1
                 target[field] = entry["note"]
                 entries[scope] = entry
+                self._record(config, message, admission, command, "persona_entries", scope, [prior, note],
+                             entry["revision"], persona=True)
                 self.save(config)
                 event.set_extra("_ffa_persona_changed", True)
-                self.persona_undo[undo_key] = (monotonic() + 1800, deepcopy(prior), note, deepcopy(entry))
-                self.persona_undo.move_to_end(undo_key)
-                if len(self.persona_undo) > 512:
-                    self.persona_undo.popitem(last=False)
                 return result
-            previous = values.get(key)
-            if previous != value:
-                values[key] = value
-                revisions = config.setdefault("preference_revisions", {}).setdefault(field, {})
-                revision = revisions.get(key, 0) + 1
-                revisions[key] = revision
-                self.save(config)
-                undo_key = actor, group, name
-                self.preference_undo[undo_key] = monotonic() + 1800, previous, value, revision
-                self.preference_undo.move_to_end(undo_key)
-                if len(self.preference_undo) > 512:
-                    self.preference_undo.popitem(last=False)
+            self._change_preference(config, message, admission, name, field, key, value)
             return result

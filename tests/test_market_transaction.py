@@ -1,0 +1,204 @@
+"""Native lifecycle with synthetic modules, no credentials or platform."""
+import os
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from fat_fish_management import plugin_transaction as market
+from fat_fish_management.instance import seal_release, verify_plugins, copy_plugin_resources
+
+
+class Manager:
+    def __init__(self, instance):
+        self.plugin_store_path = instance / "data/plugins"
+        self.config = instance / "data/config/demo_config.json"
+        self.context = SimpleNamespace(get_registered_star=lambda name: self.plugin)
+        self.plugin = None
+        self.failed_plugin_dict = {}
+        self.fail = False
+
+    def _cleanup_plugin_state(self, name):
+        self.plugin = None
+
+    async def _terminate_plugin(self, plugin):
+        self.terminated = plugin
+
+    def _rebuild_failed_plugin_info(self):
+        pass
+
+    async def load(self, specified_dir_name):
+        directory = self.plugin_store_path / specified_dir_name
+        if not market.check_import(specified_dir_name, directory):
+            raise AssertionError
+        if self.fail:
+            self.config.write_text("broken")
+            self.fail = False
+            return False, "load failed"
+        self.plugin = SimpleNamespace(name=specified_dir_name, root_dir_name=specified_dir_name, reserved=False, repo="demo")
+        return True, ""
+
+
+class Market(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.release = self.root / "release"
+        self.package = self.root / "staging"
+        self.manager = Manager(self.root)
+        for folder in ("private", "data/plugins", "data/config", "release/plugins", "staging"):
+            (self.root / folder).mkdir(parents=True)
+        seal_release(self.release)
+        (self.root / "instance.json").write_text(json.dumps({"release": str(self.release)}))
+        self.code = self.package / "main.py"
+        self.code.write_text("pass")
+        (self.package / "metadata.yaml").write_text("name: demo\nversion: 1")
+        self.enterContext(patch.dict(os.environ, FEIYU_RUNTIME_ROOT=str(self.root),
+                                     FEIYU_SOURCE_ROOT=str(self.release / "src")))
+
+    async def install(self):
+        return await market.apply(self.manager, staged=self.package)
+
+    async def test_update_restart_uninstall_reinstall(self):
+        await self.install()
+        self.manager.config.write_text("user")
+        self.code.write_text("version = 2")
+        self.assertEqual((await self.install())["name"], "demo")
+        verify_plugins(self.root, self.release)
+        new = self.root / "upgrade"
+        new.mkdir()
+        copy_plugin_resources(self.manager.plugin_store_path, new, self.release, self.root)
+        self.assertEqual((new / "demo/main.py").read_text(), "version = 2")
+        with self.assertRaises(ValueError):
+            await market.apply(self.manager, expected="demo", remove=True, purge=True)
+        await market.apply(self.manager, expected="demo", remove=True)
+        self.assertEqual(market.inventory(self.root), {})
+        self.assertFalse((self.manager.plugin_store_path / "demo").exists())
+        await self.install()
+        self.assertEqual(self.manager.config.read_text(), "user")
+
+    async def test_failure_restores_config_and_code(self):
+        await self.install()
+        self.manager.config.write_text("user")
+        before = market.inventory(self.root)
+        self.code.write_text("changed = True")
+        self.manager.fail = True
+        with self.assertRaisesRegex(ValueError, "load failed"):
+            await self.install()
+        self.assertEqual(market.inventory(self.root), before)
+        self.assertEqual(self.manager.config.read_text(), "user")
+        verify_plugins(self.root, self.release)
+        self.assertIsNotNone(self.manager.plugin)
+
+    async def test_interrupt_and_lock(self):
+        await self.install()
+        with market.exclusive(self.root, ".plugin-lock"), self.assertRaises(RuntimeError):
+            await self.install()
+        market.prepare(self.root, "demo", None)
+        with self.assertRaisesRegex(ValueError, "recover-plugin"):
+            verify_plugins(self.root, self.release)
+        market.recover(self.root)
+        verify_plugins(self.root, self.release)
+
+    async def test_tampering_and_quarantine(self):
+        await self.install()
+        (self.manager.plugin_store_path / "demo/main.py").write_text("bad")
+        with self.assertRaises(ValueError):
+            verify_plugins(self.root, self.release)
+        market.quarantine(self.root, "demo")
+        verify_plugins(self.root, self.release)
+
+    async def test_source_switch_does_not_unload(self):
+        await self.install()
+        before = self.manager.plugin
+        with self.assertRaises(ValueError):
+            await market.apply(self.manager, staged=self.package, source="https://example.org/other")
+        self.assertIs(before, self.manager.plugin)
+
+    async def test_first_load_failure(self):
+        self.manager.fail = True
+        with self.assertRaisesRegex(ValueError, "load failed"):
+            await self.install()
+        self.assertFalse(self.manager.config.exists())
+        verify_plugins(self.root, self.release)
+        self.assertEqual(market.inventory(self.root), {})
+
+
+    async def test_review_and_revocation(self):
+        self.code.write_text("asyncio.create_task(job())")
+        row = market.inspect_offline(self.root, self.package)
+        self.assertEqual(row["review"][0]["capability"], "create_task")
+        with self.assertRaisesRegex(ValueError, "plugin-approve"):
+            await self.install()
+        with self.assertRaises(ValueError):
+            market.plugin_overlay.approve(self.root, row, "0"*64)
+        summary = market.plugin_overlay.review_summary(self.root)
+        self.assertEqual(summary, {"plugin": "demo", "sha256": row["sha256"], "checks": ["create_task"], "aliases": 0})
+        market.plugin_overlay.approve(self.root, row, row["sha256"])
+        self.assertIsNone(market.plugin_overlay.review_summary(self.root))
+        await self.install()
+        self.code.write_text("asyncio.create_task(other())")
+        with self.assertRaisesRegex(ValueError, "plugin-approve"):
+            await self.install()
+        market.revoke(self.root, "demo")
+        with self.assertRaises(ValueError):
+            market.plugin_overlay.require_review(self.root, row)
+        self.assertFalse(market.inventory(self.root))
+
+    async def test_alias_proposal_has_closed_schema(self):
+        self.code.write_text("@filter.command('hello')\ndef f(): pass")
+        row = market.inspect_package(self.package, installed={"another": {"routes": [], "commands": ["hello"]}})
+        overlay = market.plugin_overlay
+        proposal = overlay.draft(self.root, row)
+        evidence = dict(proposal=proposal, reproduced=True, native_settings_insufficient=True,
+                        isolated_pass=True, combined_pass=True, permissions_unchanged=True)
+        with self.assertRaises(ValueError):
+            overlay.approve(self.root, row, row["sha256"], {**evidence, "admin": True})
+        overlay.approve(self.root, row, row["sha256"], evidence)
+        command = SimpleNamespace(command_name="hello", alias={"hello"}, _cmpl_cmd_names=["hello"])
+        overlay.apply_aliases(SimpleNamespace(event_filters=[command]), row["aliases"], SimpleNamespace)
+        self.assertEqual(command.command_name, "demo_hello")
+        self.assertFalse(command.alias)
+        (self.release / "payload-manifest.json").write_text("[ ]")
+        with self.assertRaises(ValueError):
+            overlay.require_review(self.root, row)
+
+    async def test_changed_registration_fails(self):
+        original = self.manager.load
+
+        async def mismatch(specified_dir_name):
+            result = await original(specified_dir_name)
+            self.manager.plugin.name = "unexpected"
+            return result
+
+        self.manager.load = mismatch
+        with self.assertRaisesRegex(ValueError, "注册失败"):
+            await self.install()
+        self.assertFalse(market.inventory(self.root))
+
+    async def test_disabled_update_stays_inactive(self):
+        await self.install()
+        self.manager.plugin.activated = False
+        original = self.manager.load
+
+        async def disabled(specified_dir_name):
+            result = await original(specified_dir_name)
+            self.manager.plugin.activated = False
+            return result
+
+        self.manager.load = disabled
+        await self.install()
+        self.assertFalse(self.manager.plugin.activated)
+
+    async def test_offline_rollback_retains_current_settings(self):
+        await self.install()
+        self.code.write_text("new = True")
+        await self.install()
+        self.manager.config.write_text("new settings")
+        market.rollback(self.root, "demo")
+        self.assertEqual(self.manager.config.read_text(), "new settings")
+        self.assertEqual((self.manager.plugin_store_path / "demo/main.py").read_text(), "pass")
+        verify_plugins(self.root, self.release)

@@ -105,6 +105,16 @@ class IdentityDirectory:
                 principal_id TEXT NOT NULL REFERENCES people(principal_id) ON DELETE CASCADE,
                 expires REAL NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS identity_room_history ON identity_audit(target,action);
+            CREATE TABLE IF NOT EXISTS command_undo (
+                revision INTEGER PRIMARY KEY, actor TEXT NOT NULL, principal TEXT NOT NULL,
+                scope TEXT NOT NULL, command TEXT NOT NULL, payload TEXT NOT NULL,
+                issued REAL NOT NULL, expires REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS blocked_roles (
+                principal TEXT PRIMARY KEY REFERENCES people(principal_id) ON DELETE CASCADE,
+                binding TEXT NOT NULL, role INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS rooms (
                 address TEXT PRIMARY KEY, mode TEXT NOT NULL
             );
@@ -183,7 +193,7 @@ class IdentityDirectory:
                          (room.storage_key, actor.storage_key)).fetchone()
         return bool(row and global_role >= Role.MEMBER and (global_role >= Role.ADMIN or row[0]))
 
-    def change_room_moderator(self, actor, room, target, *, grant, from_global=False, expected=None):
+    def change_room_moderator(self, actor, room, target, *, grant, from_global=False, expected=None, undo_scope=None):
         if room.kind is not ChatKind.GROUP or target.provider != room.provider:
             raise ValueError("Invalid group account")
         with self.transaction(write=True) as db:
@@ -202,6 +212,8 @@ class IdentityDirectory:
                     raise ValueError("Authorization changed after the grant")
             prior = db.execute("SELECT moderator FROM account_members WHERE room=? AND address=?",
                                (room.storage_key, target.storage_key)).fetchone()
+            if prior and bool(prior[0]) == grant:
+                return None
             if from_global and grant:
                 db.execute("""INSERT INTO account_members VALUES (?,?,1)
                     ON CONFLICT(room,address) DO UPDATE SET moderator=1""", (room.storage_key, target.storage_key))
@@ -210,7 +222,10 @@ class IdentityDirectory:
                 raise PermissionError("Target is outside this room")
             self._audit(db, "room-moderator-grant" if grant else "room-moderator-revoke",
                         target.storage_key, actor=actor.storage_key, principal=principal)
-            return db.execute("SELECT last_insert_rowid()").fetchone()[0] if not prior or bool(prior[0]) != grant else None
+            revision = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+            self._store_undo(db, actor, undo_scope, "role",
+                             ["moderator", target.storage_key, room.storage_key, prior[0] if prior else None])
+            return revision
 
     def room_moderators(self, actor, room):
         with self.transaction() as db:
@@ -226,7 +241,7 @@ class IdentityDirectory:
                               (room.storage_key, Role.ADMIN, Role.MEMBER))
             return [json.loads(row[0])[2] for row in rows]
 
-    def remove_room_moderator_grants(self, actor, provider, bot, target):
+    def remove_room_moderator_grants(self, actor, provider, bot, target, *, undo_scope=None):
         if actor.provider != provider or target.provider != provider:
             raise ValueError("Room grants belong to a different provider")
         with self.transaction(write=True) as db:
@@ -241,6 +256,7 @@ class IdentityDirectory:
             if rooms:
                 self._audit(db, "room-moderator-revoke-all", target.storage_key,
                             actor=actor.storage_key, principal=principal)
+                self._store_undo(db, actor, undo_scope, "role", ["moderators", target.storage_key, rooms])
             return rooms
 
     def is_room_blocked(self, room, account):
@@ -248,7 +264,7 @@ class IdentityDirectory:
             return bool(db.execute("SELECT 1 FROM account_room_blocks WHERE room=? AND address=?",
                                    (room.storage_key, account.storage_key)).fetchone())
 
-    def change_room_block(self, actor, room, target, *, blocked):
+    def change_room_block(self, actor, room, target, *, blocked, undo_scope=None):
         if room.kind is not ChatKind.GROUP or target.provider != room.provider or target == actor:
             raise ValueError("Invalid room block target")
         with self.transaction(write=True) as db:
@@ -260,12 +276,17 @@ class IdentityDirectory:
                         (room.storage_key, target.storage_key)).fetchone())):
                 raise PermissionError("Room block authorization denied")
             params = room.storage_key, target.storage_key
+            if bool(db.execute("SELECT 1 FROM account_room_blocks WHERE room=? AND address=?", params).fetchone()) == blocked:
+                return False
             if blocked:
                 db.execute("INSERT OR IGNORE INTO account_room_blocks VALUES (?,?)", params)
             else:
                 db.execute("DELETE FROM account_room_blocks WHERE room=? AND address=?", params)
             self._audit(db, "room-block" if blocked else "room-unblock", target.storage_key,
                         actor=actor.storage_key, principal=principal)
+
+            self._store_undo(db, actor, undo_scope, "blacklist", ["block", *params, not blocked])
+            return True
 
     def room_blocked_accounts(self, actor, room):
         with self.transaction() as db:
@@ -472,7 +493,7 @@ class IdentityDirectory:
                 accounts.append(Account(provider, subject))
         return accounts
 
-    def provision(self, actor, account, role, *, expected=None, capture_revision=False):
+    def provision(self, actor, account, role, *, expected=None, capture_revision=False, undo_scope=None, operation="role"):
         """Local operator entry point. Actor comes from a trusted auth boundary."""
         role = Role(role)
         if role not in {Role.MEMBER, Role.ADMIN, Role.BLOCKED} and not (role == Role.VISITOR and expected is not None):
@@ -487,19 +508,121 @@ class IdentityDirectory:
                 raise PermissionError("Owner binding is protected")
             if expected is not None and authority != Role.OWNER:
                 raise PermissionError("Owner authorization required to revoke a global grant")
-            if capture_revision and current == Role.BLOCKED:
+            if capture_revision and current == Role.BLOCKED and role == Role.ADMIN:
                 raise PermissionError("Blocked accounts cannot become global administrators")
             if principal is None:
                 raise PermissionError("Account has not verified its identity")
             if expected is not None and db.execute("SELECT max(rowid) FROM identity_audit").fetchone()[0] != expected:
                 raise ValueError("Authorization changed after the grant")
+            binding = db.execute("SELECT binding_id FROM identity_bindings WHERE address=? AND revoked_at IS NULL",
+                                 (account.storage_key,)).fetchone()[0]
+            saved = db.execute("SELECT binding, role FROM blocked_roles WHERE principal=?", (principal,)).fetchone()
+            if operation == "unblock":
+                if current != Role.BLOCKED:
+                    raise PermissionError("Account is not blocked")
+                role = Role.MEMBER if saved == (binding, Role.MEMBER) else Role.VISITOR
+            if operation == "globaladmin" and role == Role.MEMBER and current != Role.ADMIN:
+                raise PermissionError("Account is not an administrator")
+            if role == current and undo_scope:
+                return (current, None) if capture_revision else principal
+            if role == Role.BLOCKED and current != Role.BLOCKED:
+                db.execute("INSERT OR REPLACE INTO blocked_roles VALUES (?,?,?)", (principal, binding, current))
+            elif role != Role.BLOCKED:
+                db.execute("DELETE FROM blocked_roles WHERE principal=?", (principal,))
             db.execute("UPDATE people SET role=? WHERE id=?", (role, principal))
             db.execute("DELETE FROM retired_accounts WHERE address=?", (account.storage_key,))
             self._audit(db, "grant-" + role.name.lower(), account.storage_key, actor=actor.storage_key,
                         principal=self._lookup_identity(db, account)[2])
+            revision = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+            command = "blacklist" if operation == "unblock" else operation
+            self._store_undo(db, actor, undo_scope, command, ["role", account.storage_key, principal, current, saved])
             if capture_revision:
-                return current, db.execute("SELECT last_insert_rowid()").fetchone()[0]
+                return current, revision
             return principal
+
+    def _store_undo(self, db, actor, scope, command, payload):
+        if not scope:
+            return
+        now = self.clock()
+        revision = db.execute("SELECT max(rowid) FROM identity_audit").fetchone()[0]
+        ttl = 900 if command in {"role", "globaladmin"} else 1800
+        db.execute("DELETE FROM command_undo WHERE expires<=?", (now,))
+        db.execute("INSERT INTO command_undo VALUES (?,?,?,?,?,?,?,?)",
+                   (revision, actor.storage_key, self._lookup(db, actor)[0], scope, command,
+                    json.dumps(payload), now, now + ttl))
+
+    def latest_undo(self, actor, scope):
+        with self.transaction() as db:
+            return db.execute("""SELECT issued,command FROM command_undo
+                WHERE actor=? AND principal=? AND scope=? AND expires>?
+                AND revision=(SELECT max(rowid) FROM identity_audit)""",
+                (actor.storage_key, self._lookup(db, actor)[0], scope, self.clock())).fetchone()
+
+    def undo_command(self, actor, conversation, command):
+        """Compare against the same authorization journal inside the writer transaction."""
+        with self.transaction(write=True) as db:
+            principal, role = self._lookup(db, actor)
+            row = db.execute("""SELECT revision,payload FROM command_undo
+                WHERE actor=? AND principal=? AND scope=? AND expires>? AND command=?
+                AND revision=(SELECT max(rowid) FROM identity_audit)""",
+                (actor.storage_key, principal, conversation.storage_key, self.clock(), command)).fetchone()
+            if not row:
+                return False
+            revision, payload = row
+            action, address, *data = json.loads(payload)
+            if action in {"block", "mode"}:
+                trusted = action == "mode" and data[1] and data[1] == self._trusted_room_revision(db, conversation)
+                if (address != conversation.storage_key or role == Role.BLOCKED or
+                        not (trusted or self._room_admin(db, actor, conversation, role)) or
+                        db.execute("SELECT 1 FROM account_room_blocks WHERE room=? AND address=?",
+                                   (address, actor.storage_key)).fetchone()):
+                    raise PermissionError
+            elif role < Role.ADMIN or (action == "trust" or command == "globaladmin") and role != Role.OWNER:
+                raise PermissionError
+            if action == "mode":
+                db.execute("UPDATE rooms SET mode=? WHERE address=?", (data[0], address))
+            elif action == "block":
+                db.execute("INSERT INTO account_room_blocks VALUES (?,?)" if data[1] else
+                           "DELETE FROM account_room_blocks WHERE room=? AND address=?", (address, data[0]))
+            elif action == "admission":
+                if data[0] is None:
+                    db.execute("DELETE FROM rooms WHERE address=?", (address,))
+                else:
+                    mode, trusted, members, blocks = data[0]
+                    db.execute("INSERT INTO rooms VALUES (?,?)", (address, mode))
+                    db.executemany("INSERT INTO account_members VALUES (?,?,?)",
+                                   ((address, *member) for member in members))
+                    db.executemany("INSERT INTO account_room_blocks VALUES (?,?)",
+                                   ((address, *block) for block in blocks))
+                    if trusted:
+                        db.execute("INSERT INTO trusted_qq_rooms VALUES (?,?)", (address, str(uuid4())))
+            elif action == "trust":
+                if data[0]:
+                    db.execute("INSERT INTO trusted_qq_rooms VALUES (?,?)", (address, str(uuid4())))
+                else:
+                    db.execute("DELETE FROM trusted_qq_rooms WHERE address=?", (address,))
+            elif action == "moderators":
+                db.executemany("UPDATE account_members SET moderator=1 WHERE room=? AND address=?",
+                               ((room, address) for room in data[0]))
+            elif action == "moderator":
+                room, prior = data
+                if prior is None:
+                    db.execute("DELETE FROM account_members WHERE room=? AND address=?", (room, address))
+                else:
+                    db.execute("UPDATE account_members SET moderator=? WHERE room=? AND address=?", (prior, room, address))
+            elif action == "role":
+                target, previous, saved = data
+                if previous >= Role.ADMIN and role != Role.OWNER:
+                    raise PermissionError
+                db.execute("UPDATE people SET role=? WHERE id=?", (previous, target))
+                db.execute("DELETE FROM blocked_roles WHERE principal=?", (target,))
+                if saved:
+                    db.execute("INSERT INTO blocked_roles VALUES (?,?,?)", (target, *saved))
+            else:
+                raise ValueError("Unknown undo record")
+            db.execute("DELETE FROM command_undo WHERE revision=?", (revision,))
+            self._audit(db, "undo-" + action, address, actor=actor.storage_key, principal=principal)
+            return True
 
     def authorization_revision(self):
         with self.transaction() as db:
@@ -597,6 +720,8 @@ class IdentityDirectory:
                            (previous, self.clock()))
                 db.execute("DELETE FROM account_members WHERE address=?", (target.storage_key,))
                 db.execute("DELETE FROM invitations WHERE person=? OR issuer=?", (previous, previous))
+                # The audit rowid can be reused after account erasure. Drop stale snapshots.
+                db.execute("DELETE FROM command_undo")
                 db.execute("DELETE FROM identity_audit WHERE principal_id=?", (previous,))
                 db.execute("DELETE FROM identity_bindings WHERE principal_id=?", (previous,))
                 db.execute("DELETE FROM people WHERE principal_id=?", (previous,))
@@ -744,7 +869,7 @@ class IdentityDirectory:
                          (room.storage_key,)).fetchone()
         return row[0] if row else None
 
-    def change_room_mode(self, actor, room, mode, *, trust_revision=None):
+    def change_room_mode(self, actor, room, mode, *, trust_revision=None, undo_scope=None):
         if room.kind is not ChatKind.GROUP or mode not in {"mention", "smart"}:
             raise ValueError("Invalid room mode")
         with self.transaction(write=True) as db:
@@ -755,9 +880,15 @@ class IdentityDirectory:
                                           (room.storage_key, actor.storage_key)).fetchone())
             if not principal or not (self._room_admin(db, actor, room, role) or trusted):
                 raise PermissionError("Room administrator required")
+            before = db.execute("SELECT mode FROM rooms WHERE address=?", (room.storage_key,)).fetchone()[0]
+            if before == mode:
+                return False
             db.execute("UPDATE rooms SET mode=? WHERE address=?", (mode, room.storage_key))
             self._audit(db, "room-mode-" + mode, room.storage_key, actor=actor.storage_key,
                         principal=self._lookup_identity(db, actor)[2])
+
+            self._store_undo(db, actor, undo_scope, "groupmode", ["mode", room.storage_key, before, trust_revision])
+            return True
 
     def change_room_member(self, actor, room, target, *, grant):
         if room.kind != ChatKind.GROUP or target.provider != room.provider:
@@ -781,30 +912,42 @@ class IdentityDirectory:
             self._audit(db, "room-grant" if grant else "room-revoke", target.storage_key,
                         actor=actor.storage_key, principal=principal)
 
-    def change_room_admission(self, actor, room, *, grant, desktop_owner=False):
+    def change_room_admission(self, actor, room, *, grant, desktop_owner=False, undo_scope=None):
         if room.kind != ChatKind.GROUP or (actor.provider != room.provider and not desktop_owner):
             raise ValueError("Invalid room")
         with self.transaction(write=True) as db:
             _, role, principal = self._lookup_identity(db, actor)
             if role < (Role.OWNER if desktop_owner else Role.ADMIN):
                 raise PermissionError("Global administrator authorization required")
+            address = room.storage_key
+            row = db.execute("SELECT mode FROM rooms WHERE address=?", (address,)).fetchone()
+            if bool(row) == grant:
+                return False
             if grant:
+                snapshot = None
                 db.execute("INSERT OR IGNORE INTO rooms VALUES (?,'mention')", (room.storage_key,))
                 if actor.provider == room.provider:
                     db.execute("INSERT OR IGNORE INTO account_members(room,address) VALUES (?,?)",
                                (room.storage_key, actor.storage_key))
             else:
+                snapshot = [row[0], bool(self._trusted_room_revision(db, room)),
+                            db.execute("SELECT address,moderator FROM account_members WHERE room=?", (address,)).fetchall(),
+                            db.execute("SELECT address FROM account_room_blocks WHERE room=?", (address,)).fetchall()]
                 db.execute("DELETE FROM rooms WHERE address=?", (room.storage_key,))
             self._audit(db, "room-open" if grant else "room-close", room.storage_key,
                         actor=actor.storage_key, principal=principal)
 
-    def rooms_for_admin(self, actor, *, provider=None):
+            self._store_undo(db, actor, undo_scope, "whitelist", ["admission", address, snapshot])
+            return True
+
+    def rooms_for_admin(self, actor, *, provider=None, bot=None):
         with self.transaction() as db:
             if self._lookup(db, actor)[1] < (Role.OWNER if provider else Role.ADMIN):
                 raise PermissionError("Global administrator authorization required")
             address = provider or actor.provider
             rooms = [json.loads(address) for (address,) in db.execute("SELECT address FROM rooms ORDER BY address")]
-        return [room[4] for room in rooms if room[:2] == [address.platform, address.instance]]
+        return [room[4] for room in rooms if room[:2] == [address.platform, address.instance]
+                and (bot is None or room[2] == bot)]
 
     def trusted_rooms_for_owner(self, actor, *, bot):
         with self.transaction() as db:
@@ -823,10 +966,10 @@ class IdentityDirectory:
     @staticmethod
     def _room_admission_revision(db, room):
         return db.execute("""SELECT MAX(rowid) FROM identity_audit WHERE target=?
-                             AND action IN ('room-open','room-close','room-set')""",
+                             AND action IN ('room-open','room-close','room-set','undo-admission')""",
                           (room.storage_key,)).fetchone()[0]
 
-    def change_room_trust(self, actor, room, *, trusted, expected):
+    def change_room_trust(self, actor, room, *, trusted, expected, undo_scope=None):
         with self.transaction(write=True) as db:
             principal = self._check_room_trust_owner(db, actor, room)
             current = self._trusted_room_revision(db, room)
@@ -841,6 +984,8 @@ class IdentityDirectory:
             self._audit(db, "room-trust" if trusted else "room-untrust", room.storage_key,
                         actor=actor.storage_key, principal=principal)
 
+            self._store_undo(db, actor, undo_scope, "whitelist", ["trust", room.storage_key, not trusted])
+
     def _check_room_trust_owner(self, db, actor, room):
         _, role, principal = self._lookup_identity(db, actor)
         if (room.kind is not ChatKind.GROUP or room.provider.platform != "qq"
@@ -853,7 +998,10 @@ class IdentityDirectory:
 
     def room_membership_signature(self, room):
         with self.transaction() as db:
-            return tuple(db.execute("""SELECT m.address,b.binding_id,p.role,m.moderator
+            # Closing/reopening the same room must invalidate in-flight media and replies,
+            # even if the exact same accounts are restored.
+            epoch = self._room_admission_revision(db, room), self._trusted_room_revision(db, room)
+            return epoch, tuple(db.execute("""SELECT m.address,b.binding_id,p.role,m.moderator
                 FROM account_members m JOIN identity_bindings b USING(address)
                 JOIN people p USING(principal_id)
                 WHERE m.room=? AND b.revoked_at IS NULL AND p.role>=?

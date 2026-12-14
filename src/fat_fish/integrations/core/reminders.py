@@ -1,9 +1,8 @@
 import asyncio
-from astrbot.api.star import Star
 from fat_fish.reminders.dispatch import ReminderDispatch
 from fat_fish.reminders.reminders import ReminderStore
 
-class FatFishReminders(Star):
+class FatFishReminders:
     async def initialize(self):
         from astrbot.core.fat_fish_gateway import gateway
         self.gateway=gateway;self.stopping=False;self.active=set()

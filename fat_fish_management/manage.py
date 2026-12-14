@@ -190,7 +190,7 @@ def _activate_locked(instance,release,fail=False,crash=False, *, convert_memory=
     previous_plugins=instance/('.plugin-rollback-'+suffix)
     current_plugins=instance/'data/plugins'
     shutil.copytree(release/'plugins',stage)
-    copy_plugin_resources(current_plugins,stage,Path(json.loads(before)['release']))
+    copy_plugin_resources(current_plugins,stage,Path(json.loads(before)['release']),instance)
     record = {'previous': previous, 'requested': str(release), 'transaction': suffix}
     journal.write_text(json.dumps(record))
     current_plugins.rename(previous_plugins)
@@ -260,7 +260,7 @@ def recover_upgrade(instance):
         shutil.copytree(previous/'plugins',staged)
         rollback=instance/('.plugin-rollback-'+record['transaction'])
         resource_source=rollback if rollback.exists() else plugins
-        copy_plugin_resources(resource_source,staged,previous)
+        copy_plugin_resources(resource_source,staged,previous,instance)
         if plugins.exists():plugins.rename(instance/('.plugin-quarantine-'+suffix))
         staged.rename(plugins)
         pointer=instance/'instance.json';pending=pointer.with_suffix('.pending')
@@ -300,15 +300,47 @@ def convert_queue(instance):
 
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('command',choices=['start','stop','status','upgrade','rollback','recover-upgrade','recover-lifecycle','convert-memory','convert-queue','retire-memory'])
+    p.add_argument('command',choices=['recover-plugin','plugin-inspect','plugin-approve','plugin-revoke','plugin-rollback','plugin-list','plugin-quarantine','start','stop','status','upgrade','rollback','recover-upgrade','recover-lifecycle','convert-memory','convert-queue','retire-memory'])
     p.add_argument('--instance',required=True,type=Path)
     p.add_argument('--python',type=Path,default=Path(sys.executable))
     p.add_argument('--release',type=Path)
     p.add_argument('--force',action='store_true')
     p.add_argument('--simulate-failure',action='store_true')
     p.add_argument('--simulate-crash',action='store_true')
+    p.add_argument('--package',type=Path)
+    p.add_argument('--plugin')
+    p.add_argument('--sha256')
+    p.add_argument('--evidence',type=Path)
     a=p.parse_args();root=a.instance.resolve()
-    if a.command=='start':
+    if a.command in {'recover-plugin','plugin-inspect','plugin-approve','plugin-revoke','plugin-rollback','plugin-list','plugin-quarantine'}:
+        from fat_fish_management import plugin_transaction as market
+        if a.command == 'plugin-list':
+            print(json.dumps(market.inventory(root)))
+        elif a.command == 'plugin-inspect':
+            if not a.package:
+                p.error('--package is required')
+            row = market.inspect_offline(root, a.package)
+            print(json.dumps({"proposal": market.plugin_overlay.draft(root, row),
+                              "dependencies": row["dependencies"], "trial": row["trial"]}, ensure_ascii=False))
+        else:
+            with exclusive(root,'.start-lock'), exclusive(root), exclusive(root,'.plugin-lock'):
+                if process(root) or (root/'private/RUNNING').exists():
+                    raise ValueError('Stop before plugin maintenance')
+                if a.command == 'recover-plugin':
+                    market.recover(root)
+                elif a.command == 'plugin-approve':
+                    if not a.package or not a.sha256:
+                        p.error('--package and --sha256 are required')
+                    evidence = json.loads(a.evidence.read_bytes()) if a.evidence else None
+                    print(json.dumps(market.plugin_overlay.approve(
+                        root, market.inspect_offline(root, a.package), a.sha256, evidence)))
+                elif a.command == 'plugin-rollback':
+                    market.rollback(root, a.plugin)
+                elif a.command == 'plugin-revoke':
+                    market.revoke(root, a.plugin)
+                else:
+                    market.quarantine(root,a.plugin)
+    elif a.command=='start':
         health=start(root,a.python.resolve())
         print(json.dumps(health))
     elif a.command=='recover-lifecycle':

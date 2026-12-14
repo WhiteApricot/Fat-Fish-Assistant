@@ -20,8 +20,9 @@
 
 在私聊管理自己的记忆，在群里操作会涉及本群内容。请勿把私密资料发到群里。详见[长期记忆](../MEMORY.md)。
 
+- 私聊用 `/memory remember 我喜欢无糖咖啡` 记录自己的事实。群管理员可用 `/groupmemory remember 内容` 写入群记忆。
 - `/memory search 咖啡` 查询，再用 `/memory update 编号 喜欢无糖咖啡` 更正本人记录。`/memory status` 查看状态。
-- 本人私聊或本群管理员可用 `/memory on`、`/memory off` 启用或暂停，`/memory delete 编号` 删除一条，`/memory reset` 申请清空当前范围，清空需确认。
+- 本人私聊或本群管理员可用 `/memory on`、`/memory off` 启用或暂停，`/memory delete 编号` 申请永久删除一条，`/memory reset` 申请清空当前范围，两者均需确认。
 - 本群管理员可用 `/groupmemory status`、`/groupmemory on`、`/groupmemory off` 查看或切换本群记忆，用 `/groupmemory search 例会` 查找，再用 `/groupmemory update 记忆键 周四开例会` 或 `/groupmemory delete 记忆键` 修改或删除。`/groupmemory reset` 清空本群共享记忆，需确认。仅加入可信群不会获得群记忆管理权。帮助中列出的 `/groupmemory remember` 目前无法直接写入新记录。
 
 ## 安排文字提醒
@@ -43,3 +44,7 @@
 `/reminder` 和 `/remind` 通用。刚刚误操作时可用 `/undo remind` 尝试撤销。
 
 [返回指令目录](../COMMAND_REFERENCE.md)
+
+## 使用模式
+
+主人私聊发送 `/mode daily` 或 `/mode developer` 切换整个实例。未设置时沿用开发者模式。日常模式精简 `/help`，完整清单使用 `/help all`，隐藏项仍按原权限解析。自然语言指令默认启用，保留已有的显式选择。程序回执隐藏系统前缀，必要的结果、权限提示与确认仍然可见。切换模式不会改变角色或群授权。

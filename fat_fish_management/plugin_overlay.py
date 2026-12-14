@@ -1,0 +1,117 @@
+"""Offline review of native capabilities and deterministic command alias proposals.
+
+No generated code, permissions, config values or network requests.
+"""
+import hashlib
+import json
+from pathlib import Path
+
+from fat_fish_management.plugin_inventory import atomic_json, identifier, inventory
+
+
+def draft(instance, row):
+    release = Path(json.loads((instance / "instance.json").read_bytes())["release"])
+    release_hash = hashlib.sha256((release / "payload-manifest.json").read_bytes()).hexdigest()
+    return {"schema": 1, "plugin": identifier(row["name"]), "sha256": row["sha256"],
+            "astrbot": row["host"], "release": release_hash, "version": row["version"],
+            "review": row["review"], "aliases": row["aliases"]}
+
+
+def approval_path(instance, row):
+    digest = row["sha256"]
+    if len(digest) != 64 or not all(c in "0123456789abcdef" for c in digest):
+        raise ValueError("插件摘要不合法")
+    return instance / "private" / f"plugin-review-{identifier(row['name'])}-{digest}.json"
+
+
+def forget(instance, name):
+    for path in (instance / "private").glob(f"plugin-review-{identifier(name)}-*.json"):
+        path.unlink()
+
+
+
+def approve(instance, row, expected, evidence=None):
+    if row["sha256"] != expected or not (row["review"] or row["aliases"]):
+        raise ValueError("包摘要不符或无需审核")
+    proposal = draft(instance, row)
+    if row["aliases"]:
+        # Only the exact namespace substitution produced by the scanner can be authorized.
+        if not evidence or evidence != {
+            "proposal": proposal, "reproduced": True, "native_settings_insufficient": True,
+            "isolated_pass": True, "combined_pass": True, "permissions_unchanged": True,
+        }:
+            raise ValueError("命令别名需要与当前提案一致的隔离复现、原生设置、组合测试和权限核验记录")
+    atomic_json(approval_path(instance, row), proposal)
+    return proposal
+
+
+def request_review(instance, row):
+    """Save only a local summary. Never turn a dashboard read into approval."""
+    try:
+        require_review(instance, row)
+    except ValueError:
+        proposal = draft(instance, row)
+        summary = {
+            "plugin": proposal["plugin"], "sha256": proposal["sha256"],
+            "release": proposal["release"], "aliases": len(proposal["aliases"]),
+            "checks": sorted({item["capability"] for item in row["review"]}),
+        }
+        atomic_json(instance / "private/plugin-last-review.json", summary)
+        raise
+
+
+def review_summary(instance):
+    try:
+        row = json.loads((instance / "private/plugin-last-review.json").read_bytes())
+        if not isinstance(row, dict) or set(row) != {"plugin", "sha256", "release", "aliases", "checks"}:
+            return None
+        identifier(row["plugin"])
+        if any(not isinstance(row[key], str) or len(row[key]) != 64 or
+               any(c not in "0123456789abcdef" for c in row[key]) for key in ("sha256", "release")):
+            return None
+        if (not isinstance(row["checks"], list) or type(row["aliases"]) is not int
+                or not all(isinstance(k, str) and k.isidentifier() for k in row["checks"])):
+            return None
+        release = Path(json.loads((instance / "instance.json").read_bytes())["release"])
+        if row["release"] != hashlib.sha256((release / "payload-manifest.json").read_bytes()).hexdigest():
+            return None
+        if approval_path(instance, {"name": row["plugin"], "sha256": row["sha256"]}).exists():
+            return None
+        return {key: row[key] for key in ("plugin", "sha256", "aliases", "checks")}
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return None
+
+
+def require_review(instance, row):
+    if not (row.get("review") or row.get("aliases")):
+        return
+    path = approval_path(instance, row)
+    if not path.exists() or json.loads(path.read_bytes()) != draft(instance, row):
+        raise ValueError("插件需要停机审核，请先运行 plugin-inspect，再按摘要运行 plugin-approve")
+
+
+def aliases(instance, name):
+    # During first load the installation receipt is still pending.
+    journal = instance / "private/plugin-journal.json"
+    row = None
+    if journal.exists():
+        pending = json.loads(journal.read_bytes())
+        if pending["name"] == name:
+            row = pending["candidate"]
+    if row is None:
+        row = inventory(instance).get(name)
+    if row and row.get("aliases"):
+        require_review(instance, row)
+        return row["aliases"]
+    return {}
+
+
+def apply_aliases(handler, mapping, command_type):
+    for event_filter in handler.event_filters:
+        if type(event_filter) is not command_type:
+            continue
+        old = event_filter.command_name
+        if old in mapping:
+            event_filter.command_name = mapping[old]
+            event_filter.alias.discard(old)
+            event_filter._cmpl_cmd_names = None

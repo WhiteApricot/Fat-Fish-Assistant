@@ -23,7 +23,7 @@ _ACCOUNT_ARGUMENTS = {
     ("role", "list"): (1,), ("role", "global"): (2,),
     ("globaladmin", "add"): (1,), ("globaladmin", "remove"): (1,),
     ("blacklist", "add"): (1,), ("blacklist", "remove"): (1,),
-    ("whitelist", "add"): (1,), ("whitelist", "remove"): (1,),
+    ("whitelist", "add"): (1,), ("whitelist", "remove"): (1,), ("whitelist", "trust"): (2,),
     ("reminder", "addto-exact"): (1,),
 }
 REMINDER_FIELDS = (
@@ -39,7 +39,7 @@ INTENT_GUIDANCE = (
     '查看功能状态用 naturalcommand 或 websearch 的空参数，当前会话启停用 ["on"] 或 ["off"]，'
     '只有明确要求全局范围时才用 ["global"] 或 ["global","on/off"]。'
     '查询自己的角色用 role 空参数，查询群管理员用 ["list","群号"]，在当前群可省略群号。'
-    '主人明确要求把当前 QQ 群设为可信群时，调用 whitelist ["trust","add"]。主人明确要求取消本群信任时调用 whitelist ["trust","remove"]，保留群白名单。由系统发出确认。'
+    '主人明确要求把当前 QQ 群设为可信群时，调用 whitelist ["trust","add"]。主人明确要求取消本群信任时调用 whitelist ["trust","remove"]，保留群白名单。添加信任需主人确认，取消信任直接生效。'
     '指定群及账号的管理员变更用 role ["add/remove","账号","群号"] 或 ["set","账号","角色","群号"]。'
     "当前群的成员和群号不能互换；群中任免管理员优先用 moderator-add 或 moderator-remove 加目标账号。"
     "私聊只说管理员而未给群号时澄清；全局管理员必须明确要求全局权限。"
@@ -51,7 +51,7 @@ INTENT_GUIDANCE = (
     "人格编辑、删除用真实条目编号，内容保留用户要求。查找提醒、人格或记忆条目可先调用只读查找，"
     "编号缺失时只在当前范围唯一匹配后提交，否则澄清。只要求列表时直接查，不要再发起写操作。"
     '记住完整内容用 ["remember","内容"]，私聊用 memory，群聊用 groupmemory；清空当前作用域用 ["reset"]。'
-    '群冷却用 groupsettings ["cooldown","整数秒"]。'
+    '群回复模式用 groupmode ["mention"] 或 ["smart"]，群冷却用 groupsettings ["cooldown","整数秒"]。'
 )
 
 

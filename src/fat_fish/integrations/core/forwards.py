@@ -1,10 +1,8 @@
-from astrbot.api.event import filter
-from astrbot.api.star import Star
 
 from fat_fish.integrations.forwards import ForwardReader, install_collector_bridge, remove_collector_bridge
 
 
-class FatFishForwards(Star):
+class FatFishForwards:
     collector_name = "astrbot_plugin_continuous_message"
 
     async def initialize(self):
@@ -15,12 +13,10 @@ class FatFishForwards(Star):
         self.collector = None
         self._attach(self.context.get_registered_star(self.collector_name))
 
-    @filter.on_plugin_loaded()
     async def collector_loaded(self, metadata):
         if metadata.name == self.collector_name:
             self._attach(metadata)
 
-    @filter.on_plugin_unloaded()
     async def collector_unloaded(self, metadata):
         if metadata.name == self.collector_name and metadata.star_cls is self.collector:
             self._detach()

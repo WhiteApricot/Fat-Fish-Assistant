@@ -658,7 +658,7 @@ class GatewayMemory:
         await runtime.erase(self.public_scope(principal))
         return True
 
-    async def command(self, event, message, admission, words):
+    async def command(self, event, message, admission, words, *, confirmed_revision=None):
         task = self._schedule_start()
         if task is not None:
             await asyncio.shield(task)
@@ -671,13 +671,29 @@ class GatewayMemory:
                 raise PermissionError
             scope = self.scope(message.conversation, admission.principal_id)
             action = words[1].lower() if len(words) > 1 else "status"
-            if action in {"on", "off", "delete"} and scope.kind == "group" and not admission.room_moderator:
+            if action in {"on", "off", "delete", "remember"} and scope.kind == "group" and not admission.room_moderator:
                 raise PermissionError
+            if action in {"status", "on", "off"} and len(words) > 2:
+                return "此操作不接受额外参数。"
+            if action in {"remember", "search", "update", "delete"} and not await runtime.enabled(scope):
+                return "当前范围的长期记忆已暂停或不可用，请先检查记忆状态。"
             if action in {"on", "off"}:
                 await runtime.set_enabled(scope, action == "on")
                 return "长期记忆已开启。" if action == "on" else "长期记忆已暂停。"
             if action == "status":
                 return "长期记忆已开启。" if await runtime.enabled(scope) else "长期记忆已暂停。"
+            if action == "panel" and len(words) == 3:
+                original, verified, _ = self._turn(event)
+                if (scope.kind != "private" or message.reply_to or message.media
+                        or original != message or verified.principal_id != scope.owner
+                        or message.text.strip().split() != ["/memory", "panel", words[2]]
+                        or not await runtime.enabled(scope)):
+                    raise PermissionError
+                plugin = self.gateway.context.get_registered_star("astrbot_plugin_livingmemory")
+                if not plugin or not plugin.activated or not plugin.star_cls.page_api.approve(
+                        words[2], runtime, scope, self.authorization_ref(message)):
+                    return "授权码无效或已过期，请重新打开记忆面板。"
+                return "已授权此记忆面板管理你的私聊记忆，有效期 10 分钟。"
             if action == "search" and len(words) > 2 and await runtime.enabled(scope):
                 grants = ({"principal": admission.principal_id, "purpose": "private_chat"}
                           if scope.kind == "private" else {})
@@ -698,6 +714,22 @@ class GatewayMemory:
                 if runtime.request_card_repair(scope, words[2]):
                     return "已请求后台检查内容卡片关联。"
                 return "后台暂忙，请稍后重试。"
+            if action == "remember" and len(words) >= 3:
+                text = " ".join(words[2:]).strip()
+                if (not text or len(text) > 1500 or message.reply_to or message.media
+                        or _REPORTED.search(text) or sensitive_information(text)):
+                    return "请提供一条无敏感信息、能归属于你的明确事实。"
+                status = await runtime.submit(SourceEvent(
+                    self.source_id(message.conversation, message.event_id), scope, text,
+                    admission.principal_id, role="confirmed", occurred_at=message.timestamp,
+                    source_ref=message.event_id, authorization_ref=self.authorization_ref(message),
+                    source_kind="explicit_fact",
+                ))
+                if status == "accepted":
+                    return "已提交记忆，可稍后用 /memory search 查询。"
+                if status == "duplicate":
+                    return "这条请求已处理过，请用 /memory search 核对。"
+                return "暂未受理，请检查记忆开关、权限和后台状态。"
             if action == "update" and len(words) >= 4:
                 text = " ".join(words[3:]).strip()
                 if len(text) > 1500 or message.reply_to or message.media or _REPORTED.search(text) or sensitive_information(text):
@@ -711,11 +743,20 @@ class GatewayMemory:
                     return "更正已交给后台处理。"
                 return "暂未受理更正，请检查记忆编号、权限和后台状态。"
             if action == "delete" and len(words) == 3:
-                await runtime.erase(scope, memory_id=words[2])
+                if confirmed_revision is None:
+                    revision = await asyncio.to_thread(runtime.visible_revision, scope, words[2])
+                    if revision is None:
+                        return "当前范围未找到这条可见记忆。"
+                    actor = admission.principal_id, message.sender.storage_key
+                    self.gateway.pending.stage(event, actor, message.conversation.storage_key, "delete-memory",
+                                               (scope, words[2], revision))
+                    return f"将永久删除当前范围的记忆 {words[2]}，不可撤销。90 秒内发送 /confirm 或 /cancel。"
+                if await runtime.erase(scope, memory_id=words[2], expected_revision=confirmed_revision) != "blocked":
+                    return "记忆已变化，请重新查询后操作。"
                 if scope.kind == "private":
                     await runtime.erase(self.public_scope(admission.principal_id), memory_id=words[2])
                 return "已提交删除，目标记忆已停止召回。"
-            return "支持 /memory status、on、off、search 关键词、update 编号 新内容、delete 编号、reset。"
+            return "支持 /memory status、on、off、panel 授权码、remember 文本、search 关键词、update 编号 新内容、delete 编号、reset。"
         except PermissionError:
             return "当前没有操作此记忆范围的权限。"
         except Exception as exc:

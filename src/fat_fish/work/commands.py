@@ -80,7 +80,8 @@ TASK_TYPE_TEXT = {
 
 
 def system_text(text):
-    return "【系统】" + text.removeprefix("【系统】")
+    from fat_fish.commands.usage_mode import system_text as notice
+    return notice(text)
 
 
 class DeferredWorkReceipt(str):

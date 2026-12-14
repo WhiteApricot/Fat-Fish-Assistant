@@ -25,12 +25,13 @@ from fat_fish.external_platform.bili_plain_text import bili_plain_text
 from fat_fish.memory.experience import contains_secret, sensitive_information
 from fat_fish.participation.participation import DEFAULT_COOLDOWN, Participation
 from fat_fish.persona.chat_settings import ChatSettings, feature_enabled
+from fat_fish.commands.usage_mode import MODES, read_mode, set_mode, render as render_notice, system_text
 from fat_fish.persona.persona_settings import effective_notes
 from fat_fish.persona.persona_reply import management_reply, render, reply_segments
 from fat_fish.commands.confirmation import PendingActions
 from fat_fish.commands.agent_tool import ManagementTurn
 from fat_fish.commands.command_help import platform_help
-from fat_fish.commands.registry import Command, CommandRegistry, is_lookup, platform_name
+from fat_fish.commands.registry import GROUP_MODES, Command, CommandRegistry, is_lookup, platform_name
 from fat_fish.reminders.dispatch import ReminderAccess
 from fat_fish.memory.gateway_runtime import IDENTITY_DATABASE, GatewayMemory
 from fat_fish.gateway import bili_commands, bili_publication, bili_results, bili_services, desktop_settings
@@ -119,6 +120,7 @@ class PlatformGateway:
             "history": self._history_command,
             "work": self._work_command,
             "help": self._help_command,
+            "mode": self._mode_command,
             "groupmode": self._group_mode_command,
             "undo": self._undo_command,
             "reminder": self._reminder_command,
@@ -131,7 +133,6 @@ class PlatformGateway:
         self._room_signatures = {}
         self._command_receipts = OrderedDict()
         self._reminder_undo = OrderedDict()
-        self._admin_undo = OrderedDict()
         self.chat_turns = ChatTurns()
 
     async def render_reminder(self, room, principal, body):
@@ -353,7 +354,7 @@ class PlatformGateway:
             return
         from fat_fish.gateway.quote_context import quote_text_digest
 
-        text = "【系统】" + self._format_bili_discovery(snapshot)
+        text = system_text(self._format_bili_discovery(snapshot))
         page = result.get("page", seed.get("search_page", 1))
         if type(page) is not int or page < 1:
             return
@@ -600,7 +601,7 @@ class PlatformGateway:
                             text = self._format_bili_discovery(status)
                             reading_result = (status.get("purpose") == "exploration"
                                               and result.get("status") in {"complete", "partial", "batch_complete"})
-                            body = text if reading_result or result.get("purpose") == "chat_media" else "【系统】" + text
+                            body = text if reading_result or result.get("purpose") == "chat_media" else system_text(text)
                             delivered = await runtime.send(message.sender, target, Outgoing(body),
                                                            operation, recheck=allowed)
                         if delivered:
@@ -638,9 +639,9 @@ class PlatformGateway:
             except (OSError, ValueError):
                 image = None
         if slot is None or not slot.enabled or Capability.IMAGE not in getattr(slot.provider, "capabilities", ()):
-            reply = Outgoing("【系统】原会话目前无法接收截图附件。")
+            reply = Outgoing(system_text("原会话目前无法接收截图附件。"))
         elif image is None:
-            reply = Outgoing("【系统】截图已过期或无法核验，请重新指定时间点。")
+            reply = Outgoing(system_text("截图已过期或无法核验，请重新指定时间点。"))
         else:
             with TemporaryDirectory(prefix="feiyu-video-frame-", dir=self.path.parent) as directory:
                 path = Path(directory) / "视频截图.jpg"
@@ -1050,11 +1051,25 @@ class PlatformGateway:
             reply = "用法：/history [all]"
         return reply or "当前会话没有可查询的近期指令回执"
 
+    async def _mode_command(self, runtime, message, admission, words, event):
+        if len(words) == 1:
+            current = await asyncio.to_thread(read_mode, self.path.parent)
+            return f"当前使用{MODES[current]}模式。"
+        if admission.role != Role.OWNER or message.conversation.kind is not ChatKind.PRIVATE:
+            return "请由主人在私聊切换使用模式。"
+        if len(words) != 2 or words[1] not in MODES:
+            return "使用 /mode daily 或 /mode developer。"
+        await asyncio.to_thread(set_mode, self.path.parent, words[1])
+        return f"已切换到{MODES[words[1]]}模式。发送 /help all 查看完整帮助。"
+
+    async def _notice(self, text):
+        return render_notice(system_text(text), await asyncio.to_thread(read_mode, self.path.parent))
+
     async def _help_command(self, runtime, message, admission, words, event):
         config = await asyncio.to_thread(self.chat_settings.read)
         return platform_help(message.conversation.kind is ChatKind.PRIVATE, admission, words[1:],
                              reminders=self.reminders is not None, registry=self.commands,
-                             global_features=config.get("global_features"),
+                             global_features=config.features(), daily=config.daily,
                              platform=message.conversation.provider.platform,
                              work_enabled=self._work_service is not None)
 
@@ -1065,16 +1080,27 @@ class PlatformGateway:
         if len(words) == 1:
             labels = {"mention": "@触发", "smart": "智能插话", "open": "直接响应"}
             return f"本群使用{labels.get(admission.mode, '当前已登记的回复方式')}。可用 /groupmode @触发 或 /groupmode 智能插话切换。"
-        modes = {"mention": "mention", "@": "mention", "@触发": "mention",
-                 "smart": "smart", "智能": "smart", "智能插话": "smart"}
+        modes = GROUP_MODES
         if len(words) != 2 or words[1] not in modes:
             return "格式：/groupmode @触发|智能插话"
-        actor = (admission.principal_id, message.sender.storage_key)
         trust_revision = None if admission.room_moderator else admission.trusted_room_revision
-        self.pending.issue(actor, message.conversation.storage_key, "groupmode", (modes[words[1]], trust_revision))
-        return "90秒内发送 /confirm 确认本群模式变更"
+        changed = await asyncio.to_thread(runtime.identities.change_room_mode, message.sender, message.conversation,
+                                          modes[words[1]], trust_revision=trust_revision,
+                                          undo_scope=message.conversation.storage_key)
+        if not changed:
+            return "本群已使用该回复模式。"
+        self.participation.rooms.pop((message.conversation.storage_key, 0), None)
+        return "已更新本群的回复模式。30 分钟内可用 /undo groupmode 撤销。"
+
+    async def _undo_identity(self, runtime, message, command):
+        if await asyncio.to_thread(runtime.identities.undo_command, message.sender, message.conversation, command):
+            self.participation.rooms.clear()
+            return f"已撤销 /{command} 变更。"
+        return "没有可撤销的记录，或权限配置已有变化。"
 
     async def _undo_command(self, runtime, message, admission, words, event):
+        if words[1:] in (["whitelist"], ["groupmode"], ["blacklist"]):
+            return await self._undo_identity(runtime, message, words[1])
         if words[1:] in (["role"], ["globaladmin"]):
             return await self._undo_admin(runtime, message, admission, words[1])
         if len(words) == 2 and words[1] in {"personal", "naturalcommand", "websearch", "webresearch", "groupsettings"}:
@@ -1094,34 +1120,11 @@ class PlatformGateway:
         scope = message.conversation.storage_key
         item = self.pending.peek(actor, scope)
         if not item:
-            key = actor, scope
-            recent = self._admin_undo.get(key)
-            if recent is None:
-                return "当前会话没有可撤销的近期管理员授权，请明确指定账号和范围"
-            expires, room, target, expected, previous_role = recent
-            if command == "globaladmin" and room is not None:
-                return "当前会话没有可撤销的近期管理员授权，请明确指定账号和范围"
-            if expires <= time.monotonic():
-                self._admin_undo.pop(key, None)
-                return "近期授权已过期或权限配置已有变化，请明确指定账号和范围"
-            try:
-                if room is None:
-                    if admission.role != Role.OWNER:
-                        return "当前权限不足，未执行"
-                    revision = await asyncio.to_thread(runtime.identities.authorization_revision)
-                    if revision != expected:
-                        raise ValueError("Authorization changed after the grant")
-                    self.pending.issue(actor, scope, "global-admin-undo", (target, expected, previous_role))
-                    return f"撤销刚才授予 {target.subject} 的全局管理员权限。90秒内发送 /confirm"
-                await asyncio.to_thread(runtime.identities.change_room_moderator, message.sender, room,
-                                        target, grant=False, from_global=True, expected=expected)
-            except (PermissionError, ValueError):
-                return "近期授权已过期或权限配置已有变化，请明确指定账号和范围"
-            self._admin_undo.pop(key, None)
-            self.participation.rooms.pop((room.storage_key, 0), None)
-            return f"已撤销 {target.subject} 在群 {room.peer} 的显式Bot管理员授权"
+            return await self._undo_identity(runtime, message, command)
         _, operation, _, _ = item
-        if operation not in {"scoped-moderator", "group-moderator", "global-admin", "global-admin-undo"}:
+        if self.pending.choices(actor, scope):
+            return "存在多个待确认操作，请使用 /cancel 选择要取消的申请。"
+        if operation not in {"scoped-moderator", "group-moderator", "global-admin", "grant-role"}:
             return "当前待确认的是其他操作，管理员申请没有变更"
         if self.pending.consume_latest(actor, scope) is None:
             return "近期授权已过期或权限配置已有变化，请明确指定账号和范围"
@@ -1152,7 +1155,7 @@ class PlatformGateway:
         args = list(command.args)
         if name in {"memory", "groupmemory"} and args in (["confirm"], ["cancel"]):
             item = self.pending.peek(actor, scope)
-            if item and item[1] == "reset-memory":
+            if item and item[1] in {"reset-memory", "delete-memory"}:
                 name, args = args[0], []
         if name in {"confirm", "cancel"} and isinstance(event, _ManagementEvent):
             if pending is None or self.pending.peek(actor, scope) != pending:
@@ -1166,8 +1169,10 @@ class PlatformGateway:
                 )
                 reminder = self._reminder_undo.get((message.sender.storage_key, scope))
                 recent_reminder = (reminder[0] - 1800, "reminder") if reminder and reminder[0] > time.monotonic() else None
-                latest = max(filter(None, (recent_persona, recent_setting, recent_reminder)), default=None)
-                if latest and latest in (recent_persona, recent_setting):
+                identity = await asyncio.to_thread(runtime.identities.latest_undo, message.sender, scope)
+                recent_identity = (time.monotonic() + identity[0] - time.time(), identity[1]) if identity else None
+                latest = max(filter(None, (recent_persona, recent_setting, recent_reminder, recent_identity)), default=None)
+                if latest and latest != recent_reminder:
                     args = [latest[1]]
             if len(args) == 1 and args[0] in persona_names:
                 name, args = args[0], ["undo"]
@@ -1178,7 +1183,8 @@ class PlatformGateway:
             event.set_extra("_ffa_message_event", message)
         try:
             current = await asyncio.to_thread(runtime.authorize, message)
-            if current is None or current.principal_id != admission.principal_id:
+            if (current is None or current.principal_id != admission.principal_id
+                    or current.trusted_room_revision != admission.trusted_room_revision):
                 return "当前会话权限不足。"
             if args == ["help"]:
                 return await self._help_command(runtime, message, current, ["/help", name], event)
@@ -1202,10 +1208,12 @@ class PlatformGateway:
     async def _send_command_receipt(self, event, command, receipt, *, management=False, authorized=None, on_reply=None):
         split = command is not None and command.name in {"remind", "reminder"} and command.args[-1:] != ("help",)
         sent = False
+        mode = await asyncio.to_thread(read_mode, self.path.parent)
         for line in receipt.splitlines() if split else (receipt,):
             if not line.strip():
                 continue
-            result = event.plain_result("【系统】" + line)
+            result = event.plain_result(render_notice(system_text(line), mode))
+            event.set_extra("_ffa_command_output", result)
             if management:
                 event.set_extra("_ffa_management_receipt_result", result)
                 event.set_extra("_ffa_management_receipt_acked", False)
@@ -1214,7 +1222,7 @@ class PlatformGateway:
                 if authorized is not None and not await authorized():
                     return "partial" if sent else "not_submitted"
                 response = await event.send(result)
-                if management and not event.get_extra("_ffa_management_receipt_acked"):
+                if response is False or management and not event.get_extra("_ffa_management_receipt_acked"):
                     return "partial" if sent else "not_submitted"
                 if on_reply is not None:
                     on_reply(response)
@@ -1232,6 +1240,8 @@ class PlatformGateway:
                 if management:
                     event.set_extra("_ffa_management_receipt_result", None)
                     event.set_extra("_ffa_management_receipt_authorized", None)
+        if sent and command is not None:
+            self.pending.delivered(event)
         return "submitted" if sent else "not_submitted"
 
     def _bind_management(self, runtime, message, admission, event, allowed, explicit_reminder, pending):
@@ -1259,6 +1269,7 @@ class PlatformGateway:
                 command_event.set_extra("_ffa_expected_pending", pending)
                 reply = await self._dispatch_command(runtime, message, admission, selected, command_event, allowed,
                                                      pending=pending)
+                event.set_extra("_ffa_arm_preview", command_event.get_extra("_ffa_arm_preview"))
                 event.set_extra("_ffa_persona_changed", command_event.get_extra("_ffa_persona_changed", False))
                 if isinstance(reply, DeferredWorkReceipt):
                     if reply.result_hint in {"screen_description", "project_result"}:
@@ -1349,12 +1360,16 @@ class PlatformGateway:
         ))
 
     async def _memory_command(self, runtime, message, admission, words, event):
+        if words[1:2] == ["panel"] and isinstance(event, _ManagementEvent):
+            return "请本人在私聊直接输入面板授权码。"
+        if words[0] == "/groupmemory" and message.conversation.kind != ChatKind.GROUP:
+            return "请在群内使用 /groupmemory。"
         if words[:2] == ["/memory", "reset"] or (
                 message.conversation.kind is ChatKind.GROUP and words[:2] == ["/groupmemory", "reset"]):
             try:
                 return self._memory_reset(event, message, admission, words)
             except PermissionError:
-                return "当前范围未启用记忆或权限不足。"
+                return "长期记忆引擎当前不可用。"
         return await self.memory_bridge.command(event, message, admission, words)
 
     async def _role_command(self, runtime, message, admission, words, event):
@@ -1386,19 +1401,22 @@ class PlatformGateway:
                     return "本群黑名单：" + ("、".join(entries) or "暂无")
                 if len(args) == 2 and args[0] in {"add", "remove"}:
                     target = Account(room.provider, args[1])
-                    await asyncio.to_thread(runtime.identities.change_room_block, message.sender, room,
-                                            target, blocked=args[0] == "add")
-                    return "已更新本群黑名单。"
+                    changed = await asyncio.to_thread(runtime.identities.change_room_block, message.sender, room,
+                                                      target, blocked=args[0] == "add", undo_scope=room.storage_key)
+                    return "已更新本群黑名单，可用 /undo blacklist 撤销。" if changed else "本群黑名单未变化。"
             except (PermissionError, ValueError):
                 return "权限不足或目标账号无效。"
             return "用 /blacklist help 查看当前场景的格式"
+        operation = "role"
         if command == "/globaladmin" and args[:1] in (["add"], ["remove"]):
+            operation = "globaladmin"
             if admission.role != Role.OWNER:
                 return "只有主人可以任免全局管理员。"
             role = "admin" if args[0] == "add" else "member"
             args = ["grant", message.sender.provider.platform, message.sender.provider.instance, *args[1:], role]
             command = "/role"
         if command == "/blacklist" and args[:1] in (["add"], ["remove"]):
+            operation = "blacklist" if args[0] == "add" else "unblock"
             role = "blocked" if args[0] == "add" else "member"
             args = ["grant", message.sender.provider.platform, message.sender.provider.instance, *args[1:], role]
             command = "/role"
@@ -1417,10 +1435,27 @@ class PlatformGateway:
             return title + "：" + ("、".join(account.subject for account in accounts) or "暂无")
         scope = message.conversation.storage_key
         actor = (admission.principal_id, message.sender.storage_key)
-        latest = self.pending.peek(actor, scope)
+        ident = None
+        if command in {"/confirm", "/cancel"}:
+            choices = self.pending.choices(actor, scope)
+            if args:
+                if len(args) != 1 or args[0] not in choices or isinstance(event, _ManagementEvent):
+                    return "待确认编号无效或已过期。"
+                ident, args = args[0], []
+                message = replace(message, text=command)
+            elif choices:
+                labels = {"delete-memory": "永久删除一条记忆", "reset-memory": "清空记忆", "unlink": "解绑账号",
+                          "group-moderator": "本群管理授权", "scoped-moderator": "指定群管理授权",
+                          "global-admin": "全局管理员授权", "grant-role": "角色授权", "room-trust": "信任群聊",
+                          "bili-comment": "发布评论", "bili-dynamic": "发布动态", "bili-dynamic-revision": "修改动态",
+                          "work-approval": "任务审批", "work-apply": "应用补丁", "work-overwrite": "覆盖文件",
+                          "work-computer": "电脑操作"}
+                return "请指定待确认操作：" + "；".join(
+                    f"{labels.get(operation, '预览发送中')} {command} {key}" for key, operation in choices.items())
+        latest = self.pending.peek(actor, scope, ident)
         if (command in {"/confirm", "/cancel"} and event is not None
                 and event.get_extra("_ffa_confirmation_captured")):
-            if event.get_extra("_ffa_confirmation_at_arrival") != latest:
+            if event.get_extra("_ffa_confirmation_at_arrival") is not latest:
                 return "待确认操作已变化或过期，请重新核对。"
         if (self._work_service is not None and command in {"/confirm", "/cancel"} and not args
                 and event is not None and not isinstance(event, _ManagementEvent) and message.text.strip() == command
@@ -1430,6 +1465,9 @@ class PlatformGateway:
             if reply := await respond(self._work_service, runtime, self.pending, message, admission,
                                       approval=command == "/confirm"):
                 return reply
+        if (command == "/confirm" and latest and latest[1].endswith("-preparing")
+                and not latest[1].startswith(("work-", "bili-"))):
+            return "预览尚未送达，请看完预览再确认。"
         if command == "/confirm" and not args and latest and latest[1] == "room-trust":
             target, _, _ = latest[2]
             in_scope = room.kind is ChatKind.PRIVATE or (room.kind is ChatKind.GROUP and room == target)
@@ -1448,7 +1486,7 @@ class PlatformGateway:
                 return "电脑操作预览正在发送，请看完预览后再回复。"
             from fat_fish.work.approvals import decide, decide_computer
 
-            self.pending.consume_latest(actor, scope)
+            self.pending.consume_latest(actor, scope, ident)
             if latest[1] == "work-overwrite":
                 from fat_fish.work.overwrite import decide_overwrite
 
@@ -1477,13 +1515,14 @@ class PlatformGateway:
 
             operation, version, digest, _ = latest[2]
             self._editable_bili_word_previews.pop((actor, scope), None)
-            self.pending.consume_latest(actor, scope)
+            self.pending.consume_latest(actor, scope, ident)
             principal = admission.principal_id
+            remaining_preview = self.pending.peek(actor, scope)
 
             def approve():
                 current = runtime.authorize(message)
                 if (current is None or current.role != Role.OWNER or current.principal_id != principal
-                        or self.pending.peek(actor, scope) is not None):
+                        or self.pending.peek(actor, scope) is not remaining_preview):
                     return False
                 remaining = latest[3] - self.pending.clock()
                 if remaining <= 0:
@@ -1523,17 +1562,20 @@ class PlatformGateway:
             if args[0] in {"add", "remove", "set", "list"} and (
                     event.get_extra("_ffa_natural") or message.conversation.kind is ChatKind.PRIVATE
                     or args[0] == "set" or len(args) > 2):
-                return await self._scoped_role(runtime, message, admission, actor, scope, args)
+                return await self._scoped_role(runtime, message, admission, actor, scope, args, event)
             if message.conversation.kind == ChatKind.GROUP and args[:1] in (["moderator-add"], ["moderator-remove"]):
                 if len(args) != 2 or not runtime.permissions.is_global_admin(admission):
                     return "群管理员任免需要全局管理权限和明确的目标账号。"
                 target = Account(message.sender.provider, args[1])
-                self.pending.issue(actor, scope, "group-moderator", (target, args[0] == "moderator-add"))
-                return "请在 90 秒内发送 /confirm 确认群管理员变更。"
+                if args[0] == "moderator-remove":
+                    return await self._revoke_moderator(runtime, message, room, target)
+                revision = await asyncio.to_thread(runtime.identities.authorization_revision)
+                self.pending.stage(event, actor, scope, "group-moderator", (target, True, revision))
+                return f"将允许 {target.subject} 管理本群设置和群记忆。请在 90 秒内发送 /confirm 确认群管理员变更。"
             if args[:1] == ["list"] and message.conversation.kind == ChatKind.GROUP:
                 if not runtime.permissions.can_moderate(admission):
                     return "当前账号无权查看群成员授权。"
-                return await self._scoped_role(runtime, message, admission, actor, scope, args)
+                return await self._scoped_role(runtime, message, admission, actor, scope, args, event)
             if (message.conversation.kind != ChatKind.PRIVATE or admission.role < Role.ADMIN
                     or len(args) != 5 or args[0] != "grant" or args[-1] not in {"member", "admin", "blocked"}):
                 return "授权用法：/role grant 平台 实例 账号 member|admin|blocked，需在获准的私聊确认。"
@@ -1544,33 +1586,35 @@ class PlatformGateway:
             role = Role[args[-1].upper()]
             if role == Role.ADMIN and admission.role != Role.OWNER:
                 return "只有主人可以任免全局管理员。"
-            self.pending.issue(actor, scope, "global-admin" if global_admin_request else "grant-role", (target, role))
-            return "请在 90 秒内发送 /confirm，或使用 /cancel 取消。"
+            if role != Role.ADMIN:
+                try:
+                    _, revision = await asyncio.to_thread(runtime.identities.provision, message.sender, target, role,
+                                                          operation=operation, undo_scope=scope, capture_revision=True)
+                except PermissionError:
+                    return "当前授权不足或目标角色不匹配，权限未修改。"
+                if revision is None:
+                    return "目标角色未变化。"
+                actual = (await asyncio.to_thread(runtime.identities.resolve, target))[1]
+                name = "blacklist" if operation == "unblock" else operation
+                return f"已将目标账号的角色设为{actual.label}。可用 /undo {name} 撤销。"
+            revision = await asyncio.to_thread(runtime.identities.authorization_revision)
+            self.pending.stage(event, actor, scope, "global-admin" if global_admin_request else "grant-role",
+                               (target, role, revision))
+            return f"将授予 {target.subject} 全局管理权限，可立即管理其他用户和群。90 秒内发送 /confirm 或 /cancel。"
         if command == "/cancel":
             if args:
                 return "取消操作不接受参数。"
             had_word_preview = self._editable_bili_word_previews.pop((actor, scope), None)
-            if self.pending.consume_latest(actor, scope) is None and not had_word_preview:
+            if self.pending.consume_latest(actor, scope, ident) is None and not had_word_preview:
                 return "当前没有有效的待确认操作。"
             return "已取消待确认操作。"
-        pending = self.pending.consume_latest(actor, scope) if not args else None
+        pending = self.pending.consume_latest(actor, scope, ident) if not args else None
         if not pending:
             return "没有待确认的操作，或操作已过期。"
         if pending[0] == "grant-role" and admission.role < Role.ADMIN:
             return "当前授权不足，权限未修改。"
         if pending[0] == "global-admin" and admission.role != Role.OWNER:
             return "只有主人可以管理全局管理员"
-        if pending[0] == "global-admin-undo":
-            target, expected, previous_role = pending[1]
-            if admission.role != Role.OWNER:
-                return "只有主人可以管理全局管理员"
-            try:
-                await asyncio.to_thread(runtime.identities.provision, message.sender, target, previous_role,
-                                        expected=expected)
-            except (PermissionError, ValueError):
-                return "近期授权已过期或权限配置已有变化，请明确指定账号和范围"
-            self._admin_undo.pop((actor, scope), None)
-            return f"已撤销 {target.subject} 的全局管理员权限"
         if pending[0] == "unlink":
             try:
                 target, principal = pending[1]
@@ -1579,6 +1623,12 @@ class PlatformGateway:
             except PermissionError:
                 return "绑定状态或权限已变化，账号未解绑。"
             return "已解绑目标账号。"
+        if pending[0] == "delete-memory":
+            expected, ident, revision = pending[1]
+            if expected != self.memory_bridge.scope(message.conversation, admission.principal_id):
+                return "记忆范围已变化，未删除。"
+            return await self.memory_bridge.command(event, message, admission, ["/memory", "delete", ident],
+                                                    confirmed_revision=revision)
         if pending[0] == "reset-memory":
             bridge = self.memory_bridge
             scope = bridge.scope(message.conversation, admission.principal_id)
@@ -1586,44 +1636,37 @@ class PlatformGateway:
                 return "当前范围已变化或记忆不可用。"
             if scope.kind == "group" and not admission.room_moderator:
                 return "当前权限不足，记忆未清除。"
-            await bridge.runtime.erase(scope)
-            if scope.kind == "private":
-                await bridge.runtime.erase(bridge.public_scope(admission.principal_id))
+            try:
+                await bridge.runtime.erase(scope)
+                if scope.kind == "private":
+                    await bridge.runtime.erase(bridge.public_scope(admission.principal_id))
+            except Exception:
+                return "未能确认全部记忆已清除，请检查记忆服务后重试。"
             return "已清除当前范围的长期记忆。"
         if message.conversation.provider.platform == "qq" and pending[0] in {"group-moderator", "scoped-moderator"}:
             return "QQ 群机器人管理资格随 QQ 或肥鱼助手全局管理身份更新。"
         if pending[0] == "group-moderator":
-            target, grant = pending[1]
+            target, grant, expected = pending[1]
             try:
                 await asyncio.to_thread(runtime.identities.change_room_moderator, message.sender,
-                                        message.conversation, target, grant=grant, from_global=True)
-            except PermissionError:
+                                        message.conversation, target, grant=grant, from_global=True, expected=expected, undo_scope=scope)
+            except (PermissionError, ValueError):
                 return "当前授权不足，群管理员未修改。"
             return "已更新本群管理员。"
         if pending[0] == "scoped-moderator":
-            room, target, grant = pending[1]
+            room, target, grant, expected = pending[1]
             try:
                 revision = await asyncio.to_thread(runtime.identities.change_room_moderator, message.sender,
-                                                   room, target, grant=grant, from_global=True)
+                                                   room, target, grant=grant, from_global=True, expected=expected, undo_scope=scope)
             except (PermissionError, ValueError):
                 return "当前授权不足，群管理员未修改。"
             self.participation.rooms.pop((room.storage_key, 0), None)
-            if grant and revision is not None:
-                self._save_admin_undo(actor, scope, room, target, revision)
             return f"已{'授予' if grant else '撤销'} {target.subject} 在群 {room.peer} 的Bot管理权限"
-        if pending[0] == "room-admission":
-            room, grant = pending[1]
-            try:
-                await asyncio.to_thread(runtime.identities.change_room_admission, message.sender, room, grant=grant)
-            except PermissionError:
-                return "当前权限不足，群准入未修改。"
-            self.participation.rooms.pop((room.storage_key, 0), None)
-            return "已更新群准入。"
         if pending[0] == "room-trust":
             room, trusted, expected = pending[1]
             try:
                 await asyncio.to_thread(runtime.identities.change_room_trust, message.sender, room,
-                                        trusted=trusted, expected=expected)
+                                        trusted=trusted, expected=expected, undo_scope=scope)
             except PermissionError:
                 return "群准入或信任状态已变化，请重新核对。"
             if not trusted:
@@ -1639,27 +1682,24 @@ class PlatformGateway:
                 return "只有本群管理员可以设置群聊行为"
             self.participation.rooms.pop((scope, 0), None)
             return "已更新本群的回复模式。"
-        target, role = pending[1]
+        if pending[0] not in {"global-admin", "grant-role"} or len(pending[1]) != 3:
+            return "待确认操作已变化，请重新申请。"
+        target, role, revision = pending[1]
+        name = "globaladmin" if pending[0] == "global-admin" else "role"
         try:
-            if pending[0] == "global-admin" and role == Role.ADMIN:
-                previous, revision = await asyncio.to_thread(runtime.identities.provision, message.sender, target, role,
-                                                             capture_revision=True)
-                if previous != Role.ADMIN:
-                    self._save_admin_undo(actor, scope, None, target, revision, previous)
-            else:
-                await asyncio.to_thread(runtime.identities.provision, message.sender, target, role)
-        except PermissionError:
-            return "当前授权不足，权限未修改。"
-        return f"已将目标账号的角色设为{role.label}。"
+            await asyncio.to_thread(runtime.identities.provision, message.sender, target, role,
+                                    capture_revision=True, undo_scope=scope, operation=name, expected=revision)
+        except (PermissionError, ValueError):
+            return "当前授权不足或已变化，权限未修改。"
+        return f"已将目标账号的角色设为{role.label}。15 分钟内可用 /undo {name} 撤销。"
 
-    def _save_admin_undo(self, actor, scope, room, target, revision, previous_role=None):
-        key = actor, scope
-        self._admin_undo[key] = time.monotonic() + 900, room, target, revision, previous_role
-        self._admin_undo.move_to_end(key)
-        if len(self._admin_undo) > 512:
-            self._admin_undo.popitem(last=False)
+    async def _revoke_moderator(self, runtime, message, room, target):
+        revision = await asyncio.to_thread(runtime.identities.change_room_moderator, message.sender, room, target,
+                                           grant=False, from_global=True, undo_scope=message.conversation.storage_key)
+        self.participation.rooms.pop((room.storage_key, 0), None)
+        return "已撤销群管理员授权，可用 /undo role 撤销。" if revision else "群管理员授权未变化。"
 
-    async def _scoped_role(self, runtime, message, admission, actor, scope, args):
+    async def _scoped_role(self, runtime, message, admission, actor, scope, args, event):
         room = message.conversation
         operation = args[0]
         if room.provider.platform == "qq":
@@ -1679,15 +1719,17 @@ class PlatformGateway:
         if not runtime.permissions.is_global_admin(admission):
             return "授权由主人管理；群管理员不能为任何群授予管理权限"
         if operation == "remove" and len(args) == 3 and args[2] == "all":
+            if room.kind != ChatKind.PRIVATE:
+                return "请在私聊撤销所有群的管理员授权。"
             try:
                 target = Account(room.provider, args[1])
                 affected = await asyncio.to_thread(runtime.identities.remove_room_moderator_grants,
-                                                   message.sender, room.provider, room.bot, target)
+                                                   message.sender, room.provider, room.bot, target, undo_scope=scope)
             except (PermissionError, ValueError):
                 return "当前权限不足或目标账号无效"
             for address in affected:
                 self.participation.rooms.pop((address, 0), None)
-            return f"已撤销该账号在 {len(affected)} 个群的Bot管理员身份"
+            return f"已撤销该账号在 {len(affected)} 个群的Bot管理员身份" + ("，可用 /undo role 撤销。" if affected else "")
         aliases = {"管理员": True, "admin": True, "l2": True, "2": True, "普通好友": False,
                    "好友": False, "friend": False, "default": False, "l1": False, "1": False}
         if operation == "set" and len(args) in {3, 4} and args[2].lower() in aliases:
@@ -1704,19 +1746,25 @@ class PlatformGateway:
                 room.provider, room.bot, ChatKind.GROUP, groups[0], groups[0])
         except ValueError:
             return "请明确指定已批准的群号和有效账号。"
-        self.pending.issue(actor, scope, "scoped-moderator", (target_room, target, grant))
-        return "90秒内发送 /confirm 确认群管理员变更"
+        if room.kind is ChatKind.GROUP and room != target_room:
+            return "其他群的授权请在私聊操作。"
+        if not grant:
+            return await self._revoke_moderator(runtime, message, target_room, target)
+        revision = await asyncio.to_thread(runtime.identities.authorization_revision)
+        self.pending.stage(event, actor, scope, "scoped-moderator", (target_room, target, grant, revision))
+        return f"将允许 {target.subject} 管理群 {target_room.peer} 的设置和群记忆。90 秒内发送 /confirm 确认群管理员变更"
 
     async def _room_command(self, runtime, message, admission, words, event=None):
         if not runtime.permissions.is_global_admin(admission):
-            return "群开放范围只由主人管理"
+            return "群开放范围由主人或全局管理员在私聊管理。"
         if words[1:2] == ["trust"]:
             return await self._trusted_room_command(runtime, message, admission, words[2:], event)
         if words[1:] in (["help"], ["帮助"]):
             return "/whitelist list：查看授权群\n/whitelist add 群号：添加\n/whitelist remove 群号：移除"
         if len(words) == 1 or words == ["/whitelist", "list"]:
             try:
-                rooms = await asyncio.to_thread(runtime.identities.rooms_for_admin, message.sender)
+                rooms = await asyncio.to_thread(runtime.identities.rooms_for_admin, message.sender,
+                                                bot=message.conversation.bot)
             except PermissionError:
                 return "当前权限不足。"
             if len(words) == 1:
@@ -1729,9 +1777,17 @@ class PlatformGateway:
             room = Conversation(original.provider, original.bot, ChatKind.GROUP, words[2], words[2])
         except ValueError:
             return "群号无效。"
-        actor = (admission.principal_id, message.sender.storage_key)
-        self.pending.issue(actor, original.storage_key, "room-admission", (room, words[1] == "add"))
-        return "请在 90 秒内发送 /confirm 确认群准入变更。"
+        if original.kind is not ChatKind.PRIVATE:
+            return "请由主人在本群 @机器人操作，指定群号请使用私聊。"
+        return await self._change_admission(runtime, message, room, words[1] == "add")
+
+    async def _change_admission(self, runtime, message, room, grant):
+        changed = await asyncio.to_thread(runtime.identities.change_room_admission, message.sender, room,
+                                          grant=grant, undo_scope=message.conversation.storage_key)
+        if not changed:
+            return "群准入未变化。"
+        self.participation.rooms.pop((room.storage_key, 0), None)
+        return "已更新群准入。30 分钟内可用 /undo whitelist 撤销。"
 
     async def _trusted_room_command(self, runtime, message, admission, args, event):
         original = message.conversation
@@ -1746,7 +1802,7 @@ class PlatformGateway:
         elif args == ["list"]:
             rooms = await asyncio.to_thread(runtime.identities.trusted_rooms_for_owner, message.sender,
                                             bot=original.bot)
-            return "可信 QQ 群：" + ("、".join(rooms) or "暂无")
+            return "当前机器人可信 QQ 群：" + ("、".join(rooms) or "暂无")
         else:
             if (len(args) != 2 or args[0] not in {"add", "remove"}
                     or not re.fullmatch(r"[1-9][0-9]{0,18}", args[1])):
@@ -1761,8 +1817,12 @@ class PlatformGateway:
         if bool(revision) == trusted:
             return "该群已经是可信群。" if trusted else "该群当前未设为可信群。"
         actor = admission.principal_id, message.sender.storage_key
-        self.pending.issue(actor, original.storage_key, "room-trust", (room, trusted, (revision, room_revision)))
-        action = f"信任 QQ 群 {room.peer}" if trusted else f"取消信任 QQ 群 {room.peer}，保留群白名单"
+        if not trusted:
+            await asyncio.to_thread(runtime.identities.change_room_trust, message.sender, room, trusted=False,
+                                    expected=(revision, room_revision), undo_scope=original.storage_key)
+            return "已取消信任，保留群白名单和回复模式。可用 /undo whitelist 撤销。"
+        self.pending.stage(event, actor, original.storage_key, "room-trust", (room, trusted, (revision, room_revision)))
+        action = f"信任 QQ 群 {room.peer}。成员可改群设置；电脑共享已启用时可将截图发到群里"
         return f"请在 90 秒内{confirmation}，确认{action}。"
 
     def _memory_reset(self, event, message, admission, words):
@@ -1773,8 +1833,8 @@ class PlatformGateway:
             raise PermissionError("Memory unavailable")
         scope = bridge.scope(message.conversation, admission.principal_id)
         actor = (admission.principal_id, message.sender.storage_key)
-        self.pending.issue(actor, message.conversation.storage_key, "reset-memory", (scope,))
-        return "请在 90 秒内发送 /confirm 清除当前范围的记忆，或使用 /cancel 取消。"
+        self.pending.stage(event, actor, message.conversation.storage_key, "reset-memory", (scope,))
+        return "请在 90 秒内发送 /confirm 永久清除当前范围的记忆，或使用 /cancel 取消。清除后无法撤销。"
 
     def communication(self):
         if self.runtime is None:
@@ -2146,6 +2206,7 @@ class PlatformGateway:
 
     async def _identity_command(self, runtime, message, event):
         text = message.text.strip()
+        arm_preview = None
         match = IDENTITY_REQUEST.match(text)
         if match is None or text.split()[1:] == ["help"]:
             return False
@@ -2183,7 +2244,7 @@ class PlatformGateway:
                             self._identity_cleanup_wake.set()
                     response = IDENTITY_VERIFIED
                 elif command == "unlink" and len(args) == 1:
-                    response = await self._prepare_identity_unlink(runtime, message, args)
+                    response, arm_preview = await self._prepare_identity_unlink(runtime, message, args)
                 else:
                     response = "账号操作格式有误。"
             except PlatformAccountAlreadyLinked:
@@ -2191,8 +2252,10 @@ class PlatformGateway:
             except (PermissionError, ValueError):
                 response = "账号操作未完成，请核对授权、邀请和当前账号。"
             async def submit_identity():
-                sent = await event.send(event.plain_result("【系统】" + response))
+                sent = await event.send(event.plain_result(await self._notice(response)))
                 if sent is not False:
+                    if arm_preview is not None:
+                        arm_preview()
                     principal, _ = await asyncio.to_thread(runtime.identities.resolve_principal, account)
                     runtime.record_context_delivery(principal, message.conversation, response)
                 return sent
@@ -2214,14 +2277,14 @@ class PlatformGateway:
         platform = platform_name(args[0])
         accounts = await asyncio.to_thread(identities.platform_accounts, principal, platform)
         if not accounts:
-            return "你没有在这个平台绑定账号。"
+            return "你没有在这个平台绑定账号。", None
         if len(accounts) != 1:
-            return "这个平台有多条历史绑定，请联系管理员核对后再解绑。"
+            return "这个平台有多条历史绑定，请联系管理员核对后再解绑。", None
         target, = accounts
         actor = (principal, account.storage_key)
-        self.pending.issue(actor, message.conversation.storage_key, "unlink", (target, principal))
+        arm_preview = self.pending.prepare(actor, message.conversation.storage_key, "unlink", (target, principal))
         label = labels.get(target.provider.platform, target.provider.platform)
-        return f"将解绑 {label} 账号 {target.subject}。请在 90 秒内发送 /confirm 确认。"
+        return f"将解绑 {label} 账号 {target.subject}。请在 90 秒内发送 /confirm 确认。", arm_preview
 
     async def _group_whitelist_command(self, runtime, message, event):
         room = message.conversation
@@ -2229,43 +2292,23 @@ class PlatformGateway:
                 or not runtime.accepts(message) or message.media or message.reply_to):
             return False
         words = message.text.strip().lower().split()
-        if words not in (["/whitelist", "add"], ["/whitelist", "remove"], ["/confirm"], ["/cancel"]):
+        if words not in (["/whitelist", "add"], ["/whitelist", "remove"], ["/undo", "whitelist"]):
             return False
         principal, role = await asyncio.to_thread(runtime.identities.resolve_principal, message.sender)
         if role != Role.OWNER or await asyncio.to_thread(runtime.identities.is_room_blocked, room, message.sender):
-            return False
-        actor, scope = (principal, message.sender.storage_key), room.storage_key
-        confirming = words[0] in {"/confirm", "/cancel"}
-        pending = self.pending.peek(actor, scope)
-        if confirming and (not pending or pending[1] != "room-admission"):
             return False
         event.stop_event()
         if not runtime.seen.begin_delivery("group-whitelist-command", message.event_id):
             return True
         try:
-            if not confirming:
-                self.pending.issue(actor, scope, "room-admission", (room, words[1] == "add"))
-                reply = "请在 90 秒内于本群 @机器人并发送 /confirm 确认群准入变更。"
-            elif words[0] == "/cancel":
-                self.pending.consume_latest(actor, scope)
-                reply = "已取消待确认操作。"
+            if words[0] == "/undo":
+                reply = await self._undo_identity(runtime, message, "whitelist")
             else:
-                action = self.pending.consume_latest(actor, scope)
-                if action is None:
-                    reply = "待确认操作已过期。"
-                else:
-                    target, grant = action[1]
-                    try:
-                        await asyncio.to_thread(runtime.identities.change_room_admission, message.sender, target, grant=grant)
-                    except PermissionError:
-                        reply = "当前授权不足，群准入未修改。"
-                    else:
-                        self.participation.rooms.pop((scope, 0), None)
-                        reply = "已更新群准入。"
+                reply = await self._change_admission(runtime, message, room, words[1] == "add")
             if runtime.accepts(message):
                 fresh, fresh_role = await asyncio.to_thread(runtime.identities.resolve_principal, message.sender)
                 if fresh == principal and fresh_role == Role.OWNER:
-                    if await event.send(event.plain_result("【系统】" + reply)) is not False:
+                    if await event.send(event.plain_result(await self._notice(reply))) is not False:
                         runtime.record_context_delivery(principal, message.conversation, reply)
         except BaseException:
             runtime.seen.finish_delivery("group-whitelist-command", message.event_id, "unknown")
@@ -2526,7 +2569,11 @@ class PlatformGateway:
         receipt_key = admission.principal_id, message.conversation.storage_key
         pending = self.pending.peek((admission.principal_id, message.sender.storage_key),
                                     message.conversation.storage_key)
-        if message.text.strip().lower() in {"/confirm", "/cancel"}:
+        approval = message.text.strip().lower().split()
+        if approval and approval[0] in {"/confirm", "/cancel", "/comfirm"}:
+            if len(approval) == 2:
+                pending = self.pending.peek((admission.principal_id, message.sender.storage_key),
+                                            message.conversation.storage_key, approval[1])
             event.set_extra("_ffa_confirmation_captured", True)
             event.set_extra("_ffa_confirmation_at_arrival", pending)
         original_send = event.send
@@ -2769,7 +2816,8 @@ class PlatformGateway:
                 if receipt:
                     event.set_extra("_ffa_management_receipt_acked", delivered)
                 text = result.get_plain_text() if hasattr(result, "get_plain_text") else result
-                if (delivered and not receipt and isinstance(text, str) and text.startswith("【系统】")
+                if (delivered and not receipt and isinstance(text, str)
+                        and (result is event.get_extra("_ffa_command_output") or text.startswith("【系统】"))
                         and event.get_extra("_ffa_reply_is_command")):
                     words = message.text.strip().split()
                     if words:
@@ -2954,7 +3002,7 @@ class PlatformGateway:
                 prefix_size = 3 if words[1] == "addto" else 2
                 if len(words) <= prefix_size:
                     event.stop_event()
-                    await event.send(event.plain_result("【系统】请提供提醒的时间和事项。"))
+                    await event.send(event.plain_result(await self._notice("请提供提醒的时间和事项。")))
                     completed = True
                     return None
                 explicit_reminder = (words[1] + "-exact", *words[2:prefix_size])

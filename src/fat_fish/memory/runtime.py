@@ -243,26 +243,27 @@ class MemoryRuntime:
     async def submit(self, event: SourceEvent):
         return await self._offer(event, None)
 
-    async def correct(self, scope: Scope, memory_id: str, event: SourceEvent):
+    async def correct(self, scope: Scope, memory_id: str, event: SourceEvent, *, expected_revision=None):
         if (scope != event.scope or not memory_id or event.role != "confirmed"
                 or event.source_kind != "chat" or not event.source_ref):
             return "denied"
-        return await self._offer(event, memory_id)
+        return await self._offer(event, memory_id, expected_revision)
 
-    async def _offer(self, event, replaces):
+    async def _offer(self, event, replaces, expected_revision=None):
         if self.backend is None or self.stopping:
             return "busy"
         if self.cutover_at is not None and (type(event.occurred_at) not in (int, float)
                                             or not math.isfinite(event.occurred_at)
                                             or event.occurred_at < self.cutover_at):
             return "denied"
-        if (event.schema_version != 1 or event.source_kind not in {"chat", "public_activity", "work", "content_read", "content_feedback"}
+        if (event.schema_version != 1 or event.source_kind not in {"chat", "explicit_fact", "public_activity", "work", "content_read", "content_feedback"}
                 or event.role not in {"user", "confirmed"}
                 or not all((event.event_id, event.principal, event.text.strip()))
                 or len(event.text) > 6000
                 or (event.authorization_ref and len(event.authorization_ref) > 2048)
                 or (event.source_kind != "chat" and not event.source_ref)
-                or (event.source_kind == "chat" and event.scope.kind not in {"private", "group"})
+                or (event.source_kind == "explicit_fact" and (event.role != "confirmed" or not event.authorization_ref))
+                or (event.source_kind in {"chat", "explicit_fact"} and event.scope.kind not in {"private", "group"})
                 or (event.scope.kind == "private" and event.scope.owner != event.principal)
                 or (event.source_kind == "public_activity" and event.scope.kind != "public")
                 or (event.source_kind == "content_read" and event.scope.kind not in {"private", "group", "public"})
@@ -291,11 +292,11 @@ class MemoryRuntime:
                 return "denied"
         elif event.source_kind == "content_read":
             return "denied"
-        receipt = await asyncio.to_thread(self._submit, event, replaces)
+        receipt = await asyncio.to_thread(self._submit, event, replaces, expected_revision)
         self.wake.set()
         return receipt
 
-    def _submit(self, event, replaces=None):
+    def _submit(self, event, replaces=None, expected_revision=None):
         scope = event.scope.namespace
         digest = _key(event.text, event.principal, event.source_kind, event.role, event.source_ref, event.authorization_ref, replaces, vars(event.card) if event.card else None)
         if event.card is None:
@@ -313,6 +314,11 @@ class MemoryRuntime:
             row = db.execute("SELECT digest FROM job WHERE scope=? AND event=?", (scope, event.event_id)).fetchone()
             if row:
                 return "duplicate" if row["digest"] == digest else "denied"
+            if expected_revision is not None and (
+                    expected_revision != policy["revision"] or db.execute(
+                        "SELECT 1 FROM job WHERE scope=? AND replaces=? AND state IN ('pending','applying','receipt')",
+                        (scope, replaces)).fetchone()):
+                return "conflict"
             if replaces is not None and not self._can_correct(db, scope, replaces, event.principal):
                 return "denied"
             if db.execute("SELECT count(*) FROM job WHERE state IN ('pending','applying','receipt')").fetchone()[0] >= self.queue_limit:
@@ -396,23 +402,65 @@ class MemoryRuntime:
                                   (scope.namespace, event_id, event_id, principal)).fetchone() is not None
         return self.backend is not None and await asyncio.to_thread(check)
 
-    async def erase(self, scope, event_id=None, memory_id=None):
-        changed = await asyncio.to_thread(self._block, scope, event_id, memory_id, None)
+    def visible_revision(self, scope, memory_id):
+        with self._db() as db:
+            row = db.execute("SELECT revision FROM policy JOIN publication USING(scope) "
+                             "WHERE scope=? AND enabled=1 AND memory=? AND visible=1",
+                             (scope.namespace, memory_id)).fetchone()
+            return None if row is None else row[0]
+
+    async def erase(self, scope, event_id=None, memory_id=None, *, expected_revision=None):
+        changed = await asyncio.to_thread(self._block, scope, event_id, memory_id, None, expected_revision)
         if changed is False:
             return "duplicate"
         self.wake.set()
         return "blocked"
 
-    def _block(self, target, event_id, memory_id, enabled):
+    async def erase_publications(self, scope, targets, expected_revision):
+        """Atomically block one private page selection or reject the entire stale preview."""
+        if scope.kind != "private" or not 1 <= len(targets) <= 20:
+            return False
+
+        def block():
+            with self._db(True) as db:
+                for memory, operation in targets:
+                    row = db.execute("""
+                        SELECT j.authorization_ref,j.kind FROM publication p
+                        JOIN job j USING(operation) JOIN policy s ON s.scope=p.scope
+                        WHERE p.scope=? AND p.memory=? AND p.operation=? AND p.visible=1
+                        AND j.principal=? AND s.revision=? AND s.enabled=1
+                        """, (scope.namespace, memory, operation, scope.owner, expected_revision)).fetchone()
+                    if (not row or not row["authorization_ref"]
+                            or not self._source_allowed(row["authorization_ref"], scope.owner, strict=True)
+                            or row["kind"] == "content_read" and (
+                                not self.allow_cards or not self._card(db, operation))):
+                        return False
+                db.executemany("UPDATE publication SET visible=0 WHERE memory=? AND operation=?", targets)
+                db.executemany("DELETE FROM content_card WHERE operation=?", [(op,) for _, op in targets])
+                db.execute("UPDATE policy SET revision=revision+1,clean=0,retry_at=0 WHERE scope=?",
+                           (scope.namespace,))
+            return True
+
+        blocked = await asyncio.to_thread(block)
+        if blocked:
+            self.wake.set()
+        return blocked
+
+    def _block(self, target, event_id, memory_id, enabled, expected_revision=None):
         scope = target.namespace
         with self._db(True) as db:
+            if expected_revision is not None and not db.execute(
+                    "SELECT 1 FROM policy JOIN publication USING(scope) "
+                    "WHERE scope=? AND revision=? AND enabled=1 AND memory=? AND visible=1",
+                    (scope, expected_revision, memory_id)).fetchone():
+                return False
             if event_id is not None:
+                # Delivery and source IDs may coincide. Insert the requested tombstone first.
+                if not db.execute("INSERT OR IGNORE INTO tombstone VALUES (?,?)",
+                                  (scope, event_id)).rowcount:
+                    return False
                 db.execute("INSERT OR IGNORE INTO tombstone SELECT scope,event FROM job "
                            "WHERE scope=? AND delivery_ref=?", (scope, event_id))
-            if event_id is not None and not db.execute(
-                "INSERT OR IGNORE INTO tombstone VALUES (?,?)", (scope, event_id),
-            ).rowcount:
-                return False
             db.execute("INSERT OR IGNORE INTO policy(scope,enabled) VALUES (?,?)", (scope, target.kind != "group"))
             db.execute("UPDATE policy SET revision=revision+1,clean=0,retry_at=0,enabled=coalesce(?,enabled) WHERE scope=?",
                        (enabled, scope))
@@ -596,7 +644,7 @@ class MemoryRuntime:
             result = self.backend.add([{"role": "user", "content": card["summary"]}],
                                       scope, operation, infer=False, metadata=metadata,
                                       expiration_date=card["expires"])
-        elif row["replaces"] is not None or row["kind"] in {"public_activity", "content_feedback"}:
+        elif row["replaces"] is not None or row["kind"] in {"public_activity", "content_feedback", "explicit_fact"}:
             result = self.backend.add(messages, scope, operation, infer=False)
         else:
             metadata = {"ffa_speaker": speaker} if speaker else {}

@@ -331,10 +331,7 @@ def build_release(destination,cache,plugins=None,offline=False,progress=None,*,r
             unpack(archive,target,dashboard['strip_prefix'])
         if (target/'assets/version').read_text(encoding='utf-8').strip()!=dashboard['version'] or not (target/'index.html').is_file():
             raise ValueError('Pinned dashboard version/content mismatch')
-        shutil.copytree(PROJECT/'plugins/fat_fish_guard',stage/'plugins/fat_fish_guard',ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
-        shutil.copytree(PROJECT/'plugins/fat_fish_health',stage/'plugins/fat_fish_health',ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
-        for plugin in ('fat_fish_forwards','fat_fish_reminders'):
-            shutil.copytree(PROJECT/'plugins'/plugin,stage/'plugins'/plugin,ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
+        shutil.copytree(PROJECT/'plugins/fat_fish_core',stage/'plugins/fat_fish_core',ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
         if 'meme_manager' in plugins:
             catalog=load('starter-memes.json')
             resources=stage/'resources/starter-memes';resources.mkdir(parents=True)

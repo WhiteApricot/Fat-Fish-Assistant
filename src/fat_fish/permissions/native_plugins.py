@@ -1,6 +1,6 @@
 """Scope native AstrBot handlers to an admitted FFA event.
 
-The managed baseline already owns these seven plugins. New plugins opt in per
+The managed baseline already owns the Core and three bundled plugins. New plugins opt in per
 account and conversation, independently of the host's own plugin_set.
 """
 import asyncio
@@ -12,7 +12,7 @@ from fat_fish.permissions.service import PermissionService
 
 
 BASELINE = frozenset({
-    "fat_fish_guard", "fat_fish_forwards", "fat_fish_health", "fat_fish_reminders",
+    "fat_fish_core",
     "astrbot_plugin_livingmemory", "astrbot_plugin_continuous_message", "meme_manager",
 })
 _current = ContextVar("ffa_native_origin", default=None)
@@ -38,7 +38,18 @@ def load_grants(path, room):
     if room.provider.platform not in {"qq", "lark"}:
         return {}
     try:
+        inventory = json.loads(path.with_name("plugin-inventory.json").read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        inventory = {"schema": 1, "plugins": {}}
+    except (OSError, ValueError, RecursionError):
+        return {}
+    if not isinstance(inventory, dict) or inventory.get("schema") != 1 or not isinstance(inventory.get("plugins"), dict):
+        return {}
+    market = inventory["plugins"]
+    try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        data = {"plugins": {}}
     except (OSError, ValueError, RecursionError):
         return {}
     plugins = data.get("plugins") if isinstance(data, dict) else None
@@ -47,13 +58,26 @@ def load_grants(path, room):
     required = {"platform": room.provider.platform, "instance": room.provider.instance,
                 "bot": room.bot, "kind": room.kind.value, "peer": room.peer, "thread": room.thread}
     result = {}
+    for name, receipt in market.items():
+        digest = receipt.get("sha256") if isinstance(receipt, dict) else None
+        if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            return {}
+        if name not in plugins and name not in BASELINE and name and name != "*":
+            result[name] = {**required, "commands": True, "plugin_sha256": digest}
     for name, rows in plugins.items():
         if not name or name == "*" or not isinstance(rows, list):
             continue
         applicable = [row for row in rows if isinstance(row, dict)
                       and all(row.get(k) == v for k, v in required.items())]
-        if len(applicable) == 1:
-            result[name] = applicable[0]
+        if len(applicable) != 1:
+            continue
+        row = applicable[0]
+        if name in market:
+            if row.get("plugin_sha256") != market[name]["sha256"]:
+                continue
+        elif "plugin_sha256" in row:
+            continue
+        result[name] = row
     return result
 
 
@@ -90,7 +114,12 @@ def visible_plugins(event, enabled):
     if event.get_extra("_ffa_native_participation"):
         native = {name: row for name, row in native.items() if row.get("participate") is True}
     names = BASELINE | native.keys()
-    return sorted(names if enabled is None else names.intersection(enabled))
+    if enabled is None:
+        return sorted(names)
+    allowed = set(enabled)
+    if "fat_fish_guard" in allowed:
+        allowed.add("fat_fish_core")
+    return sorted(names.intersection(allowed))
 
 
 def filter_matches(event, plugin, matcher, config):

@@ -1,13 +1,13 @@
 # AstrBot 插件兼容性
 
-AstrBot 发现并加载插件，在初始化、消息处理和卸载时调用对应入口。仓库中的四个插件把宿主事件接到 FFA 的业务模块。
+AstrBot 发现并加载插件，在初始化、消息处理和卸载时调用对应入口。仓库中的一个插件 fat_fish_core 通过四个模块把宿主事件接到 FFA 的业务模块。
 
 | 插件入口 | 处理内容 |
 | --- | --- |
-| [Guard](../../plugins/fat_fish_guard/main.py) | 在模型请求阶段加入当前会话获准使用的上下文 |
-| [Forwards](../../plugins/fat_fish_forwards/main.py) | 协调合并转发桥与消息收集插件的生命周期 |
-| [Health](../../plugins/fat_fish_health/main.py) | 识别实例并启动后台监测，将运行状态写入 `private/runtime-health.json` |
-| [Reminders](../../plugins/fat_fish_reminders/main.py) | 打开 reminders.sqlite3 并向宿主调度器注册每 5 秒执行一次的检查任务 |
+| [Guard](../../plugins/fat_fish_core/main.py) | 在模型请求阶段加入当前会话获准使用的上下文 |
+| [Forwards](../../src/fat_fish/integrations/core/forwards.py) | 协调合并转发桥与消息收集插件的生命周期 |
+| [Health](../../src/fat_fish/integrations/core/health.py) | 识别实例并启动后台监测，将运行状态写入 `private/runtime-health.json` |
+| [Reminders](../../src/fat_fish/integrations/core/reminders.py) | 打开 reminders.sqlite3 并向宿主调度器注册每 5 秒执行一次的检查任务 |
 
 ## 发行物如何组装插件
 
@@ -21,7 +21,7 @@ AstrBot 发现并加载插件，在初始化、消息处理和卸载时调用对
 
 ### 向一个会话开放原生事件
 
-先将经过审核的插件加入受管发行，在独立实例验证。新增插件的消息处理范围保存在实例的 `private/ffa-native-plugins.json`。缺失文件时保持已有七个随包插件与内置插件的处理范围。下例只允许一个群的一条会话线程使用示例插件，示例 ID 要替换成该实例实际的字符串标识。
+市场安装由管理服务校验并保存实例收据。独立验证后，再授权额外能力。新增插件的消息处理范围保存在实例的 `private/ffa-native-plugins.json`。缺失文件时保持四个随包插件与内置插件的处理范围。下例只允许一个群的一条会话线程使用示例插件，示例 ID 要替换成该实例实际的字符串标识。
 
 ```json
 {
@@ -64,3 +64,12 @@ AstrBot 发现并加载插件，在初始化、消息处理和卸载时调用对
 合并转发桥在受管消息收集插件就绪后注册，并在收集插件卸载时撤下。两者的目录发现顺序不影响桥接。依赖未启用时，普通聊天继续，合并转发仍受原有处理能力与授权限制。
 
 LivingMemory 的适配和生命周期见[记忆运行接口](LIVING_MEMORY_RUNTIME.md)。平台地址、账号和消息传输见 [Provider 接口](PROVIDER.md)。
+
+
+### 实例内安装与迁移
+
+通过 AstrBot 市场安装的包按实例保存在 data/plugins。管理端在加载前核对 private/plugin-inventory.json、来源、文件和依赖。有冲突时查看预检结果，按提示在隔离副本复核。额外授权必须携带与收据 sha256 相同的 plugin_sha256，升级后重新核验。审核和回调授权不能隔离同进程 Python 代码，只安装可信来源。卸载保留插件数据。
+
+旧实例升级保留 data/plugin_data/fat_fish_reminders 和原任务标识，转发、提醒沿用历史停用状态。管理页直接打开健康概览时使用现有登录，桌面入口仍使用短时凭据。请通过受管发行切换，避免新旧插件同时运行。
+
+[市场安装、审核与回滚操作](MARKET.md)

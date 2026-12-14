@@ -12,6 +12,58 @@ class FatFishGuard(Star):
         self.meme_requests=MemeRequestState()
 
     async def initialize(self):
+        from fat_fish.integrations.core.health import FatFishHealth
+        from fat_fish.integrations.core.forwards import FatFishForwards
+        from fat_fish.integrations.core.reminders import FatFishReminders
+        self.services = {}
+        self.component_status = {}
+        self.health = FatFishHealth(self.context)
+        try:
+            await self.health.initialize()
+            await self._initialize_guard()
+            self.guard_ready = True
+            self.context.register_web_api("/fat_fish_core/status", self.status, ["GET"], "肥鱼助手健康状态")
+            from astrbot.core import sp
+            inactive = await sp.global_get("inactivated_plugins", [])
+            for key, factory in (("forwards", FatFishForwards), ("reminders", FatFishReminders)):
+                if f"data.plugins.fat_fish_{key}.main" in inactive:
+                    self.component_status[key] = "disabled"
+                    continue
+                service = factory()
+                service.context = self.context
+                try:
+                    await service.initialize()
+                except Exception as exc:
+                    self.component_status[key] = "unavailable"
+                    logger.warning(f"Core {key} unavailable ({type(exc).__name__})")
+                    await self._cleanup(service)
+                else:
+                    self.services[key] = service
+                    self.component_status[key] = "ready"
+        except BaseException:
+            await self.terminate()
+            raise
+
+    async def status(self):
+        import time
+        data = dict(self.component_status)
+        if time.monotonic() - getattr(self.health, "last_check", -100) < 20:
+            data.update(self.health.snapshot)
+        return {"status": "ok", "data": data}
+
+    @filter.on_plugin_loaded()
+    async def collector_loaded(self, metadata):
+        service = getattr(self, "services", {}).get("forwards")
+        if service:
+            await service.collector_loaded(metadata)
+
+    @filter.on_plugin_unloaded()
+    async def collector_unloaded(self, metadata):
+        service = getattr(self, "services", {}).get("forwards")
+        if service:
+            await service.collector_unloaded(metadata)
+
+    async def _initialize_guard(self):
         from astrbot.core.fat_fish_gateway import gateway
         from fat_fish.commands.agent_tool import install_native_tool_boundary
         from fat_fish.integrations.deepseek_tool_output import install_deepseek_tool_output
@@ -23,8 +75,15 @@ class FatFishGuard(Star):
         self.restore_tool_output = install_deepseek_tool_output()
         self.restore_file_support = install_deepseek_files()
         self.platform_gateway = gateway
-        await self.platform_gateway.start_configured()
+        if getattr(gateway.memory_bridge, "_closed", False):
+            from fat_fish.memory.gateway_runtime import GatewayMemory
+            gateway.memory_bridge = GatewayMemory(gateway)
+            # The communication runtime can outlive a plugin reload.
+            if gateway.runtime is not None:
+                gateway.runtime.on_delivery = gateway.memory_bridge.provider_sent
+                gateway.runtime.on_retraction = gateway.memory_bridge.provider_retracted
         self.memory_bridge = gateway.memory_bridge
+        await self.platform_gateway.start_configured()
         self.memory_startup = asyncio.create_task(self._start_memory(), name="ffa-memory-startup")
 
     async def _start_memory(self):
@@ -35,7 +94,25 @@ class FatFishGuard(Star):
             if attempt < 2:
                 await asyncio.sleep(5)
 
+    async def _cleanup(self, service):
+        try:
+            await service.terminate()
+        except Exception as exc:
+            logger.warning(f"Core cleanup failed ({type(exc).__name__})")
+
     async def terminate(self):
+        self.guard_ready = False
+        routes = getattr(self.context, "registered_web_apis", None)
+        if routes is not None:
+            routes[:] = [row for row in routes if row[1] != self.status]
+        for key in reversed(list(self.services)):
+            await self._cleanup(self.services.pop(key))
+        try:
+            await self._close_guard()
+        finally:
+            await self._cleanup(self.health)
+
+    async def _close_guard(self):
         if getattr(self, "restore_file_support", None):
             self.restore_file_support()
         if getattr(self, "restore_tool_output", None):

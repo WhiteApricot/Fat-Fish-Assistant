@@ -54,6 +54,42 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
                             "room" if group else "person", "thread")
         return Event(MessageEvent(room, Account(provider, "person"), "id", 12, text, reply_to=reply_to))
 
+    async def test_panel_requires_explicit_verified_private_request(self):
+        from fat_fish.memory.page_api import ManagedPage
+
+        page = ManagedPage(None, ())
+        page.bridge = lambda: SimpleNamespace(runtime=self.bridge.runtime, options=lambda: {"enabled": True})
+        self.bridge.runtime.ready = True
+        self.bridge.gateway.context = SimpleNamespace(get_registered_star=lambda _: SimpleNamespace(
+            activated=True, star_cls=SimpleNamespace(page_api=page)))
+        for platform in ("qq", "lark"):
+            issued = await page.dispatch("session", "dashboard", {})
+            command = "/memory panel " + issued["challenge"]
+            for event in (self.event(command, platform=platform, group=True),
+                          self.event("授权", platform=platform), self.event(command, platform=platform)):
+                message, admission, _ = self.bridge._turn(event)
+                answer = await self.bridge.command(event, message, admission, command.split())
+                if message.text == command and message.conversation.kind is ChatKind.PRIVATE:
+                    self.assertIn("已授权", answer)
+                else:
+                    self.assertIn("没有操作", answer)
+            self.assertEqual(page.sessions[issued["session"]].scope.owner, "principal")
+
+    async def test_remember_validates_explicit_content(self):
+        from unittest.mock import AsyncMock
+
+        self.bridge.runtime.submit = AsyncMock(return_value="accepted")
+        for platform in ("qq", "lark"):
+            for event in (self.event("/memory remember 我喜欢茶", platform=platform),
+                          self.event("/memory remember 引用：不适用", platform=platform),
+                          self.event("/memory remember 我喜欢茶", platform=platform, group=True)):
+                message, admission, _ = self.bridge._turn(event)
+                await self.bridge.command(event, message, admission, message.text.split())
+        self.assertEqual(self.bridge.runtime.submit.await_count, 2)
+        for call in self.bridge.runtime.submit.await_args_list:
+            self.assertEqual(call.args[0].source_kind, "explicit_fact")
+            self.assertEqual(call.args[0].text, "我喜欢茶")
+
     async def test_confirmed_delivery_uses_original_user_text_only(self):
         event = self.event("我喜欢桂花茶")
         self.assertEqual(self.bridge.runtime.events, [])

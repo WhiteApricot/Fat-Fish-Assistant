@@ -552,43 +552,43 @@
 
 ## 转发插件
 
-目录 `plugins/fat_fish_forwards`
+目录 `src/fat_fish/integrations/core`
 
 | 文件 | 修改什么时看这里 | 关键符号 |
 | --- | --- | --- |
-| [main.py](../../plugins/fat_fish_forwards/main.py) | 将合并转发交给消息收集器 | `FatFishForwards` |
+| [main.py](../../src/fat_fish/integrations/core/forwards.py) | 将合并转发交给消息收集器 | `FatFishForwards` |
 
 ## 权限插件
 
-目录 `plugins/fat_fish_guard`
+目录 `plugins/fat_fish_core`
 
 | 文件 | 修改什么时看这里 | 关键符号 |
 | --- | --- | --- |
-| [main.py](../../plugins/fat_fish_guard/main.py) | 把原生事件交给网关 | `FatFishGuard` |
+| [main.py](../../plugins/fat_fish_core/main.py) | 把原生事件交给网关 | `FatFishGuard` |
 
 ## 健康插件
 
-目录 `plugins/fat_fish_health`
+目录 `src/fat_fish/integrations/core`
 
 | 文件 | 修改什么时看这里 | 关键符号 |
 | --- | --- | --- |
-| [main.py](../../plugins/fat_fish_health/main.py) | 提供运行状态接口 | `FatFishHealth` |
+| [main.py](../../src/fat_fish/integrations/core/health.py) | 提供运行状态接口 | `FatFishHealth` |
 
 ## 启动页面
 
-目录 `plugins/fat_fish_health/views/launcher`
+目录 `plugins/fat_fish_core/views/launcher`
 
 | 文件 | 修改什么时看这里 | 关键符号 |
 | --- | --- | --- |
-| [launcher.js](../../plugins/fat_fish_health/views/launcher/launcher.js) | 启动页交互 | — |
+| [launcher.js](../../plugins/fat_fish_core/views/launcher/launcher.js) | 启动页交互 | — |
 
 ## 提醒插件
 
-目录 `plugins/fat_fish_reminders`
+目录 `src/fat_fish/integrations/core`
 
 | 文件 | 修改什么时看这里 | 关键符号 |
 | --- | --- | --- |
-| [main.py](../../plugins/fat_fish_reminders/main.py) | 注册提醒和定时回调 | `FatFishReminders` |
+| [main.py](../../src/fat_fish/integrations/core/reminders.py) | 注册提醒和定时回调 | `FatFishReminders` |
 
 ## Linux 启动示例
 

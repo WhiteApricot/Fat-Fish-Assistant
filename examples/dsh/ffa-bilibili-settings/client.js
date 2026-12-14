@@ -390,7 +390,7 @@ window.__ModuleLoader__.load({
             flag=>submit("chat",flag?"effects-on":"effects-off",name?[name]:[])))),
         work.effects[0]?.enabled===false?h("p",{className:"fb-muted"},"总开关已关闭，分项设置保留。"):null);
     }
-    function ChatPanel({values,busy,submit,host,lifecycle,ownerReady,qqReady,snowOffline,snowReady,platforms}) {
+    function ChatPanel({values,busy,submit,host,lifecycle,usageMode,pluginReview,ownerReady,qqReady,snowOffline,snowReady,platforms}) {
       const [selected,setSelected]=useState(null);
       const configured=platforms?.configured || [];
       const selection=selected ?? platforms?.enabled ?? [];
@@ -410,6 +410,17 @@ window.__ModuleLoader__.load({
               values?.chat?(ownerReady?"肥鱼助手已运行，主人私聊可用。":"肥鱼助手已运行，正在等待主人私聊。"):
               "肥鱼助手尚未就绪或已关闭。"),
           lifecycle?.memoryMessage ? h("p",{className:"fb-muted",role:"status"},lifecycle.memoryMessage) : null,
+          pluginReview ? h("details",null,
+            h("summary",null,"最近一次插件复核请求 · "+pluginReview.plugin),
+            h("p",null,"包摘要 "+pluginReview.sha256),
+            h("p",null,"需复核的调用 "+(pluginReview.checks.join("、")||"无")+"。命令别名提案 "+pluginReview.aliases+" 项。"),
+            h("p",null,"请在本机用 plugin-inspect 核对包摘要和调用位置。先验证原生设置，仍有冲突时再检查别名提案。复核不会自动安装或授权。")) : null,
+          usageMode ? h("fieldset",{className:"fb-platform-picker",disabled:operating},
+            h("legend",null,"使用模式"),
+            ...[["developer","开发者"],["daily","日常"]].map(([id,title]) =>
+              h("button",{type:"button",className:"fb-btn",key:id,disabled:usageMode===id,
+                "aria-pressed":usageMode===id,onClick:()=>host("mode-"+id)},title)),
+            h("p",{className:"fb-muted"},"日常模式精简帮助，默认启用自然语言指令。已明确关闭的设置保持不变。")) : null,
           h("fieldset",{className:"fb-platform-picker",disabled:operating||!platforms},
             h("legend",null,"随肥鱼助手启动的平台"),
             ...launchPlatforms.map(([key,title])=>h("label",{key},h("input",{type:"checkbox",
@@ -646,7 +657,7 @@ window.__ModuleLoader__.load({
         reloadRequired:!!data && !data.health && !data.state?.health && !connectionError, refreshing,refresh:refreshHealth});
       if (chat) return h("div",{className:"fb-page"},h("style",null,styles),
         h("header",{className:"fb-head"},h("h2",null,"聊天"),h("p",{className:"fb-muted"},"管理肥鱼助手在各平台共用的聊天设置。")),
-        notice,h(ChatPanel,{values,busy,submit,lifecycle:data?.lifecycle,ownerReady:!!data?.state?.status&&!data.state.status.owner,qqReady:data?.health?.components?.some(item=>item.name==="QQ"&&item.status==="ready"),
+        notice,h(ChatPanel,{values,busy,submit,pluginReview:data?.pluginReview,usageMode:data?.usageMode,lifecycle:data?.lifecycle,ownerReady:!!data?.state?.status&&!data.state.status.owner,qqReady:data?.health?.components?.some(item=>item.name==="QQ"&&item.status==="ready"),
           platforms:data?.platforms,snowOffline:snowOffline&&qqExpected,snowReady:snowStatus==="ready",host:async (action,values=[])=>{
           setError("");setReceipt("");
           try {

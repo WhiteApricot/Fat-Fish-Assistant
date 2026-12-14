@@ -40,7 +40,7 @@ class ForwardPluginLoadOrderTest(unittest.IsolatedAsyncioTestCase):
         star_module.Star = object
         gateway_module = ModuleType("astrbot.core.fat_fish_gateway")
         gateway_module.gateway = gateway
-        path = Path(__file__).resolve().parents[1] / "plugins/fat_fish_forwards/main.py"
+        path = Path(__file__).resolve().parents[1] / "src/fat_fish/integrations/core/forwards.py"
         spec = importlib.util.spec_from_file_location("fixture_forward_plugin", path)
         module = importlib.util.module_from_spec(spec)
         with patch.dict(sys.modules, {
@@ -485,7 +485,7 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_sent_file_is_in_the_serialized_followup(self):
         from astrbot.core.provider.entities import ProviderRequest
-        from plugins.fat_fish_guard.main import FatFishGuard
+        from plugins.fat_fish_core.main import FatFishGuard
         from fat_fish.gateway.platform_gateway import PlatformGateway
         from fat_fish.communication.model import Media
         from fat_fish.work.context import WorkFileReply
@@ -511,7 +511,7 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_qq_private_quote_of_one_image_does_not_imply_two_images(self):
         from fat_fish.adapters.qq_quote import resolve_quote_thread
-        from plugins.fat_fish_guard.main import FatFishGuard
+        from plugins.fat_fish_core.main import FatFishGuard
 
         reply = Reply(id="42")
         event = NativeEvent(platform="aiocqhttp", parts=[reply])
@@ -573,7 +573,7 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
         from astrbot.core.agent.message import ImageURLPart, Message, TextPart
         from fat_fish.adapters.onebot_retraction import OneBotRetractions
         from fat_fish.communication.model import MessageRetraction
-        from plugins.fat_fish_guard.main import FatFishGuard
+        from plugins.fat_fish_core.main import FatFishGuard
         from test_communication import QQ
 
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -621,7 +621,7 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_denied_persona_is_removed_from_native_agent_history(self):
         from astrbot.core.agent.message import Message
-        from plugins.fat_fish_guard.main import FatFishGuard
+        from plugins.fat_fish_core.main import FatFishGuard
 
         event = NativeEvent()
         event.set_extra("_ffa_platform_admission", object())
@@ -702,7 +702,7 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
     async def test_qq_publication_observation_tracks_only_images_in_a_delivered_current_turn(self):
         from astrbot.core.agent.message import ImageURLPart, Message, TextPart
         from fat_fish.communication.model import Account
-        from plugins.fat_fish_guard.main import FatFishGuard
+        from plugins.fat_fish_core.main import FatFishGuard
         from test_communication import QQ, VerifiedIdentityTests
 
         fixture = VerifiedIdentityTests()

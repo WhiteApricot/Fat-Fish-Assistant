@@ -223,7 +223,7 @@ export function healthView(probe, snapshot) {
 async function hostAction(directory, requestAction, values) {
   const selected = ["start-selected", "restart-selected"].includes(requestAction);
   const action = selected ? requestAction.slice(0, -"-selected".length) : requestAction;
-  if (!["start", "restart", "stop", "astrbot", "snowluma", "snowluma-start"].includes(action)) throw new Error("Unknown local action");
+  if (!["mode-developer", "mode-daily", "start", "restart", "stop", "astrbot", "snowluma", "snowluma-start"].includes(action)) throw new Error("Unknown local action");
   const set = new Set(values);
   if (set.size !== values.length || values.some(item => !["qq", "lark", "bilibili"].includes(item))
       || (values.length && !selected)) throw new Error("Invalid platform selection");
@@ -249,6 +249,7 @@ async function hostAction(directory, requestAction, values) {
     else if (error) reject(error);
     else resolve();
   }));
+  if (action === "mode-daily" || action === "mode-developer") return "已更新肥鱼助手使用模式。";
   return action === "snowluma-start" ? "SnowLuma 已在后台运行。" : "已在浏览器打开本机管理页。";
 }
 
@@ -276,7 +277,7 @@ export default {
             const bili_health = biliHealthView(probe, state?.health);
             const settings = state && {status: state.status, features: state.features, settings: state.settings};
             respond(res, 200, { ok: true, state: settings, settings_pending: pending, lifecycle, health, bili_health,
-              platforms: probe?.data?.platforms ?? null, result });
+              pluginReview: probe?.data?.plugin_review, usageMode: probe?.data?.usage_mode, platforms: probe?.data?.platforms ?? null, result });
             setImmediate(()=>{ void refreshHostHealth(dir, req.headers['x-ffa-refresh-health'] === '1'); });
             return;
           }

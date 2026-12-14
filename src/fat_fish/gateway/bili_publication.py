@@ -395,7 +395,7 @@ def queue_bili_publication_readback(self, runtime, message, operation, *, author
                     if not await asyncio.to_thread(allowed):
                         return
                     if await verify() == "succeeded":
-                        await runtime.send(message.sender, message.conversation, Outgoing("【系统】" + receipt),
+                        await runtime.send(message.sender, message.conversation, Outgoing(await self._notice(receipt)),
                                            "bili-publication-verified:" + operation, recheck=allowed)
                         return
         except (TimeoutError, ConnectionError, LookupError, OSError, ValueError) as error:

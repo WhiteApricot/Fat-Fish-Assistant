@@ -69,9 +69,11 @@ def authenticate(instance, password=None):
 def login_url(instance, authenticated=None):
     base,session,call=authenticate(instance) if authenticated is None else authenticated
     username=session.get('username','astrbot');token=session['token']
-    page=call('/api/v1/plugins/fat_fish_health/views/launcher',token=token)
+    plugin = "fat_fish_core" if (instance / "data/plugins/fat_fish_core").is_dir() else "fat_fish_health"
+    prefix = f"/api/v1/plugins/{plugin}/views/launcher"
+    page=call(prefix,token=token)
     path=page.get('content_path','');parsed=urllib.parse.urlsplit(path)
-    if parsed.scheme or parsed.netloc or not parsed.path.startswith('/api/v1/plugins/fat_fish_health/views/launcher/_t/') or '..' in parsed.path.split('/'):
+    if parsed.scheme or parsed.netloc or not parsed.path.startswith(prefix + '/_t/') or '..' in parsed.path.split('/'):
         raise ValueError('Unexpected launcher view path')
     # Fragment contents never enter server access logs or HTTP referrers.
     state={'token':token,'user':username,'expires':int(time.time())+60}
