@@ -220,3 +220,19 @@ class Market(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.manager.config.read_text(), "new settings")
         self.assertEqual((self.manager.plugin_store_path / "demo/main.py").read_text(), "pass")
         verify_plugins(self.root, self.release)
+
+
+class WebHandlerLifecycle(unittest.TestCase):
+    def test_only_exact_plugin_namespace_is_removed(self):
+        def route(module):
+            return ("/demo", SimpleNamespace(__module__=module), ["GET"], "")
+        keep = [route("data.plugins.demo_extra.main"), route("astrbot.builtin_stars.demo")]
+        routes = keep + [route("data.plugins.demo"), route("data.plugins.demo.api")]
+        ctx = SimpleNamespace(registered_web_apis=routes)
+        for invalid in (None, "data.plugins", "astrbot.builtin_stars.demo"):
+            market.remove_web_handlers(ctx, invalid)
+            self.assertEqual(len(routes), 4)
+        for _ in range(2):
+            market.remove_web_handlers(ctx, "data.plugins.demo.main")
+            self.assertIs(ctx.registered_web_apis, routes)
+            self.assertEqual(routes, keep)

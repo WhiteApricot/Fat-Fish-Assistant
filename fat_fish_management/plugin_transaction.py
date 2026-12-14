@@ -307,3 +307,21 @@ def rollback(instance, name):
     except BaseException:
         recover(instance)
         raise
+
+
+def remove_web_handlers(context, module):
+    """Drop callbacks belonging to this external plugin, including submodules."""
+    routes = getattr(context, "registered_web_apis", None)
+    if not isinstance(routes, list) or not isinstance(module, str):
+        return
+    parts = module.split(".")
+    if len(parts) < 3 or parts[:2] != ["data", "plugins"] or not parts[2]:
+        return
+    prefix = ".".join(parts[:3])
+
+    def owned(entry):
+        callback = entry[1]
+        origin = getattr(callback, "__module__", None)
+        return isinstance(origin, str) and (origin == prefix or origin.startswith(prefix + "."))
+
+    routes[:] = [entry for entry in routes if not owned(entry)]

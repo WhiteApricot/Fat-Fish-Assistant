@@ -456,7 +456,7 @@
   {
     "path": "astrbot/core/star/star_manager.py",
     "before": "6146ef6162716a6aa64cae5bf13bd93bcdd6c681a45e35ffd017f690715255fd",
-    "after": "136f798b1010b2070f73bd05a0a6ab40b05457f3d5f1b5f6f5520125b550c6a5",
+    "after": "826b94fb53ffcde69ef5ffcfd8996c3bc025ce041e57c8cdc0e709c08c5cb0e6",
     "edits": [
       {
         "start": 2,
@@ -483,6 +483,14 @@
         "new": [
           "        if not reserved:\n",
           "            market.check_import(root_dir_name, Path(requirements_path).parent)\n"
+        ]
+      },
+      {
+        "start": 778,
+        "end": 778,
+        "old": [],
+        "new": [
+          "        market.remove_web_handlers(self.context, module_prefix)\n"
         ]
       },
       {
@@ -538,6 +546,14 @@
         ]
       },
       {
+        "start": 1807,
+        "end": 1807,
+        "old": [],
+        "new": [
+          "        market.remove_web_handlers(self.context, plugin_module_path)\n"
+        ]
+      },
+      {
         "start": 1890,
         "end": 1890,
         "old": [],
@@ -553,6 +569,14 @@
         "new": [
           "        if plugin_name == \"fat_fish_core\":\n",
           "            raise ValueError(\"肥鱼助手核心需通过受管维护入口停用\")\n"
+        ]
+      },
+      {
+        "start": 1929,
+        "end": 1929,
+        "old": [],
+        "new": [
+          "            market.remove_web_handlers(self.context, plugin.module_path)\n"
         ]
       },
       {
