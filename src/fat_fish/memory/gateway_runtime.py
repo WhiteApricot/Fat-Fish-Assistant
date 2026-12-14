@@ -172,6 +172,12 @@ class GatewayMemory:
             if self._closed or not candidate.ready:
                 await candidate.close()
                 return
+            if candidate.allow_cards and settings.get("content_cards") is True:
+                from .reading_upgrade import publish_account_cards
+                try:
+                    await publish_account_cards(self, candidate)
+                except Exception as exc:
+                    logger.warning("FFA reading upgrade deferred (%s)", type(exc).__name__)
             self.runtime = candidate
             self._retry_at = None
             logger.info("FFA LivingMemory ready")
@@ -235,8 +241,8 @@ class GatewayMemory:
                 return principal == scope.owner and current == reference
             if len(authority) == 6 and authority[0] == "ffa-reader":
                 _, audience, uid, sender, room_key, subject = authority
-                if (audience not in {"origin", "public", "account", "receipt"}
-                        or (audience == "account" and (not uid or uid != os.getenv("FFA_BILI_BOT_UID")))
+                if (audience not in {"origin", "public", "account", "account-read", "receipt"}
+                        or (audience in {"account", "account-read"} and (not uid or uid != os.getenv("FFA_BILI_BOT_UID")))
                         or (audience != "receipt" and self.options().get("content_cards") is not True)):
                     return False
                 platform, instance, bot, kind, peer, thread = json.loads(room_key)
@@ -244,13 +250,13 @@ class GatewayMemory:
                 room = Conversation(provider, bot, ChatKind(kind), peer, thread)
                 account = Account(provider, subject)
                 origin = self.scope(room, sender)
-                expected = self._reading_scope(None if audience == "public" else origin)
+                expected = self._reading_scope(None if audience in {"public", "account-read"} else origin)
                 if principal != expected.owner:
                     return False
                 if platform == "bilibili":
-                    return audience != "account" and self.gateway.bili_memory_authorized(account, room, sender)
+                    return audience not in {"account", "account-read"} and self.gateway.bili_memory_authorized(account, room, sender)
                 current = self.gateway.communication().permissions.conversation(account, room)
-                return bool(current and current.principal_id == sender and (audience != "account"
+                return bool(current and current.principal_id == sender and (audience not in {"account", "account-read"}
                             or (room.kind is ChatKind.PRIVATE and current.role == Role.OWNER)))
             if len(authority) == 5 and authority[0] in {"bot-exploration", "bot-interaction", "owner-bili-evidence"}:
                 purpose, bot, owner, room_key, subject = authority
@@ -286,6 +292,15 @@ class GatewayMemory:
 
     def bot_experience_subject(self, bot):
         return str(uuid5(NAMESPACE_URL, key("ffa-bilibili-bot", self.settings.get("bot_namespace", "ffa"), bot)))
+
+    async def dashboard_groups(self):
+        from .dashboard_groups import dashboard_groups
+
+        # Collapse concurrent page requests, never reuse a completed membership check.
+        pending = getattr(self, "_dashboard_membership", None)
+        if pending is None or pending.done():
+            pending = self._dashboard_membership = asyncio.create_task(dashboard_groups(self))
+        return await asyncio.shield(pending)
 
     def reading_scopes(self, origin):
         """The reader is FFA. The origin only restricts who may receive non-public evidence."""
@@ -388,7 +403,7 @@ class GatewayMemory:
         origin = self.scope(message.conversation, principal)
         if private and origin.kind != "private":
             return "denied"
-        scope = self._reading_scope(origin) if private else self.public_scope(self.bot_experience_subject(bot))
+        scope = self._reading_scope() if private else self.public_scope(self.bot_experience_subject(bot))
         subject = scope.owner
         if not await runtime.enabled(scope):
             return "disabled"
@@ -412,13 +427,13 @@ class GatewayMemory:
         if synopsis := _card_synopsis(result.get("summary")):
             summary += "\n内容概括：" + synopsis
         receipt = hashlib.sha256(key("bot-exploration", task, reference.url).encode()).hexdigest()
-        auth_ref = (key("ffa-reader", "account", bot, principal, message.conversation.storage_key, message.sender.subject)
+        auth_ref = (key("ffa-reader", "account-read", bot, principal, message.conversation.storage_key, message.sender.subject)
                     if private else key("bot-exploration", bot, principal, message.conversation.storage_key, message.sender.subject))
         return await runtime.submit(SourceEvent(
             receipt, scope, summary, subject, source_kind="content_read", role="confirmed",
             occurred_at=time.time(), source_ref=reference.url, delivery_ref=receipt, authorization_ref=auth_ref,
             card=ContentCard(label, summary, reference.url,
-                             provenance=preferred_card_provenance(reference, result, scope.kind)),
+                             provenance=None if private else preferred_card_provenance(reference, result, scope.kind)),
         ))
 
     async def flush_publication_experiences(self, ledger_path):
@@ -514,11 +529,15 @@ class GatewayMemory:
 
         ref = resolve(url)
         anonymous_bili = ref is not None and ref.kind in {"video", "dynamic"} and ref.url == url
-        public = not private_only and (shareable or anonymous_bili)
+        if private_only and (not anonymous_bili or ref.kind != "video"):
+            return
+        # Login authorizes access, not sharing the speaker, the transcript or
+        # any public interaction. Only the independent content synopsis is shared.
+        public = shareable or anonymous_bili
         target = self._reading_scope(None if public else scope)
         if not summary or not await runtime.enabled(target):
             return
-        audience = "account" if private_only else "public" if public else "origin"
+        audience = "account-read" if private_only else "public" if public else "origin"
         uid = os.getenv("FFA_BILI_BOT_UID") if private_only else ""
         auth = key("ffa-reader", audience, uid, admission.principal_id,
                    message.conversation.storage_key, message.sender.subject)
@@ -528,10 +547,10 @@ class GatewayMemory:
         status = await runtime.submit(SourceEvent(
             receipt, target, summary, target.owner, source_kind="content_read", role="confirmed",
             occurred_at=message.timestamp, source_ref=url, delivery_ref=source, authorization_ref=auth,
-            card=ContentCard(title, summary, url, excerpts=excerpts),
+            card=ContentCard(title, summary, url, excerpts=() if private_only else excerpts),
         ))
         callback = getattr(self, "requested_card", None)
-        if (public and anonymous_bili and callback and status in {"accepted", "duplicate"}
+        if (not private_only and public and anonymous_bili and callback and status in {"accepted", "duplicate"}
                 and await asyncio.to_thread(verify) and await asyncio.to_thread(allowed)):
             await callback(message, admission.principal_id, url, receipt)
 

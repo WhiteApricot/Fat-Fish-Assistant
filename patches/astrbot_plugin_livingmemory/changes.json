@@ -103,5 +103,69 @@
         ]
       }
     ]
+  },
+  {
+    "path": "pages/dashboard/index.html",
+    "before": "a17629b4162cf093e2f42274b03a59564ab314a22a11216e652406ba03110912",
+    "after": "99fc2d2c22c5a88129c2034b6896b01d6da3f9c7a2d6f6ce0cb798e6742a20b2",
+    "edits": [
+      {
+        "start": 99,
+        "end": 100,
+        "old": [
+          "              <input type=\"text\" id=\"graph-session-filter\" list=\"graph-session-options\" data-i18n-aria=\"graph.sessionPh\" class=\"input input-sm\" data-i18n-placeholder=\"graph.sessionPh\" placeholder=\"Session ID\" style=\"width:180px\" />\n"
+        ],
+        "new": [
+          "              <select id=\"graph-session-filter\" class=\"input input-sm\" aria-label=\"记忆范围\" style=\"max-width:260px\"><option value=\"\">全部会话</option></select>\n"
+        ]
+      },
+      {
+        "start": 572,
+        "end": 573,
+        "old": [
+          "    <script src=\"./assets/graph.min.js\"></script>\n"
+        ],
+        "new": [
+          "    <script src=\"./assets/ffa-channels.js\"></script>\n",
+          "    <script src=\"./assets/graph.min.js\"></script>\n"
+        ]
+      }
+    ]
+  },
+  {
+    "path": "pages/dashboard/assets/ffa-channels.js",
+    "before": null,
+    "after": "f44b9fea18d1a24262bbef3e457602aa4cc2a025968d4843fda831970443aed8",
+    "edits": [
+      {
+        "start": 0,
+        "end": 0,
+        "old": [],
+        "new": [
+          "// Keep the upstream stats loader and its Enter-to-refresh event contract.\n",
+          "(() => {\n",
+          "  const select = document.getElementById('graph-session-filter');\n",
+          "  const options = document.getElementById('graph-session-options');\n",
+          "  const refresh = () => select.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));\n",
+          "  function sync() {\n",
+          "    const previous = select.value;\n",
+          "    const names = Array.from(options.options, option => option.value).filter(Boolean);\n",
+          "    select.replaceChildren(new Option('全部会话', ''), ...names.map(name => new Option(name, name)));\n",
+          "    if (previous && !names.includes(previous)) {\n",
+          "      select.add(new Option('原会话不可用', previous));\n",
+          "      select.lastElementChild.disabled = true;\n",
+          "      select.value = previous;\n",
+          "      refresh();\n",
+          "    } else {\n",
+          "      select.value = previous;\n",
+          "    }\n",
+          "  }\n",
+          "  new MutationObserver(sync).observe(options, { childList: true });\n",
+          "  select.addEventListener('change', refresh);\n",
+          "  sync();\n",
+          "})();\n"
+        ]
+      }
+    ]
   }
 ]

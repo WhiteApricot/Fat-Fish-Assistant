@@ -5,7 +5,7 @@ import secrets
 import time
 
 from .experience import sensitive_information
-from .page_queries import job_status, publications
+from .page_queries import BOT_CHANNEL, PRIVATE_CHANNEL, enabled_groups, job_status, publications
 from .runtime import Scope, SourceEvent, _key
 
 PREFIX = "/astrbot_plugin_livingmemory/page/"
@@ -144,7 +144,21 @@ class ManagedPage:
         else:
             get_scopes = getattr(bridge, "reading_scopes", None)
             scopes = await asyncio.to_thread(get_scopes, scope) if get_scopes else ()
-            result = await native_result(self, path, session, data, params, reading_scopes=scopes)
+            get_groups = getattr(bridge, "dashboard_groups", None)
+            grouped = path in {"stats", "channels", "memories/detail", "memories/<memory_id>/lineage",
+                               "traces", "traces/stats", "traces/<trace_id>"}
+            filterable = path in {"memories", "graph/overview", "graph/query", "recall/test"}
+            channel = str(data.get("session_id") or "").strip()
+            groups = {}
+            if get_groups and (grouped or (filterable and channel not in (PRIVATE_CHANNEL, BOT_CHANNEL))):
+                groups = await asyncio.to_thread(enabled_groups, runtime, scope, await get_groups())
+                if filterable and channel:
+                    groups = {target: info for target, info in groups.items() if info[0] == channel}
+            result = await native_result(self, path, session, data, params, reading_scopes=scopes, groups=groups)
+            if groups:
+                current = await asyncio.to_thread(enabled_groups, runtime, scope, await get_groups())
+                if any(current.get(target) != info for target, info in groups.items()):
+                    raise PermissionError
             if scopes and scopes != await asyncio.to_thread(get_scopes, scope):
                 raise PermissionError
         if (self.sessions.get(token) is not session or not await runtime.enabled(scope)
@@ -205,7 +219,7 @@ class ManagedPage:
             raise PermissionError
         return result
 
-    async def _execute(self, path, session, data, params):
+    async def _execute(self, path, session, data, params, *, channels=None):
         from .gateway_runtime import _REPORTED
 
         runtime, scope = session.runtime, session.scope
@@ -226,18 +240,31 @@ class ManagedPage:
         if path == "recall/test":
             if not query:
                 raise ValueError
-            hits = await runtime.recall(query, (scope,), require_keywords=True)
+            hits = []
+            selected = str(data.get("session_id") or "").strip() if channels else ""
+            for target, name in (channels or {scope: PRIVATE_CHANNEL}).items():
+                if selected and selected != name:
+                    continue
+                batch = await runtime.recall(query, (target,), require_keywords=True)
+                hits.extend(hit for hit in batch if hit.scope == target.namespace
+                            and (name != BOT_CHANNEL or hit.source_kind == "content_read"))
+                if len(hits) >= 50:
+                    hits = hits[:50]
+                    break
             if not await runtime.evidence_active(hits):
                 raise PermissionError
             trace = secrets.token_hex(12)
             if len(session.traces) >= 10:
                 session.traces.pop(next(iter(session.traces)))
             session.traces[trace] = tuple(hits)
-            return dict(trace=trace, items=[dict(id=h.memory_id, kind=h.source_kind, text=h.text) for h in hits])
+            names = {target.namespace: name for target, name in (channels or {}).items()}
+            return dict(trace=trace, items=[dict(id=h.memory_id, kind=h.source_kind, text=h.text,
+                                                channel=names.get(h.scope)) for h in hits])
         if path in {"traces", "traces/stats", "traces/<trace_id>"}:
             active = {}
+            allowed = {s.namespace for s in (channels or {scope: PRIVATE_CHANNEL})}
             for trace, hits in list(session.traces.items()):
-                if await runtime.evidence_active(hits):
+                if all(h.scope in allowed for h in hits) and await runtime.evidence_active(hits):
                     active[trace] = hits
                 else:
                     session.traces.pop(trace, None)

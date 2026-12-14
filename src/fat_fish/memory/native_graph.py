@@ -6,7 +6,7 @@ from .page_queries import BOT_CHANNEL, PRIVATE_CHANNEL
 
 
 def channel_for(row):
-    return BOT_CHANNEL if row.get("readonly") else PRIVATE_CHANNEL
+    return row.get("channel") or (BOT_CHANNEL if row.get("readonly") else PRIVATE_CHANNEL)
 
 
 def channel_rows(rows, data):
@@ -40,6 +40,9 @@ def native_recall(result):
                     metadata=dict(memory_type="FACT" if hit["kind"] == "explicit_fact" else "GENERAL",
                                   status="active", source_kind=hit["kind"]))
                for hit in items]
+    for item, hit in zip(results, items):
+        if hit.get("channel"):
+            item["metadata"]["session_id"] = hit["channel"]
     return dict(trace=result["trace"], results=results, k=k)
 
 

@@ -3,12 +3,12 @@ from collections import Counter
 from math import isfinite
 
 from .native_graph import native_id
-from .page_queries import BOT_CHANNEL, PRIVATE_CHANNEL, dashboard_readings, publications
+from .page_queries import BOT_CHANNEL, PRIVATE_CHANNEL, dashboard_readings, group_publications, publications
 
 OVERVIEW_PATHS = {"stats", "backups", "consolidation/status"}
 
 
-def native_overview(path, runtime, scope, reading_scopes=()):
+def native_overview(path, runtime, scope, reading_scopes=(), groups=None):
     if scope.kind != "private":
         raise PermissionError
     # Native backups and consolidation are not available to managed sessions.
@@ -34,6 +34,11 @@ def native_overview(path, runtime, scope, reading_scopes=()):
     if readings:
         sessions[BOT_CHANNEL] = len(readings)
         rows.extend(readings)
+    if groups:
+        grouped = group_publications(runtime, groups)
+        totals = Counter(row["channel"] for row in grouped)
+        sessions.update({name: totals[name] for name, _ in groups.values()})
+        rows.extend(grouped)
     count = len(rows)
     if len({native_id(row["id"]) for row in rows}) != count:
         raise LookupError

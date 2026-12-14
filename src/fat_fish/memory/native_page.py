@@ -4,7 +4,7 @@ import json
 from datetime import datetime
 
 from .native_graph import channel_for, channel_rows
-from .page_queries import BOT_CHANNEL, PRIVATE_CHANNEL, dashboard_readings, job_status, publications
+from .page_queries import BOT_CHANNEL, PRIVATE_CHANNEL, dashboard_readings, group_publications, job_status, publications
 
 
 def display(row):
@@ -13,7 +13,9 @@ def display(row):
     created = datetime.fromtimestamp(row["occurred"]).strftime("%Y-%m-%d %H:%M") if row["occurred"] is not None else "--"
     meta = {}
     card = row.get("card")
-    if row.get("readonly"):
+    if row.get("channel"):
+        meta.update(readonly=True, memorize_reason=f"群聊记忆（只读） · {row['channel']}")
+    elif row.get("readonly"):
         meta.update(readonly=True, memorize_reason=f"{BOT_CHANNEL} · {card['title']} · 版本 {card['version']} · {card['url']}")
     elif card:
         versions = "、".join(str(x["version"]) for x in card.get("history", []))
@@ -28,22 +30,31 @@ def display(row):
                 metadata=meta, importance=5, topics=[], key_facts=[])
 
 
-async def native_result(page, path, session, data, params, *, reading_scopes=()):
+async def native_result(page, path, session, data, params, *, reading_scopes=(), groups=None):
     from .native_graph import native_graph, native_id, native_recall
     from .native_overview import OVERVIEW_PATHS, native_overview
+    groups = groups or {}
     if path in OVERVIEW_PATHS:
-        return await asyncio.to_thread(native_overview, path, session.runtime, session.scope, reading_scopes)
+        return await asyncio.to_thread(native_overview, path, session.runtime, session.scope, reading_scopes, groups)
+    channels = {session.scope: PRIVATE_CHANNEL, **dict.fromkeys(reading_scopes, BOT_CHANNEL)}
+    channels.update({target: name for target, (name, _) in groups.items()})
     if path == "recall/test":
-        result = await page._execute(path, session, data, params)
+        result = await page._execute(path, session, data, params, channels=channels)
         result["k"] = max(1, min(50, int(data.get("k", 10))))
-        return native_recall(result)
+        response = native_recall(result)
+        response["session_id_filter"] = data.get("session_id")
+        return response
+    if path == "traces/stats":
+        return await page._execute(path, session, data, params, channels=channels)
     if path == "traces":
-        trace = await page._execute(path, session, data, params)
-        items = [dict(id=x["id"], scope="我的私聊", injected_count=0,
+        trace = await page._execute(path, session, data, params, channels=channels)
+        names = {target.namespace: name for target, name in channels.items()}
+        items = [dict(id=x["id"], scope="、".join(dict.fromkeys(names[h.scope] for h in session.traces[x["id"]])),
+                      injected_count=0,
                       routes=[dict(name="召回测试", candidates=x["count"])]) for x in trace["items"]]
         return dict(enabled=True, persist_enabled=False, total_records=len(items), traces=items)
     if path == "traces/<trace_id>":
-        result = await page._execute(path, session, data, params)
+        result = await page._execute(path, session, data, params, channels=channels)
         return dict(candidates=[dict(memory_id=native_id(x["id"]), text=x["text"]) for x in result["items"]],
                     injected=[])
     if path not in {"channels", "memories", "graph/overview", "graph/query", "memories/detail",
@@ -51,18 +62,21 @@ async def native_result(page, path, session, data, params, *, reading_scopes=())
         return await page._execute(path, session, data, params)
     query = str(data.get("keyword") or "").strip()[:256] if path == "memories" else ""
     rows = await asyncio.to_thread(publications, session.runtime, session.scope, query=query)
+    if groups:
+        rows.extend(await asyncio.to_thread(group_publications, session.runtime, groups, query))
     if reading_scopes:
         readings = await asyncio.to_thread(dashboard_readings, session.runtime, session.scope, reading_scopes, query)
         rows.extend(readings)
+    if groups or reading_scopes:
         rows.sort(key=lambda row: row["occurred"] or 0, reverse=True)
     by_id = {str(native_id(r["id"])): r for r in rows}
     if len(rows) != len(by_id):
         raise LookupError
     if path == "channels":
         channels = []
-        for name in (PRIVATE_CHANNEL, BOT_CHANNEL):
+        for name in (PRIVATE_CHANNEL, BOT_CHANNEL, *(name for name, _ in groups.values())):
             group = [r for r in rows if channel_for(r) == name]
-            if group or name == PRIVATE_CHANNEL:
+            if group or name != BOT_CHANNEL:
                 latest = max((r["occurred"] for r in group if r["occurred"] is not None), default=None)
                 channels.append(dict(scope=name, platform="FFA", channel_id=name,
                                      memory_count=len(group), latest_create_time=latest))
@@ -116,7 +130,7 @@ async def native_result(page, path, session, data, params, *, reading_scopes=())
         if path == "memories/detail":
             return display(row)
         if path.endswith("/lineage"):
-            return dict(memory=display(row), sources=[dict(content=row["card"]["url"])])
+            return dict(memory=display(row), sources=[dict(content=row["card"]["url"])] if row.get("card") else [])
         raise PermissionError
     if path == "memories/update":
         if session.seen.get(ident) != (row["operation"], row["revision"]):

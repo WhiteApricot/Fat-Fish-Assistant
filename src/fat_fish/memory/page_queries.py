@@ -8,9 +8,40 @@ PRIVATE_CHANNEL = "我的私聊"
 BOT_CHANNEL = "肥鱼助手阅读（只读）"
 
 
+def enabled_groups(runtime, scope, candidates):
+    """Validate the owner-bound group snapshot and pin each opt-in revision."""
+    seen = {PRIVATE_CHANNEL, BOT_CHANNEL}
+    groups = {}
+    if not candidates:
+        return groups
+    with runtime._db() as db:
+        for target, name in candidates:
+            if (scope.kind != "private" or target.kind != "group" or target.tenant != scope.tenant
+                    or target.bot != scope.bot or target in groups or not isinstance(name, str)
+                    or not name.strip() or name.strip() != name or name in seen):
+                raise PermissionError
+            seen.add(name)
+            row = db.execute("SELECT revision FROM policy WHERE scope=? AND enabled=1",
+                             (target.namespace,)).fetchone()
+            if row:
+                groups[target] = (name, row["revision"])
+    return groups
+
+
+def group_publications(runtime, groups, query=""):
+    rows = []
+    for target, (name, revision) in groups.items():
+        for row in publications(runtime, target, query=query, group_revision=revision):
+            if "card" in row and not row["card"]["consistent"]:
+                continue
+            rows.append(dict(row, readonly=True, channel=name))
+    return rows
+
+
 def dashboard_readings(runtime, scope, reading_scopes, query=""):
     """Project only verified reading cards from the owner's additional Bot scopes."""
     rows = []
+    seen_urls = set()
     for target in dict.fromkeys(reading_scopes):
         if (scope.kind != "private" or target.kind not in {"private", "public"}
                 or target.tenant != scope.tenant or target.bot != scope.bot or target == scope):
@@ -20,6 +51,9 @@ def dashboard_readings(runtime, scope, reading_scopes, query=""):
                 continue
             # Omit excerpts, history, source coordinates and sender information.
             card = row["card"]
+            if card["url"] in seen_urls:
+                continue
+            seen_urls.add(card["url"])
             if query.casefold() not in (card["title"] + " " + card["url"] + " " + row["text"]).casefold():
                 continue
             rows.append(dict(id=row["id"], text=row["text"], kind=row["kind"],
@@ -28,7 +62,10 @@ def dashboard_readings(runtime, scope, reading_scopes, query=""):
     return rows
 
 
-def publications(runtime, scope, *, query="", memory=None, cards=False):
+def publications(runtime, scope, *, query="", memory=None, cards=False, group_revision=None):
+    group = group_revision is not None
+    if group and (scope.kind != "group" or memory is not None):
+        raise PermissionError
     namespace = scope.namespace
     points = {} if memory else {str(p["id"]): p for p in runtime.backend.scan(namespace)}
     results, checks = [], []
@@ -37,17 +74,20 @@ def publications(runtime, scope, *, query="", memory=None, cards=False):
         rows = db.execute("""
             SELECT j.*, p.memory, p.direct, s.revision AS current_revision
             FROM publication p JOIN job j USING(operation) JOIN policy s ON s.scope=p.scope
-            WHERE p.scope=? AND j.scope=p.scope AND j.principal=? AND p.visible=1 AND s.enabled=1
+            WHERE p.scope=? AND j.scope=p.scope AND p.visible=1 AND s.enabled=1
+              AND ((? IS NULL AND j.principal=?) OR
+                   (j.scope_kind='group' AND s.revision=? AND j.revision=s.revision))
               AND (?=0 OR j.kind='content_read')
               AND (? IS NULL OR p.memory=?) ORDER BY j.occurred DESC, p.memory
-        """, (namespace, scope.owner, int(cards), memory, memory))
+        """, (namespace, group_revision, scope.owner, group_revision, int(cards), memory, memory))
         for row in rows:
             ref = row["authorization_ref"]
             if not ref:
                 continue
-            if ref not in grants:
-                grants[ref] = runtime._source_allowed(ref, scope.owner, strict=True)
-            if not grants[ref]:
+            grant = (ref, row["principal"])
+            if grant not in grants:
+                grants[grant] = runtime._source_allowed(*grant, strict=True)
+            if not grants[grant]:
                 continue
             ident, operation = row["memory"], row["operation"]
             point = points.get(ident)
