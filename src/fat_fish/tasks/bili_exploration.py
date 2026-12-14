@@ -4,6 +4,7 @@ import asyncio
 from collections import deque
 from hashlib import sha256
 import json
+import os
 
 from fat_fish.communication.model import key
 from fat_fish.external_platform.dsh_evidence import CandidateBatchChoice, CandidateChoice, permits_summary_evidence
@@ -311,7 +312,7 @@ async def explore_slice(self, lease, scope, authorize):
             principal=principal, explicit=explicit, refresh=verify_explicit,
         ):
             return ReadSlice({"status": "skipped", "reason": "source_already_explored"})
-        reading_private = (explicit or owner_interest) and await asyncio.to_thread(
+        reading_private = (explicit or owner_interest or reference.kind == "video") and await asyncio.to_thread(
             self._private_exploration_allowed, plan, principal,
         )
         if reference.kind == "video":
@@ -423,7 +424,9 @@ async def explore_slice(self, lease, scope, authorize):
 
 def private_exploration_allowed(self, plan, principal):
     if not plan.get("deliver_on_complete"):
-        return bool(plan.get("seed"))
+        return bool(plan.get("seed") or (plan.get("kind") == "assistant" and plan.get("bot")
+                    and plan["bot"] == os.getenv("FFA_BILI_BOT_UID")
+                    and os.getenv("FFA_BILI_RUNTIME_DISABLED") != "1"))
     delivery = self.store.recommendation_plans(principal).get(principal)
     return (delivery is not None and delivery["config"].get("channel", "here") in
             {"here", "qq", "lark", "bilibili_dm"})

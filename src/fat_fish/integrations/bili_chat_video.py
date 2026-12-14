@@ -344,7 +344,9 @@ async def read_video_subtitle_part(reference, part, *, authorize, account_reads=
                 {"from": cue["start_seconds"], "to": cue["end_seconds"], "content": cue["text"]}
                 for cue in track["sample"]
             ]}
-            reading = bilibili_read.project_public_video_reading(reference, {"parts": [part]}, payload, extended=True)
+            from .bili_chat_card import redact_track
+            reading = (bilibili_read.project_public_video_reading(reference, {"parts": [part]}, payload, extended=True)
+                       if redact_track(payload["body"]) else {"subtitle_read": "incomplete"})
             if reading["subtitle_read"] == "complete":
                 return {**reading, **public, "subtitles": track, "authentication": "verified_bot",
                         "reading_mode": "account_subtitles",

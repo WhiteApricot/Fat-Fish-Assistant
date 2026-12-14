@@ -23,7 +23,7 @@ class BiliChatCardTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_or_incomplete_summary_never_overwrites_card_with_receipt(self):
         for result in (DeepSeekError("unavailable"), {}, {"choices": [{"finish_reason": "length"}]},
                        {"choices": [{"finish_reason": "stop", "message": {"content": "not json"}}]}):
-            with patch.object(DeepSeekChatBot, "_request", side_effect=[result]):
+            with patch.object(DeepSeekChatBot, "_request", side_effect=[result, result]):
                 self.assertEqual(await card_text("这是正文。还有后半部分。", video=False, key="fixture",
                                                 allowed=lambda: True), (None, ()))
         with patch.object(DeepSeekChatBot, "_request") as request:
@@ -64,3 +64,47 @@ class BiliChatCardTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(DeepSeekChatBot, "_request", return_value=result):
             self.assertEqual(await card_text("下雨了。明天还会出太阳吗？", video=True, account=True,
                                              key="fixture", allowed=lambda: True), ("登录可见字幕摘要：讨论天气。", ()))
+
+    async def test_rejected_summary_retries_once_without_sharing_rejected_text(self):
+        def result(text):
+            return {"choices": [{"finish_reason": "stop", "message": {
+                "content": json.dumps({"summary": text})}}]}
+        for bad in ("我丈夫的私人情况", ""):
+            with patch.object(DeepSeekChatBot, "_request",
+                              side_effect=[result(bad), result("作者强调应共同承担风险。")]) as call:
+                summary, excerpts = await card_text("这段演讲主要讲风险如何分担。", video=True, account=True,
+                                                    key="fixture", allowed=lambda: True)
+                self.assertEqual(summary, "登录可见字幕摘要：作者强调应共同承担风险。")
+                self.assertEqual(excerpts, ())
+                self.assertEqual(call.await_count, 2)
+                if bad:
+                    self.assertNotIn(bad, str(call.await_args.kwargs["json_body"]["messages"]))
+
+    async def test_long_safe_summary_is_kept_without_second_model_request(self):
+        for text in ("这是概括。" * 51, "这是概括。" * 140):
+            response = {"choices": [{"finish_reason": "stop", "message": {
+                "content": json.dumps({"summary": text})}}]}
+            with patch.object(DeepSeekChatBot, "_request", return_value=response) as request:
+                summary, _ = await card_text("独立测试的视频正文", video=True, account=True,
+                                             key="test", allowed=lambda: True)
+                self.assertLessEqual(len(summary.encode()), 1024)
+                self.assertTrue(summary.endswith("。"))
+                self.assertIn(text[:255], summary)
+                request.assert_awaited_once()
+
+    async def test_objective_summary_survives_persona_budget(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from fat_fish.persona.persona_reply import render
+
+        text = "短视频中。" * 50 + "结束。"
+        provider = SimpleNamespace(text_chat=AsyncMock(return_value=SimpleNamespace(completion_text=text)))
+        context = SimpleNamespace(
+            get_using_provider_async=AsyncMock(return_value=provider),
+            conversation_manager=SimpleNamespace(get_curr_conversation_id=AsyncMock(return_value=None)),
+            persona_manager=SimpleNamespace(resolve_selected_persona=AsyncMock(
+                return_value=(None, {"prompt": "仅私聊的人格"}, None, None))))
+        args = (context, "room", "qq", {"内容": "测试"})
+        self.assertEqual(await render(*args, instructions="提取摘要", notes="", summary_only=True), text)
+        self.assertNotIn("仅私聊的人格", provider.text_chat.await_args.kwargs["system_prompt"])
+        self.assertIsNone(await render(*args, instructions="回复", notes=""))

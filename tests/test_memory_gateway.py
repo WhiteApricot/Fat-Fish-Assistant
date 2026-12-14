@@ -521,7 +521,8 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(shared.card_id, hits[0].card_id)
                 self.assertIsNone(shared.recorded_platform)
                 restricted = dict(doc, authentication="verified_bot", reading_mode="account_subtitles",
-                                  metadata={"title": "受限素材"})
+                                  metadata={"title": "受限素材"},
+                                  summary={"status": "generated", "text": "视频讲解。" * 51})
                 self.assertEqual(await self.bridge.exploration_completed(
                     message, "principal", "private", restricted, allowed), "accepted")
                 for _ in range(100):
@@ -531,6 +532,11 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
                         break
                     await asyncio.sleep(.02)
                 self.assertTrue(limited)
+                self.assertIn(doc["source"]["url"], limited[0].text)
+                self.assertEqual(await self.bridge.recommend_read_experiences("42", ("受限素材",)), ())
+                (_, _, saved), = await self.bridge.recommend_read_experiences(
+                    "42", ("受限素材",), shared_readings=True)
+                self.assertIn("视频讲解。" * 35, saved.synopsis)
                 self.assertEqual(await runtime.recall("受限素材", (user,), require_keywords=True), [])
                 current.role = Role.MEMBER
                 self.assertFalse(await runtime.evidence_active(limited))

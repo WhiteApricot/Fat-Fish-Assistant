@@ -932,7 +932,14 @@ class MemoryRuntime:
                             continue
                         value = f'{card["title"]}\n{card["summary"]}\n{card["url"]}'.strip()
                         if len(value.encode()) > remaining:
-                            value = card["summary"].encode()[:remaining].decode(errors="ignore")
+                            from .experience import fit_summary
+                            suffix = "\n" + card["url"]
+                            prefix = card["title"] + "\n"
+                            if len((prefix + suffix).encode()) + 60 > remaining:
+                                prefix = ""
+                            if len(suffix.encode()) + 30 > remaining:
+                                suffix = ""
+                            value = prefix + fit_summary(card["summary"], remaining - len((prefix + suffix).encode())) + suffix
                         excerpts = [part for part in json.loads(card["excerpts"]) if part and part not in value]
                         terms = query.casefold().split()
                         excerpt = next((part for part in excerpts if any(term in part.casefold() for term in terms)), "")

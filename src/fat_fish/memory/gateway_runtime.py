@@ -9,7 +9,7 @@ import time
 from uuid import NAMESPACE_URL, uuid5
 
 from fat_fish.communication.model import Account, ChatKind, Conversation, ProviderId, key
-from fat_fish.memory.experience import contains_secret, sensitive_information
+from fat_fish.memory.experience import contains_secret, fit_summary, sensitive_information
 from fat_fish.core.identity import Role
 from fat_fish.memory.runtime import ContentCard, MemoryRuntime, Scope, SourceEvent
 
@@ -75,10 +75,12 @@ def _card_synopsis(summary):
 
     lines = [line.strip() for line in bili_plain_text(text).splitlines() if line.strip()]
     candidates = [match[1] for line in lines if (match := _SYNOPSIS_LINE.fullmatch(line.lstrip("· ")))]
-    synopsis = candidates[0] if len(candidates) == 1 else lines[0] if len(lines) == 1 and not candidates else ""
+    synopsis = candidates[0] if len(candidates) == 1 else " ".join(
+        line for line in lines if not re.match(r"^(来源|推荐判断|分享短句|范围|兴趣|作者)[：:]", line)
+    )
     if not synopsis or sensitive_information(synopsis) or re.search(r"https?://", synopsis, re.I):
         return ""
-    return synopsis if len(synopsis) <= 140 else synopsis[:137].rstrip() + "…"
+    return synopsis
 
 
 def _short_visual_main(result):
@@ -368,21 +370,23 @@ class GatewayMemory:
         card = await self.exact_bili_card(scope, target)
         return card if bot == os.getenv("FFA_BILI_BOT_UID") else None
 
-    async def recommend_read_experiences(self, bot, topics, *, excluded_targets=(), required_card=None):
+    async def recommend_read_experiences(self, bot, topics, *, excluded_targets=(), required_card=None,
+                                         shared_readings=False):
         """Only trusted Core code may directly read the independent Bot scope."""
         from fat_fish.integrations.bilibili_read import resolve
 
         runtime = self.runtime
         if runtime is None or bot != os.getenv("FFA_BILI_BOT_UID") or not topics:
             return ()
-        scope = self.public_scope(self.bot_experience_subject(bot))
+        scope = self._reading_scope() if shared_readings else self.public_scope(self.bot_experience_subject(bot))
         options = {} if required_card is None else {"required_card": required_card}
         hits = await runtime.recommendable_cards(scope, topics, excluded_targets=excluded_targets, **options)
         unique = {}
         for entry in hits:
             reference = resolve(entry.source_ref or "")
             if (entry.scope == scope.namespace and entry.source_kind == "content_read" and entry.card_id
-                    and reference and reference.url == entry.source_ref):
+                    and reference and reference.url == entry.source_ref
+                    and (not shared_readings or reference.kind == "video")):
                 title = entry.text.splitlines()[0][:160] if entry.text.strip() else ""
                 if title and not contains_secret(title):
                     unique.setdefault(reference.url, (title, entry))
@@ -452,7 +456,8 @@ class GatewayMemory:
         else:
             summary = f"肥鱼助手完成自主阅读《{label}》。来源：{reference.url}"
         if synopsis := _card_synopsis(result.get("summary")):
-            summary += "\n内容概括：" + synopsis
+            summary += "\n内容概括："
+            summary += fit_summary(synopsis, 1024 - len(summary.encode()))
         receipt = hashlib.sha256(key("bot-exploration", task, reference.url).encode()).hexdigest()
         auth_ref = (key("ffa-reader", "account-read", bot, principal, message.conversation.storage_key, message.sender.subject)
                     if private else key("bot-exploration", bot, principal, message.conversation.storage_key, message.sender.subject))
@@ -563,6 +568,7 @@ class GatewayMemory:
         public = shareable or anonymous_bili
         target = self._reading_scope(None if public else scope)
         if not summary or not await runtime.enabled(target):
+            logger.info("FFA reading card skipped: %s", "missing_summary" if not summary else "disabled")
             return
         audience = "account-read" if private_only else "public" if public else "origin"
         uid = os.getenv("FFA_BILI_BOT_UID") if private_only else ""
@@ -576,6 +582,7 @@ class GatewayMemory:
             occurred_at=message.timestamp, source_ref=url, delivery_ref=source, authorization_ref=auth,
             card=ContentCard(title, summary, url, excerpts=() if private_only else excerpts),
         ))
+        logger.info("FFA reading card handoff: audience=%s status=%s", audience, status)
         callback = getattr(self, "requested_card", None)
         if (not private_only and public and anonymous_bili and callback and status in {"accepted", "duplicate"}
                 and await asyncio.to_thread(verify) and await asyncio.to_thread(allowed)):

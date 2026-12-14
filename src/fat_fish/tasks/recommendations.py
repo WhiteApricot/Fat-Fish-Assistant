@@ -146,6 +146,11 @@ async def deliver_recommendation(store, memory, recipient, bot, topics, authoriz
         return "already_recommended"
     options = {} if required_card is None else {"required_card": required_card}
     candidates = await memory.recommend_read_experiences(bot, topics, excluded_targets=excluded, **options)
+    # Only private delivery may fall back to FFA's shared video summaries.
+    shared = not candidates and target_allowed is None and required_card is None
+    if shared:
+        candidates = await memory.recommend_read_experiences(bot, topics, excluded_targets=excluded,
+                                                            shared_readings=True)
     for target, title, evidence in candidates:
         if (target_allowed is not None and not target_allowed(target)
                 or required_card is not None and (target, evidence.event_id) != required_card):
@@ -170,12 +175,14 @@ async def deliver_recommendation(store, memory, recipient, bot, topics, authoriz
         lines = [f"你可能会喜欢《{title}》。"]
         if synopsis := getattr(evidence, "synopsis", None):
             lines.append(synopsis)
-        lines.extend((target, "分享这条：/bili share <渠道>"))
+        lines.append(target)
+        if not shared:
+            lines.append("分享这条：/bili share <渠道>")
         receipt = "\n".join(lines)
         status = await deliver(receipt, token, allowed, evidence, runtime)
         if status in {"submitted", "not_submitted"}:
             await asyncio.to_thread(store.settle_recommendation, recipient, target, token,
-                                    submitted=status == "submitted", share_evidence=recommendation_evidence(bot, evidence))
+                                    submitted=status == "submitted", share_evidence=None if shared else recommendation_evidence(bot, evidence))
         return status
     return "empty"
 

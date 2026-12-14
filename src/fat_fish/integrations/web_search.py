@@ -511,7 +511,7 @@ def read_answer(content):
     if not isinstance(value, dict) or not isinstance(value.get("answer"), str):
         return cleaned, None
     summary = value.get("source_summary")
-    if (not isinstance(summary, str) or not summary.strip() or len(summary.encode()) > 480
+    if (not isinstance(summary, str) or not summary.strip()
             or contains_secret(summary)):
         summary = None
     return clean_reply(value["answer"]), summary
@@ -1180,7 +1180,7 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
                         if summary is None and signed_target:
                             summary = derived_summary
                         if (not isinstance(summary, str) or not summary.strip()
-                                or len(summary.encode()) > 1024 or contains_secret(summary)
+                                or contains_secret(summary)
                                 or summary.strip() == str(page.get("content", "")).strip()):
                             summary = None
                         try:
@@ -1194,7 +1194,8 @@ def offer_search(event, request, settings, *, enabled=True, may_search, resolved
                             shareable = (signed_target and len(urls) == 1 and len(calls) == 1
                                          and _shareable_page(url, page, summary, excerpts))
                             if allowed():
-                                await on_read(url, selected[url], summary, excerpts, allowed,
+                                from fat_fish.memory.experience import fit_summary
+                                await on_read(url, selected[url], fit_summary(summary) if summary else None, excerpts, allowed,
                                               **({"shareable": True} if shareable else {}))
                         except Exception as exc:
                             logger.warning("FFA content receipt handoff failed (%s)", type(exc).__name__)
