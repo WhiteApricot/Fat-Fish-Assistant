@@ -831,11 +831,25 @@ class MemoryRuntime:
                                if str(item["id"]) == memory and item.get("indexed", True))
         return [*matches, *remaining.values()]
 
-    def _read(self, query, direct_scopes, principal, purpose, tenant, bot, deadline, keywords, automatic):
+    def _read(self, query, direct_scopes, principal, purpose, tenant, bot, deadline, keywords, automatic, readings=()):
         with self._db() as db:
             shared = db.execute("""SELECT scope FROM scope_grant WHERE recipient=? AND purpose=? AND tenant=? AND bot=?
                 ORDER BY scope LIMIT ?""", (principal, purpose, tenant, bot, self.scope_limit)).fetchall()
         scopes = tuple(dict.fromkeys((*direct_scopes, *(row["scope"] for row in shared))))[:self.scope_limit]
+        # Separate bounded reader namespaces from user grants. Only content
+        # cards may cross this boundary, never Bot interaction or user records.
+        if readings:
+            with self._db() as db:
+                readings = tuple(name for name in readings if db.execute(
+                    "SELECT 1 FROM publication WHERE scope=? AND visible=1 LIMIT 1", (name,)).fetchone())
+            # Prefer the current Bot copy over a legacy user-owned card for
+            # the same URL, but only after that copy qualifies for this query.
+            wants_read = keywords or any(word in query for word in (
+                "读过", "看过", "读了", "看了", "网页", "视频", "动态", "字幕", "阅读", "链接"))
+            if wants_read:
+                scopes = tuple(dict.fromkeys((*readings, *scopes)))
+            else:
+                scopes = tuple(dict.fromkeys((*direct_scopes, *readings, *scopes)))
         evidence = []
         counts = dict(candidates=0, low_relevance=0, unavailable=0)
         scores = []
@@ -857,7 +871,7 @@ class MemoryRuntime:
                 if keywords and evidence:
                     break
                 raise
-            recipient = None if scope in direct_scopes else principal
+            recipient = None if scope in direct_scopes or scope in readings else principal
             with self._db() as db:
                 if recipient is not None and not self._granted(db, scope, recipient, purpose):
                     continue
@@ -876,6 +890,8 @@ class MemoryRuntime:
                         JOIN job j USING (operation) JOIN policy s ON s.scope=p.scope
                         WHERE p.scope=? AND p.memory=? AND p.visible=1 AND s.enabled=1 AND s.revision=?""",
                         (scope, str(item["id"]), policy["revision"])).fetchone()
+                    if scope in readings and (not row or row["kind"] != "content_read"):
+                        continue
                     value = item.get("memory", "")
                     if (not row or not value or (row["kind"] != "content_read" and len(value.encode()) > remaining)
                             or (row["kind"] != "content_read" and any(word not in value.casefold() for word in keywords))
@@ -887,6 +903,8 @@ class MemoryRuntime:
                         continue
                     card = None
                     if row["kind"] == "content_read":
+                        if row["source_ref"] in private_reads:
+                            continue
                         if not self.allow_cards:
                             continue
                         card = self._card(db, row["operation"])
@@ -930,10 +948,10 @@ class MemoryRuntime:
                                              card["id"] if card else None, card["version"] if card else None,
                                              score if type(score) in (int, float) and math.isfinite(score) else None,
                                              semantic if finite else None,
-                                             recorded_platform=_recorded_platform(source) if source_direct else None,
+                                             recorded_platform=_recorded_platform(source) if source_direct and scope not in readings else None,
                                              extraction_platform=extraction_platform,
                                              dashboard_corrected=bool(correction)))
-                    if card is not None and row["scope_kind"] == "private" and recipient is None:
+                    if card is not None and recipient is None:
                         private_reads.add(card["url"])
                     remaining -= len(value.encode())
                     if len(evidence) >= self.top_k:
@@ -948,7 +966,7 @@ class MemoryRuntime:
         return db.execute("SELECT 1 FROM scope_grant WHERE scope=? AND recipient=? AND purpose=?",
                           (scope, recipient, purpose)).fetchone() is not None
 
-    async def recall(self, query, scopes, *, principal=None, purpose=None, require_keywords=False, automatic=False):
+    async def recall(self, query, scopes, *, principal=None, purpose=None, require_keywords=False, automatic=False, reading_scopes=()):
         if not query:
             return []
         if self.backend is None or self.stopping or len(self.readers) >= self.recall_parallel:
@@ -957,6 +975,9 @@ class MemoryRuntime:
             return []
         direct_scopes = tuple(dict.fromkeys(scopes))[:self.scope_limit]
         keys = tuple(scope.namespace for scope in direct_scopes)
+        readings = tuple(scope.namespace for scope in reading_scopes[:3]
+                         if self.allow_cards and direct_scopes and scope not in direct_scopes
+                         and (scope.tenant, scope.bot) == (direct_scopes[0].tenant, direct_scopes[0].bot))
         private_scope = next((scope for scope in direct_scopes if scope.kind == "private"
                               and scope.owner == principal), None)
         tenant = private_scope.tenant if private_scope and purpose == "private_chat" else None
@@ -967,7 +988,7 @@ class MemoryRuntime:
         query = query[:6000]
         keywords = tuple(query.casefold().split()) if require_keywords else ()
         task = asyncio.create_task(asyncio.to_thread(
-            self._read, query, keys, principal, purpose, tenant, bot, deadline, keywords, automatic))
+            self._read, query, keys, principal, purpose, tenant, bot, deadline, keywords, automatic, readings))
         self.readers.add(task)
         task.add_done_callback(self._finish_read)
         try:

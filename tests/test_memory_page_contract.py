@@ -43,6 +43,75 @@ class PageFixture(unittest.IsolatedAsyncioTestCase):
 
 
 class PageContract(PageFixture):
+    async def test_dashboard_only_bot_cards_are_scoped_and_read_only(self):
+        from fat_fish.memory.runtime import ContentCard, SourceEvent
+
+        self.page.dashboard_scope = lambda: (self.scope, "verified")
+        native = self.page.dispatch_native
+        public = Scope("tenant", "bot", "public", "bot-subject")
+        limited = Scope("tenant", "bot", "private", "restricted-subject")
+        other = Scope("tenant", "bot", "private", "other-subject")
+        self.bridge.reading_scopes = lambda scope: (public, limited)
+        result = await self.call("memories/create", text="personal")
+        await self.wait_for_commit(result["operation"])
+        for i, target in enumerate((public, limited, other)):
+            url = f"https://example.org/article/{i}"
+            text = f"reading-{i}"
+            event = SourceEvent(f"event-{i}", target, text, target.owner, source_kind="content_read",
+                                role="confirmed", source_ref=url, delivery_ref=f"sent-{i}",
+                                authorization_ref="verified", card=ContentCard("Article", text, url,
+                                                                              excerpts=("private-excerpt",)))
+            self.assertEqual(await self.runtime.submit(event), "accepted")
+        self.assertEqual(await self.runtime.submit(SourceEvent(
+            "activity", public, "hidden activity", public.owner, source_kind="public_activity",
+            role="confirmed", source_ref="activity", authorization_ref="verified")), "accepted")
+        for _ in range(100):
+            with self.runtime._db() as db:
+                if db.execute("SELECT count(*) FROM publication WHERE visible=1").fetchone()[0] == 5:
+                    break
+            await asyncio.sleep(.03)
+        else:
+            self.fail("Fixture not visible")
+        response = await native("memories", "admin", {})
+        self.assertEqual({r["text"] for r in response["items"]}, {"personal", "reading-0", "reading-1"})
+        personal, = [r for r in response["items"] if not r["readonly"]]
+        bot = next(r for r in response["items"] if r["readonly"])
+        self.assertEqual((await native("memories", "admin", {"session_id": bot["session_id"]}))["total"], 2)
+        self.assertEqual((await native("stats", "admin", {}))["total_memories"], 3)
+        self.assertEqual((await self.call("memories"))["total"], 1)
+        self.assertEqual((await native("profiles", "admin", {}))["total"], 1)
+        self.assertEqual((await native("memories", "admin", {"keyword": "reading-0"}))["total"], 1)
+        self.assertEqual((await native("memories", "admin", {"keyword": "example.org"}))["total"], 2)
+        key = dict(memory_id=bot["id"])
+        detail = await native("memories/detail", "admin", key)
+        self.assertEqual(detail, bot)
+        self.assertIn("只读", detail["session_id"])
+        for secret in ("bot-subject", "restricted-subject", "private-excerpt", "verified"):
+            self.assertNotIn(secret, str(detail))
+        lineage = await native("memories/<memory_id>/lineage", "admin", {}, memory_id=bot["id"])
+        self.assertIn("https://example.org/article/", lineage["sources"][0]["content"])
+        with self.assertRaises(PermissionError):
+            await native("memories/update", "admin", dict(key, field="content", value="edit"))
+        with self.assertRaises(PermissionError):
+            await native("memories/batch-delete", "admin", {"memory_ids": [personal["id"], bot["id"]]})
+        for action in ("profiles/update", "profiles/delete"):
+            with self.assertRaises(LookupError):
+                await native(action, "admin", {"id": str(bot["id"])})
+        self.assertEqual((await native("memories", "admin", {}))["total"], 3)
+        self.bridge.reading_scopes = lambda scope: ()
+        with self.assertRaises(LookupError):
+            await native("memories/detail", "admin", key)
+        self.bridge.reading_scopes = lambda scope: (Scope("other", "bot", "public", "bot-subject"),)
+        with self.assertRaises(PermissionError):
+            await native("memories", "admin", {})
+        changes = iter(((public, limited), ()))
+        self.bridge.reading_scopes = lambda scope: next(changes)
+        with self.assertRaises(PermissionError):
+            await native("memories", "admin", {})
+        self.bridge.reading_scopes = lambda scope: (public, limited)
+        self.runtime.authorize_source = lambda r, p: p == self.scope.owner
+        self.assertEqual((await native("memories", "admin", {}))["total"], 1)
+
     async def test_native_dashboard_without_chat_challenge(self):
         self.page.dashboard_scope = lambda: (self.scope, "verified")
         native = self.page.dispatch_native

@@ -4,6 +4,30 @@ import json
 from .evidence import Evidence
 
 
+PRIVATE_CHANNEL = "我的私聊"
+BOT_CHANNEL = "肥鱼助手阅读（只读）"
+
+
+def dashboard_readings(runtime, scope, reading_scopes, query=""):
+    """Project only verified reading cards from the owner's additional Bot scopes."""
+    rows = []
+    for target in dict.fromkeys(reading_scopes):
+        if (scope.kind != "private" or target.kind not in {"private", "public"}
+                or target.tenant != scope.tenant or target.bot != scope.bot or target == scope):
+            raise PermissionError
+        for row in publications(runtime, target, cards=True):
+            if row["kind"] != "content_read" or not row["card"]["consistent"]:
+                continue
+            # Omit excerpts, history, source coordinates and sender information.
+            card = row["card"]
+            if query.casefold() not in (card["title"] + " " + card["url"] + " " + row["text"]).casefold():
+                continue
+            rows.append(dict(id=row["id"], text=row["text"], kind=row["kind"],
+                             occurred=row["occurred"], operation=row["operation"], readonly=True,
+                             card=dict(title=card["title"], url=card["url"], version=card["version"])))
+    return rows
+
+
 def publications(runtime, scope, *, query="", memory=None, cards=False):
     namespace = scope.namespace
     points = {} if memory else {str(p["id"]): p for p in runtime.backend.scan(namespace)}
@@ -14,8 +38,9 @@ def publications(runtime, scope, *, query="", memory=None, cards=False):
             SELECT j.*, p.memory, p.direct, s.revision AS current_revision
             FROM publication p JOIN job j USING(operation) JOIN policy s ON s.scope=p.scope
             WHERE p.scope=? AND j.scope=p.scope AND j.principal=? AND p.visible=1 AND s.enabled=1
+              AND (?=0 OR j.kind='content_read')
               AND (? IS NULL OR p.memory=?) ORDER BY j.occurred DESC, p.memory
-        """, (namespace, scope.owner, memory, memory))
+        """, (namespace, scope.owner, int(cards), memory, memory))
         for row in rows:
             ref = row["authorization_ref"]
             if not ref:

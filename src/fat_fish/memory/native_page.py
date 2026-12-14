@@ -3,7 +3,11 @@ import asyncio
 import json
 from datetime import datetime
 
-from .page_queries import job_status, publications
+from .page_queries import BOT_CHANNEL, PRIVATE_CHANNEL, dashboard_readings, job_status, publications
+
+
+def _channel(row):
+    return BOT_CHANNEL if row.get("readonly") else PRIVATE_CHANNEL
 
 
 def display(row):
@@ -12,7 +16,9 @@ def display(row):
     created = datetime.fromtimestamp(row["occurred"]).strftime("%Y-%m-%d %H:%M") if row["occurred"] is not None else "--"
     meta = {}
     card = row.get("card")
-    if card:
+    if row.get("readonly"):
+        meta.update(readonly=True, memorize_reason=f"{BOT_CHANNEL} · {card['title']} · 版本 {card['version']} · {card['url']}")
+    elif card:
         versions = "、".join(str(x["version"]) for x in card.get("history", []))
         meta["memorize_reason"] = (
             f"记忆卡 · {card['title']} · 版本 {card['version']} · {card['url']}"
@@ -20,16 +26,16 @@ def display(row):
     kind = "FACT" if row["kind"] == "explicit_fact" else "GENERAL"
     meta.update(memory_type=kind, status="active")
     return dict(id=ident, memory_id=ident, text=row["text"], content=row["text"],
-                summary=row["text"], session_id="我的私聊", origin=row["kind"],
+                summary=row["text"], session_id=_channel(row), origin=row["kind"], readonly=bool(row.get("readonly")),
                 memory_type=kind, status="active", created_at=created, updated_at=created,
                 metadata=meta, importance=5, topics=[], key_facts=[])
 
 
-async def native_result(page, path, session, data, params):
+async def native_result(page, path, session, data, params, *, reading_scopes=()):
     from .native_graph import native_graph, native_id, native_recall
     from .native_overview import OVERVIEW_PATHS, native_overview
     if path in OVERVIEW_PATHS:
-        return await asyncio.to_thread(native_overview, path, session.runtime, session.scope)
+        return await asyncio.to_thread(native_overview, path, session.runtime, session.scope, reading_scopes)
     if path == "recall/test":
         result = await page._execute(path, session, data, params)
         result["k"] = max(1, min(50, int(data.get("k", 10))))
@@ -48,16 +54,27 @@ async def native_result(page, path, session, data, params):
         return await page._execute(path, session, data, params)
     query = str(data.get("keyword") or "").strip()[:256] if path == "memories" else ""
     rows = await asyncio.to_thread(publications, session.runtime, session.scope, query=query)
+    if reading_scopes:
+        readings = await asyncio.to_thread(dashboard_readings, session.runtime, session.scope, reading_scopes, query)
+        rows.extend(readings)
+        rows.sort(key=lambda row: row["occurred"] or 0, reverse=True)
     by_id = {str(native_id(r["id"])): r for r in rows}
     if len(rows) != len(by_id):
         raise LookupError
     if path == "channels":
-        latest = max((r["occurred"] for r in rows if r["occurred"] is not None), default=None)
-        return dict(channels=[dict(scope="我的私聊", platform="FFA", channel_id="我的私聊",
-                                   memory_count=len(rows), latest_create_time=latest)])
+        channels = []
+        for name in (PRIVATE_CHANNEL, BOT_CHANNEL):
+            group = [r for r in rows if _channel(r) == name]
+            if group or name == PRIVATE_CHANNEL:
+                latest = max((r["occurred"] for r in group if r["occurred"] is not None), default=None)
+                channels.append(dict(scope=name, platform="FFA", channel_id=name,
+                                     memory_count=len(group), latest_create_time=latest))
+        return dict(channels=channels)
     if path.startswith("graph/"):
         return native_graph(rows, data)
     if path == "memories":
+        if data.get("session_id"):
+            rows = [row for row in rows if _channel(row) == data["session_id"]]
         if data.get("status") not in (None, "", "all", "active"):
             rows = []
         if data.get("type") not in (None, "", "all"):
@@ -68,7 +85,8 @@ async def native_result(page, path, session, data, params):
         number = max(1, int(data.get("page", 1)))
         selected = rows[(number-1)*size:number*size]
         for row in selected:
-            session.seen[str(native_id(row["id"]))] = (row["operation"], row["revision"])
+            if not row.get("readonly"):
+                session.seen[str(native_id(row["id"]))] = (row["operation"], row["revision"])
         return dict(items=list(map(display, selected)), total=len(rows), page=number,
                     page_size=size, has_more=number*size < len(rows), personas=[])
     if path == "memories/export":
@@ -85,6 +103,8 @@ async def native_result(page, path, session, data, params):
             if ident not in by_id:
                 raise LookupError
             row = by_id[ident]
+            if row.get("readonly"):
+                raise PermissionError
             if session.seen.get(ident) != (row["operation"], row["revision"]):
                 raise LookupError
             targets.append(row)
@@ -96,6 +116,12 @@ async def native_result(page, path, session, data, params):
     if ident not in by_id:
         raise LookupError
     row = by_id[ident]
+    if row.get("readonly"):
+        if path == "memories/detail":
+            return display(row)
+        if path.endswith("/lineage"):
+            return dict(memory=display(row), sources=[dict(content=row["card"]["url"])])
+        raise PermissionError
     if path == "memories/update":
         if session.seen.get(ident) != (row["operation"], row["revision"]):
             raise LookupError

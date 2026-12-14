@@ -142,7 +142,11 @@ class ManagedPage:
             from .native_prompts import prompts
             result = await asyncio.to_thread(prompts, runtime, path, data)
         else:
-            result = await native_result(self, path, session, data, params)
+            get_scopes = getattr(bridge, "reading_scopes", None)
+            scopes = await asyncio.to_thread(get_scopes, scope) if get_scopes else ()
+            result = await native_result(self, path, session, data, params, reading_scopes=scopes)
+            if scopes and scopes != await asyncio.to_thread(get_scopes, scope):
+                raise PermissionError
         if (self.sessions.get(token) is not session or not await runtime.enabled(scope)
                 or (scope, ref) != await asyncio.to_thread(self.dashboard_scope)):
             raise PermissionError

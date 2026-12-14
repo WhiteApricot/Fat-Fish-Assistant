@@ -78,7 +78,8 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
                     runtime.submit.assert_awaited_once()
                     item = runtime.submit.await_args.args[0]
                     self.assertEqual((item.source_kind, item.scope.kind, item.scope.owner),
-                                     ("content_read", "private", "principal"))
+                                     ("content_read", "private", self.bridge._reading_scope(
+                                         self.bridge.scope(event.get_extra("_ffa_message_event").conversation, "principal")).owner))
                     self.assertEqual(item.card.url, url)
                     self.assertTrue(event.get_extra("_ffa_content_read_verified"))
                 else:
@@ -88,9 +89,75 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
         runtime.submit.reset_mock()
         await self.bridge.read_completed(event, url, "标题", "公开摘要", (), lambda: True)
         self.assertEqual([c.args[0].source_kind for c in runtime.submit.await_args_list],
-                         ["content_read", "public_activity"])
+                         ["content_read"])
         self.bridge.requested_card.assert_awaited_once()
-        runtime.set_grant.assert_awaited_once()
+        runtime.set_grant.assert_not_awaited()
+
+    async def test_bot_knowledge_is_shared_without_sharer_or_private_evidence(self):
+        import tempfile
+        from unittest.mock import patch
+        from fat_fish.core.identity import Role
+        from fat_fish.memory.runtime import MemoryRuntime
+        from fat_fish.memory.page_queries import dashboard_readings
+        from test_memory_runtime import FaultBackend
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}):
+            root = Path(folder)
+            (root / "ffa-living-memory.json").write_text('{"enabled":true,"content_cards":true}', encoding="utf-8")
+            current = SimpleNamespace(principal_id="principal", role=Role.OWNER)
+            permissions = SimpleNamespace(conversation=lambda *_: current)
+            bridge = self.bridge
+            bridge.gateway.path = root / "instance"
+            bridge.gateway.communication = lambda: SimpleNamespace(permissions=permissions)
+            bridge.settings = bridge.options()
+            bridge.runtime = runtime = MemoryRuntime(root / "memory.db", FaultBackend,
+                                                      authorize_source=bridge.authorize_source)
+            await runtime.start()
+            try:
+                event = self.event("我不赞同这个观点")
+                event.get_extra("_ffa_platform_admission").role = Role.OWNER
+                message = event.get_extra("_ffa_message_event")
+                private = bridge.scope(message.conversation, "principal")
+                other = bridge.scope(message.conversation, "other")
+                group = bridge.scope(self.event("群", group=True).get_extra("_ffa_message_event").conversation, "other")
+                await runtime.set_enabled(group, True)
+                await bridge.read_completed(event, "https://example.com", "科普", "天文知识", (),
+                                            lambda: True, shareable=True)
+                await bridge.read_completed(event, "https://www.bilibili.com/video/BV11TCgz8EFb",
+                                            "登录", "登录知识", (), lambda: True, private_only=True)
+                await bridge.sent(event)
+                async def lookup(scope):
+                    return await runtime.recall("知识", (scope,), require_keywords=True,
+                                                reading_scopes=bridge.reading_scopes(scope))
+                for _ in range(120):
+                    if len(await lookup(private)) == 2:
+                        break
+                    await asyncio.sleep(.02)
+                self.assertEqual(len(await lookup(private)), 2)
+                self.assertEqual(await runtime.recall("知识", (private,)), [])
+                self.assertEqual(len(dashboard_readings(runtime, private, bridge.reading_scopes(private))), 2)
+                for audience in (other, group):
+                    hit, = await lookup(audience)
+                    self.assertIn("天文知识", hit.text)
+                    self.assertNotIn("不赞同", hit.text)
+                    self.assertIsNone(hit.speaker)
+                    self.assertIsNone(hit.recorded_platform)
+                search = runtime.backend.search
+                runtime.backend.search = lambda *args: [
+                    dict(point, score_details={"semantic_score": 0.99}) for point in search(*args)]
+                chat = self.event("你还记得读过的天文知识吗？", platform="lark")
+                chat.get_extra("_ffa_platform_admission").principal_id = "other"
+                request = SimpleNamespace(system_prompt="")
+                await bridge.augment(chat, request)
+                self.assertIn("天文知识", request.system_prompt)
+                self.assertNotIn("登录知识", request.system_prompt)
+                self.assertNotIn("不赞同", request.system_prompt)
+                self.assertNotIn("principal", request.system_prompt)
+                current.principal_id = "revoked"
+                self.assertFalse(await runtime.evidence_active([hit]))
+                self.assertEqual(await lookup(other), [])
+            finally:
+                await runtime.close()
 
     async def test_panel_requires_explicit_verified_private_request(self):
         from fat_fish.memory.page_api import ManagedPage
@@ -220,6 +287,23 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
         await self.bridge.augment(event, request)
         self.assertFalse(event.get_extra("_ffa_memory_evidence"))
         self.assertTrue(await self.bridge.reply_valid(event))
+
+    async def test_external_read_does_not_recall_even_without_cards(self):
+        from unittest.mock import AsyncMock
+
+        recall = self.bridge.runtime.recall = AsyncMock(return_value=())
+        for cards in (False, True):
+            self.bridge.settings["content_cards"] = cards
+            for text in ("请完整阅读这个网页 https://example.com/", "帮我联网查天气",
+                         "https://bili2233.cn/WwyB8Wv 看一下这个视频，说说晓燕老师的主要观点是啥"):
+                await self.bridge.augment(self.event(text), SimpleNamespace(system_prompt=""))
+            follow = self.event("看一下这个视频，说说晓燕老师的主要观点是啥")
+            follow.set_extra("_ffa_qq_previous_card_read", ("url", lambda: True))
+            await self.bridge.augment(follow, SimpleNamespace(system_prompt=""))
+        recall.assert_not_awaited()
+        for text in ("你还记得上次读过什么吗 https://example.com/", "我喜欢什么茶"):
+            await self.bridge.augment(self.event(text), SimpleNamespace(system_prompt=""))
+        self.assertEqual(recall.await_count, 2)
 
     async def test_current_bilibili_comments_exclude_general_memory_recall(self):
         from unittest.mock import AsyncMock
@@ -380,7 +464,24 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
                 user = self.bridge.scope(message.conversation, "principal")
                 self.assertEqual(await runtime.recall("公开素材", (user,), principal="principal",
                                                       purpose="private_chat"), [])
+                shared, = await runtime.recall("公开素材", (user,), require_keywords=True,
+                                               reading_scopes=self.bridge.reading_scopes(user))
+                self.assertEqual(shared.card_id, hits[0].card_id)
+                self.assertIsNone(shared.recorded_platform)
+                restricted = dict(doc, authentication="verified_bot", reading_mode="account_subtitles",
+                                  metadata={"title": "受限素材"})
+                self.assertEqual(await self.bridge.exploration_completed(
+                    message, "principal", "private", restricted, allowed), "accepted")
+                for _ in range(100):
+                    limited = await runtime.recall("受限素材", (self.bridge._reading_scope(user),),
+                                                   require_keywords=True)
+                    if limited:
+                        break
+                    await asyncio.sleep(.02)
+                self.assertTrue(limited)
+                self.assertEqual(await runtime.recall("受限素材", (user,), require_keywords=True), [])
                 current.role = Role.MEMBER
+                self.assertFalse(await runtime.evidence_active(limited))
                 self.assertFalse(await runtime.evidence_active(hits))
             finally:
                 await runtime.close()
