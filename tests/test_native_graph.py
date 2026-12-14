@@ -25,6 +25,25 @@ class NativeProjectionTests(unittest.TestCase):
         self.assertEqual(native_graph(self.rows, {"query": "乙"})["matched_node_ids"], [ids[1]])
         self.assertFalse(native_graph(self.rows, {"limit_nodes": 1})["edges"])
 
+    def test_graph_channel_filter_precedes_focus_search_and_full_graph(self):
+        from fat_fish.memory.page_queries import BOT_CHANNEL, PRIVATE_CHANNEL
+
+        rows = [*self.rows, dict(self.rows[0], id="reading", kind="content_read", readonly=True, text="阅读卡")]
+        bot_id = native_id("reading")
+        for options in ({}, {"full_graph": "true"}, {"query": "阅读"}, {"memory_id": bot_id}):
+            graph = native_graph(rows, dict(options, session_id=BOT_CHANNEL))
+            self.assertEqual([n["id"] for n in graph["nodes"]], [bot_id])
+            self.assertEqual(graph["summary"]["memory_count"], 1)
+            self.assertEqual(graph["edges"], [])
+            self.assertNotIn("甲", str(graph))
+        for options in ({"query": "甲"}, {"memory_id": native_id("opaque-a")}):
+            graph = native_graph(rows, dict(options, session_id=BOT_CHANNEL))
+            self.assertEqual(graph["snapshot"]["memories"], [])
+            self.assertFalse(graph["matched_node_ids"])
+        self.assertEqual(len(native_graph(rows, {"session_id": PRIVATE_CHANNEL})["nodes"]), 3)
+        self.assertEqual(len(native_graph(rows, {"session_id": ""})["nodes"]), 4)
+        self.assertFalse(native_graph(rows, {"session_id": "unknown"})["nodes"])
+
     def test_recall_rank_and_graph_identity(self):
         data = native_recall(dict(trace="trace", items=self.rows, k=1))
         card, = data["results"]

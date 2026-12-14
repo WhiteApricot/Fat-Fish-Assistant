@@ -2,6 +2,23 @@
 from collections import Counter
 from hashlib import sha256
 
+from .page_queries import BOT_CHANNEL, PRIVATE_CHANNEL
+
+
+def channel_for(row):
+    return BOT_CHANNEL if row.get("readonly") else PRIVATE_CHANNEL
+
+
+def channel_rows(rows, data):
+    """Filter authorized rows before keyword, focus, edge and pagination logic."""
+    requested = data.get("session_id")
+    if requested is None:
+        return rows
+    if not isinstance(requested, str):
+        raise ValueError
+    name = requested.strip()
+    return [row for row in rows if channel_for(row) == name] if name else rows
+
 
 def native_id(value):
     """A stable JS-safe display id, never an authorization credential."""
@@ -32,6 +49,7 @@ def native_graph(rows, data):
     Only consider the supplied visible publications. Within one extraction, link
     each further fact to the first one, keeping even large batches linear.
     """
+    rows = channel_rows(rows, data)
     focus = data.get("memory_id")
     keyword = str(data.get("query") or "").strip()[:256].casefold()
     query = bool(keyword or focus is not None)

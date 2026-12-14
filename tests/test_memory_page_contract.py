@@ -77,6 +77,19 @@ class PageContract(PageFixture):
         personal, = [r for r in response["items"] if not r["readonly"]]
         bot = next(r for r in response["items"] if r["readonly"])
         self.assertEqual((await native("memories", "admin", {"session_id": bot["session_id"]}))["total"], 2)
+        channels = (await native("channels", "admin", {}))["channels"]
+        for channel in channels:
+            selected = channel["scope"]
+            params = dict(session_id=selected, page=1, page_size=20, status="all")
+            memories = await native("memories", "admin", params)
+            self.assertEqual(memories["total"], channel["memory_count"])
+            self.assertTrue(all(item["session_id"] == selected for item in memories["items"]))
+            graph = await native("graph/overview", "admin", dict(session_id=selected, full_graph="true"))
+            self.assertEqual({item["memory_id"] for item in graph["snapshot"]["memories"]},
+                             {item["memory_id"] for item in memories["items"]})
+        for options in (dict(query="personal"), dict(memory_id=personal["id"])):
+            graph = await native("graph/query", "admin", dict(options, session_id=bot["session_id"]))
+            self.assertFalse(graph["nodes"])
         self.assertEqual((await native("stats", "admin", {}))["total_memories"], 3)
         self.assertEqual((await self.call("memories"))["total"], 1)
         self.assertEqual((await native("profiles", "admin", {}))["total"], 1)

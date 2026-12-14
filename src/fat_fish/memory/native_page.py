@@ -3,11 +3,8 @@ import asyncio
 import json
 from datetime import datetime
 
+from .native_graph import channel_for, channel_rows
 from .page_queries import BOT_CHANNEL, PRIVATE_CHANNEL, dashboard_readings, job_status, publications
-
-
-def _channel(row):
-    return BOT_CHANNEL if row.get("readonly") else PRIVATE_CHANNEL
 
 
 def display(row):
@@ -26,7 +23,7 @@ def display(row):
     kind = "FACT" if row["kind"] == "explicit_fact" else "GENERAL"
     meta.update(memory_type=kind, status="active")
     return dict(id=ident, memory_id=ident, text=row["text"], content=row["text"],
-                summary=row["text"], session_id=_channel(row), origin=row["kind"], readonly=bool(row.get("readonly")),
+                summary=row["text"], session_id=channel_for(row), origin=row["kind"], readonly=bool(row.get("readonly")),
                 memory_type=kind, status="active", created_at=created, updated_at=created,
                 metadata=meta, importance=5, topics=[], key_facts=[])
 
@@ -64,7 +61,7 @@ async def native_result(page, path, session, data, params, *, reading_scopes=())
     if path == "channels":
         channels = []
         for name in (PRIVATE_CHANNEL, BOT_CHANNEL):
-            group = [r for r in rows if _channel(r) == name]
+            group = [r for r in rows if channel_for(r) == name]
             if group or name == PRIVATE_CHANNEL:
                 latest = max((r["occurred"] for r in group if r["occurred"] is not None), default=None)
                 channels.append(dict(scope=name, platform="FFA", channel_id=name,
@@ -73,8 +70,7 @@ async def native_result(page, path, session, data, params, *, reading_scopes=())
     if path.startswith("graph/"):
         return native_graph(rows, data)
     if path == "memories":
-        if data.get("session_id"):
-            rows = [row for row in rows if _channel(row) == data["session_id"]]
+        rows = channel_rows(rows, data)
         if data.get("status") not in (None, "", "all", "active"):
             rows = []
         if data.get("type") not in (None, "", "all"):
