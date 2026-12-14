@@ -24,3 +24,4 @@ class Evidence:
     synopsis: str | None = None
     recorded_platform: str | None = None
     extraction_platform: str | None = None
+    dashboard_corrected: bool = False

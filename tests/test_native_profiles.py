@@ -47,3 +47,43 @@ class ProfileTests(PageFixture):
         self.assertIn("海豹", str(await self.native()))
         self.allowed = False
         self.assertFalse((await self.native())["profiles"])
+
+    async def test_origin_survives_both_editors_and_both_grants_are_required(self):
+        from fat_fish.communication.model import key
+        from fat_fish.memory.gateway_runtime import _memory_search_source
+
+        original = key(key("qq", "fixture", "bot", "private", "peer", "dm"), "peer")
+        editor = key("dashboard-owner", "fixture")
+        self.page.dashboard_scope = lambda: (self.scope, editor)
+        grants = {original, editor}
+        self.runtime.authorize_source = lambda ref, principal: ref in grants and principal == self.scope.owner
+        with self.runtime._db(True) as db:
+            db.execute("UPDATE job SET authorization_ref=?", (original,))
+        memory, = (await self.native("memories"))["items"]
+        await self.native("memories/update", memory_id=memory["id"], field="content", value="我喜欢海豚")
+        record = await self.detail()
+        record["profile"]["basic"]["事实"] = "我喜欢海豹"
+        await self.native("profiles/update", id=record["id"], profile=record["profile"])
+        hits = await self.runtime.recall("海豹", (self.scope,))
+        hit, = hits
+        self.assertEqual(hit.recorded_platform, "qq")
+        self.assertIn("管理面板更正，原记录平台：QQ", _memory_search_source(hit))
+        for ref in (editor, original):
+            grants.remove(ref)
+            self.assertFalse(await self.runtime.evidence_active(hits))
+            self.assertEqual(await self.runtime.recall("海豹", (self.scope,)), [])
+            grants.add(ref)
+
+    async def test_missing_legacy_origin_does_not_guess_platform(self):
+        from fat_fish.communication.model import key
+        from fat_fish.memory.gateway_runtime import _memory_search_source
+
+        editor = key("dashboard-owner", "fixture")
+        self.page.dashboard_scope = lambda: (self.scope, editor)
+        self.runtime.authorize_source = lambda ref, principal: ref in {"verified", editor}
+        record = await self.detail()
+        record["profile"]["basic"]["事实"] = "我喜欢海豹"
+        await self.native("profiles/update", id=record["id"], profile=record["profile"])
+        hit, = await self.runtime.recall("海豹", (self.scope,))
+        self.assertIsNone(hit.recorded_platform)
+        self.assertEqual(_memory_search_source(hit), "管理面板更正，原记录平台无法确认")

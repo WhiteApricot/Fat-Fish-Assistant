@@ -30,6 +30,39 @@ def _key(*values):
     return sha256(json.dumps(values, ensure_ascii=False).encode()).hexdigest()
 
 
+def _dashboard_ref(ref):
+    if not ref or "dashboard-" not in ref:
+        return None
+    try:
+        fields = json.loads(ref)
+    except (ValueError, TypeError):
+        return None
+    if isinstance(fields, list):
+        if len(fields) == 2 and fields[0] == "dashboard-owner":
+            return ref, None, False
+        if (len(fields) == 4 and fields[0] == "dashboard-correction"
+                and all(isinstance(x, str) and x for x in fields[1:3]) and isinstance(fields[3], bool)):
+            return tuple(fields[1:])
+    return None
+
+
+def _correction_ref(db, scope, principal, memory, dashboard):
+    # Capture the verified source before cleanup removes the old publication.
+    old = db.execute("""SELECT j.authorization_ref,p.direct FROM publication p JOIN job j USING(operation)
+        WHERE p.scope=? AND p.memory=? AND j.scope=p.scope AND j.principal=? AND j.scope_kind='private'
+        AND j.kind IN ('chat','explicit_fact') AND j.state='committed'""",
+                     (scope, memory, principal)).fetchone()
+    if not old:
+        return dashboard
+    source, direct = old["authorization_ref"], bool(old["direct"])
+    previous = _dashboard_ref(source)
+    if previous:
+        _, source, direct = previous
+    if not _recorded_platform(source, private_only=True):
+        return dashboard
+    return json.dumps(["dashboard-correction", dashboard, source, direct], separators=(",", ":"))
+
+
 def _recorded_platform(authorization_ref, *, private_only=False):
     try:
         reference = json.loads(authorization_ref)
@@ -208,6 +241,18 @@ class MemoryRuntime:
 
     def _init(self):
         initialize_governance(self.path)
+        # Only upgrade legacy corrections with an intact exact publication link.
+        with self._db(True) as db:
+            rows = db.execute("""SELECT j.* FROM job j JOIN publication p
+                ON p.scope=j.scope AND p.memory=j.replaces
+                WHERE j.scope_kind='private' AND j.kind='chat' AND j.authorization_ref LIKE '%dashboard-owner%'
+                AND j.state IN ('committed','pending','applying','receipt') ORDER BY j.rowid""").fetchall()
+            for row in rows:
+                auth = row["authorization_ref"]
+                if _dashboard_ref(auth) == (auth, None, False):
+                    ref = _correction_ref(db, row["scope"], row["principal"], row["replaces"], auth)
+                    if ref != auth:
+                        db.execute("UPDATE job SET authorization_ref=? WHERE operation=?", (ref, row["operation"]))
 
     async def start(self):
         if self.worker is not None:
@@ -349,10 +394,13 @@ class MemoryRuntime:
                     updated=excluded.updated,excerpts=excluded.excerpts,provenance=excluded.provenance""",
                            (card_id, scope, card.url, card.title, card.summary, card.expires,
                             previous["version"] + 1 if previous else 1, operation, now, now, excerpts, provenance))
+            authorization = event.authorization_ref
+            if replaces and event.scope.kind == "private" and _dashboard_ref(authorization):
+                authorization = _correction_ref(db, scope, event.principal, replaces, authorization)
             db.execute("""INSERT INTO job(operation,scope,event,principal,scope_kind,kind,occurred,source_ref,delivery_ref,authorization_ref,body,digest,revision,replaces)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (operation, scope, event.event_id,
                 event.principal, event.scope.kind, event.source_kind, event.occurred_at, event.source_ref,
-                event.delivery_ref, event.authorization_ref, event.text,
+                event.delivery_ref, authorization, event.text,
                 digest, policy["revision"], replaces))
             return "accepted"
 
@@ -516,6 +564,10 @@ class MemoryRuntime:
         if self.authorize_source is None:
             return False
         try:
+            dashboard = _dashboard_ref(auth_ref)
+            if dashboard and dashboard[1]:
+                return bool(self.authorize_source(dashboard[0], principal)
+                            and self.authorize_source(dashboard[1], principal))
             return bool(self.authorize_source(auth_ref, principal))
         except Exception as exc:
             if strict:
@@ -790,7 +842,7 @@ class MemoryRuntime:
                     if automatic and (not finite or semantic < AUTO_RECALL_MIN_COSINE):
                         counts["low_relevance"] += 1
                         continue
-                    row = db.execute("""SELECT j.event,j.kind,j.occurred,j.scope,j.scope_kind,j.principal,j.source_ref,j.authorization_ref,p.operation,p.direct,s.revision FROM publication p
+                    row = db.execute("""SELECT j.event,j.kind,j.occurred,j.scope,j.scope_kind,j.principal,j.source_ref,j.authorization_ref,j.replaces,p.operation,p.direct,s.revision FROM publication p
                         JOIN job j USING (operation) JOIN policy s ON s.scope=p.scope
                         WHERE p.scope=? AND p.memory=? AND p.visible=1 AND s.enabled=1 AND s.revision=?""",
                         (scope, str(item["id"]), policy["revision"])).fetchone()
@@ -820,9 +872,14 @@ class MemoryRuntime:
                                 or any(word not in value.casefold() for word in keywords)):
                             continue
                     direct = bool(row["direct"])
+                    source = row["authorization_ref"]
+                    correction = _dashboard_ref(source) if row["replaces"] else None
+                    source_direct = direct
+                    if correction:
+                        _, source, source_direct = correction
                     extraction_platform = None
-                    if not direct and row["kind"] == "chat" and row["scope_kind"] == "private":
-                        extraction_platform = _recorded_platform(row["authorization_ref"], private_only=True)
+                    if not source_direct and row["kind"] == "chat" and row["scope_kind"] == "private":
+                        extraction_platform = _recorded_platform(source, private_only=True)
                     evidence.append(Evidence(str(item["id"]), value, row["event"], row["kind"], row["occurred"],
                                              direct, scope, row["revision"],
                                              self._speaker(row) if card is None else None, row["source_ref"],
@@ -830,8 +887,9 @@ class MemoryRuntime:
                                              card["id"] if card else None, card["version"] if card else None,
                                              score if type(score) in (int, float) and math.isfinite(score) else None,
                                              semantic if finite else None,
-                                             recorded_platform=_recorded_platform(row["authorization_ref"])
-                                             if direct else None, extraction_platform=extraction_platform))
+                                             recorded_platform=_recorded_platform(source) if source_direct else None,
+                                             extraction_platform=extraction_platform,
+                                             dashboard_corrected=bool(correction)))
                     remaining -= len(value.encode())
                     if len(evidence) >= self.top_k:
                         break
