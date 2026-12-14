@@ -35,6 +35,24 @@ def _registry_fallbacks(tree):
                     yield stmt
 
 
+def _check_dashboard_writes(tree, file):
+    """Reject likely changes to the sealed dashboard even before initial import."""
+    accessors = {"resolve_dashboard_dist", "get_bundled_dashboard_dist_path"}
+    uses_dashboard = any(
+        isinstance(n, ast.alias) and n.name in accessors
+        or isinstance(n, ast.Attribute) and n.attr in accessors
+        for n in ast.walk(tree)
+    )
+    if not uses_dashboard:
+        return
+    for n in ast.walk(tree):
+        if not isinstance(n, ast.Call):
+            continue
+        op = ast.unparse(n.func).split(".")[-1]
+        if op in {"write_text", "write_bytes", "unlink", "rmtree", "move", "rename"}:
+            raise ValueError(f"{file}:{n.lineno} 访问宿主控制台并含写入操作，不能修改随包界面")
+
+
 def _local_tool_lists(tree):
     """A function-local list literal does not mutate the host tool registry."""
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
@@ -203,6 +221,7 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
             continue
         tree = ast.parse((directory / file).read_bytes(), filename=file)
         fallbacks = set(_registry_fallbacks(tree)) | set(_local_tool_lists(tree))
+        _check_dashboard_writes(tree, file)
         joined = set(_joined_tasks(tree))
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):

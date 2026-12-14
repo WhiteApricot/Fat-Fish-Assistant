@@ -62,6 +62,14 @@ class PluginBehavior(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     inspect_package(root)
 
+    def test_bundled_dashboard_is_immutable(self):
+        source = "from astrbot.core.dashboard_assets import resolve_dashboard_dist as dist\n"
+        self.assertEqual(self.inspect(source + "index.read_text()"), [])
+        self.assertEqual(self.inspect("data_file.write_text(value)"), [])
+        for op in ("write_text(value)", "write_bytes(data)", "unlink()"):
+            with self.assertRaisesRegex(ValueError, "控制台"):
+                self.inspect(source + "index." + op)
+
     def test_import_fallback(self):
         self.assertEqual(self.inspect(IMPORT + "star_handlers_registry = None"), [])
 
