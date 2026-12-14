@@ -112,7 +112,7 @@ class BiliDiscoveryDeliveryTests(unittest.IsolatedAsyncioTestCase):
             ("/bili explore push", "succeeded", {"status": "batch_complete", "recommendation_review": True},
              "【系统】本轮探索结束，没有找到能确认符合你兴趣的候选。"),
             ("/bili explore", "succeeded", {"status": "partial", "text": "只有简介。"}, "【系统】只有简介。"),
-            ("帮我探索一下", "failed", {"reason": "read_failed"}, "探索未完成。暂时没有取得可用资料。"),
+            ("帮我探索一下", "failed", {"reason": "read_failed"}, "【系统】探索未完成。暂时没有取得可用资料。"),
             ("帮我探索一下", "succeeded", {"status": "complete", "text": "我发现了新内容。"}, "我发现了新内容。"),
         )):
             with self.subTest(index=index):

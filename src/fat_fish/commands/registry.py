@@ -58,7 +58,7 @@ ROUTES = {
              'computer': {4, 5}, 'edit': {3, 4, 5}, 'apply': {2}, 'show': {2}, 'cancel': {2}, 'fetch': {2}, 'answer': {3}},
 }
 ROUTES["bili"].update({
-    "help": {1}, "policy": set(range(1, 11)), "recommend": set(range(1, 11)),
+    "help": {1}, "reply-policy": {1}, "policy": set(range(1, 11)), "recommend": set(range(1, 11)),
     "schedule": set(range(1, 12)), "daily-recommendation": set(range(1, 12)),
     "comments": {2, 3, 4}, "thread": {3, 4}, "subtitles": {2, 3, 4, 6},
 })
@@ -83,11 +83,9 @@ def is_lookup(command):
         return False
     if command.args == ("help",) or command.name == "help":
         return True
-    if command.name == "bili" and ((len(command.args) == 2 and command.args[1] == "help")
-                                   or command.args in {(), ("interact",), ("policy",), ("schedule",),
-                                                     ("recommend", "status"), ("results",)} or command.args[:1] == ("status",)
-                                    or len(command.args) == 2 and command.args[0] in {"access", "interest"}):
-        return True
+    if command.name == "bili":
+        from fat_fish.commands.bili_queries import is_bili_lookup
+        return is_bili_lookup(command.args)
     if command.name == "work" and command.args[:1] == ("effects",) and command.args[-1:] == ("status",):
         return True
     if command.name == "websearch" and command.args == ("sources",):

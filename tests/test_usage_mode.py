@@ -17,6 +17,78 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
     start_memory = fixture.VerifiedIdentityTests.start_memory
     event = fixture.VerifiedIdentityTests.event
 
+    async def test_daily_post_execution_failure_delivers_exactly_once(self):
+        await self.check_daily_failure(self.providers[0])
+
+    async def test_daily_post_execution_failure_qq(self):
+        await self.check_daily_failure(fixture.QQ)
+
+    async def check_daily_failure(self, provider):
+        owner = Account(provider, "31")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        set_mode(self.gateway.path.parent, "daily")
+        name = "write" + provider.platform
+        handler = fixture.AsyncMock(return_value="已执行测试写入。")
+        self.gateway.commands.register(name, routes={"write": {1}}, help="/" + name + " write",
+                                       authorize=lambda _: True, handle=handler)
+        for number, failure in enumerate((TimeoutError, ConnectionError, RuntimeError, None)):
+            event = fixture.NativeEvent("aiocqhttp" if provider == fixture.QQ else "lark", provider.instance,
+                                        sender=owner.subject, ident=f"fallback-{name}-{number}", text="请执行测试操作")
+            async def agent():
+                result = await event.get_extra("_ffa_management_turn").call(name, ["write"])
+                self.assertEqual(result["delivery"], "persona_pending")
+                if failure:
+                    raise failure()
+                event.set_extra("_ffa_agent_finished", True)
+            await self.gateway.run(event, agent)
+            self.assertEqual(event.sent, ["【系统】已执行测试写入。"])
+            self.assertEqual(handler.await_count, number + 1)
+
+    async def test_daily_uncertain_delivery_is_not_retried(self):
+        owner = Account(self.providers[0], "31")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        set_mode(self.gateway.path.parent, "daily")
+        event = fixture.NativeEvent(sender=owner.subject, ident="uncertain", text="查长期记忆状态")
+        event.send = fixture.AsyncMock(side_effect=TimeoutError())
+
+        async def agent():
+            await event.get_extra("_ffa_management_turn").call("memory", ["status"])
+            event.set_extra("_ffa_agent_finished", True)
+            event.set_extra("_ffa_management_persona_text", "已开启。")
+
+        await self.gateway.run(event, agent)
+        self.assertEqual(event.send.await_count, 1)
+
+    async def test_worker_questions_and_approval_are_exact_in_both_modes(self):
+        import uuid
+        from unittest.mock import Mock, patch
+        from fat_fish.communication.model import Capability
+        from fat_fish.work.approvals import preview
+
+        owner = Account(self.providers[0], "31")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        room = Conversation(owner.provider, "900", ChatKind.PRIVATE, "31", "31")
+        service = Mock()
+        provider = self.runtime.connections[owner.provider].provider
+        provider.capabilities = frozenset(Capability)
+        for mode in ("daily", "developer"):
+            set_mode(self.gateway.path.parent, mode)
+            for state in ("waiting_input", "waiting_approval"):
+                row = dict(role="owner", state=state, principal="principal", account="a", conversation=room.storage_key,
+                           id=str(uuid.uuid4()), seq=1, action="agent.run",
+                           origin=json.dumps(dict(natural=True, native_message_id="77")),
+                           result=json.dumps(dict(request_id=str(uuid.uuid4()), digest="a" * 64,
+                                                  expires_at=time.time() + 120, prompt="请选择文件 A 或 B？")))
+                service.store.get.return_value = row
+                with patch("fat_fish.work.delivery.resolve", return_value=(owner, room)):
+                    await preview(service, self.runtime, Mock(), row)
+                msg = provider.deliveries[-1][1]
+                self.assertEqual(msg.reply_to, "77")
+                self.assertTrue(msg.text.startswith("【系统】电脑任务"))
+                self.assertIn("请选择文件 A 或 B？", msg.text)
+                self.assertIn("/work answer" if state == "waiting_input" else "/confirm", msg.text)
+        self.assertEqual(len(provider.deliveries), 4)
+
     async def test_owner_and_help(self):
         owner = Account(fixture.QQ, "31")
         other = Account(fixture.QQ, "32")
@@ -150,7 +222,7 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
         set_mode(path.parent, "developer")
         self.assertFalse(feature_enabled(settings.read(), "naturalcommand", "a"))
         self.assertEqual(render("【系统】用户原文", "daily"), "【系统】用户原文")
-        self.assertEqual(render(system_text("请确认"), "daily"), "请确认")
+        self.assertEqual(render(system_text("请确认"), "daily"), "【系统】请确认")
         self.assertEqual(render(system_text("请确认"), "developer"), "【系统】请确认")
 
     def test_market_grants(self):

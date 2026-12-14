@@ -200,6 +200,9 @@ class ManagementTurn:
                         logger.warning("FFA management lookup failed (%s)", type(exc).__name__)
                         return self.feedback_result("failed", "这次查询未能完成，请稍后再试。")
                 receipt = self.lookups[command]
+                if command.name == "bili" and command.args[:1] in {("results",), ("status",)}:
+                    # A cached title, subtitle or comment is still external material.
+                    self.event.set_extra("_ffa_search_result_seen", True)
                 if lookup is True:
                     self.feedback = receipt
                     self.event.set_extra("_ffa_management_feedback_pending", False)
@@ -289,6 +292,12 @@ async def offer_management(event, request):
                               if name not in {"computer", "apply", "overwrite"}}
     if "reminder" in routes:
         routes["reminder"] = {name: counts for name, counts in routes["reminder"].items() if name not in {"add", "addto"}}
+    if "bili" in routes:
+        from fat_fish.commands.bili_queries import natural_bili_routes
+        if room.kind is ChatKind.PRIVATE and getattr(admission, "role", None) == Role.OWNER:
+            routes["bili"] = natural_bili_routes()
+        else:
+            routes.pop("bili")
     if turn.explicit_reminder:
         routes = {"reminder": {turn.explicit_reminder[0]: {3 + len(turn.explicit_reminder)}}}
     catalog = "; ".join(
@@ -366,6 +375,17 @@ async def offer_management(event, request):
         f"会话 {room.peer}，当前发言账号 {turn.message.sender.subject}，本轮明确提及的成员 {targets}。"
         f"本轮入站时是否存在待确认事项：{'有' if turn.confirmation_pending else '无'}。"
     )
+    if "bili" in routes:
+        request.system_prompt += (
+            '\n主人明确查询 B 站时用 bili，查看互动模式 ["interact"]、日总结 ["policy"]、'
+            '每日推荐 ["daily-recommendation"]、定时推荐 ["recommend","status"]、'
+            '兴趣 ["interest","mine"] 或 ["interest","bot"]、探索日程 ["schedule"] 或 ["schedule","owner"]、'
+            '最近探索进度 ["status"]、指定任务 ["status","任务号"]。查最近候选 ["results"]，翻页加 next，重试加 retry。'
+            '搜索 B 站用 ["search","原文关键词"]，作者查询用 ["creator","UID或链接"]，查相关视频用 ["related","视频链接"]。'
+            '用户要求创建阅读任务才用 ["read","链接"]。普通视频内容问答使用本轮专用阅读工具。'
+            '链接、关键词和编号须来自当前消息。入队仅表示等待处理，结果尚未核实。'
+            '单条推荐和探索推送需显式 /bili recommend 或 /bili explore push。不要用管理工具提交 B 站写操作。'
+        )
     if work_owner and "work" in routes and event.get_extra("_ffa_work_project_alias_draft"):
         request.system_prompt += ("\n本私聊刚为项目登记提供了完整路径。"
                                   "如果用户当前明确补充项目别名，调用 work project remember - 别名。")

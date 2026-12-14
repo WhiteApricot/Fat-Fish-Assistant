@@ -25,7 +25,7 @@ from fat_fish.external_platform.bili_plain_text import bili_plain_text
 from fat_fish.memory.experience import contains_secret, sensitive_information
 from fat_fish.participation.participation import DEFAULT_COOLDOWN, Participation
 from fat_fish.persona.chat_settings import ChatSettings, feature_enabled
-from fat_fish.commands.usage_mode import MODES, read_mode, set_mode, render as render_notice, system_text
+from fat_fish.commands.usage_mode import MODES, read_mode, set_mode, system_text
 from fat_fish.persona.persona_settings import effective_notes
 from fat_fish.persona.persona_reply import daily_reply_segments, management_reply, render, reply_segments
 from fat_fish.commands.confirmation import PendingActions
@@ -607,8 +607,7 @@ class PlatformGateway:
                             if reading_result or result.get("purpose") == "chat_media":
                                 body = text
                             else:
-                                # Daily mode strips SystemText at the transport boundary.
-                                body = str(system_text(text)) if slash_notice else system_text(text)
+                                body = system_text(text)
                             delivered = await runtime.send(message.sender, target, Outgoing(body),
                                                            operation, recheck=allowed)
                         if delivered:
@@ -656,7 +655,7 @@ class PlatformGateway:
                 seconds = result["seconds"]
                 if type(seconds) not in {float, int}:
                     raise ValueError("Screenshot time missing from delivered result")
-                reply = Outgoing(f"视频第 {seconds:g} 秒附近的画面。",
+                reply = Outgoing(system_text(f"视频第 {seconds:g} 秒附近的画面。"),
                                  (Media("image", str(path), "image/jpeg", path.name),))
                 return await runtime.send(message.sender, target, reply, operation, recheck=allowed)
         return await runtime.send(message.sender, target, reply, operation, recheck=allowed)
@@ -1072,7 +1071,7 @@ class PlatformGateway:
         return f"已切换到{MODES[words[1]]}模式。发送 /help all 查看完整帮助。"
 
     async def _notice(self, text):
-        return render_notice(system_text(text), await asyncio.to_thread(read_mode, self.path.parent))
+        return system_text(text)
 
     async def _help_command(self, runtime, message, admission, words, event):
         config = await asyncio.to_thread(self.chat_settings.read)
@@ -2724,6 +2723,33 @@ class PlatformGateway:
         turn = None
         schedule = None
         persona_result = None
+        daily_natural = False
+        final_attempted = False
+
+        async def rescue_management():
+            # An exception after a successful mutation must never run the tool again.
+            if (not daily_natural or final_attempted or event.get_extra("_ffa_unverified_native_reply")
+                    or event.get_extra("_ffa_reply_superseded") or not await asyncio.to_thread(allowed)):
+                return False
+            results = event.get_extra("_ffa_daily_results") or []
+            if not results:
+                management = event.get_extra("_ffa_management_turn")
+                text = (event.get_extra("_ffa_management_early_reason")
+                        or event.get_extra("_ffa_management_early_reply")
+                        or event.get_extra("_ffa_work_chat_fallback")
+                        or getattr(management, "feedback", None))
+                if not text:
+                    return False
+                results = [(None, text)]
+            combined = "\n".join(str(body) for _, body in results if body)
+            if await self._send_command_receipt(event, None, combined, management=True) != "submitted":
+                return False
+            if event.get_extra("_ffa_daily_results"):
+                self.pending.delivered(event)
+                for command, body in results:
+                    self._record_command(receipt_key, ["/" + command.name, *command.args], body)
+                event.set_extra("_ffa_daily_results", None)
+            return True
 
         async def regenerate_without_memory():
             if (submitted or event.get_extra("_ffa_memory_regenerated")
@@ -2766,7 +2792,7 @@ class PlatformGateway:
         event.set_extra("_ffa_wait_reply", before_stream_reply)
 
         async def checked_send(result):
-            nonlocal sequence
+            nonlocal sequence, final_attempted
             if event.get_extra("_ffa_unverified_native_reply"):
                 return None
             progress = getattr(result, "type", None) == WEB_PROGRESS_TYPE
@@ -2806,7 +2832,7 @@ class PlatformGateway:
                     raise Superseded("FFA reply source or memory authorization changed")
 
             async def send(authorize_native):
-                nonlocal submitted, result
+                nonlocal submitted, result, final_attempted
                 if not current_context():
                     logger.info("FFA reply blocked before native send: source changed (event=%s)", source_message.event_id)
                     raise Superseded("FFA reply source or memory authorization changed")
@@ -2818,7 +2844,7 @@ class PlatformGateway:
                 if extra_authorize is not None and not await extra_authorize():
                     raise NotSubmitted("Recommendation authorization changed")
                 async def fence(*, preflight=False):
-                    nonlocal submitted
+                    nonlocal submitted, final_attempted
                     if (not await asyncio.to_thread(allowed) or not await self.memory_bridge.reply_valid(event)
                             or (extra_authorize is not None and not await extra_authorize())):
                         return False
@@ -2828,6 +2854,8 @@ class PlatformGateway:
                         return False
                     if not preflight:
                         submitted = True
+                        if not progress:
+                            final_attempted = True
                     return True
 
                 native_reply = getattr(slot.provider, "reply_native", None)
@@ -2837,6 +2865,8 @@ class PlatformGateway:
                         response = await fenced_send(result, fence)
                     else:
                         submitted = True
+                        if not progress:
+                            final_attempted = True
                         response = (await native_reply(event, message.conversation, result, original_send)
                                     if native_reply else await original_send(result))
                 except (Exception, asyncio.CancelledError) as exc:
@@ -2911,12 +2941,12 @@ class PlatformGateway:
                 guard = getattr(slot.provider, "guard_stream", None)
 
                 def check_submission(mark_submitted=True):
-                    nonlocal submitted, streamed
+                    nonlocal submitted, streamed, final_attempted
                     if not current_context():
                         raise Superseded("FFA stream source changed")
                     authorize(mark_submitted)
                     if mark_submitted:
-                        submitted = streamed = True
+                        submitted = streamed = final_attempted = True
 
                 async def guarded():
                     nonlocal preview
@@ -3200,7 +3230,7 @@ class PlatformGateway:
                         reason = "当前会话未开放这项管理操作，请核对当前指令设置。"
                 event.set_extra("_ffa_management_intent", True)
                 management.feedback_result("denied", reason)
-            if (not submitted and management is not None and management.feedback
+            if (not final_attempted and management is not None and management.feedback
                     and (daily_natural or event.get_extra("_ffa_management_feedback_pending")) and await asyncio.to_thread(allowed)):
                 if daily_natural or await self._send_command_receipt(event, None, management.feedback, management=True) == "submitted":
                     event.set_extra("_ffa_management_followup", True)
@@ -3221,7 +3251,8 @@ class PlatformGateway:
                 elif daily_results:
                     work_fallback = "我核对了一下，" + " ".join(body.splitlines()[0][:180] for _, body in daily_results if body)
             if (event.get_extra("_ffa_management_followup") and (event.get_extra("_ffa_agent_finished") or work_fallback)
-                    and (early_reply or not event.get_extra("_ffa_web_material")) and await asyncio.to_thread(allowed)):
+                    and (early_reply or not event.get_extra("_ffa_web_material")
+                         or (daily_natural and not final_attempted)) and await asyncio.to_thread(allowed)):
                 config = await asyncio.to_thread(self.chat_settings.read)
                 notes = effective_notes(config, admission.principal_id, "" if private else message.conversation.storage_key)
                 persona_text = event.get_extra("_ffa_management_persona_text")
@@ -3236,6 +3267,11 @@ class PlatformGateway:
                     persona_text = None
                 if preview:
                     persona_text = None
+                if (daily_natural and daily_results and not preview and not early_reply
+                        and (not isinstance(persona_text, str) or not persona_text.strip()
+                             or len(persona_text) > 240 or "【系统】" in persona_text)):
+                    completed = await rescue_management()
+                    return result
                 reply = management_reply(
                     persona_text, notes=notes, previous_notes=event.get_extra("_ffa_persona_notes", ""),
                     fallback=work_fallback,
@@ -3254,7 +3290,17 @@ class PlatformGateway:
             completed = True
             return result
         except (ConnectionError, TimeoutError):
+            if await rescue_management():
+                completed = True
+                event.stop_event()
+                return None
             slot.state = "unhealthy"
+            event.stop_event()
+            return None
+        except Exception:
+            if not await rescue_management():
+                raise
+            completed = True
             event.stop_event()
             return None
         except asyncio.CancelledError as exc:

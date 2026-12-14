@@ -146,6 +146,7 @@ async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_
     excerpt = ""
     artifact_id = artifact.get("artifact_id") if isinstance(artifact, dict) else None
     stored = None
+    missing = None
     if isinstance(artifact_id, str):
         stored = await asyncio.to_thread(service.store.artifact, task_id, artifact_id, include_expired=True,
                                          valid_after=time.time() - ARTIFACT_RETENTION_SECONDS)
@@ -158,8 +159,13 @@ async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_
         else:
             missing = None
         if missing:
-            if retry or not (agent or script_failure):
-                return missing if retry else None
+            if retry:
+                return missing
+            if not stored and not (agent or script_failure):
+                # The result and its attachment can arrive in different frames.
+                pending = await asyncio.to_thread(service.store.pending_delivery, task_id)
+                if pending and pending["attempts"] < 3:
+                    return "retry"
             stored = None
     if stored is not None:
         if retry and edit_task and (has_patch or stored["filename"].lower().endswith((".patch", ".diff"))):
@@ -169,7 +175,11 @@ async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_
             if verified is None:
                 return "这份补丁未通过校验，无法发送。"
         if screenshot and stored["content_type"] not in {"image/png", "image/jpeg"}:
-            return "这项任务没有可重新发送的截图。" if retry else None
+            missing = "截图格式不受支持，无法发送。"
+            if retry:
+                return missing
+            stored = None
+    if stored is not None:
         kind = "image" if screenshot else "file"
         if kind == "file" and row["role"] != "owner":
             return
@@ -238,6 +248,10 @@ async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_
         return True
 
     text = system_text(describe(row, details=True))
+    if missing and not (agent or script_failure):
+        await send(Outgoing(system_text(f"{describe(row)}\n{missing}")),
+                   f"work-screen-text:{receipt_id}" if screenshot else previous_key, check=scope_live)
+        return
     if script_failure:
         # Private file uploads omit the caption. Keep both existing delivery keys across upgrades.
         await send(Outgoing(text), f"work:{receipt_id}:False", check=scope_live)
@@ -261,6 +275,8 @@ async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_
         text_key = (f"work-edit-summary:{receipt_id}" if edit_task and row["state"] == "succeeded"
                     else f"work-agent-text:{receipt_id}")
         status = text if row["state"] != "succeeded" else system_text(describe(row))
+        if notice := _edit_patch_notice(task_id, result, edit_params, has_patch):
+            status = system_text(f"{status}\n{notice}")
         sent = await send(task_reply(row, actor, room, status), text_key, check=scope_live)
         if not sent and await asyncio.to_thread(outbound_state, text_key) not in ACCEPTED_DELIVERY:
             return
@@ -273,7 +289,7 @@ async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_
         if natural is not False and await asyncio.to_thread(outbound_state, summary_key) not in PREVIOUS_DELIVERY:
             parts = await asyncio.to_thread(service.store.persona_parts, task_id, row["seq"]) if natural else None
             if parts is None:
-                summary = await _agent_summary(row, result, edit_params, has_patch, render_agent,
+                summary = await _agent_summary(row, result, edit_params, render_agent,
                                                room, requested_segments, scope_live)
                 if natural:
                     parts = await asyncio.to_thread(service.store.persona_parts, task_id, row["seq"],
@@ -289,9 +305,8 @@ async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_
     await send(WorkFileReply(text, media, excerpt=excerpt), previous_key)
 
 
-async def _agent_summary(row, result, edit_params, has_patch, render_agent, room, requested_segments, scope_live):
+async def _agent_summary(row, result, edit_params, render_agent, room, requested_segments, scope_live):
     edit_task = edit_params.get("edit_workspace") is True
-    task_id = row["id"]
     if row["state"] == "succeeded" and isinstance(result, dict):
         details = (edit_summary_text(result, limit=1500) if edit_task
                    else evidence_text(result.get("summary") or result.get("text"), limit=1500))
@@ -303,17 +318,22 @@ async def _agent_summary(row, result, edit_params, has_patch, render_agent, room
     if render_agent is not None and scope_live():
         try:
             options = {"segments": requested_segments} if requested_segments is not None else {}
-            rendered = await render_agent(room, row["principal"], summary, **options)
+            async with asyncio.timeout(10):
+                rendered = await render_agent(room, row["principal"], summary, **options)
             if isinstance(rendered, str) and "【系统】" not in rendered:
                 rendered = agent_receipt_text(rendered, result)
                 safe = (edit_summary_text({"summary": rendered}, limit=600) if edit_task
                         else evidence_text(rendered, limit=600))
-                if safe and (requested_segments is None or len(reply_segments(safe)) == requested_segments
-                             or len(reply_segments(summary)) != requested_segments):
-                    summary = safe
+                if (safe and safe != describe(row) and
+                        (requested_segments is None or len(reply_segments(safe)) == requested_segments
+                         or len(reply_segments(summary)) != requested_segments)):
+                    return safe
         except Exception as exc:
             logger.info("Work persona summary unavailable (%s)", type(exc).__name__)
-    notice = _edit_patch_notice(task_id, result, edit_params, has_patch)
-    if notice:
-        summary += "\n" + notice
-    return summary
+    if row["state"] == "succeeded":
+        return summary
+    if row["state"] == "cancelled":
+        return "我已停止跟进这项任务。"
+    if row["state"] == "outcome_unknown":
+        return "我还不能确定电脑上的执行结果，请先核对原任务，避免重复操作。"
+    return f"这次没能完成，可以用 /work show {short_id(row['id'])} 核对详情。"

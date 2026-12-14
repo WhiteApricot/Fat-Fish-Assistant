@@ -38,8 +38,19 @@ async def bili_command(self, runtime, message, admission, words, event):
     from fat_fish.external_platform.interaction_settings import InteractionSettings
     from fat_fish.external_platform.policy import Admission as ExternalAdmission
 
-    if isinstance(event, _ManagementEvent) or message.conversation.kind is not ChatKind.PRIVATE:
+    if message.conversation.kind is not ChatKind.PRIVATE:
         return settings_reply(event, "请在已认证的私聊中输入 /bili 指令。", code="not_authorized")
+    natural = isinstance(event, _ManagementEvent)
+    if natural:
+        from fat_fish.commands.bili_queries import query_issue
+
+        if admission.role != Role.OWNER:
+            return "只有主人可以在已认证的私聊查询 B 站状态。"
+        if issue := query_issue(args, event.original_text):
+            return issue
+        current = await asyncio.to_thread(runtime.authorize, message)
+        if current is None or current.role != Role.OWNER or current.principal_id != admission.principal_id:
+            return "当前私聊授权已变化，未执行 B 站查询。"
     if args[:1] == ("share",) and len(args) > 1 and args != ("share", "reconcile"):
         try:
             args = (*args[:-1], delivery_channel(args[-1]))
@@ -74,7 +85,8 @@ async def bili_command(self, runtime, message, admission, words, event):
         if config["expires"] <= tasks.store.clock():
             return "主动推荐授权已过期。"
         expires = format_expiry(config["expires"], ZoneInfo(config["timezone"]))
-        tasks.scheduler.notify()
+        if options != ("status",):
+            tasks.scheduler.notify()
         slot = f"每日 {config['at']}" if config.get("at") else f"{config['starts']}–{config['stops']}"
         channel = {"here": "当前私聊", "qq": "QQ", "lark": "飞书", "bilibili_dm": "B 站私信",
                    "bilibili_mention": "B 站评论 @"}.get(config.get("channel", "here"), "不可用")
@@ -249,13 +261,20 @@ async def bili_command(self, runtime, message, admission, words, event):
             return "请提供不含链接或敏感内容的公开搜索关键词。"
         auto = self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task,
                                           auto=origin is not None)
-        return None if auto else "已安排 B 站搜索。可用 /bili results 查看结果。"
-    if args in {("results",), ("results", "next"), ("results", "cancel")}:
+        if auto:
+            return "已安排 B 站搜索，候选结果会发回当前私聊。" if natural else None
+        return "已安排 B 站搜索。可用 /bili results 查看结果。"
+    if args in {("results",), ("results", "next"), ("results", "retry"), ("results", "cancel")}:
         tasks = self._start_external_reads()
-        if args[-1] == "next":
+        if args[-1] in {"next", "retry"}:
             origin = self._capture_discovery_origin(runtime, message)
             expected = event.get_extra("_ffa_bili_expected_page") if hasattr(event, "get_extra") else None
-            retry = expected is not None and event.get_extra("_ffa_bili_retry_search")
+            retry = args[-1] == "retry" or expected is not None and event.get_extra("_ffa_bili_retry_search")
+            if retry and expected is None:
+                latest = await asyncio.to_thread(tasks.latest_discovery, message, admission.principal_id)
+                if not latest or latest["state"] != "failed":
+                    return "当前私聊没有可以重试的失败搜索。"
+                expected = latest["id"]
             submit = tasks.submit_search_retry if retry else tasks.submit_next_search
             try:
                 task = await asyncio.to_thread(submit, message, admission.principal_id,
@@ -267,6 +286,8 @@ async def bili_command(self, runtime, message, admission, words, event):
             auto = self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task,
                                               auto=origin is not None)
             if auto:
+                if natural:
+                    return "已安排重试搜索，结果会发回当前私聊。" if retry else "正在查找下一页，结果会发回当前私聊。"
                 return None
             return "已重新搜索。可用 /bili results 查看。" if retry else "正在查找下一页。可用 /bili results 查看。"
         cancelling = args[-1] == "cancel"
@@ -309,7 +330,9 @@ async def bili_command(self, runtime, message, admission, words, event):
             return "请提供明确的 B 站 BV 视频链接。"
         auto = self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task,
                                           auto=origin is not None)
-        return None if auto else "正在查找相关视频。可用 /bili results 查看。"
+        if auto:
+            return "正在查找相关视频，结果会发回当前私聊。" if natural else None
+        return "正在查找相关视频。可用 /bili results 查看。"
     if len(args) == 2 and args[0] == "creator":
         tasks = self._start_external_reads()
         origin = self._capture_discovery_origin(runtime, message)
@@ -326,7 +349,9 @@ async def bili_command(self, runtime, message, admission, words, event):
             return "请提供 B 站创作者 UID、主页、视频或动态链接，或当前私聊已核验的读取任务。"
         auto = self._notify_bili_discovery(tasks, runtime, message, admission.principal_id, task,
                                           auto=origin is not None)
-        return None if auto else "正在读取创作者的公开活动。可用 /bili results 查看。"
+        if auto:
+            return "正在读取创作者的公开活动，结果会发回当前私聊。" if natural else None
+        return "正在读取创作者的公开活动。可用 /bili results 查看。"
     if args[:1] == ("vision",):
         if (len(args) not in {3, 4} or args[2] != "allow-upload"
                 or len(args) == 4 and args[3] not in {"subtitle-strip", "storyboard"} or message.media):

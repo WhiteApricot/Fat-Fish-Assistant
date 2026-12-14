@@ -41,7 +41,7 @@ class CodexAppEditCommandTests(unittest.IsolatedAsyncioTestCase):
         from fat_fish_worker.codex_app_server import open_server
 
         def inspect_launch(argv, **kwargs):
-            self.assertEqual(argv[1:4], ["-c", 'windows.sandbox="unelevated"', "app-server"])
+            self.assertEqual(argv[1:], ["-c", 'windows.sandbox="unelevated"', "app-server", "--listen", "stdio://"])
             raise RuntimeError("launch inspected")
 
         with self.assertRaisesRegex(RuntimeError, "launch inspected"):
@@ -199,7 +199,7 @@ class NativeCodexAppEditTests(unittest.IsolatedAsyncioTestCase):
 
     async def _resume(self, cli, home, isolated, thread_id, first, second):
         env = dict(process_environment(), CODEX_HOME=str(home))
-        async with process_stream([str(cli), "app-server", "--stdio"], cwd=home, env=env) as process:
+        async with process_stream([str(cli), "app-server", "--listen", "stdio://"], cwd=home, env=env) as process:
             async def send(payload):
                 process.stdin.write((json.dumps(payload) + "\n").encode())
                 await process.stdin.drain()

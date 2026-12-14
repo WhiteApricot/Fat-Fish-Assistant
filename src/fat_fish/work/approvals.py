@@ -156,9 +156,23 @@ async def preview(service, runtime, pending_actions, row):
     if row["role"] != "owner":
         return
     request = pending_request(row)
-    if request is None:
-        return
     actor, room = await asyncio.to_thread(resolve, runtime, row)
+    if request is None:
+        from .delivery import DeliveryDeferred, send_part
+
+        def still_waiting():
+            saved = service.store.get(row["id"])
+            resolve(runtime, row)
+            return saved is not None and saved["seq"] == row["seq"] and saved["state"] == row["state"]
+
+        task = short_id(row["id"])
+        text = system_text(f"电脑任务 {task} 的请求已过期或不完整，无法作答。请用 /work show {task} 核对状态。")
+        try:
+            await send_part(runtime, actor, room, task_reply(row, actor, room, text),
+                            preview_operation(row["id"], f"invalid:{row['seq']}"), recheck=still_waiting)
+        except DeliveryDeferred as exc:
+            return exc.issue if still_waiting() else None
+        return
     ident, digest, prompt = request
     args = row["id"], ident, digest
     pending_actor = row["principal"], row["account"]

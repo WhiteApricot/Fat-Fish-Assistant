@@ -38,6 +38,5 @@ def system_text(text):
 
 
 def render(text, mode):
-    if isinstance(text, SystemText) and mode == "daily":
-        return text.removeprefix("【系统】")
+    """Preserve explicit system notices in both modes. The router defers ordinary receipts."""
     return text

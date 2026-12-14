@@ -143,6 +143,33 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(sent), 3)
             self.assertEqual(list(sent.values())[-1], image)
 
+    async def test_missing_artifact_gives_one_status_after_transfer_grace_period(self):
+        with TemporaryDirectory() as base:
+            service = WorkService(Path(base), {"worker_id": "pc", "token_sha256": "0" * 64})
+            address = ProviderId("qq", "fixture")
+            actor = Account(address, "456")
+            room = Conversation(address, "123", ChatKind.PRIVATE, actor.subject, "fixture")
+            owner = Admission("principal", Role.OWNER, "open")
+            message = MessageEvent(room, actor, "-702", 1, "/work screenshot primary")
+            requester = Requester.from_admission(owner, message)
+            row, _ = service.store.create(message.event_id, requester, "pc", "screen.capture",
+                                          {"target": "primary"}, dict(platform="qq", instance="fixture",
+                                          bot=room.bot, peer=room.peer, thread=room.thread))
+            task = row["id"]
+            service.store.event(task, "pc", 1, "succeeded", {"result": {"artifact": {"artifact_id": str(uuid4())}}})
+            runtime = SimpleNamespace(send=AsyncMock(return_value=True),
+                                      permissions=SimpleNamespace(conversation=lambda *_: owner))
+            for _ in range(3):
+                self.assertEqual(await deliver(service, runtime, task), "retry")
+                service.store.settle_delivery(service.store.pending_delivery(task), "retry")
+            runtime.send.assert_not_awaited()
+            await deliver(service, runtime, task)
+            runtime.send.assert_awaited_once()
+            notice = runtime.send.await_args.args[2]
+            self.assertTrue(notice.text.startswith("【系统】电脑任务"))
+            self.assertIn("产物还未送到", notice.text)
+            self.assertFalse(notice.media)
+
     async def test_failed_script_sends_one_localized_notice_and_keeps_log_delivery(self):
         with TemporaryDirectory() as base:
             root = Path(base)
@@ -325,14 +352,22 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
                         send=record, permissions=SimpleNamespace(conversation=lambda *_: owner),
                         outbound_state=lambda _room, operation: "submitted" if operation in operations else None,
                     )
-                    persona = AsyncMock(return_value="这次没接上。可以核对应用里的原会话。")
+                    fallback = natural and code == "native_session_resume_failed"
+                    persona = AsyncMock(return_value="【系统】" if fallback else "这次没接上。可以核对应用里的原会话。")
                     await deliver(service, runtime, row["id"], render_agent=persona)
                     await deliver(service, runtime, row["id"], render_agent=persona)
                     status, *parts = operations.values()
                     self.assertEqual(status.reply_to, native_id)
                     self.assertIn(reason, status.text)
                     self.assertNotIn(code, status.text)
-                    self.assertEqual([part.reply_to for part in parts], [None, None] if natural else [])
+                    self.assertTrue(status.text.startswith("【系统】"))
+                    if fallback:
+                        self.assertEqual(len(parts), 1)
+                        self.assertIn("/work show", parts[0].text)
+                        self.assertNotIn(reason, parts[0].text)
+                        self.assertIsNone(parts[0].reply_to)
+                    else:
+                        self.assertEqual([part.reply_to for part in parts], [None, None] if natural else [])
                     self.assertEqual(persona.await_count, 1 if natural else 0)
 
     async def test_edit_auto_summary_and_manual_full_patch_are_separate(self):
@@ -395,21 +430,22 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(status.text.startswith("【系统】"))
                     self.assertNotIn("已调整测试条件", status.text)
                     self.assertFalse(summary.text.startswith("【系统】"))
+                    self.assertNotIn("/work fetch", summary.text)
                     details = describe(service.store.get(task), details=True)
                     for text in (summary.text, details):
                         self.assertIn("已调整测试条件。测试条件现为固定时间。", text)
                         for private_detail in ("sha256", "184da303", "并发校验", "diff --git"):
                             self.assertNotIn(private_detail, text)
                     self.assertEqual((), summary.media)
-                    self.assertIn(f"/work fetch {task[:8]}", summary.text)
+                    self.assertIn(f"/work fetch {task[:8]}", status.text)
                     if applied:
-                        self.assertIn("已应用到工作区「fixture」", summary.text)
-                        self.assertNotIn("/work apply", summary.text)
+                        self.assertIn("已应用到工作区「fixture」", status.text)
+                        self.assertNotIn("/work apply", status.text)
                     else:
-                        self.assertIn(f"/work apply {task[:8]}", summary.text)
+                        self.assertIn(f"/work apply {task[:8]}", status.text)
                         if apply_error:
-                            self.assertIn("已生成补丁，未能应用", summary.text)
-                            self.assertIn("原工作区的提交或文件已变化", summary.text)
+                            self.assertIn("已生成补丁，未能应用", status.text)
+                            self.assertIn("原工作区的提交或文件已变化", status.text)
                     missing = await handle(service, runtime, source, owner, ["fetch", task], resend=resend)
                     self.assertIn("产物还未送到", missing)
                     path = service.artifacts.path / f"{task}.{artifact}.bin"

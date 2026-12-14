@@ -264,6 +264,9 @@ class WorkApprovalTests(unittest.IsolatedAsyncioTestCase):
             row = service.store.get(row["id"])
             await preview(service, self.runtime, self.pending, row)
             self.assertIsNone(self.pending.peek(self.actor, self.scope))
+            notice = self.runtime.send.await_args.args[2].text
+            self.assertTrue(notice.startswith("【系统】电脑任务"))
+            self.assertIn("Allow?", notice)
             self.verified = True
             await preview(service, self.runtime, self.pending, row)
             operation, pending = self.pending.consume_latest(self.actor, self.scope)
@@ -277,6 +280,18 @@ class WorkApprovalTests(unittest.IsolatedAsyncioTestCase):
             answer_id = str(uuid4())
             await service.receive(link, frame("task.event", task_id=row["id"], seq=2, state="waiting_input",
                                               result={**result, "request_id": answer_id}))
+            self.runtime.send = AsyncMock(return_value=True)
+            waiting = service.store.get(row["id"])
+            await preview(service, self.runtime, self.pending, waiting)
+            notice = self.runtime.send.await_args.args[2].text
+            self.assertTrue(notice.startswith("【系统】电脑任务"))
+            self.assertIn("Allow?", notice)
+            self.assertIn("/work answer", notice)
+            self.assertIsNone(self.runtime.send.await_args.kwargs["after_submit"])
+            await preview(service, self.runtime, self.pending, {**waiting, "result": "{}"})
+            notice = self.runtime.send.await_args.args[2].text
+            self.assertTrue(notice.startswith("【系统】电脑任务"))
+            self.assertIn("过期或不完整", notice)
             with self.assertRaises(ValueError):
                 await service.control(self.owner, row["id"], "task.answer", request_id=request_id, answer="Answer")
             await handle(service, self.runtime, self.message, self.admission, ["answer", row["id"], "Answer"])
@@ -327,6 +342,8 @@ class WorkApprovalTests(unittest.IsolatedAsyncioTestCase):
             self.runtime.send.side_effect = send
             await preview_patch(service, self.runtime, self.pending, self.message, self.admission, task)
             self.assertIsNone(self.pending.peek(self.actor, self.scope))
+            notice = self.runtime.send.await_args.args[2].text
+            self.assertTrue(notice.startswith("【系统】"))
             self.verified = True
             await preview_patch(service, self.runtime, self.pending, self.message, self.admission, task)
             self.assertEqual(content, Path(shown[-2].media[0].reference).read_bytes())
@@ -441,6 +458,8 @@ class WorkApprovalTests(unittest.IsolatedAsyncioTestCase):
             row = service.store.get(task_id)
             await preview_overwrite(service, self.runtime, self.pending, row)
             self.assertIsNone(self.pending.peek(self.actor, self.scope))
+            notice = self.runtime.send.await_args.args[2].text
+            self.assertTrue(notice.startswith("【系统】"))
             self.verified = True
             await preview_overwrite(service, self.runtime, self.pending, row)
             shown = self.runtime.send.await_args.args[2].text

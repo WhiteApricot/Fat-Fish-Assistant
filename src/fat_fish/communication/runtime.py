@@ -524,11 +524,8 @@ class CommunicationRuntime:
     async def send(self, actor: Account, target: Conversation, message: Outgoing, operation_id, *,
                    proactive=False, recheck=None, after_submit=None):
         identifier(operation_id)
-        from fat_fish.commands.usage_mode import SystemText, read_mode, render
-        if isinstance(message.text, SystemText):
-            from dataclasses import replace
-            mode = await asyncio.to_thread(read_mode, self.mode_directory)
-            message = replace(message, text=render(message.text, mode))
+        # SystemText reaching the transport is an explicit receipt, including
+        # worker questions and approvals. Only the command router may defer it.
         slot = self.connections.get(target.provider)
         if not slot:
             raise LookupError("Unknown communication provider")
