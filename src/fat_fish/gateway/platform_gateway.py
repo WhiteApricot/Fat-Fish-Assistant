@@ -27,7 +27,7 @@ from fat_fish.participation.participation import DEFAULT_COOLDOWN, Participation
 from fat_fish.persona.chat_settings import ChatSettings, feature_enabled
 from fat_fish.commands.usage_mode import MODES, read_mode, set_mode, render as render_notice, system_text
 from fat_fish.persona.persona_settings import effective_notes
-from fat_fish.persona.persona_reply import management_reply, render, reply_segments
+from fat_fish.persona.persona_reply import daily_reply_segments, management_reply, render, reply_segments
 from fat_fish.commands.confirmation import PendingActions
 from fat_fish.commands.agent_tool import ManagementTurn
 from fat_fish.commands.command_help import platform_help
@@ -3234,9 +3234,14 @@ class PlatformGateway:
                     persona_text, notes=notes, previous_notes=event.get_extra("_ffa_persona_notes", ""),
                     fallback=work_fallback,
                 )
-                for segment in ([reply] if daily_natural or event.get_extra("_ffa_management_early_question") else reply_segments(reply)):
+                if preview or event.get_extra("_ffa_management_early_question"):
+                    segments = [reply]
+                else:
+                    segments = daily_reply_segments(reply) if daily_natural else reply_segments(reply)
+                for segment in segments:
                     persona_result = event.plain_result(segment)
-                    await checked_send(persona_result)
+                    if await checked_send(persona_result) is False:
+                        break
             elif (not daily_natural and not submitted and management is not None and management.feedback
                   and not event.get_extra("_ffa_management_feedback_pending") and await asyncio.to_thread(allowed)):
                 await self._send_command_receipt(event, None, management.feedback, management=True)

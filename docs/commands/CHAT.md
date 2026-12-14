@@ -23,7 +23,7 @@
 - 私聊用 `/memory remember 我喜欢无糖咖啡` 记录自己的事实。群管理员可用 `/groupmemory remember 内容` 写入群记忆。
 - `/memory search 咖啡` 查询，再用 `/memory update 编号 喜欢无糖咖啡` 更正本人记录。`/memory status` 查看状态。
 - 本人私聊或本群管理员可用 `/memory on`、`/memory off` 启用或暂停，`/memory delete 编号` 申请永久删除一条，`/memory reset` 申请清空当前范围，两者均需确认。
-- 本群管理员可用 `/groupmemory status`、`/groupmemory on`、`/groupmemory off` 查看或切换本群记忆，用 `/groupmemory search 例会` 查找，再用 `/groupmemory update 记忆键 周四开例会` 或 `/groupmemory delete 记忆键` 修改或删除。`/groupmemory reset` 清空本群共享记忆，需确认。仅加入可信群不会获得群记忆管理权。帮助中列出的 `/groupmemory remember` 目前无法直接写入新记录。
+- 白名单群默认开启群长期记忆。管理员明确关闭后保持关闭，移出白名单则暂停使用。本群管理员可用 `/groupmemory status`、`/groupmemory on`、`/groupmemory off` 查看或切换本群记忆，用 `/groupmemory search 例会` 查找，再用 `/groupmemory update 记忆键 周四开例会` 或 `/groupmemory delete 记忆键` 修改或删除。`/groupmemory reset` 清空本群共享记忆，需确认。仅加入可信群不会获得群记忆管理权。帮助中列出的 `/groupmemory remember` 目前无法直接写入新记录。
 
 ## 安排文字提醒
 

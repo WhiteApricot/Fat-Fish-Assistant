@@ -940,6 +940,11 @@ class IdentityDirectory:
             self._store_undo(db, actor, undo_scope, "whitelist", ["admission", address, snapshot])
             return True
 
+    def room_whitelisted(self, address):
+        """Check the exact provider, bot and group address, independently of trust."""
+        with self.transaction() as db:
+            return db.execute("SELECT 1 FROM rooms WHERE address=?", (address,)).fetchone() is not None
+
     def rooms_for_admin(self, actor, *, provider=None, bot=None):
         with self.transaction() as db:
             if self._lookup(db, actor)[1] < (Role.OWNER if provider else Role.ADMIN):

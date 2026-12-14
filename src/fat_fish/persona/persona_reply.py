@@ -61,6 +61,13 @@ async def request_public_text(context, origin, data, *, instructions):
     return reply if isinstance(reply, str) else None
 
 
+def daily_reply_segments(text):
+    """Match the managed AstrBot chat defaults for nonempty lines and fenced code."""
+    if len(text) > 600:
+        return [text]
+    return [chunk.strip() for chunk in re.findall(r"```[\s\S]*?```|[^\r\n]+", text) if chunk.strip()]
+
+
 def reply_segments(text):
     """Keep each sentence's punctuation and send each nonempty line separately."""
     lines = re.sub(r"([。！？!?]+)[^\S\r\n]*(?=[^\s。！？!?])", r"\1\n", text)

@@ -166,6 +166,7 @@ class GatewayMemory:
                 scope_limit=settings.get("scope_limit", 3), token_budget=settings.get("token_budget", 600),
                 recall_parallel=settings.get("recall_parallel", 10), authorize_source=self.authorize_source,
                 allow_cards=settings.get("content_cards") is True, cutover_at=settings.get("cutover_at"),
+                group_default=self._whitelisted_group,
             )
             self.settings = settings
             await candidate.start()
@@ -210,6 +211,12 @@ class GatewayMemory:
         private = room.kind is ChatKind.PRIVATE
         return Scope("local", self.settings.get("bot_namespace", "ffa"),
                      "private" if private else "group", principal if private else room.storage_key)
+
+    def _whitelisted_group(self, scope):
+        if (scope.kind != "group" or scope.tenant != "local"
+                or scope.bot != self.settings.get("bot_namespace", "ffa")):
+            return False
+        return self.gateway.communication().identities.room_whitelisted(scope.owner)
 
     def public_scope(self, principal):
         return Scope("local", self.settings.get("bot_namespace", "ffa"), "public", principal)

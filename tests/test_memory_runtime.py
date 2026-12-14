@@ -546,6 +546,25 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.runtime.recall("query", (self.scope,), principal="another", purpose="private_chat"), [])
         self.assertEqual(await self.runtime.recall("query", (self.scope,), principal="principal", purpose="group_chat"), [])
 
+    async def test_whitelisted_group_defaults_on_and_respects_explicit_off(self):
+        room = Scope("local", "ffa", "group", "room")
+        other = Scope("local", "ffa", "group", "other")
+        allowed = set()
+        self.runtime.group_default = lambda scope: scope.owner in allowed
+        self.assertFalse(await self.runtime.enabled(room))
+        allowed.add("room")
+        self.assertTrue(await self.runtime.enabled(room))
+        self.assertFalse(await self.runtime.enabled(other))
+        await self.runtime.set_enabled(room, False)
+        allowed.clear()
+        self.assertFalse(await self.runtime.enabled(room))
+        allowed.add("room")
+        self.assertFalse(await self.runtime.enabled(room))
+        await self.runtime.set_enabled(room, True)
+        self.assertTrue(await self.runtime.enabled(room))
+        allowed.clear()
+        self.assertFalse(await self.runtime.enabled(room))
+
     async def test_groups_opt_in_and_untrusted_roles_are_rejected(self):
         group = Scope("tenant", "bot", "group", "group")
         event = SourceEvent("group-event", group, "same words", "principal")

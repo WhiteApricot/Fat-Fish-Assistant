@@ -41,7 +41,7 @@ class DashboardGroupsTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_qq_uses_current_bot_and_bound_owner_and_never_a_cached_grant(self):
         groups = await dashboard_groups(self.bridge)
-        self.assertEqual(groups, ((self.bridge.scope(self.room, "unused"), "QQ 群 123（main）"),))
+        self.assertEqual(groups, ((self.bridge.scope(self.room, "unused"), "QQ 群 123"),))
         for call, user in zip(self.client.call_action.await_args_list, [900, 101], strict=True):
             self.assertEqual(call.args, ("get_group_member_info",))
             self.assertEqual(call.kwargs, dict(group_id=123, user_id=user, self_id=900, no_cache=True))
@@ -49,6 +49,18 @@ class DashboardGroupsTests(unittest.IsolatedAsyncioTestCase):
             self.client.call_action.side_effect = lambda action, **kw: (
                 {} if kw["user_id"] == bad_user else self.member(action, **kw))
             self.assertEqual(await dashboard_groups(self.bridge), ())
+
+    async def test_same_group_label_uses_number_without_exposing_instance(self):
+        address = ProviderId("qq", "feiyu-onebot")
+        other = self.connect(address, "901", "123", NS(get_client=lambda: self.client))
+        # Simulate colliding verified scopes independently of the one-account policy.
+        with patch("fat_fish.memory.dashboard_groups._candidates",
+                   side_effect=[[(self.room, {"101"})], [(other, {"102"})]]):
+            groups = await dashboard_groups(self.bridge)
+        self.assertEqual(groups, (
+            (self.bridge.scope(self.room, "unused"), "QQ 群 123"),
+            (self.bridge.scope(other, "unused"), "QQ 群 123（2）"),
+        ))
 
     async def test_no_owner_binding_disabled_memory_and_wrong_bot_do_not_probe(self):
         self.bridge.runtime.enabled.return_value = False
@@ -129,7 +141,7 @@ class DashboardGroupsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await dashboard_groups(self.bridge), ())
         api.aget.side_effect = [page, response(items=[NS(member_id="ou_owner", member_id_type="open_id")])]
         groups = await dashboard_groups(self.bridge)
-        self.assertEqual(groups, ((self.bridge.scope(room, "unused"), "飞书群 oc_chat（office）"),))
+        self.assertEqual(groups, ((self.bridge.scope(room, "unused"), "飞书群 oc_chat"),))
         request = api.aget.await_args.args[0]
         self.assertEqual((request.chat_id, request.member_id_type, request.page_token), ("oc_chat", "open_id", "next"))
         self.ids.unlink(self.owner, actor)

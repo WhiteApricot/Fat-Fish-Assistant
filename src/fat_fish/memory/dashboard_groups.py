@@ -108,7 +108,7 @@ async def _discover(bridge):
                 if not await check(adapter, room, subjects):
                     return None
                 label = "QQ 群" if qq else "飞书群"
-                return scope, f"{label} {room.peer}（{room.provider.instance}）", adapter
+                return scope, f"{label} {room.peer}", adapter
         except Exception:
             return None
 
@@ -126,7 +126,12 @@ async def _discover(bridge):
     if (await asyncio.to_thread(identities.authorization_revision) != revision
             or bridge.gateway.communication() is not runtime or bridge.runtime is not memory or not memory.ready):
         return ()
-    return tuple((scope, label) for ((scope, label, adapter), (slot, attempt, room, _)), active in zip(verified, enabled)
-                 if active and runtime.connections.get(room.provider) is slot and slot.enabled
-                 and slot.state == "running" and slot.start_attempts == attempt
-                 and slot.provider.bot == room.bot and slot.provider.context.platform_instance() is adapter)
+    groups = []
+    seen = {}
+    for ((scope, label, adapter), (slot, attempt, room, _)), active in zip(verified, enabled):
+        if (active and runtime.connections.get(room.provider) is slot and slot.enabled
+                and slot.state == "running" and slot.start_attempts == attempt
+                and slot.provider.bot == room.bot and slot.provider.context.platform_instance() is adapter):
+            number = seen[label] = seen.get(label, 0) + 1
+            groups.append((scope, label if number == 1 else f"{label}（{number}）"))
+    return tuple(groups)

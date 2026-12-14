@@ -196,7 +196,7 @@ class MemoryRuntime:
                  recall_timeout=.25, top_k=5,
                  scope_limit=3, token_budget=600, queue_limit=256, recall_parallel=10,
                  authorize_source: Callable[[str, str], bool] | None = None, allow_cards=True,
-                 cutover_at: float | None = None):
+                 cutover_at: float | None = None, group_default: Callable[[Scope], bool] | None = None):
         if min(top_k, scope_limit, token_budget, queue_limit, recall_parallel) < 1 or recall_timeout <= 0:
             raise ValueError("Invalid memory runtime limits")
         if cutover_at is not None and (type(cutover_at) not in (int, float) or not math.isfinite(cutover_at)
@@ -212,6 +212,7 @@ class MemoryRuntime:
         self.recall_parallel = recall_parallel
         self.authorize_source = authorize_source
         self.allow_cards = allow_cards
+        self.group_default = group_default
         self.cutover_at = cutover_at
         self.backend: MemoryBackend | None = None
         self.worker = None
@@ -342,6 +343,8 @@ class MemoryRuntime:
         return receipt
 
     def _submit(self, event, replaces=None, expected_revision=None):
+        if event.scope.kind == "group" and self.group_default and not self._group_enabled(event.scope):
+            return "denied"
         scope = event.scope.namespace
         digest = _key(event.text, event.principal, event.source_kind, event.role, event.source_ref, event.authorization_ref, replaces, vars(event.card) if event.card else None)
         if event.card is None:
@@ -417,8 +420,21 @@ class MemoryRuntime:
     async def enabled(self, scope):
         if self.backend is None:
             return False
+        if scope.kind == "group" and self.group_default is not None:
+            return await asyncio.to_thread(self._group_enabled, scope)
         row = await asyncio.to_thread(self._policy, scope.namespace)
         return scope.kind != "group" if row is None else bool(row["enabled"])
+
+    def _group_enabled(self, scope):
+        if not self.group_default(scope):
+            return False
+        row = self._policy(scope.namespace)
+        if row is None:
+            # A concurrent explicit off must always win over the initial default.
+            with self._db(True) as db:
+                db.execute("INSERT OR IGNORE INTO policy(scope,enabled) VALUES (?,1)", (scope.namespace,))
+                row = db.execute("SELECT enabled FROM policy WHERE scope=?", (scope.namespace,)).fetchone()
+        return bool(row["enabled"])
 
     async def set_enabled(self, scope, enabled):
         await asyncio.to_thread(self._block, scope, None, None, bool(enabled))
@@ -496,6 +512,7 @@ class MemoryRuntime:
 
     def _block(self, target, event_id, memory_id, enabled, expected_revision=None):
         scope = target.namespace
+        default = target.kind != "group" or bool(self.group_default and self.group_default(target))
         with self._db(True) as db:
             if expected_revision is not None and not db.execute(
                     "SELECT 1 FROM policy JOIN publication USING(scope) "
@@ -509,7 +526,7 @@ class MemoryRuntime:
                     return False
                 db.execute("INSERT OR IGNORE INTO tombstone SELECT scope,event FROM job "
                            "WHERE scope=? AND delivery_ref=?", (scope, event_id))
-            db.execute("INSERT OR IGNORE INTO policy(scope,enabled) VALUES (?,?)", (scope, target.kind != "group"))
+            db.execute("INSERT OR IGNORE INTO policy(scope,enabled) VALUES (?,?)", (scope, default))
             db.execute("UPDATE policy SET revision=revision+1,clean=0,retry_at=0,enabled=coalesce(?,enabled) WHERE scope=?",
                        (enabled, scope))
             if enabled is not None:
