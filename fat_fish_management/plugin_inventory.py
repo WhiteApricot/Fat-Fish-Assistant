@@ -43,7 +43,8 @@ def save(instance, records):
     atomic_json(instance / "private/plugin-inventory.json", {"schema": 1, "plugins": records})
 
 
-def fingerprint(directory, *, staged=False):
+def fingerprint(directory, *, staged=False, managed_wheels=False):
+    from fat_fish_management.plugin_wheels import DIRECTORY, NATIVE_SUFFIXES
     files = {}
     seen = set()
     if not directory.is_dir() or directory.is_symlink() or directory.is_junction():
@@ -60,7 +61,9 @@ def fingerprint(directory, *, staged=False):
             continue
         if path.suffix.lower() == ".pyc" and "__pycache__" in relative.parts and not staged:
             continue
-        if not path.is_file() or path.suffix.lower() in {".pyc", ".pyd", ".dll", ".so", ".exe", ".pth"}:
+        suffix = path.suffix.lower()
+        native = (relative.parts[0] == DIRECTORY and suffix in NATIVE_SUFFIXES and (managed_wheels or not staged))
+        if not path.is_file() or (not native and suffix in {".pyc", ".pyd", ".dll", ".so", ".dylib", ".exe", ".pth"}):
             raise ValueError("含预编译文件或特殊文件，需独立环境复核")
         with path.open("rb") as stream:
             files[key] = hashlib.file_digest(stream, "sha256").hexdigest()

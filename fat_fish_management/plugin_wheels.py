@@ -1,13 +1,26 @@
-"""Resolve missing pure Python dependencies without changing the host."""
+"""Resolve compatible wheels into a plugin's private tree without changing the host."""
+import base64
+import csv
 from email.parser import BytesParser
 import hashlib
 import importlib.metadata
 import importlib.util
+from io import BytesIO, TextIOWrapper
 from pathlib import Path
 import sys
+import stat
 from zipfile import ZipFile
 
 DIRECTORY = "_ffa_wheels"
+NATIVE_SUFFIXES = {".pyd", ".dll"} if sys.platform == "win32" else {".so", ".dylib"}
+
+
+def _stdlib(req):
+    # Bare imports such as "re" are sometimes copied into requirements.txt.
+    # Never silently satisfy a versioned distribution or extras with stdlib.
+    if req.name not in sys.stdlib_module_names or req.specifier or req.extras:
+        return False
+    return importlib.util.find_spec(req.name) is not None
 
 
 def resolve(requirements, wheelhouse=None, owned=(), *, download=False):
@@ -28,7 +41,7 @@ def resolve(requirements, wheelhouse=None, owned=(), *, download=False):
     def enabled(req, extras=()):
         return not req.marker or any(req.marker.evaluate({"extra": e}) for e in ("", *extras))
 
-    pending = [r for r in map(parse, requirements) if enabled(r)]
+    pending = [r for r in map(parse, requirements) if enabled(r) and not _stdlib(r)]
     if not pending:
         return {}, {}
     offline = os.getenv("PIP_NO_INDEX", "").lower() not in ("", "false", "0", "no")
@@ -41,7 +54,7 @@ def resolve(requirements, wheelhouse=None, owned=(), *, download=False):
         pending.sort(key=lambda r: canonicalize_name(r.name) in missing)
         if not missing and not any(r.extras for r in pending):
             downloader = None
-    tags = {t for t in sys_tags() if t.platform == "any" and t.abi == "none"}
+    tags = set(sys_tags())
     python = ".".join(map(str, sys.version_info[:3]))
     selected, lock, expanded, metadata, errors = {}, {}, {}, {}, {}
 
@@ -60,19 +73,20 @@ def resolve(requirements, wheelhouse=None, owned=(), *, download=False):
             return max(choices)
         if downloader:
             return downloader.fetch(key, req, tags)
-        raise ValueError(f"缺少 {key} 的兼容纯 Python wheel")
+        raise ValueError(f"缺少 {key} 的本机兼容 wheel")
 
     def locate(key, req):
         if key == "astrbot":
             from fat_fish_management.plugin_compatibility import HOST
             return HOST
+        if key.replace("-", "_") in sys.stdlib_module_names:
+            raise ValueError(f"{key} 是标准库模块，请复核依赖声明")
         try:
             dist = importlib.metadata.distribution(key)
             if DIRECTORY in Path(dist.locate_file("")).parts:
                 raise importlib.metadata.PackageNotFoundError(key)
         except importlib.metadata.PackageNotFoundError:
-            if key.replace("-", "_") in sys.stdlib_module_names:
-                raise ValueError(f"{key} 是标准库模块，请复核依赖声明")
+            pass
         else:
             metadata[key] = dist
             return dist.version
@@ -122,36 +136,101 @@ def resolve(requirements, wheelhouse=None, owned=(), *, download=False):
     return lock, selected
 
 
-def stage(directory, selected, owned):
+def _wheel_record(archive, path, key):
+    """Validate the platform and bind native payloads to the wheel manifest."""
+    from packaging.tags import parse_tag, sys_tags
+    from packaging.utils import parse_wheel_filename
+
+    name, _, _, tags = parse_wheel_filename(path.name)
+    supported = tags.intersection(sys_tags())
+    if name != key or not supported:
+        raise ValueError("wheel 包名或平台不匹配")
+    native = any(t.platform != "any" for t in supported)
+    headers = [i for i in archive.infolist() if i.filename.endswith(".dist-info/WHEEL")]
+    if not native and not headers:
+        # Legacy pure packages without a manifest retain the stricter code scan.
+        return False, None
+    if len(headers) != 1 or headers[0].file_size > 65536:
+        raise ValueError("缺少有效的本机 wheel 标记")
+    info = BytesParser().parsebytes(archive.read(headers[0]))
+    if not any(parse_tag(tag).intersection(supported) for tag in info.get_all("Tag", [])):
+        raise ValueError("wheel 内部平台标记不匹配")
+    record = headers[0].filename.removesuffix("WHEEL") + "RECORD"
+    if record not in archive.namelist() or archive.getinfo(record).file_size > 4 * 1024 * 1024:
+        raise ValueError("本机 wheel 缺少有效的 RECORD")
+    rows = {}
+    with archive.open(record) as stream, TextIOWrapper(stream, encoding="utf8", newline="") as text:
+        for filename, digest, size in csv.reader(text):
+            if filename in rows:
+                raise ValueError("wheel RECORD 文件重名")
+            rows[filename] = (digest, size)
+    return native, rows
+
+
+def stage(directory, selected, owned, *, verified_files=None):
+    from importlib.machinery import EXTENSION_SUFFIXES
     from fat_fish_management.migration_package import portable_name
+    from fat_fish_management.plugin_inventory import PROTECTED
     hashes, modules = {}, set()
-    size = 0
+    size = compressed = 0
+    seen = set()
     for key, path in selected.items():
+        compressed += path.stat().st_size
+        if compressed > 128 * 1024 * 1024:
+            raise ValueError("wheel 超出缓存大小限制")
         data = path.read_bytes()
         hashes[key] = hashlib.sha256(data).hexdigest()
-        from io import BytesIO
         with ZipFile(BytesIO(data)) as archive:
+            native, record = _wheel_record(archive, path, key)
+            current = set()
             for entry in archive.infolist():
+                if stat.S_ISLNK(entry.external_attr >> 16):
+                    raise ValueError("wheel 不能包含链接")
                 if entry.is_dir():
                     continue
                 size += entry.file_size
                 name = portable_name(entry.filename)
                 root = name.split("/", 1)[0]
-                if size > 64 * 1024 * 1024 or root.endswith(".data") or name.endswith(".pth"):
+                suffix = Path(name).suffix.lower()
+                if name.casefold() in seen or len(seen) >= 20000:
+                    raise ValueError("wheel 文件重名或数量过多")
+                seen.add(name.casefold())
+                # Keep man pages and Python CLI sources as inactive package files.
+                # Do not relocate scripts or write to the interpreter's bin/share.
+                ancillary = (record is not None and root.endswith(".data") and (
+                    name.startswith(root + "/data/share/man/")
+                    or name.startswith(root + "/scripts/") and suffix == ".py"))
+                if (size > 256 * 1024 * 1024 or root.endswith(".data") and not ancillary
+                        or suffix in {".pth", ".pyc", ".exe", ".bat", ".cmd"}):
                     raise ValueError("wheel 需要额外安装步骤或超出大小限制")
-                if not root.endswith(".dist-info"):
+                if suffix in {".pyd", ".dll", ".so", ".dylib"} and (not native or suffix not in NATIVE_SUFFIXES):
+                    raise ValueError("原生扩展需要与本机平台匹配的 wheel")
+                # Some meson wheels contain an empty marker named after the archive.
+                if native and name == path.name and not entry.file_size:
+                    continue
+                library = native and root.endswith(".libs") and "/" in name
+                if not root.endswith(".dist-info") and not library and not ancillary:
                     module = root.removesuffix(".py")
-                    if (not module.isidentifier() or module in modules or
-                            (module not in owned and importlib.util.find_spec(module) is not None)):
+                    if "/" not in name and suffix in NATIVE_SUFFIXES:
+                        module = next((root.removesuffix(ext) for ext in EXTENSION_SUFFIXES if root.endswith(ext)), "")
+                    if (not module.isidentifier() or module in modules or module.casefold() in PROTECTED
+                            or module.casefold() in {"fat_fish", "fat_fish_management"}
+                            or module.casefold() in sys.stdlib_module_names
+                            or module not in current and module not in owned and importlib.util.find_spec(module) is not None):
                         raise ValueError(f"wheel 模块名 {module} 与宿主或其他包冲突")
+                    current.add(module)
+                payload = archive.read(entry)
+                if record is not None and not name.endswith(".dist-info/RECORD"):
+                    digest = base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).rstrip(b"=").decode()
+                    if record.get(name) != ("sha256=" + digest, str(len(payload))):
+                        raise ValueError("本机 wheel 文件与 RECORD 摘要不符")
+                    if verified_files is not None:
+                        verified_files.add(DIRECTORY + "/" + name)
                 target = directory / DIRECTORY / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with target.open("xb") as stream:
-                    stream.write(archive.read(entry))
-            for name in archive.namelist():
-                root = name.split("/", 1)[0]
-                if not root.endswith(".dist-info"):
-                    modules.add(root.removesuffix(".py"))
+                    stream.write(payload)
+            modules.update(current)
     return hashes, sorted(modules)
 
 

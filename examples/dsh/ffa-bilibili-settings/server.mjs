@@ -220,6 +220,76 @@ export function healthView(probe, snapshot) {
   ]};
 }
 
+const pluginActions = new Set(["plugin-reviews", "plugin-analyze", "plugin-approve", "plugin-revoke", "plugin-tools-on", "plugin-tools-off"]);
+const reviewsInProgress = new Set();
+
+function reviewTarget(name, digest) {
+  return typeof name === "string" && /^[_\p{ID_Start}][_\p{ID_Continue}]*$/u.test(name)
+    && typeof digest === "string" && /^[a-f0-9]{64}$/.test(digest);
+}
+
+function publicReview(item) {
+  if (!item || !reviewTarget(item.plugin, item.sha256)
+      || !["pending", "approved", "installed"].includes(item.status)
+      || typeof item.analysis !== "string"
+      || !["issues", "permissions", "adaptations"].every(key =>
+        Array.isArray(item[key]) && item[key].every(line => typeof line === "string"))
+      || (item.tools !== undefined && (!Array.isArray(item.tools) || !item.tools.every(name => typeof name === "string" && name.trim())))
+      || (item.owner_tools !== undefined && typeof item.owner_tools !== "boolean")
+      || typeof item.can_analyze !== "boolean"
+      || typeof item.requires_alias_verification !== "boolean"
+      || typeof item.can_approve !== "boolean" || typeof item.can_revoke !== "boolean") {
+    throw new Error("Invalid plugin review");
+  }
+  const {plugin, sha256, status, issues, analysis, permissions, adaptations, can_approve, can_revoke, can_analyze, requires_alias_verification} = item;
+  return {plugin, sha256, status, issues, analysis, permissions, adaptations, can_approve, can_revoke, can_analyze, requires_alias_verification,
+    tools:item.tools ?? [], owner_tools:item.owner_tools ?? false};
+}
+
+// Offline controls use the same local instance as lifecycle actions. Never pass arbitrary CLI options.
+async function pluginAction(dir, body, res) {
+  const {action, values} = body;
+  const listing = action === "plugin-reviews";
+  const verified = action === "plugin-approve" && values[2] === "alias-verified";
+  if (!pluginActions.has(action) || (listing ? values.length !== 0
+      : values.length !== (verified ? 3 : 2) || !reviewTarget(values[0], values[1]))) {
+    return respond(res, 400, {ok:false, error:"插件标识、操作或包摘要无效，请刷新审核列表。"});
+  }
+  const key = JSON.stringify([dir, values[0]]);
+  if (!listing && reviewsInProgress.has(key)) {
+    return respond(res, 409, {ok:false, error:"正在处理此插件，请稍后刷新。"});
+  }
+  if (!listing) reviewsInProgress.add(key);
+  try {
+    const {python, argv} = await hostCommand(dir, action);
+    if (!listing) argv.push("--plugin", values[0], "--sha256", values[1]);
+    if (verified) argv.push("--alias-verified");
+    const {error, stdout} = await new Promise(resolve =>
+      execFile(python, ["-X", "utf8", ...argv],
+        {windowsHide:true, timeout:action === "plugin-analyze" ? 110000 : 30000, maxBuffer:2 * 1024 * 1024},
+        (error, stdout) => resolve({error, stdout})));
+    const result = JSON.parse(stdout);
+    if (result?.ok === false && typeof result.message === "string" && result.message) {
+      return respond(res, 409, {ok:false, error:result.message});
+    }
+    if (error) throw error;
+    if (listing && Array.isArray(result?.reviews)) {
+      return respond(res, 200, {ok:true, reviews:result.reviews.map(publicReview)});
+    }
+    if (listing || result?.ok !== true || typeof result.message !== "string" || !result.message) {
+      throw new Error("Missing receipt");
+    }
+    hostProbe = null;
+    return respond(res, 200, {ok:true, message:result.message});
+  } catch {
+    return respond(res, 503, {ok:false, error:listing
+      ? "读取插件审核列表失败，请检查本机控制入口和肥鱼助手版本。"
+      : "未能确认操作结果，请刷新审核列表核对后再试。"});
+  } finally {
+    if (!listing) reviewsInProgress.delete(key);
+  }
+}
+
 async function hostAction(directory, requestAction, values) {
   const selected = ["start-selected", "restart-selected"].includes(requestAction);
   const action = selected ? requestAction.slice(0, -"-selected".length) : requestAction;
@@ -293,6 +363,9 @@ export default {
           if (!body || Object.keys(body).length !== 3 || typeof body.section !== 'string'
               || typeof body.action !== 'string' || !Array.isArray(body.values)) {
             return respond(res, 400, { ok: false, error: '设置请求无效。' });
+          }
+          if (body.section === "host" && body.action.startsWith("plugin-")) {
+            return await pluginAction(dir, body, res);
           }
           if (body.section === "host" && body.values.length <= 3) {
             try {

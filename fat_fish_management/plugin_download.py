@@ -23,7 +23,7 @@ class Downloader:
     def __init__(self, wheelhouse):
         self.directory = wheelhouse
         self.deadline = time.monotonic() + 120
-        self.remaining = 64 * 1024 * 1024
+        self.remaining = 128 * 1024 * 1024
         self.count = 0
 
     def fetch(self, key, requirement, tags):
@@ -41,7 +41,7 @@ class Downloader:
             command = [
                 sys.executable, "-I", "-m", "pip", "--isolated", "--disable-pip-version-check",
                 "--no-input", "--timeout", "12", "--retries", "1", "download", "--no-deps",
-                "--only-binary=:all:", "--platform", "any", "--abi", "none",
+                "--only-binary=:all:",
                 "--index-url", "https://pypi.org/simple", "--dest", temp, key + str(requirement.specifier),
             ]
             try:
@@ -55,7 +55,7 @@ class Downloader:
                 raise ValueError("pip 下载未完成，可预置本机 wheel") from exc
             if proc.returncode:
                 if b"No matching distribution" in proc.stderr and b"Retrying" not in proc.stderr:
-                    raise ValueError("PyPI 无匹配的纯 Python wheel")
+                    raise ValueError("PyPI 无匹配本机 Python 及平台的 wheel")
                 raise ValueError("pip 下载失败，请检查网络或预置本机 wheel")
             files = list(Path(temp).glob("*.whl"))
             if len(files) != 1 or not files[0].is_file() or files[0].is_symlink():

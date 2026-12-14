@@ -34,7 +34,7 @@ def is_current(event):
     return bool(bound and bound[0] is event and bound[1] is event.get_extra("_ffa_platform_authorize"))
 
 
-def load_grants(path, room):
+def load_grants(path, room, owner_private=False):
     if room.provider.platform not in {"qq", "lark"}:
         return {}
     try:
@@ -46,6 +46,14 @@ def load_grants(path, room):
     if not isinstance(inventory, dict) or inventory.get("schema") != 1 or not isinstance(inventory.get("plugins"), dict):
         return {}
     market = inventory["plugins"]
+    tool_grants = {}
+    if owner_private and room.kind.value == "private" and market:
+        try:
+            data = json.loads(path.with_name("plugin-owner-tools.json").read_bytes())
+            if isinstance(data, dict):
+                tool_grants = data
+        except (OSError, ValueError, RecursionError):
+            pass
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
@@ -64,6 +72,8 @@ def load_grants(path, room):
             return {}
         if name not in plugins and name not in BASELINE and name and name != "*":
             result[name] = {**required, "commands": True, "plugin_sha256": digest}
+            if tool_grants.get(name) == digest and isinstance(receipt.get("tools"), list):
+                result[name]["tools"] = receipt["tools"]
     for name, rows in plugins.items():
         if not name or name == "*" or not isinstance(rows, list):
             continue

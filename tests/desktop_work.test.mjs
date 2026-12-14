@@ -80,3 +80,166 @@ test("service results keep login hints and independently report memory readiness
   }
   assert.equal(lifecycleResult("stop", 0, "DESKTOP_MEMORY:ready").memoryMessage, undefined);
 });
+
+const reviewSources = [new URL("../examples/dsh/ffa-bilibili-settings/", import.meta.url)];
+if (process.env.FFA_TEST_DSH_PLUGIN_URL) reviewSources.push(new URL(process.env.FFA_TEST_DSH_PLUGIN_URL));
+
+for (const [index, folder] of reviewSources.entries()) {
+  const client = readFileSync(new URL("client.js", folder), "utf8");
+  const server = readFileSync(new URL("server.mjs", folder), "utf8");
+  const digest = "8".repeat(64);
+  const item = {plugin:"demo_插件",sha256:digest,status:"pending",analysis:"需核对数据范围",
+    issues:["命令冲突"], permissions:["全局管理员"], adaptations:["hello → demo_hello"],
+    can_approve:true, can_analyze:true, can_revoke:false, requires_alias_verification:true};
+  function handler(execFile) {
+    return runInNewContext(server.slice(server.indexOf("const pluginActions ="),server.indexOf("async function hostAction("))
+      + ";pluginAction", {
+      execFile, hostProbe:null, hostCommand:async (_,action)=>({python:"python",argv:["controls",action]}),
+      respond:(_,code,payload)=>({code,...payload}),
+    });
+  }
+
+  test("DSH review controls pin CLI arguments and keep local data private " + index, async () => {
+    const calls = [];
+    let output = {reviews:[{...item, private_path:"hidden"}]};
+    const dispatch = handler((python,argv,options,done)=>{
+      calls.push({python,argv:[...argv],options});
+      done(null,JSON.stringify(output));
+    });
+    const call = (action,values=[])=>dispatch("instance",{action,values});
+    const data = await call("plugin-reviews");
+    assert.equal(data.code,200);
+    assert.equal(data.reviews[0].private_path,undefined);
+    assert.equal(data.reviews[0].tools.length,0);
+    assert.equal(data.reviews[0].owner_tools,false);
+    assert.deepEqual(calls[0].argv,["-X","utf8","controls","plugin-reviews"]);
+    for (const [action,values] of [
+      ["plugin-reviews",["extra"]],["plugin-approve",["--instance",digest]],
+      ["plugin-revoke",[item.plugin,digest,"alias-verified"]],["plugin-approve",[item.plugin,"wrong"]],
+      ["plugin-analyze",["../folder",digest]],["plugin-install",[item.plugin,digest]],
+    ]) assert.equal((await call(action,values)).code,400);
+    assert.equal(calls.length,1);
+    output={ok:true,message:"已完成"};
+    for (const action of ["plugin-analyze","plugin-approve","plugin-revoke","plugin-tools-on","plugin-tools-off"]) {
+      const response=await call(action,[item.plugin,digest]);
+      assert.equal(response.message,"已完成");
+      assert.deepEqual(calls.at(-1).argv.slice(3),[action,"--plugin",item.plugin,"--sha256",digest]);
+      assert.equal(calls.at(-1).options.windowsHide,true);
+      if (action==="plugin-analyze") assert.ok(calls.at(-1).options.timeout>90000);
+    }
+    await call("plugin-approve",[item.plugin,digest,"alias-verified"]);
+    assert.equal(calls.at(-1).argv.at(-1),"--alias-verified");
+    output={ok:false,message:"请先关闭核心"};
+    assert.equal((await call("plugin-revoke",[item.plugin,digest])).error,"请先关闭核心");
+    output={reviews:[{...item,status:"installed",tools:["weather"],owner_tools:true}]};
+    const installed=(await call("plugin-reviews")).reviews[0];
+    assert.deepEqual([...installed.tools],["weather"]);
+    assert.equal(installed.owner_tools,true);
+    for (const invalid of [{tools:[false]},{tools:"weather"},{owner_tools:"false"}]) {
+      output={reviews:[{...item,...invalid}]};
+      assert.equal((await call("plugin-reviews")).code,503);
+    }
+    output={reviews:[{...item,can_approve:"true"}]};
+    assert.equal((await call("plugin-reviews")).code,503);
+  });
+
+  test("DSH plugin UI separates analysis, verified approval and revocation " + index, async () => {
+    const calls=[], state=[];
+    let cursor=0, row=item, denied=false;
+    const older = {...item,sha256:"1".repeat(64),status:"installed",can_analyze:false,can_approve:false,
+      can_revoke:true,requires_alias_verification:false,analysis:"旧包分析",issues:[],adaptations:[]};
+    const renderPanel = runInNewContext(client.slice(client.indexOf("function PluginReviews("),client.indexOf("function ChatPanel("))
+      + ";PluginReviews", {
+      h, Card:"card", endpoint:"settings", useEffect(){}, useRef:()=>({current:false}),
+      useState(initial) {
+        const i=cursor++;
+        if (!(i in state)) state[i]=initial;
+        return [state[i],v=>{state[i]=v;}];
+      },
+      async api(url,body) {
+        calls.push(JSON.parse(JSON.stringify(body)));
+        if (denied) throw new Error("包已变化");
+        if (body.action==="plugin-reviews") {
+          return {reviews:row.status==="installed"?[row]:[row,older]};
+        }
+        return {message:"已完成"};
+      },
+    });
+    function draw() {
+      cursor=0;
+      const tree=renderPanel({});
+      const nodes=[];
+      function visit(node) {
+        if (!node?.tag) return;
+        nodes.push(node);
+        for (const child of node.children) visit(child);
+      }
+      visit(tree);
+      return {tree, nodes, button:label=>nodes.find(n=>n.tag==="button"&&n.children[0]===label)?.props};
+    }
+    const refresh=()=>draw().tree.props.action.props.onClick();
+    await refresh();
+    assert.deepEqual(calls,[{section:"host",action:"plugin-reviews",values:[]}]);
+    for (const detail of [item.analysis,item.issues[0],item.permissions[0],item.adaptations[0],digest])
+      assert.ok(draw().nodes.some(n=>n.children.includes(detail)));
+    const cards=draw().nodes.filter(n=>n.tag==="details");
+    assert.deepEqual(cards.map(n=>n.props.key),[item.plugin+digest,item.plugin+older.sha256]);
+    assert.deepEqual(cards.map(n=>n.props.open),[true,false]);
+    assert.equal(draw().nodes.filter(n=>n.tag==="input").length,1);
+    assert.ok(draw().nodes.some(n=>n.children.includes(older.analysis)));
+    assert.equal(draw().button("批准此插件包").disabled,true);
+    assert.equal(draw().button("撤销批准"),undefined);
+    await draw().button("用 DSH 分析").onClick();
+    assert.deepEqual(calls.at(-2),{section:"host",action:"plugin-analyze",values:[item.plugin,digest]});
+    await draw().button("撤销并隔离插件").onClick();
+    assert.deepEqual(calls.at(-2),{section:"host",action:"plugin-revoke",values:[item.plugin,older.sha256]});
+    draw().nodes.find(n=>n.tag==="input").props.onChange({target:{checked:true}});
+    assert.equal(draw().button("批准此插件包").disabled,false);
+    row={...item,status:"approved",can_approve:false,can_revoke:true};
+    await draw().button("批准此插件包").onClick();
+    assert.deepEqual(calls.at(-2),{section:"host",action:"plugin-approve",values:[item.plugin,digest,"alias-verified"]});
+    assert.equal(draw().button("批准此插件包"),undefined);
+    assert.ok(draw().button("撤销并隔离插件"));
+    await draw().button("撤销批准").onClick();
+    assert.deepEqual(calls.at(-2).values,[item.plugin,digest]);
+    row={...item,requires_alias_verification:false,adaptations:[]};
+    await refresh();
+    await draw().button("批准此插件包").onClick();
+    assert.deepEqual(calls.at(-2).values,[item.plugin,digest]);
+    row={...row,status:"installed",can_analyze:false,can_approve:false,can_revoke:true};
+    await refresh();
+    assert.equal(draw().button("用 DSH 分析"),undefined);
+    const enable="仅主人私聊启用这些工具", revoke="撤回工具权限";
+    assert.equal(draw().button(enable),undefined);
+    row={...row,tools:["weather","calendar"],owner_tools:false,status:"pending"};
+    await refresh();
+    assert.equal(draw().button(enable),undefined);
+    row={...row,status:"installed"};
+    await refresh();
+    for (const tool of row.tools) assert.ok(draw().nodes.some(n=>n.children.includes(tool)));
+    assert.equal(draw().button(enable).disabled,true);
+    const before=calls.length;
+    await draw().button(enable).onClick();
+    assert.equal(calls.length,before);
+    const consent=()=>draw().nodes.find(n=>n.tag==="input").props.onChange({target:{checked:true}});
+    consent();
+    assert.equal(draw().button(enable).disabled,false);
+    await refresh();
+    assert.equal(draw().button(enable).disabled,true);
+    consent();
+    row={...row,owner_tools:true};
+    await draw().button(enable).onClick();
+    assert.deepEqual(calls.at(-2),{section:"host",action:"plugin-tools-on",values:[item.plugin,digest]});
+    assert.equal(draw().button(enable),undefined);
+    assert.equal(draw().button(revoke).disabled,false);
+    row={...row,owner_tools:false};
+    await draw().button(revoke).onClick();
+    assert.deepEqual(calls.at(-2),{section:"host",action:"plugin-tools-off",values:[item.plugin,digest]});
+    assert.equal(draw().button(enable).disabled,true);
+    denied=true;
+    await draw().button("撤销并隔离插件").onClick();
+    assert.equal(calls.at(-1).action,"plugin-revoke");
+    assert.ok(draw().nodes.some(n=>n.props?.role==="alert"&&n.children[0]==="包已变化"));
+    assert.equal(draw().button("撤销并隔离插件"),undefined);
+  });
+}

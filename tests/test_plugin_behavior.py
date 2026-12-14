@@ -29,6 +29,38 @@ class PluginBehavior(unittest.TestCase):
                     {"file": "main.py", "line": 2, "capability": symbol.split(".")[-1]}
                 ])
 
+    def test_immediate_await_is_not_a_detached_task(self):
+        self.assertEqual(self.inspect("async def f(): await asyncio.create_task(work())"), [])
+        self.assertTrue(self.inspect("async def f(): asyncio.create_task(work())"))
+        with self.assertRaises(ValueError):
+            self.inspect("async def f(): await asyncio.create_task(eval(text))")
+
+    def test_local_registry_names(self):
+        self.assertEqual(self.inspect("def build():\n llm_tools = [x]\n llm_tools.append(y)"), [])
+        for code in ("llm_tools.append(x)", "llm_tools = []", "def f(): global llm_tools; llm_tools = []",
+                     "def f(): self.llm_tools = []", "def f(): llm_tools[0] = []"):
+            with self.assertRaises(ValueError):
+                self.inspect(code)
+
+    def test_history_and_local_calls_require_review(self):
+        for expr in ("bot.call_action('get_group_msg_history')", "asyncio.get_running_loop().create_task(x)"):
+            self.assertTrue(self.inspect(expr))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "metadata.yaml").write_text("name: fixture_plugin\nversion: 1")
+            (root / "helper.py").write_text("def send_message(): pass\nclass Local:\n def set_provider(self): pass")
+            main = root / "main.py"
+            main.write_text("from . import helper\nhelper.send_message()")
+            self.assertEqual(inspect_package(root)["review"][0]["capability"], "local_send_message")
+            main.write_text("from .helper import Local\nself.provider = Local()\nself.provider.set_provider()")
+            self.assertEqual(inspect_package(root)["review"][0]["capability"], "local_set_provider")
+            for code in ("from . import unknown\nunknown.send_message()",
+                         "from . import helper\nhelper = bot\nhelper.send_message()",
+                         "from . import helper\nhelper.send_private_msg()"):
+                main.write_text(code)
+                with self.assertRaises(ValueError):
+                    inspect_package(root)
+
     def test_import_fallback(self):
         self.assertEqual(self.inspect(IMPORT + "star_handlers_registry = None"), [])
 

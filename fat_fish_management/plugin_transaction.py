@@ -105,6 +105,8 @@ def complete(instance, change):
         records[name] = row
     else:
         records.pop(name, None)
+    from fat_fish_management.plugin_review import clear_tools
+    clear_tools(instance, name)
     save(instance, records)
     (instance / "private/plugin-journal.json").unlink()
 
@@ -255,6 +257,8 @@ def quarantine(instance, name):
     records = inventory(instance)
     if name not in records or (instance / "private/plugin-journal.json").exists():
         raise ValueError("插件不在收据中或存在中断事务")
+    from fat_fish_management.plugin_review import clear_tools
+    clear_tools(instance, name)
     target = instance / "data/plugins" / name
     backup = instance / (".plugin-quarantine-" + secrets.token_hex(12))
     backup.mkdir()

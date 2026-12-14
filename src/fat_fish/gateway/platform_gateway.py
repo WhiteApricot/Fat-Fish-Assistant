@@ -2677,12 +2677,13 @@ class PlatformGateway:
 
         from fat_fish.permissions.native_plugins import active_plugins, load_grants
         grant_path = self.path.with_name("ffa-native-plugins.json")
-        original_grants = await asyncio.to_thread(load_grants, grant_path, message.conversation)
+        private_owner = admission.role == Role.OWNER and message.conversation.kind is ChatKind.PRIVATE
+        original_grants = await asyncio.to_thread(load_grants, grant_path, message.conversation, private_owner)
         active = await active_plugins(self.context, event, original_grants)
         event.set_extra("_ffa_native_selected", frozenset(active))
 
         def unchanged():
-            return not original_grants or load_grants(grant_path, message.conversation) == original_grants
+            return not original_grants or load_grants(grant_path, message.conversation, private_owner) == original_grants
 
         def allowed():
             current = runtime.authorize(message)

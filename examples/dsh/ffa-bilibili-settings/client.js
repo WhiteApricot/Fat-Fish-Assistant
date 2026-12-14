@@ -110,6 +110,7 @@ window.__ModuleLoader__.load({
       ".fb-policy-list{list-style:none;margin:16px 0 0;padding:0;border:1px solid var(--fb-line);border-radius:9px;overflow:hidden}.fb-policy-entry{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px}.fb-policy-entry+.fb-policy-entry{border-top:1px solid var(--fb-line)}.fb-policy-entry strong{display:block;font-size:14px;line-height:1.45;overflow-wrap:anywhere}.fb-policy-entry small{display:block;color:var(--fb-muted);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.fb-policy-entry>div{min-width:0}.fb-service-status{margin-top:12px!important;color:var(--fb-muted);font-size:13px}",
       ".fb-authorization{margin-top:18px;padding-top:16px;border-top:1px solid var(--fb-line)}.fb-authorization>.fb-field{width:min(100%,16rem)}.fb-authorization .fb-fields{margin-top:14px}.fb-clock-note{margin-left:4px;font-weight:400;color:var(--fb-muted)}",
       ".fb-health{margin-block:18px 24px}.fb-stack>.fb-health{margin-block-start:0}.fb-platform-picker{display:flex;flex-wrap:wrap;gap:10px 18px;border:0;padding:0;margin:16px 0 0}.fb-platform-picker legend{margin-bottom:8px;color:var(--fb-muted)}.fb-platform-picker label{display:inline-flex;align-items:center;gap:6px}.fb-platform-picker input{accent-color:var(--fb-primary)}.fb-health-list{list-style:none;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));gap:8px 16px;margin:12px 0 0;padding:0}.fb-health-entry{min-width:0;border-top:1px solid var(--fb-line);padding:9px 0 3px}.fb-health-heading{display:flex;justify-content:space-between;gap:8px;align-items:baseline}.fb-health-name{font-size:14px;overflow-wrap:anywhere}.fb-health-entry .fb-muted{margin-top:3px;overflow-wrap:anywhere}.fb-health-badge{flex:none;padding:1px 7px;border-radius:6px;font-size:12px;border:1px solid var(--fb-line)}.fb-health-badge[data-state=ready]{background:color-mix(in srgb,#2f9467 15%,transparent)}.fb-health-badge[data-state=unavailable],.fb-health-badge[data-state=offline]{background:color-mix(in srgb,#c35454 17%,transparent)}.fb-health-badge[data-state=starting],.fb-health-badge[data-state=degraded]{background:color-mix(in srgb,#bd851d 17%,transparent)}.fb-health-time{margin-top:12px!important}",
+      ".fb-review{margin-top:14px;padding-top:12px;border-top:1px solid var(--fb-line);overflow-wrap:anywhere}.fb-review summary{cursor:pointer;font-weight:650}.fb-review-block{margin:12px 0;white-space:pre-line}.fb-review-block ul{margin:4px 0}.fb-review-check{display:flex;gap:8px;align-items:center;margin-top:12px}",
       "@media(max-width:430px){.fb-card{padding:12px}.fb-tab{padding:7px 8px}.fb-fields{gap:10px}.fb-clock{grid-template-columns:3.6rem auto 3.6rem;gap:5px}}",
     ].join("");
 
@@ -390,6 +391,99 @@ window.__ModuleLoader__.load({
             flag=>submit("chat",flag?"effects-on":"effects-off",name?[name]:[])))),
         work.effects[0]?.enabled===false?h("p",{className:"fb-muted"},"总开关已关闭，分项设置保留。"):null);
     }
+    function PluginReviews({latest, operating}) {
+      const [reviews,setReviews]=useState(null);
+      const [active,setActive]=useState("");
+      const [error,setError]=useState("");
+      const [receipt,setReceipt]=useState("");
+      const [verified,setVerified]=useState({});
+      const [toolConsent,setToolConsent]=useState({});
+      const lock=useRef(false);
+      const busy=!!active;
+      async function run(action="plugin-reviews", item=null) {
+        if (lock.current) return;
+        const values=item ? [item.plugin,item.sha256] : [];
+        if (action==="plugin-tools-on" && !toolConsent[item.plugin+item.sha256]) return;
+        if (action==="plugin-approve" && item.requires_alias_verification) {
+          if (!verified[item.plugin+item.sha256]) return;
+          values.push("alias-verified");
+        }
+        lock.current=true;
+        setActive(action); setError(""); setReceipt(""); setVerified({}); setToolConsent({});
+        try {
+          if (item) {
+            const result=await api(endpoint,{section:"host",action,values},action==="plugin-analyze"?115000:35000);
+            setReceipt(result.message);
+          }
+          const data=await api(endpoint,{section:"host",action:"plugin-reviews",values:[]},35000);
+          if (!Array.isArray(data.reviews)) throw new Error("审核列表不可用，请更新本机设置插件。");
+          setReviews(data.reviews);
+        } catch (err) {
+          setReviews(null);
+          setError(err.message);
+        } finally {
+          lock.current=false;
+          setActive("");
+        }
+      }
+      useEffect(()=>{void run();},[latest?.sha256]);
+      function lines(title,items,empty) {
+        return h("div",{className:"fb-review-block"},h("strong",null,title),
+          items.length?h("ul",{className:"fb-list"},...items.map((line,index)=>h("li",{key:index},line))):
+            h("p",{className:"fb-muted"},empty));
+      }
+      const states={pending:"待审核",approved:"已批准",installed:"已安装"};
+      return h(Card,{title:"市场插件审核",hint:"批准仅适用于列出的插件包。普通命令限全局管理员使用，审核不会扩大其他权限。",
+        action:h("button",{type:"button",className:"fb-btn",disabled:busy,onClick:()=>run()},"刷新审核列表")},
+        busy?h("p",{className:"fb-note",role:"status"},active==="plugin-analyze"?
+          "DSH 正在分析，请等待约 90 秒。":active==="plugin-reviews"?"正在读取审核列表…":"正在提交并核对审核结果…"):null,
+        receipt?h("p",{className:"fb-note",role:"status"},receipt):null,
+        error?h("p",{className:"fb-note",role:"alert"},error):null,
+        reviews?.length===0?h("p",{className:"fb-muted"},"暂无需要审核的插件。"):null,
+        ...(reviews||[]).map(item=>{
+          const {plugin,sha256,status,can_approve,can_revoke,requires_alias_verification:aliases}=item;
+          const allow=!busy&&!operating;
+          const tools=status==="installed"&&Array.isArray(item.tools)?item.tools:[];
+          const enabled=item.owner_tools===true;
+          const confirmed=!!toolConsent[plugin+sha256];
+          return h("details",{key:plugin+sha256,className:"fb-review",open:status==="pending"},
+            h("summary",null,h("bdi",null,plugin)," · ",states[status]),
+            h("p",{className:"fb-muted"},"SHA-256 ",h("code",null,sha256)),
+            lines("发现的问题",item.issues,"未报告问题。"),
+            h("div",{className:"fb-review-block"},h("strong",null,"分析结论（仅供参考）"),
+              h("p",null,item.analysis||"暂无分析结论。")),
+            lines("权限范围",item.permissions,"未列出额外权限。"),
+            lines("适配方案",item.adaptations,"无需额外适配。"),
+            item.can_analyze?h("p",{className:"fb-muted"},
+              "点击分析后，DSH 仅接收能力名、数量、别名冲突数量和规则检查项。不会发送插件名、源码、配置或用户消息。"):null,
+            tools.length?h("div",{className:"fb-review-block"},
+              lines("插件声明的工具",tools,""),
+              h("p",{className:"fb-muted"},enabled?"已启用，仅主人私聊可用。撤回无需停机。":"工具权限已关闭。启用无需停机。"),
+              enabled?null:h("label",{className:"fb-review-check"},
+                h("input",{type:"checkbox",disabled:!allow,checked:confirmed,
+                  onChange:e=>setToolConsent({...toolConsent,[plugin+sha256]:e.target.checked})}),
+                "我了解这些工具会执行第三方插件代码，可能接收私聊中的敏感参数，同意授权全部列出的工具。"),
+              h("button",{type:"button",className:"fb-btn",disabled:!allow||(!enabled&&!confirmed),
+                onClick:()=>run(enabled?"plugin-tools-off":"plugin-tools-on",item)},
+                enabled?"撤回工具权限":"仅主人私聊启用这些工具")):null,
+            status==="installed"&&can_revoke?h("p",{className:"fb-note"},
+              "先在上方关闭核心。撤销会隔离已安装的插件并保留插件数据，完成后可重新启动核心。"):null,
+            status!=="installed"?h("p",{className:"fb-muted"},
+              "批准后请回到 AstrBot 市场，重新安装相同摘要的插件包。"):null,
+            aliases&&can_approve?h("label",{className:"fb-review-check"},
+              h("input",{type:"checkbox",disabled:!allow,checked:!!verified[plugin+sha256],
+                onChange:e=>setVerified({...verified,[plugin+sha256]:e.target.checked})}),
+              "已复现命令冲突且原生设置无解，隔离和组合验证通过，权限未扩大"):null,
+            h("div",{className:"fb-actions"},
+              item.can_analyze?h("button",{type:"button",className:"fb-btn",disabled:!allow,
+                onClick:()=>run("plugin-analyze",item)},"用 DSH 分析"):null,
+              can_approve?h("button",{type:"button",className:"fb-btn fb-primary",
+                disabled:!allow||(aliases&&!verified[plugin+sha256]),onClick:()=>run("plugin-approve",item)},"批准此插件包"):null,
+              can_revoke?h("button",{type:"button",className:"fb-btn",disabled:!allow,
+                onClick:()=>run("plugin-revoke",item)},status==="installed"?"撤销并隔离插件":"撤销批准"):null));
+        }));
+    }
+
     function ChatPanel({values,busy,submit,host,lifecycle,usageMode,pluginReview,ownerReady,qqReady,snowOffline,snowReady,platforms}) {
       const [selected,setSelected]=useState(null);
       const configured=platforms?.configured || [];
@@ -411,11 +505,6 @@ window.__ModuleLoader__.load({
               values?.chat?(ownerReady?"肥鱼助手已运行，主人私聊可用。":"肥鱼助手已运行，正在等待主人私聊。"):
               "肥鱼助手尚未就绪或已关闭。"),
           lifecycle?.memoryMessage ? h("p",{className:"fb-muted",role:"status"},lifecycle.memoryMessage) : null,
-          pluginReview ? h("details",null,
-            h("summary",null,"最近一次插件复核请求 · "+pluginReview.plugin),
-            h("p",null,"包摘要 "+pluginReview.sha256),
-            h("p",null,"需复核的调用 "+(pluginReview.checks.join("、")||"无")+"。命令别名提案 "+pluginReview.aliases+" 项。"),
-            h("p",null,"请在本机用 plugin-inspect 核对包摘要和调用位置。先验证原生设置，仍有冲突时再检查别名提案。复核不会自动安装或授权。")) : null,
           h("fieldset",{className:"fb-platform-picker",disabled:operating||!platforms},
             h("legend",null,"随肥鱼助手启动的平台"),
             ...launchPlatforms.map(([key,title])=>h("label",{key},h("input",{type:"checkbox",
@@ -434,6 +523,7 @@ window.__ModuleLoader__.load({
             ...[["snowluma-start","后台启动 SnowLuma"],["astrbot","打开 AstrBot 设置"],["snowluma","打开 SnowLuma 设置"]]
               .map(([action,title])=>h("button",{key:action,type:"button",className:"fb-btn",disabled:operating,
                 onClick:()=>host(action)},title)))),
+        h(PluginReviews,{latest:pluginReview,operating}),
         h(WorkPanel,{work:state?.work,busy,submit}),
         h(PlatformAccess,{state,busy,submit}),
         !state?h("p",{className:"fb-note"},"更新肥鱼助手后，可在这里修改全局聊天设置。"):null,

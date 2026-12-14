@@ -172,12 +172,15 @@ def enroll_snowluma(instance, port):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("mode-daily", "mode-developer", "start", "restart", "stop", "astrbot", "snowluma", "snowluma-credential", "snowluma-start", "health"))
+    parser.add_argument("action", choices=("plugin-tools-on", "plugin-tools-off", "plugin-reviews", "plugin-analyze", "plugin-approve", "plugin-revoke", "mode-daily", "mode-developer", "start", "restart", "stop", "astrbot", "snowluma", "snowluma-credential", "snowluma-start", "health"))
     parser.add_argument("--instance", required=True, type=Path)
     parser.add_argument("--snowluma-port", type=int, default=5099)
     parser.add_argument("--snowluma-root", type=Path)
     parser.add_argument("--select-platforms", action="store_true")
     parser.add_argument("--platform", action="append", default=[], choices=("qq", "lark", "bilibili"))
+    parser.add_argument("--plugin")
+    parser.add_argument("--sha256")
+    parser.add_argument("--alias-verified", action="store_true")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     sys.path[:0] = [str(root), str(root / "src")]
@@ -187,6 +190,15 @@ def main():
 
     instance = args.instance.resolve(strict=True)
     require_verified_instance(instance)
+    if args.action.startswith("plugin-"):
+        from fat_fish_management.plugin_review import action
+        try:
+            payload = action(instance, args.action, args.plugin, args.sha256, args.alias_verified)
+        except Exception:
+            payload = {"ok": False, "message": "复核未完成，请检查运行状态、版本摘要和核验记录。"
+                       if args.action != "plugin-analyze" else "DSH 分析未完成，请检查模型服务和当前提案。"}
+        print(json.dumps(payload))
+        return
     if args.action in {"mode-daily", "mode-developer"}:
         from fat_fish.commands.usage_mode import set_mode
         set_mode(instance / "private", args.action.split("-", 1)[1])

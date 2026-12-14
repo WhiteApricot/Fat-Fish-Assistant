@@ -1,0 +1,107 @@
+"""Review decisions bind to the actual package and never execute its code."""
+import test_market_transaction as fixtures
+from unittest.mock import AsyncMock, patch
+import unittest
+
+from fat_fish_management import plugin_review as review, plugin_transaction as market
+
+
+class DesktopReview(unittest.TestCase):
+    def setUp(self):
+        fixture = fixtures.Market()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        self.root = fixture.root
+        self.code = fixture.code
+        self.package = fixture.package
+
+    def request(self, command=False):
+        self.code.write_text("@filter.command('same')\ndef f(): pass" if command else
+                             "asyncio.create_task(work())\nraise AssertionError('must never run')")
+        row = market.inspect_package(self.package, installed={"other": {"routes": [], "commands": ["same"]}})
+        with self.assertRaises(ValueError):
+            market.plugin_overlay.request_review(self.root, row)
+        return row
+
+    def test_analysis_is_advisory_and_redacted(self):
+        row = self.request()
+        worker = AsyncMock()
+        worker._complete.return_value = "检查任务是否可以停止"
+        with patch("fat_fish.external_platform.dsh_launcher.configured_dsh", return_value=worker):
+            review.action(self.root, "plugin-analyze", "demo", row["sha256"])
+        prompt = worker._complete.await_args.args[1]
+        self.assertIn("create_task", prompt)
+        for forbidden in ("demo", "must never run", "main.py", str(self.root)):
+            self.assertNotIn(forbidden, prompt)
+        item, = review.reviews(self.root)
+        self.assertEqual(item["analysis"], worker._complete.return_value)
+        self.assertEqual(item["status"], "pending")
+        with self.assertRaises(ValueError):
+            market.plugin_overlay.require_review(self.root, row)
+
+    def test_release_digest_and_package_change(self):
+        row = self.request()
+        with self.assertRaises(ValueError):
+            review.action(self.root, "plugin-approve", "demo", "f" * 64)
+        second = self.request(True)
+        with self.assertRaises(ValueError):
+            review.action(self.root, "plugin-approve", "demo", row["sha256"])
+        (self.root / "release/payload-manifest.json").write_text("[1]")
+        self.assertEqual(review.reviews(self.root), [])
+        with self.assertRaises(ValueError):
+            review.action(self.root, "plugin-approve", "demo", second["sha256"], True)
+
+    def test_owner_tools_are_explicit_and_bound_to_version_and_private_chat(self):
+        from fat_fish.permissions.native_plugins import load_grants
+        from fat_fish.communication.model import Conversation, ChatKind, ProviderId
+
+        self.code.write_text("@llm_tool(name='forecast')\ndef forecast(): pass")
+        row = market.inspect_package(self.package)
+        self.assertEqual(row["tools"], ["forecast"])
+        market.save(self.root, {"demo": row})
+        path = self.root / "private/ffa-native-plugins.json"
+        qq = ProviderId("qq", "test")
+        room = Conversation(qq, "bot", ChatKind.PRIVATE, "31", "31")
+        group = Conversation(qq, "bot", ChatKind.GROUP, "7", "7")
+        self.assertNotIn("tools", load_grants(path, room, True)["demo"])
+        with self.assertRaises(ValueError):
+            review.action(self.root, "plugin-tools-on", "demo", "0" * 64)
+        review.action(self.root, "plugin-tools-on", "demo", row["sha256"])
+        self.assertTrue(review.reviews(self.root)[0]["owner_tools"])
+        self.assertEqual(load_grants(path, room, True)["demo"]["tools"], ["forecast"])
+        self.assertNotIn("tools", load_grants(path, room)["demo"])
+        self.assertNotIn("tools", load_grants(path, group, True)["demo"])
+        market.save(self.root, {"demo": dict(row, sha256="0"*64)})
+        self.assertNotIn("tools", load_grants(path, room, True)["demo"])
+        market.save(self.root, {"demo": row})
+        review.action(self.root, "plugin-tools-off", "demo", row["sha256"])
+        self.assertNotIn("tools", load_grants(path, room, True)["demo"])
+
+    def test_alias_and_revoke(self):
+        row = self.request(True)
+        digest = row["sha256"]
+        item, = review.reviews(self.root)
+        self.assertEqual(item["adaptations"], ["same → demo_same"])
+        with self.assertRaises(ValueError):
+            review.action(self.root, "plugin-approve", "demo", digest)
+        review.action(self.root, "plugin-approve", "demo", digest, True)
+        market.plugin_overlay.require_review(self.root, row)
+        self.assertEqual(review.reviews(self.root)[0]["status"], "approved")
+        review.action(self.root, "plugin-revoke", "demo", digest)
+        self.assertEqual(review.reviews(self.root), [])
+        with self.assertRaises(ValueError):
+            market.plugin_overlay.require_review(self.root, row)
+
+    def test_stale_installed_version_and_pending_upgrade_are_independent(self):
+        old = self.request()
+        review.action(self.root, "plugin-approve", "demo", old["sha256"])
+        market.save(self.root, {"demo": old})
+        new = self.request(True)
+        self.assertEqual([r["status"] for r in review.reviews(self.root)], ["pending", "installed"])
+        review.action(self.root, "plugin-approve", "demo", new["sha256"], True)
+        review.action(self.root, "plugin-revoke", "demo", new["sha256"])
+        market.plugin_overlay.require_review(self.root, old)
+        self.assertEqual(review.reviews(self.root)[0]["status"], "installed")
+        (self.root / "private/RUNNING").write_text("1")
+        with patch("fat_fish_management.manage.process", return_value=None), self.assertRaises(ValueError):
+            review.action(self.root, "plugin-revoke", "demo", old["sha256"])

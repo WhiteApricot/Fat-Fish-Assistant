@@ -15,9 +15,9 @@ python fat_fish_management/manage.py plugin-inspect --instance $instance --packa
 python fat_fish_management/manage.py plugin-list --instance $instance
 ```
 
-检查会输出包摘要、运行依赖、锁定发行摘要、能力位置和命令别名建议。trial 为 not_run 表示没有执行插件。审核项包括后台任务、定时器、受管消息发送及部分原生 SDK 能力。例如 send_poke 可直接产生外部互动。先在无真实凭据、无真实发送出口的环境核查行为、停用、重载和权限，再决定是否启用。其他未识别的 SDK 外发、写宿主注册表、二进制扩展等冲突会直接拒绝，审批不能解除这些冲突。
+检查会输出包摘要、运行依赖、锁定发行摘要、能力位置和命令别名建议。trial 为 not_run 表示没有执行插件。审核项包括后台任务、定时器、受管消息发送及部分原生 SDK 能力。例如 send_poke 可直接产生外部互动。先在无真实凭据、无真实发送出口的环境核查行为、停用、重载和权限，再决定是否启用。其他未识别的 SDK 外发、写宿主注册表、插件自带的可执行文件等冲突会直接拒绝，审批不能解除这些冲突。
 
-需要审核的包，先停止实例。核对预检结果后将 proposal.sha256 填入 `$digest`，执行下列命令。重新启动并从原生市场安装相同的包。下载内容或发行摘要改变会使审批失效。重新审核前插件保持不可加载。
+使用离线管理命令审批时先停止实例。核对预检结果后将 proposal.sha256 填入 `$digest`，执行下列命令。重新启动并从原生市场安装相同的包。下载内容或发行摘要改变会使审批失效。重新审核前插件保持不可加载。
 
 ```powershell
 python fat_fish_management/manage.py plugin-approve --instance $instance --package $package --sha256 $digest
@@ -27,7 +27,7 @@ python fat_fish_management/manage.py plugin-approve --instance $instance --packa
 
 ### 本机 DSH 提案接口
 
-静态检查发现两个市场插件存在同名命令时，先尝试原生别名设置。只有已复现且原生设置无法解决时才使用命令命名空间方案。程序为字面量命令生成唯一候选 `插件名_原命令`。DSH 只需处理脱敏后的 proposal，无需上传配置或用户消息。当前提供本地 JSON 接口，未接入自动调用或远程审核服务。没有审核材料时不应用提案。
+静态检查发现两个市场插件存在同名命令时，先尝试原生别名设置。只有已复现且原生设置无法解决时才使用命令命名空间方案。程序为字面量命令生成唯一候选 `插件名_原命令`。DSH 只需处理脱敏后的 proposal，无需上传配置或用户消息。可在桌面端请求已配置的 DSH 模型分析能力计数，结果仅供人工复核。没有审核材料时不应用提案。
 
 通过 `plugin-approve` 的 `--evidence` 参数传入本机核验记录路径。记录只接受 JSON 对象，字段 proposal 为本次预检原样输出的 proposal 对象，其余五个布尔字段 reproduced、native_settings_insufficient、isolated_pass、combined_pass 和 permissions_unchanged 对应已复现、原生设置不足、单插件通过、组合通过和权限未扩大。仅在实际完成对应核验后由管理员填写。程序只检查记录完整性与绑定关系，不能独立证明测试发生。禁止脚本、配置写入和任意自定义映射。只改原生 CommandFilter 的当前命令名，不写源码。新包优先重新走原生检查。
 
@@ -58,12 +58,17 @@ AstrBot 4.29.3 负责仓库下载、ZIP 解包、元数据读取、版本检查�
 ### 安装依赖
 
 - 在运行中的原生管理器里调用 AstrBot 的 plan_missing_requirements_install。复用宿主版本，另行核对额外依赖、版本冲突和模块来源。只在明确标注的测试段或测试框架条目中排除测试依赖。
-- 优先使用实例 private/plugin-wheels 缓存。普通安装缺少依赖时通过当前解释器的 [pip download](../../fat_fish_management/plugin_download.py) 从 PyPI 获取兼容的纯 Python wheel。缺失的传递依赖也逐项核对，禁止源码构建、任意外链和覆盖核心包。设置 PIP_NO_INDEX=1 可关闭下载。plugin-inspect 及 plugin-approve 始终离线。
-- 原生安装器默认写入共享 Python 环境或桌面共享目录。肥鱼助手把通过检查的依赖放在插件目录内的 _ffa_wheels，依赖摘要进入收据。Python 进程仍然共享。二进制、平台专用 wheel、超出限制的依赖、冲突版本和缺少 pip 的运行环境可能需要人工处理。暂不支持任意私有镜像、系统库、浏览器安装及跨插件同名模块的不同版本。
+- 优先使用实例 private/plugin-wheels 缓存。普通安装缺少依赖时通过当前解释器的 [pip download](../../fat_fish_management/plugin_download.py) 从 PyPI 获取兼容的 wheel。缺失的传递依赖也逐项核对，禁止源码构建、任意外链和覆盖核心包。设置 PIP_NO_INDEX=1 可关闭下载。plugin-inspect 及 plugin-approve 始终离线。
+- 原生安装器默认写入共享 Python 环境或桌面共享目录。肥鱼助手把通过检查的依赖放在插件目录内的 _ffa_wheels，依赖摘要进入收据。Python 进程仍然共享。依赖中的原生扩展须通过平台、ABI、文件路径和 RECORD 完整性检查，并经管理员单独复核。插件自带的二进制文件不享受此例外。超出限制的依赖、版本冲突和缺少 pip 的运行环境仍需人工处理。暂不支持任意私有镜像、系统库、浏览器安装及跨插件同名模块的不同版本。
 - [静态检查](../../fat_fish_management/plugin_compatibility.py)识别部分能力和注册表写入，动态调用可能漏检。受管审核和别名处理见[本机提案](../../fat_fish_management/plugin_overlay.py)。
 
 回归参考 [事务](../../tests/test_market_transaction.py)、[依赖](../../tests/test_plugin_download.py)、[规范化](../../tests/test_plugin_normalize.py)和[行为](../../tests/test_plugin_behavior.py)测试。
 
-### 桌面复核提示
+### 桌面复核与授权
 
-市场安装遇到需审核的后台调用或别名冲突时，在 DSH 刷新肥鱼助手健康信息，展开最近一次插件复核请求。界面仅显示名称、包摘要、调用类型和别名数量。它只保存最近一次提示。完整核对和批准仍按上文的本机命令进行。审批后重试安装，包或发行版本改变须重新审核。静态检查直接拒绝的依赖及文件冲突请查看安装错误。
+1. 从 AstrBot 市场安装。若要求复核，在 DSH 的「设置 → 聊天 → 市场插件审核」刷新列表。核对插件来源、包摘要、调用位置和权限。可用 plugin-inspect 查看静态位置。遇到依赖或宿主冲突时先解决冲突，不能通过批准绕过。
+2. 可选「用 DSH 分析」。只提交调用类型、数量和命令冲突数。分析不执行代码或签发批准。先在无生产凭据的实例复现，测试启停、重载、撤销、数据保留和跨会话权限。命令冲突按上面的五项要求核验，勾选声明代表管理员已完成核验。
+3. 批准后返回市场安装相同包。此流程允许核心运行期间审核待装版本。撤销新版批准不移除不同摘要的旧版。撤销已安装版本需先停机，再隔离，重启后核对收据与配置。
+4. 工具授权单独管理。仅为已核验版本的主人私聊开放可识别的静态工具，动态工具不自动授权。原生启停、角色、当轮校验和显式会话规则仍然生效。换包后重新核验。后台主动外发、管理员和群参与授权保持独立。
+
+桌面控制入口见 [plugin_review.py](../../fat_fish_management/plugin_review.py)，回归见 [复核](../../tests/test_plugin_review.py) 与 [原生依赖](../../tests/test_plugin_native_wheels.py)。验收报告应分列原生暂存、直接通过、需复核、阻断、实际加载和行为测试，不把静态结果计作安装成功。

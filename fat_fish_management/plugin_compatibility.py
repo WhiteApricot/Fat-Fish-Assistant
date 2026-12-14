@@ -35,6 +35,94 @@ def _registry_fallbacks(tree):
                     yield stmt
 
 
+def _local_tool_lists(tree):
+    """A function-local list literal does not mutate the host tool registry."""
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    for node in parents:
+        if not (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "llm_tools"
+                and isinstance(node.value, ast.List)):
+            continue
+        scope = parents[node]
+        while not isinstance(scope, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            scope = parents[scope]
+        if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)) and not any(
+                isinstance(stmt, (ast.Global, ast.Nonlocal)) and "llm_tools" in stmt.names
+                for stmt in ast.walk(scope)):
+            yield node
+            # Only the same function's local list with a single binding.
+            if sum(isinstance(n, ast.Name) and n.id == "llm_tools" and isinstance(n.ctx, ast.Store)
+                   for n in ast.walk(scope)) != 1 or any(
+                    isinstance(n, (ast.Import, ast.ImportFrom, ast.ClassDef))
+                    or (n is not scope and isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)))
+                    for n in ast.walk(scope)):
+                continue
+            for call in ast.walk(scope):
+                if (isinstance(call, ast.Call) and ast.unparse(call.func) == "llm_tools.append"
+                        and call.lineno > node.end_lineno):
+                    yield call
+
+
+def _joined_tasks(tree):
+    """An immediately awaited call cannot outlive the handler as detached work."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Await) and isinstance(node.value, ast.Call):
+            call = node.value
+            if ast.unparse(call.func) in {"asyncio.create_task", "loop.create_task"} and call.args:
+                yield call
+
+
+def _local_method(directory, files, file, tree, symbol):
+    """Distinguish relative plugin helpers from host calls. Still require review."""
+    target, _, method = symbol.rpartition(".")
+    if method not in {"set_provider", "send_message"}:
+        return False
+    nodes = list(ast.walk(tree))
+    if target.startswith("self.") and method == "set_provider":
+        constructors = [n.value.func.id for n in nodes if isinstance(n, ast.Assign)
+                        and any(ast.unparse(t) == target for t in n.targets)
+                        and isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Name)]
+        if len(constructors) != 1:
+            return False
+        binding = constructors[0]
+    elif target.isidentifier() and method == "send_message":
+        binding = target
+    else:
+        return False
+    for node in nodes:
+        if (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id == binding
+                or isinstance(node, ast.arg) and node.arg == binding):
+            return False
+    imports = [(n, item) for n in nodes if isinstance(n, (ast.ImportFrom, ast.Import))
+               for item in n.names if (item.asname or item.name) == binding]
+    if not imports or any(not isinstance(n, ast.ImportFrom) or not n.level for n, _ in imports):
+        return False
+    candidates = set()
+    for n, item in imports:
+        parts = Path(file).parts
+        if n.level > len(parts):
+            return False
+        module = (n.module or "").split(".") if n.module else []
+        if method == "send_message":
+            module.append(item.name)
+        if not module:
+            return False
+        path = Path(*parts[:-n.level], *module).with_suffix(".py")
+        candidates.add((path.as_posix(), item.name))
+    if len(candidates) != 1:
+        return False
+    path, name = candidates.pop()
+    if path not in files or "tests" in Path(path).parts:
+        return False
+    body = ast.parse((directory / path).read_bytes()).body
+    if method == "set_provider":
+        classes = [c for c in body if isinstance(c, ast.ClassDef) and c.name == name]
+        if len(classes) != 1:
+            return False
+        body = classes[0].body
+    return any(isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)) and f.name == method for f in body)
+
+
 def source_key(value):
     if not value:
         return "upload"
@@ -93,22 +181,27 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
     name = identifier(meta.get("name"))
     if HOST not in SpecifierSet(str(meta.get("astrbot_version") or "")):
         raise ValueError(f"metadata.yaml 需要不同的 AstrBot 版本，当前为 {HOST}")
-    from fat_fish_management.plugin_wheels import DIRECTORY, stage
+    from fat_fish_management.plugin_wheels import DIRECTORY, NATIVE_SUFFIXES, stage
     if (directory / DIRECTORY).exists():
         raise ValueError("插件包含保留的依赖目录")
     lock, selected = dependencies(directory / "requirements.txt", wheelhouse, download=download)
     owned = (installed or {}).get(name, {}).get("modules", [])
-    wheels, modules = stage(directory, selected, owned)
+    verified_files = set()
+    wheels, modules = stage(directory, selected, owned, verified_files=verified_files)
     if wheels:
-        files = fingerprint(directory, staged=True)
-    commands, routes = set(), set()
+        files = fingerprint(directory, staged=True, managed_wheels=True)
+    commands, routes, tools = set(), set(), set()
     review = []
+    native = next((file for file in sorted(files) if Path(file).suffix.lower() in NATIVE_SUFFIXES), None)
+    if native:
+        review.append({"file": native, "line": 0, "capability": "native_dependency"})
     aliases = {}
     for file in sorted(files):
         if Path(file).suffix != ".py" or "tests" in Path(file).parts or Path(file).name.startswith("test_"):
             continue
         tree = ast.parse((directory / file).read_bytes(), filename=file)
-        fallbacks = set(_registry_fallbacks(tree))
+        fallbacks = set(_registry_fallbacks(tree)) | set(_local_tool_lists(tree))
+        joined = set(_joined_tasks(tree))
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):
                 symbol = ast.unparse(node.func)
@@ -116,17 +209,36 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
                 action = None
                 if key == "call_action" and node.args and isinstance(node.args[0], ast.Constant):
                     action = node.args[0].value
-                if symbol == "platform.system" and not node.args and not node.keywords:
+                if node in joined or node in fallbacks or (symbol == "platform.system" and not node.args and not node.keywords):
                     continue
-                if (symbol.endswith((".context.send_message", "._context.send_message"))
+                if (file not in verified_files and key in {"send_message", "set_provider"}
+                        and _local_method(directory, files, file, tree, symbol)):
+                    review.append({"file": file, "line": node.lineno, "capability": "local_" + key})
+                    continue
+                if (symbol.endswith((".context.send_message", "._context.send_message", ".context.add_llm_tools"))
                         or symbol in {"context.send_message",
-                               "asyncio.create_task", "loop.create_task",
+                               "asyncio.create_task", "loop.create_task", "asyncio.get_running_loop().create_task",
                                "star_handlers_registry.get_handlers_by_event_type"}
-                        or key == "add_job" or action in ("get_group_member_info", "get_msg", "get_forward_msg", "send_poke")):
+                        or key == "add_job" or action in ("get_group_msg_history", "get_group_member_info", "get_msg", "get_forward_msg", "send_poke")):
                     review.append({"file": file, "line": node.lineno, "capability": action or key})
                     continue
-                if key in RISK or (key not in {"get", "items", "keys", "values"} and any(symbol.startswith(reg + ".") for reg in REGISTRIES)):
+                if file in verified_files and symbol == "sys.modules.copy" and not node.args and not node.keywords:
+                    continue
+                registry_call = key not in {"get", "items", "keys", "values"} and any(
+                    symbol.startswith(reg + ".") for reg in REGISTRIES)
+                if (file in verified_files and key in RISK and not registry_call
+                        and key not in {"set_provider", "register_platform_adapter", "set_event_loop"}):
+                    review.append({"file": file, "line": node.lineno, "capability": "dependency_" + key})
+                    continue
+                if key in RISK or registry_call:
                     raise ValueError(f"{file}:{node.lineno} {key} 涉及后台、外发或宿主状态，请隔离复核")
+                if key == "llm_tool" and not file.startswith(DIRECTORY + "/"):
+                    arg = next((kw.value for kw in node.keywords if kw.arg == "name"),
+                               node.args[0] if node.args else None)
+                    if (isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+                            and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", arg.value)
+                            and not arg.value.startswith("ffa_")):
+                        tools.add(arg.value)
                 if key in {"command", "register_web_api", "register_plugin_page_api"} and node.args:
                     arg = node.args[0]
                     if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
@@ -154,6 +266,6 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
                 raise ValueError(f"与 {other} 的命令冲突，请在原生设置中调整别名")
             aliases[command] = replacement
     commands = {aliases.get(command, command) for command in commands}
-    return {"review": review, "aliases": aliases, "name": name, "version": str(meta["version"]), "host": HOST, "source": source_key(source),
+    return {"tools": sorted(tools), "review": review, "aliases": aliases, "name": name, "version": str(meta["version"]), "host": HOST, "source": source_key(source),
             "files": files, "sha256": checksum(files), "dependencies": lock, "commands": sorted(commands),
             "wheels": wheels, "modules": modules, "routes": sorted(routes), "trial": "not_run"}

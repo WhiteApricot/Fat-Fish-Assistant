@@ -25,6 +25,8 @@ def approval_path(instance, row):
 
 
 def forget(instance, name):
+    from fat_fish_management.plugin_review import _path
+    _path(instance, name).unlink(missing_ok=True)
     for path in (instance / "private").glob(f"plugin-review-{identifier(name)}-*.json"):
         path.unlink()
 
@@ -50,6 +52,8 @@ def request_review(instance, row):
     try:
         require_review(instance, row)
     except ValueError:
+        from fat_fish_management.plugin_review import remember
+        remember(instance, row)
         proposal = draft(instance, row)
         summary = {
             "plugin": proposal["plugin"], "sha256": proposal["sha256"],
@@ -87,7 +91,7 @@ def require_review(instance, row):
         return
     path = approval_path(instance, row)
     if not path.exists() or json.loads(path.read_bytes()) != draft(instance, row):
-        raise ValueError("插件需要停机审核，请先运行 plugin-inspect，再按摘要运行 plugin-approve")
+        raise ValueError("请在 DSH 的肥鱼助手设置中复核后重新安装，或使用 plugin-inspect 和 plugin-approve")
 
 
 def aliases(instance, name):

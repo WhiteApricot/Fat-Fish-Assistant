@@ -1,0 +1,198 @@
+"""Local review of pinned proposals. Model output is advisory, never executable."""
+import asyncio
+from collections import Counter
+import hashlib
+import json
+import re
+
+from fat_fish_management import plugin_overlay as overlay
+from fat_fish_management.lifecycle_lock import exclusive
+from fat_fish_management.plugin_inventory import atomic_json, inventory, identifier
+
+CHECKS = {
+    "create_task": "异步任务，核对停用时能否清理",
+    "add_job": "定时任务，核对触发时间和卸载行为",
+    "send_message": "消息发送，核对目标与授权",
+    "send_poke": "主动互动，核对接收者",
+    "get_handlers_by_event_type": "读取宿主事件处理器",
+    "get_group_member_info": "读取群成员资料",
+    "get_group_msg_history": "读取群历史消息，核对范围、保存位置与删除方式",
+    "local_set_provider": "插件内部切换配置，核对是否影响宿主",
+    "local_send_message": "插件内部消息接口，核对接收方、外发数据和凭据",
+    "add_llm_tools": "动态注册模型工具，检查工具名称和权限，默认不授权",
+    "get_msg": "读取历史消息",
+    "get_forward_msg": "读取转发内容",
+    "native_dependency": "第三方原生依赖，需核对来源和运行平台",
+}
+
+
+def _path(instance, name):
+    key = hashlib.sha256(identifier(name).encode()).hexdigest()
+    return instance / "private" / f"market-request-{key}.json"
+
+
+def remember(instance, row):
+    proposal = overlay.draft(instance, row)
+    path = _path(instance, row["name"])
+    if path.exists() and json.loads(path.read_bytes()).get("proposal") == proposal:
+        return
+    atomic_json(path, {"proposal": proposal, "analysis": ""})
+
+
+def _as_row(proposal):
+    return {**proposal, "name": proposal["plugin"], "host": proposal["astrbot"]}
+
+
+def _request(instance, name, digest):
+    path = _path(instance, name)
+    if not path.is_file() or path.is_symlink():
+        raise ValueError("复核请求已失效")
+    data = json.loads(path.read_bytes())
+    p = data["proposal"]
+    if (p["plugin"] != name or digest != p["sha256"] or not re.fullmatch("[a-f0-9]{64}", digest)
+            or p != overlay.draft(instance, _as_row(p))):
+        raise ValueError("插件或发行版本已改变，请重新安装以生成新请求")
+    return data
+
+
+def _record(p, status, analysis=""):
+    checks = Counter(item["capability"] for item in p["review"])
+    issues = [f"{CHECKS.get(k, '依赖包敏感调用' if k.startswith('dependency_') else '额外调用')} ({k} × {n})" for k, n in sorted(checks.items())]
+    changes = [f"{a} → {b}" for a, b in sorted(p["aliases"].items())]
+    return dict(plugin=p["plugin"], sha256=p["sha256"], status=status, issues=issues,
+                analysis=analysis, permissions=["复核不增加会话、管理员、工具或外发授权"],
+                adaptations=changes, requires_alias_verification=bool(changes),
+                can_analyze=status != "installed", can_approve=status == "pending",
+                can_revoke=status in ("approved", "installed"))
+
+
+def _tools_file(instance):
+    return instance / "private/plugin-owner-tools.json"
+
+
+def _granted(instance):
+    try:
+        data = json.loads(_tools_file(instance).read_bytes())
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError("工具授权格式错误")
+    return data
+
+
+def clear_tools(instance, name):
+    grants = _granted(instance)
+    if name in grants:
+        del grants[name]
+        atomic_json(_tools_file(instance), grants)
+
+
+def reviews(instance):
+    result = []
+    records = inventory(instance)
+    analyses = {}
+    granted = _granted(instance)
+    for path in sorted((instance / "private").glob("market-request-*.json")):
+        try:
+            if path.is_symlink():
+                continue
+            p = json.loads(path.read_bytes())["proposal"]
+            name = p["plugin"]
+            data = _request(instance, name, p["sha256"])
+            if data["proposal"] != p or path != _path(instance, name):
+                continue
+            if records.get(name, {}).get("sha256") == p["sha256"]:
+                analyses[name] = data["analysis"]
+                continue
+            try:
+                overlay.require_review(instance, _as_row(p))
+                status = "approved"
+            except ValueError:
+                status = "pending"
+            result.append(_record(p, status, data["analysis"]))
+        except (OSError, TypeError, KeyError, ValueError):
+            continue
+    for name, row in records.items():
+        item = _record(overlay.draft(instance, row), "installed", analyses.get(name, ""))
+        item.update(tools=row.get("tools", []), owner_tools=granted.get(name) == row["sha256"])
+        result.append(item)
+    return result
+
+
+async def advise(instance, p):
+    from fat_fish.external_platform.dsh_launcher import configured_dsh, SessionScope
+    worker = configured_dsh(scratch_root=instance / "private")
+    if worker is None:
+        raise ValueError("未启用 DSH")
+    counts = Counter(i["capability"] if i["capability"] in CHECKS else "other" for i in p["review"])
+    facts = {"调用计数": counts, "命令冲突数": len(p["aliases"])}
+    prompt = ("请复核 AstrBot 插件的静态检查结果。仅依据下列计数，给出简短中文风险说明及"
+              "两项具体的隔离测试步骤。冲突先检查原生别名，仍不满足时只允许给命令加命名空间。"
+              "不要声称已测试、已批准或安全。不要执行操作、调用工具、输出代码或链接。"
+              "返回纯文本。资料：" + json.dumps(facts, ensure_ascii=False))
+    async def current():
+        return _request(instance, p["plugin"], p["sha256"])["proposal"] == p
+
+    scope = SessionScope("market", "local", "review", p["sha256"])
+    text = await worker._complete(scope, prompt, current)
+    if not text or not text.strip() or re.search(r"https?://|\x00", text, re.I):
+        raise ValueError("DSH 未返回有效建议")
+    return text.strip()[:1800]
+
+
+def action(instance, command, name, digest, alias_verified=False):
+    from fat_fish_management import plugin_transaction
+    if command == "plugin-reviews":
+        return {"reviews": reviews(instance)}
+    identifier(name)
+    if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
+        raise ValueError("缺少有效的插件摘要")
+    if command in {"plugin-tools-on", "plugin-tools-off"}:
+        with exclusive(instance, ".plugin-lock"):
+            row = inventory(instance).get(name)
+            if not row or row["sha256"] != digest or not row.get("tools"):
+                raise ValueError("插件版本不符或未声明工具")
+            if command == "plugin-tools-off":
+                clear_tools(instance, name)
+                return {"ok": True, "message": "已撤回主人私聊的额外工具授权。"}
+            overlay.require_review(instance, row)
+            atomic_json(_tools_file(instance), {**_granted(instance), name: digest})
+            return {"ok": True, "message": "仅为主人私聊启用已核验版本的工具，原生会话开关仍然生效。"}
+    if command == "plugin-analyze":
+        original = _request(instance, name, digest)
+        recommendation = asyncio.run(advise(instance, original["proposal"]))
+    if command == "plugin-revoke":
+        from fat_fish_management.manage import process
+        with exclusive(instance, ".start-lock"), exclusive(instance), exclusive(instance, ".plugin-lock"):
+            installed = inventory(instance).get(name)
+            if installed and installed["sha256"] == digest:
+                if process(instance) or (instance / "private/RUNNING").exists():
+                    raise ValueError("请先停止实例并核对已安装插件摘要")
+                plugin_transaction.quarantine(instance, name)
+                overlay.approval_path(instance, installed).unlink(missing_ok=True)
+            else:
+                request = _request(instance, name, digest)
+                overlay.approval_path(instance, _as_row(request["proposal"])).unlink(missing_ok=True)
+            path = _path(instance, name)
+            if path.exists() and json.loads(path.read_bytes())["proposal"]["sha256"] == digest:
+                path.unlink()
+        return {"ok": True, "message": "已撤销，保留插件数据。"}
+    with exclusive(instance, ".plugin-lock"):
+        data = _request(instance, name, digest)
+        p = data["proposal"]
+        if command == "plugin-analyze":
+            if p != original["proposal"]:
+                raise ValueError("提案已变化")
+            atomic_json(_path(instance, name), {**data, "analysis": recommendation})
+            return {"ok": True, "message": "分析完成，未更改任何插件或权限。"}
+        if command != "plugin-approve":
+            raise ValueError("操作无效")
+        evidence = None
+        if p["aliases"]:
+            if alias_verified is not True:
+                raise ValueError("命令别名须先完成复现、设置、隔离、组合与权限核验")
+            evidence = dict(proposal=p, reproduced=True, native_settings_insufficient=True,
+                            isolated_pass=True, combined_pass=True, permissions_unchanged=True)
+        overlay.approve(instance, _as_row(p), digest, evidence)
+        atomic_json(_path(instance, name), {**data, "alias_attestation": evidence})
+        return {"ok": True, "message": "已批准此版本，请返回 AstrBot 市场重新安装同一包。"}

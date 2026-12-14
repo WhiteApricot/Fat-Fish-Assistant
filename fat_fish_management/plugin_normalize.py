@@ -31,7 +31,10 @@ def _normalize_metadata(path):
 
 @contextmanager
 def normalized_package(package, parent=None):
+    from fat_fish_management.plugin_wheels import DIRECTORY
     package = Path(package)
+    if (package / DIRECTORY).exists():
+        raise ValueError("插件包含保留的依赖目录")
     # Reject links and native binaries before copying. Only discard cached bytecode.
     original = fingerprint(package)
     with TemporaryDirectory(dir=parent) as temp:
