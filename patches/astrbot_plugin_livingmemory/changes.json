@@ -107,7 +107,7 @@
   {
     "path": "pages/dashboard/index.html",
     "before": "a17629b4162cf093e2f42274b03a59564ab314a22a11216e652406ba03110912",
-    "after": "99fc2d2c22c5a88129c2034b6896b01d6da3f9c7a2d6f6ce0cb798e6742a20b2",
+    "after": "fab6ea3436982f3ab021e462ce7458f1474b24176a915c6a6dbe60473cd7c38c",
     "edits": [
       {
         "start": 99,
@@ -116,7 +116,7 @@
           "              <input type=\"text\" id=\"graph-session-filter\" list=\"graph-session-options\" data-i18n-aria=\"graph.sessionPh\" class=\"input input-sm\" data-i18n-placeholder=\"graph.sessionPh\" placeholder=\"Session ID\" style=\"width:180px\" />\n"
         ],
         "new": [
-          "              <select id=\"graph-session-filter\" class=\"input input-sm\" aria-label=\"记忆范围\" style=\"max-width:260px\"><option value=\"\">全部会话</option></select>\n"
+          "              <select id=\"graph-session-filter\" class=\"input input-sm\" aria-label=\"记忆范围\" style=\"width:180px;min-width:0;max-width:min(180px,100%);flex:1 1 108px\"><option value=\"\">全部会话</option></select>\n"
         ]
       },
       {

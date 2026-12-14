@@ -92,6 +92,27 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
         self.bridge.requested_card.assert_awaited_once()
         runtime.set_grant.assert_not_awaited()
 
+    def test_reader_binding_survives_cold_start_without_admitting_private_chat(self):
+        from unittest.mock import patch
+        from fat_fish.communication.model import key
+        from fat_fish.core.identity import Role
+        event = self.event("read")
+        message = event.get_extra("_ffa_message_event")
+        ref = key("ffa-reader", "account-read", "42", "principal", message.conversation.storage_key,
+                  message.sender.subject)
+        identities = SimpleNamespace(resolve_principal=lambda _: ("principal", Role.OWNER))
+        runtime = SimpleNamespace(identities=identities, permissions=SimpleNamespace(conversation=lambda *_: None))
+        self.bridge.gateway.communication = lambda: runtime
+        self.bridge.options = lambda: {"content_cards": True}
+        subject = self.bridge._reading_scope().owner
+        with patch.dict("os.environ", {"FFA_BILI_BOT_UID": "42"}):
+            self.assertTrue(self.bridge.authorize_source(ref, subject))
+            self.assertFalse(self.bridge.authorize_source(self.bridge.authorization_ref(message), "principal"))
+            identities.resolve_principal = lambda _: ("principal", Role.MEMBER)
+            self.assertFalse(self.bridge.authorize_source(ref, subject))
+            identities.resolve_principal = lambda _: ("other", Role.OWNER)
+            self.assertFalse(self.bridge.authorize_source(ref, subject))
+
     async def test_bot_knowledge_is_shared_without_sharer_or_private_evidence(self):
         import tempfile
         from unittest.mock import patch

@@ -233,6 +233,23 @@ class GatewayMemory:
         scope = Scope("local", self.settings.get("bot_namespace", "ffa"), "private", principal)
         return scope, key("dashboard-owner", owner.storage_key)
 
+    def _reader_authorized(self, account, room, sender, *, owner_only):
+        # Only the provenance of FFA reading summaries uses a durable binding.
+        # Viewing the destination still requires a live admission. A provider's
+        # transient delivery grant expires even when the sender has not changed.
+        runtime = self.gateway.communication()
+        if room.kind is ChatKind.PRIVATE:
+            if room.peer != account.subject:
+                return False
+            identities = getattr(runtime, "identities", None)
+            if identities is not None:
+                bound, role = identities.resolve_principal(account)
+                return bool(bound and bound == sender and (role == Role.OWNER if owner_only else role >= Role.MEMBER))
+        if owner_only and room.kind is not ChatKind.PRIVATE:
+            return False
+        current = runtime.permissions.conversation(account, room)
+        return bool(current and current.principal_id == sender and (not owner_only or current.role == Role.OWNER))
+
     def authorize_source(self, reference, principal):
         try:
             authority = json.loads(reference)
@@ -255,9 +272,10 @@ class GatewayMemory:
                     return False
                 if platform == "bilibili":
                     return audience not in {"account", "account-read"} and self.gateway.bili_memory_authorized(account, room, sender)
+                if audience in {"account", "account-read", "public"}:
+                    return self._reader_authorized(account, room, sender, owner_only=audience != "public")
                 current = self.gateway.communication().permissions.conversation(account, room)
-                return bool(current and current.principal_id == sender and (audience not in {"account", "account-read"}
-                            or (room.kind is ChatKind.PRIVATE and current.role == Role.OWNER)))
+                return bool(current and current.principal_id == sender)
             if len(authority) == 5 and authority[0] in {"bot-exploration", "bot-interaction", "owner-bili-evidence"}:
                 purpose, bot, owner, room_key, subject = authority
                 expected = owner if purpose == "owner-bili-evidence" else self.bot_experience_subject(bot)
@@ -271,6 +289,8 @@ class GatewayMemory:
             provider = ProviderId(platform, instance)
             room = Conversation(provider, bot, ChatKind(kind), peer, thread)
             account = Account(provider, subject)
+            if owner is not None and purpose in {"bot-exploration", "owner-bili-evidence"}:
+                return self._reader_authorized(account, room, owner, owner_only=True)
             if platform == "bilibili" and owner is None:
                 return self.gateway.bili_memory_authorized(account, room, principal)
             current = self.gateway.communication().permissions.conversation(account, room)
