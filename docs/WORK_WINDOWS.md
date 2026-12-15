@@ -156,4 +156,4 @@ Windows 后台任务使用 Codex 的非提权沙箱，无需在电脑前批准�
 
 本版本验证了官方 `@deepseek-ai/dsh@0.3.0-rc.2` 和 `node-win-x64@24.22.3` 的独立安装。将这两个包安装到受保护的独立目录，保留 peer dependencies。核对供应方发布摘要和 Windows helper 签名。Worker 状态目录下的 `official-cua.json` 需包含 `root`（独立目录绝对路径）、`node`（node_modules/node-win-x64/bin/node.exe 的 SHA-256）和 `cli`（node_modules/@deepseek-ai/dsh/lib/bin.js 的 SHA-256）。不接受聊天传来的可执行路径。升级后重新核对摘要。
 
-每个任务启动独立的 `--profile cua-mcp`，使用 `elicit` 逐项转交应用授权，保留官方的应用选择、窗口对象和程序上下文。原有登记窗口方式仍可用。Windows 文件沙箱为部分隔离，不能保证阻止读取本机其他文件。应只向可信主人开放，避免在敏感应用上测试。
+每个任务启动独立的 `--profile cua-mcp`，使用 `elicit` 逐项转交应用授权，保留官方的应用选择、窗口对象和程序上下文。Work 通过 DSH 桌面桥在专用 Computer Use 工作区创建原生会话。由 DSH 管理模型循环、上下文和重试。桌面桥不可用时不会自动改走后台。原有登记窗口指令使用项目自带的 Windows UI Automation 代码，仅在明确指定登记工作区和窗口时启用。Windows 文件沙箱为部分隔离，不能保证阻止读取本机其他文件。应只向可信主人开放，避免在敏感应用上测试。

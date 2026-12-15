@@ -2,7 +2,7 @@
 
 Windows Worker 的构建与安装保留 aiohttp、Pillow 及传递依赖 wheel 原包。每个 wheel 自带的许可证和声明随包保留，版本与校验值见发行包的 SHA256SUMS.txt。
 
-DeepSeek Harness、Codex 和 Windows Computer Use 提供者由用户独立配置。Worker 使用本地适配及独立配置，分别遵守原发行物的许可证。发行包中的 DSH 插件是本项目对宿主的接入代码。
+DeepSeek Harness、Codex 和官方 DSH Windows Computer Use 组件由用户独立配置。登记窗口兼容指令使用项目内的 Windows UI Automation 实现，无需第三方桌面控制提供者。Worker 使用本地适配及独立配置，分别遵守原发行物的许可证。发行包中的 DSH 插件是本项目对宿主的接入代码。
 
 ## 可选的本地检索组件
 
