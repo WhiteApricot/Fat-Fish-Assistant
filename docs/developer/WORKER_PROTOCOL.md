@@ -20,7 +20,7 @@
 
 私聊沿用平台身份与角色。主人可调用已启用的本机能力，全局管理员可请求登记的共享区域、重新领取自己的共享截图及使用主屏彩蛋。QQ 可信群按本群的信任版本和实际成员身份授权，成员仅可请求共享截图和主屏彩蛋，含带按钮的交互弹窗。群内选择由 OneBot 核实原消息和成员身份后回原群。主人私聊设置的彩蛋总开关和分项开关持久化在 Work 目录的 `effects.sqlite3`，默认开启，在生成文字前和任务提交时检查。FFA 在派发和送达时核对群权限，把可信群任务映射为协议中的 `global_admin`。Worker 再验证角色、桌面和本机资源授权。平台凭据和会话地址留在 FFA 侧。
 
-主人私聊可用 `screen.capture` 指定 `target` 为 `window:应用名`、应用名或登记别名。窗口任务超时为 330 秒，包含 `waiting_input` 的五分钟选择时间。候选过多或无法唯一确定时报 `target_ambiguous`，禁止回退到主屏。`describe=true` 时，只有返回 `window_target=true` 才将 `foreground_title` 和 `visible_text` 作为指定窗口的标题和 OCR 证据。非主人私聊和可信群仍只允许 `shared` 的已登记裁剪区域。
+主人私聊可用 `screen.capture` 指定 `target` 为 `window:应用名`、应用名或登记别名。窗口任务超时为 330 秒，包含 `waiting_input` 的五分钟选择时间。候选过多或无法唯一确定时报 `target_ambiguous`，禁止回退到主屏。截图只返回图像产物，系统回执不包含 OCR 或辅助功能提取的文字。自然语言取图通过 AstrBot 原生图片工具结果交给模型。非主人私聊和可信群仍只允许 `shared` 的已登记裁剪区域。
 
 [桌面设置](../../src/fat_fish/gateway/desktop_work.py)通过本机管理入口启动、停止和重启 Worker。设备连接状态与本机进程状态分开判断，避免重复启动。还有活动任务时先完成任务再停机。聊天页健康检查可据此区分设备离线与整个聊天服务离线。[effects](../../src/fat_fish/work/effects.py) 统一读写聊天命令和设置页的开关。升级时将爱心、烟花的开关合并到 `animation`，任一旧项关闭就保留关闭。
 

@@ -70,33 +70,17 @@ class WindowSelection(IsolatedAsyncioTestCase):
             await self.capture("editor")
         self.artifacts.publish_stream.assert_not_called()
 
-    @patch.object(device, "visible_editor_text", return_value=[])
-    def test_describe_uses_bound_image_only(self, text):
-        with patch.object(device, "_capture_window", return_value=Image.new("RGB", (96, 64))) as image, \
-                patch.object(device, "foreground_window", side_effect=AssertionError), \
-                patch.object(device, "inspect_frame", return_value={"visible_text": ["notes"]}) as inspect:
-            meta, jpeg = window_capture.render({"windows": {"demo": {"title": "Notes"}}}, "demo", False, True)
-            self.assertIs(inspect.call_args.args[0], image.return_value)
-            self.assertEqual(inspect.call_args.args[1], "Notes")
-            self.assertEqual(meta["visible_text"], ["notes"])
-            self.assertTrue(jpeg)
-
-    def test_bound_editor_over_ocr(self):
+    def test_describe_uses_bound_image_only(self):
         config = {"windows": {"app": {"title": "Report", "_binding": [11, 21, 31]}}}
-        with patch.object(device, "_capture_window", return_value=Image.new("RGB", (96, 64))), \
-                patch.object(device, "visible_editor_text", return_value=["body"]) as text, \
-                patch.object(device, "inspect_frame", side_effect=AssertionError):
-            meta, _ = window_capture.render(config, "app", False, True)
-            text.assert_called_once_with((11, 21), 31)
-            self.assertEqual(meta["visible_text"], ["body"])
+        with patch.object(device, "_capture_window", return_value=Image.new("RGB", (2880, 1800))) as capture, \
+                patch("subprocess.run", side_effect=AssertionError):
+            meta, jpeg = window_capture.render(config, "app", False, True)
+        capture.assert_called_once_with(config, "app")
+        self.assertEqual(meta, {"identity": (11, 21), "width": 1440, "height": 900})
+        self.assertTrue(jpeg.startswith(b"\xff\xd8"))
 
-    def test_uia_error_and_stale_identity(self):
-        import subprocess
-        with patch.dict(device.os.environ, SystemRoot="fixture"), patch.object(device.subprocess, "run") as run:
-            run.return_value = subprocess.CompletedProcess([], 0, b'["line",0,""]')
-            self.assertEqual(device.visible_editor_text((1, 2)), ["line"])
-            run.return_value = subprocess.CompletedProcess([], 2)
-            self.assertEqual(device.visible_editor_text((1, 2)), [])
-            run.return_value = subprocess.CompletedProcess([], 3)
-            with self.assertRaisesRegex(WorkError, "target_changed"):
-                device.visible_editor_text((1, 2))
+    def test_shared_describe_rejected_before_capture(self):
+        with patch.object(device, "_capture_window") as capture:
+            with self.assertRaisesRegex(WorkError, "permission_denied"):
+                window_capture.render({}, "app", True, True)
+            capture.assert_not_called()

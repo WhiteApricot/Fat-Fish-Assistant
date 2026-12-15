@@ -102,7 +102,7 @@ def submission_receipt(service, row):
     action = row["action"]
     params = json.loads(row.get("params") or "{}")
     hint = None
-    if action == "screen.capture" and params.get("describe") is True:
+    if action == "screen.capture":
         hint = "screen_description"
     if action == "project.lookup" and params.get("operation") in {"get", "find", "run", "remember"}:
         hint = "project_result"
@@ -182,11 +182,6 @@ def describe(row, *, details=False, show_type=False):
                     reply += "\n显示器：" + "、".join(displays)
             return reply
         if row["action"] == "screen.capture" and row["state"] == "succeeded":
-            from .screens import observation, window_description, window_target
-
-            params = json.loads(row.get("params") or "{}")
-            if params.get("describe") is True and window_target(params.get("target")):
-                reply += "\n" + window_description(observation(result, window=True))
             return reply
         if row["action"] == "screen.list" and isinstance(result.get("targets"), list):
             targets = [label for name in result["targets"][:32] if (label := screen_target_text(name))]
@@ -556,7 +551,7 @@ async def handle(service, runtime, message, admission, args, *, resend=None, eve
                 if not goal or not goal.strip() or len(goal) > 1200 or "\x00" in goal:
                     raise ValueError("Invalid native goal")
                 return await preview_computer(runtime, pending_actions, message, admission,
-                                              ("@official-cua", "@native", goal))
+                                              ("@official-cua", "@native", goal), natural=natural)
             if natural:
                 return "自然语言仅支持原生窗口操作预览。"
             full = args[1:2] == ["--full"]
@@ -739,7 +734,7 @@ async def handle(service, runtime, message, admission, args, *, resend=None, eve
         origin = Origin.from_message(message, trust_revision=requester.trust_revision,
                                      native_quote=(action in {"agent.run", "project.lookup"}
                                                    or (requester.role == TRUSTED_GROUP and effects.interactive_popup(params))),
-                                     natural=natural if action == "agent.run" else project_delivery,
+                                     natural=natural if action in {"agent.run", "screen.capture"} else project_delivery,
                                      summary_segments=summary_segments)
         if action == "agent.run" and params.get("mode") == "app":
             from dataclasses import replace

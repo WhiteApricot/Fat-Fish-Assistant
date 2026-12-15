@@ -47,6 +47,7 @@ class WorkService:
         self.progress_voice = progress_voice
         self.outbound_receipt_id = outbound_receipt_id
         self.observed_files = set()
+        self.deferred_screens = set()
         self.progress_tasks = set()
         self.cancel_requests = {}
         self.store = WorkStore(path / "work.sqlite3")

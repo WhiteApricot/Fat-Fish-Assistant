@@ -29,6 +29,47 @@ def installation(state):
         raise EngineError("computer_use_unavailable") from None
 
 
+# dsh-cua-mcp.elicitAnswer sends the English question and labels only, dropping
+# intent.display.zh. Translate known forms for display only, never the wire value.
+_SESSION = ("Allow for this session", "Deny")
+_APPLICATION = (*_SESSION, "Always allow", "Always deny")
+_DISPLAY = dict(zip(_APPLICATION, ("本会话允许", "拒绝", "始终允许", "始终拒绝")))
+_APP_PREFIX = "Allow computer use to launch if needed, read, capture, and control "
+_APP_DETAILS = {
+    _SESSION: "Once allowed, the agent can view and operate this app for this session.",
+    _APPLICATION: "Once allowed, the agent can view and operate this app. "
+                  "You can manage app permissions anytime in plugin settings.",
+}
+_INPUT_MESSAGE = (
+    "Allow the agent to directly control your keyboard and mouse?\n\n"
+    "Once allowed, the agent can send keystrokes and move or click the mouse, which may interrupt "
+    "what you are doing. This permission applies only to this session and expires when you close "
+    "the session or restart DeepSeek Harness."
+)
+
+
+def _consent_display(message, labels):
+    choices = tuple(labels)
+    if choices == _SESSION and message == _INPUT_MESSAGE:
+        text = ("允许智能体直接控制你的键盘和鼠标吗？\n"
+                "允许后，智能体可直接输入按键、移动和点击鼠标，可能会打断你当前的操作。"
+                "授权仅在当前会话内有效，关闭会话或重启 DeepSeek Harness 后自动失效。")
+    else:
+        question, _, detail = message.partition("\n\n")
+        if (detail != _APP_DETAILS.get(choices) or not question.startswith(_APP_PREFIX)
+                or not question.endswith("?")):
+            return message, labels
+        name = question[len(_APP_PREFIX):-1]
+        if not name.strip() or not name.isprintable():
+            return message, labels
+        text = f"允许智能体读取、截屏并操作「{name}」，并在必要时启动该应用吗？"
+        if choices == _APPLICATION:
+            text += "\n“始终允许”和“始终拒绝”仅保存在本次任务的临时配置中，后续任务不会沿用。"
+        else:
+            text += "\n允许后，智能体将能在本会话内查看并操作此应用。"
+    return text, [_DISPLAY[label] for label in choices]
+
+
 class OfficialCUA(ProjectTools):
     def __init__(self, context, state):
         super().__init__({}, {}, state, context)
@@ -47,8 +88,11 @@ class OfficialCUA(ProjectTools):
         if not isinstance(labels, list) or not 1 <= len(labels) <= 10 or not all(
                 isinstance(label, str) and label.strip() and label.isprintable() for label in labels):
             return {"action": "decline"}
-        options = "\n".join(f"{i}. {label}" for i, label in enumerate(labels, 1))
-        prompt = f"DSH Computer Use 授权请求\n{params['message']}\n{options}\n请按序号选择。"
+        if not isinstance(params.get("message"), str):
+            return {"action": "decline"}
+        message, display = _consent_display(params["message"], labels)
+        options = "\n".join(f"{i}. {label}" for i, label in enumerate(display, 1))
+        prompt = f"DSH 电脑操作授权请求\n{message}\n{options}\n请按序号选择。"
         answer = await self.context.request("waiting_input", {"prompt": prompt})
         if answer.strip() not in {str(i) for i in range(1, len(labels) + 1)}:
             return {"action": "decline"}

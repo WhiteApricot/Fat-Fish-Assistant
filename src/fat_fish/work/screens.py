@@ -84,23 +84,26 @@ def capture_params(words, *, natural=False):
     return {"target": target, **({"describe": True} if describe else {})}
 
 
-def observation(result, *, window):
-    # Worker only sets this marker after capturing and rechecking the selected window.
-    if window and result.get("window_target") is not True:
-        return {"state": "succeeded", "window_title": "", "visible_text": []}
-    title = result.get("foreground_title")
-    lines = result.get("visible_text")
-    safe_title = title[:200] if isinstance(title, str) and not sensitive_information(title) else ""
-    text = [line[:120] for line in lines[:8] if isinstance(line, str) and not sensitive_information(line)] \
-        if isinstance(lines, list) else []
-    key = "window_title" if window else "foreground_title"
-    return {"state": "succeeded", key: safe_title, "visible_text": text}
+def image_content(service, task_id, meta):
+    """Reopen only the verified owner screenshot for AstrBot's native tool-image path."""
+    import base64
+    import hashlib
+    from mcp.types import ImageContent
+    from .protocol import uuid_text
 
-
-def window_description(evidence):
-    title = evidence.get("window_title")
-    lines = evidence.get("visible_text")
-    label = f"指定窗口「{title}」" if title else "指定窗口"
-    if lines:
-        return label + "中识别到的文字：" + "、".join(lines)
-    return label + "已截图，未能核实窗口中的文字。"
+    try:
+        ident = uuid_text(meta["artifact_id"])
+        path = service.artifacts.path / f"{uuid_text(task_id)}.{ident}.bin"
+        stored = service.store.artifact(task_id, ident)
+        if (not stored or stored["path"] != str(path) or path.is_symlink()
+                or stored["content_type"] not in {"image/png", "image/jpeg"}
+                or not 0 < stored["size"] <= 8 * 1024 * 1024):
+            return None
+        with path.open("rb") as stream:
+            raw = stream.read(stored["size"] + 1)
+        if len(raw) != stored["size"] or hashlib.sha256(raw).hexdigest() != stored["sha256"]:
+            return None
+        return ImageContent(type="image", mimeType=stored["content_type"],
+                            data=base64.b64encode(raw).decode("ascii"))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None

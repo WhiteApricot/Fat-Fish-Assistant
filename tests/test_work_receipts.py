@@ -101,10 +101,12 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
                                               "peer": room.peer, "thread": room.thread,
                                           })
             task, artifact = row["id"], str(uuid4())
-            path = root / "shared.png"
+            import hashlib
+            path = service.artifacts.path / f"{task}.{artifact}.bin"
             path.write_bytes(b"fixture")
             service.store.event(task, "pc", 1, "succeeded", {"result": {"artifact": {"artifact_id": artifact}}})
             service.store.put_artifact(task, artifact, {"path": str(path), "content_type": "image/png",
+                                                       "size": 7, "sha256": hashlib.sha256(b"fixture").hexdigest(),
                                                        "filename": path.name})
             sent = {}
             membership = owner
@@ -139,6 +141,9 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(image.text, "")
             self.assertEqual(len(image.media), 1)
             self.assertEqual(image.media[0].kind, "image")
+            from fat_fish.work.screens import image_content
+            original = image_content(service, task, {"artifact_id": artifact})
+            self.assertEqual(original.mimeType, "image/png")
             self.assertTrue(await deliver(service, runtime, task, retry=True, request_id="manual-702"))
             self.assertEqual(len(sent), 3)
             self.assertEqual(list(sent.values())[-1], image)

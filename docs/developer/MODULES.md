@@ -234,7 +234,7 @@
 | [artifacts.py](../../src/fat_fish/work/artifacts.py) | 收发产物与临时文件 | `ArtifactReceiver`、`Download`、`prune_completed` |
 | [commands.py](../../src/fat_fish/work/commands.py) | 电脑命令解析和分派 | `handle`、`DeferredWorkReceipt`、`describe` |
 | [context.py](../../src/fat_fish/work/context.py) | 把已核验的结果提供给聊天 | `ReceivedWorkFile`、`WorkAgentReply`、`WorkFileReply` |
-| [screens.py](../../src/fat_fish/work/screens.py) | 窗口截图参数与 OCR 数据校验 | 运行时 |
+| [screens.py](../../src/fat_fish/work/screens.py) | 窗口截图参数与原图校验 | 运行时 |
 | [delivery.py](../../src/fat_fish/work/delivery.py) | 状态、摘要与文件投递 | `DeliveryDeferred`、`deliver_progress`、`resolve` |
 | [file_followup.py](../../src/fat_fish/work/file_followup.py) | 从已送达记录核验附件并读取缓存原件 | — |
 | [file_observation.py](../../src/fat_fish/work/file_observation.py) | 等待平台文件回执和进度通知 | — |
@@ -486,7 +486,6 @@
 | [projects.py](../../worker/windows-worker/src/fat_fish_worker/projects.py) | 共享目录登记和默认只读范围 | `read_scope`、`remember`、`remembered_directory` |
 | [retention.py](../../worker/windows-worker/src/fat_fish_worker/retention.py) | 核对和清理过期报告 | `inventory` |
 | [runtime.py](../../worker/windows-worker/src/fat_fish_worker/runtime.py) | 任务并发、询问与取消 | `Runtime`、`Context` |
-| [screen_ocr.ps1](../../worker/windows-worker/src/fat_fish_worker/screen_ocr.ps1) | 提取画面文字 | `Read-Operation` |
 | [scripts.py](../../worker/windows-worker/src/fat_fish_worker/scripts.py) | 执行已授权版本的脚本 | `process_stream`、`run_script`、`run_process` |
 | [search_agent.py](../../worker/windows-worker/src/fat_fish_worker/search_agent.py) | DSH 多轮只读补搜 | `SearchTools`、`explore` |
 | [search_catalog.py](../../worker/windows-worker/src/fat_fish_worker/search_catalog.py) | 按位置、类型、日期筛选和检索正文 | `Catalog`、`Entry`、`walk` |

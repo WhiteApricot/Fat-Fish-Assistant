@@ -14,7 +14,7 @@ from fat_fish.core.identity import Role
 from fat_fish.permissions.service import Admission
 from fat_fish.work.approvals import respond
 from fat_fish.work.commands import describe, direct, handle
-from fat_fish.work.screens import observation, resolve_application
+from fat_fish.work.screens import resolve_application
 from fat_fish.work.security import TRUSTED_GROUP, Requester, authorize
 from fat_fish.work.service import Origin, WorkService
 
@@ -54,7 +54,7 @@ class WindowCaptureTests(unittest.IsolatedAsyncioTestCase):
             "foreground_title": "乙", "window_target": True, "visible_text": ["乙窗口内容"]}})
         row = self.service.store.get(task)
         receipt = describe(row, details=True)
-        self.assertIn("乙窗口内容", receipt)
+        self.assertNotIn("乙窗口内容", receipt)
         self.assertNotIn("前台", receipt)
         self.assertNotIn("乙窗口内容", describe(dict(row, role="global_admin"), details=True))
 
@@ -122,8 +122,3 @@ class WindowCaptureTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(PermissionError):
             await self.service.submit(requester, "unsafe", action, params, replace(origin, kind="group"))
         self.send.assert_not_awaited()
-        result = {"foreground_title": "unexpected", "visible_text": ["unrelated"]}
-        self.assertEqual({"state": "succeeded", "window_title": "", "visible_text": []},
-                         observation(result, window=True))
-        result["window_target"] = True
-        self.assertEqual("unexpected", observation(result, window=True)["window_title"])

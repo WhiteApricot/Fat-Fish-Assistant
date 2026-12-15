@@ -4,7 +4,6 @@ import io
 import json
 from pathlib import Path, PureWindowsPath
 import sys
-import tempfile
 
 from . import device, scripts
 from .policy import WorkError, share_region
@@ -13,6 +12,8 @@ from .policy import WorkError, share_region
 def render(config, target, shared, describe=False):
     if not device.desktop_ready():
         raise WorkError("desktop_locked")
+    if describe and shared:
+        raise WorkError("permission_denied")
     identity = device._window(config, target)
     with device._capture_window(config, target) as frame:
         if shared:
@@ -23,20 +24,6 @@ def render(config, target, shared, describe=False):
             if x + width > frame.width or y + height > frame.height:
                 raise WorkError("target_changed")
             frame = frame.crop((x, y, x + width, y + height))
-        observation = {}
-        if describe:
-            if shared:
-                raise WorkError("permission_denied")
-            spec = config["windows"][target]
-            if not device.desktop_ready() or device._window(config, target) != identity:
-                raise WorkError("target_changed")
-            binding = spec.get("_binding")
-            lines = device.visible_editor_text(identity, binding[2] if binding else None)
-            if lines:
-                observation = {"foreground_title": " ".join(spec["title"].split())[:200], "visible_text": lines}
-            else:
-                with tempfile.TemporaryDirectory() as temp:
-                    observation = device.inspect_frame(frame, spec["title"], temp)
         frame.thumbnail((1440, 900))
         data = io.BytesIO()
         frame.save(data, format="JPEG", quality=74, optimize=True)
@@ -44,7 +31,7 @@ def render(config, target, shared, describe=False):
             raise WorkError("artifact_too_large")
         if device._window(config, target) != identity or not device.desktop_ready():
             raise WorkError("target_changed")
-        return dict(identity=identity, width=frame.width, height=frame.height, **observation), data.getvalue()
+        return dict(identity=identity, width=frame.width, height=frame.height), data.getvalue()
 
 
 async def capture(config, params, artifacts, shared, live, timeout=5, *, request_input=None):
@@ -84,8 +71,6 @@ async def capture(config, params, artifacts, shared, live, timeout=5, *, request
     if not isinstance(spec, dict) or not live():
         raise WorkError("permission_denied")
     request = json.dumps([{"windows": {target: spec}}, target, shared, describe]).encode()
-    if describe:
-        timeout += 8
     try:
         async with asyncio.timeout(timeout):
             result = await scripts.run_process(

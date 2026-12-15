@@ -85,7 +85,7 @@ $homeDir = Join-Path $env:LOCALAPPDATA 'FatFishWorker'
 
 - QQ 私聊中，引用自己发送的文件并发 `/work save inbox`。无法引用时，若 90 秒内在这个私聊只发过一份可用文件，可发 `/work save inbox recent`。要替换同名文件用 `/work overwrite inbox recent`，核对文件名和路径后再确认。普通保存会保留编号副本。目标有变化、被占用或磁盘不支持安全替换时，覆盖会停止。
 - 在助手回复之前补发关联的保存命令，助手只处理文件操作。只发文件时仍可正常聊天。后续对话可参考回执、文件名以及核验过的短文本内容。
-- 主人用 `/work screenshot primary` 截主屏，或说「请截主屏，告诉我前台窗口在做什么」。解读依据包括 Windows 从画面中识别的文字。成功提示和图片分开发送。
+- 主人用 `/work screenshot primary` 截主屏，或说「请截主屏，告诉我前台窗口在做什么」。截图由对话模型直接解读，系统回执不附带识别文字。成功提示和图片分开发送。
 - 主人私聊可用 `/work screenshot window:Typora` 截取已打开的应用，不必预先登记。`/work screenshot "Visual Studio Code" describe` 还会识别所选窗口中的文字。优先按程序名查找，其次按窗口标题匹配。若需选择，请在五分钟内引用提问回复序号。窗口过多时可改用更完整的标题。定位失败时不会改截主屏。
 - 分享前，主人要在 `windows` 里登记窗口标题、程序位置、`share_safe` 和 `share_region`。区域按窗口内的像素坐标填写。全局管理员私聊和可信 QQ 群的成员可用 `/work screenshot shared`，只会收到登记区域。群里所有人都看得见这张图。授权方式见[账号与群管理](commands/ACCOUNT.md)。
 

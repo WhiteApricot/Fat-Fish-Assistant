@@ -63,12 +63,12 @@ async def send_part(runtime, actor, room, reply, operation, **options):
     raise DeliveryDeferred("failed" if state == "rejected" else "retry")
 
 
-async def deliver(service, runtime, task_id, *, retry=False, request_id=None, render_agent=None):
+async def deliver(service, runtime, task_id, *, retry=False, request_id=None, render_agent=None, render_screen=None):
     if retry:
         identifier(request_id)
     async with service.task_lock(task_id):
         try:
-            return await _deliver(service, runtime, task_id, retry=retry, request_id=request_id, render_agent=render_agent)
+            return await _deliver(service, runtime, task_id, retry=retry, request_id=request_id, render_agent=render_agent, render_screen=render_screen)
         except DeliveryDeferred as exc:
             return "暂时无法确认附件已送达，请稍后查看任务状态。" if retry else exc.issue
 
@@ -140,7 +140,7 @@ def _edit_patch_notice(task_id, result, params, has_patch):
     return prefix + f"可用 /work fetch {short_id(task_id)} 查看补丁，或用 /work apply {short_id(task_id)} 预览并申请应用。"
 
 
-async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_agent=None):
+async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_agent=None, render_screen=None):
     row = await asyncio.to_thread(service.store.get, task_id)
     if not row:
         return
@@ -156,6 +156,9 @@ async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_
     result = json.loads(row["result"] or "null")
     agent = row["action"] == "agent.run"
     screenshot = row["action"] == "screen.capture"
+    deferred_screen = screenshot and task_id in getattr(service, "deferred_screens", ())
+    if deferred_screen:
+        service.deferred_screens.discard(task_id)
     script_failure = (row["state"] == "failed" and
                       (row["action"] == "script.run" or row["action"] == "project.lookup" and row["code"] == "script_failed"))
     edit_params = json.loads(row["params"]) if agent else {}
@@ -289,7 +292,18 @@ async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_
         sent = await send(Outgoing(text), text_key)
         if sent or await asyncio.to_thread(outbound_state, text_key) in ACCEPTED_DELIVERY:
             image = WorkGroupScreenshot("", media, actor=actor) if group else Outgoing("", media)
-            await send(image, f"work-screen-image:{receipt_id}")
+            image_key = f"work-screen-image:{receipt_id}"
+            sent_image = await send(image, image_key)
+            if (render_screen and row["role"] == "owner" and json.loads(row["params"]).get("describe")
+                    and (deferred_screen or not json.loads(row["origin"]).get("natural")) and await asyncio.to_thread(recheck)
+                    and (sent_image or await asyncio.to_thread(outbound_state, image_key) in ACCEPTED_DELIVERY)
+                    and not await asyncio.to_thread(outbound_state, f"work-image-voice:{receipt_id}:0")):
+                from .screens import image_content
+                content = await asyncio.to_thread(image_content, service, task_id, artifact)
+                if content and await asyncio.to_thread(recheck):
+                    voice = await render_screen(room, row["principal"], content)
+                    for index, part in enumerate(daily_reply_segments(voice or "截图发过去了，这次没看清内容")):
+                        await send(Outgoing(part), f"work-image-voice:{receipt_id}:{index}")
         return
     if agent:
         if not edit_task:

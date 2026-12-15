@@ -1481,8 +1481,8 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.gateway._work_service = service
         provider = self.runtime.connections[QQ].provider
         provider.capabilities = provider.capabilities | {Capability.MEDIA, Capability.IMAGE}
-        image = service.path / "screen.png"
-        image.write_bytes(b"isolated image placeholder")
+        import hashlib, base64
+        raw = b"isolated image placeholder"
         title, visible = "验收记事本", "正在查看假数据"
 
         async def submit(requester, source, action, params, origin, **options):
@@ -1491,20 +1491,24 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
             service.store.event(row["id"], "screen-fixture", 1, "succeeded", {
                 "result": {"foreground_title": title, "visible_text": [visible], "artifact": {"artifact_id": ident}},
             })
+            image = service.artifacts.path / f"{row['id']}.{ident}.bin"
+            image.write_bytes(raw)
             service.store.put_artifact(row["id"], ident, {"path": str(image), "content_type": "image/png",
+                                                        "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest(),
                                                         "filename": "screen.png"})
             return row
 
         service.submit = AsyncMock(side_effect=submit)
         event = NativeEvent("aiocqhttp", QQ.instance, sender=owner.subject,
                             text="主显示器截图并告诉我现在前台窗口在干啥")
-        evidence = {"state": "succeeded", "foreground_title": title, "visible_text": [visible]}
+        evidence = {"state": "succeeded", "image_attached": True}
 
         async def downstream():
             turn = event.get_extra("_ffa_management_turn")
             first = await turn.call("work", ["screenshot", "primary", "describe"])
             self.assertEqual("deferred", first["delivery"])
             self.assertEqual(evidence, first["observation"])
+            self.assertEqual(base64.b64decode(event.get_extra("_ffa_work_screenshot").data), raw)
             self.assertIs(first, await turn.call("work", ["screenshot", "primary", "describe"]))
             for command, args, lookup in (("work", ["status"], False), ("help", [], False),
                                           ("work", ["show", "dummy"], True), ("invalid-command", [], False)):
@@ -1525,8 +1529,9 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("", screenshot.text)
         self.assertEqual(("image",), tuple(media.kind for media in screenshot.media))
         ordinary = "".join(event.sent)
-        self.assertEqual(1, ordinary.count(title))
-        self.assertIn(visible, ordinary)
+        self.assertNotIn(title, ordinary)
+        self.assertNotIn(visible, ordinary)
+        self.assertNotIn(visible, status.text)
         self.assertNotIn("【系统】", ordinary)
 
     async def test_work_native_replies_bind_each_verified_approval_or_question_to_its_origin(self):

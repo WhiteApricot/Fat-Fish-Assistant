@@ -44,11 +44,11 @@ def pending_request(row, *, clock=time.time):
     return ident, digest, prompt
 
 
-async def preview_computer(runtime, pending_actions, message, admission, selectors):
+async def preview_computer(runtime, pending_actions, message, admission, selectors, *, natural=False):
     from .service import Origin
 
     workspace, window, goal = selectors
-    args = message.event_id, workspace, window, goal, Origin.quote_message_id(message)
+    args = message.event_id, workspace, window, goal, Origin.quote_message_id(message), natural is True
     body = (f"DSH 将操作已登记窗口「{window}」，工作区「{workspace}」。\n"
             f"任务：{goal}\n请发送 /confirm 开始，或发送 /cancel 取消。")
     if workspace == "@official-cua":
@@ -108,10 +108,11 @@ async def decide_computer(service, runtime, message, admission, pending, *, appr
         return "已取消本机应用任务。"
     source, workspace, window, goal, *native_source = pending
     return await submit_computer(service, runtime, message, admission, source, (workspace, window, goal),
-                                 native_source[0] if native_source else None)
+                                 native_source[0] if native_source else None,
+                                 natural=len(native_source) > 1 and native_source[1] is True)
 
 
-async def submit_computer(service, runtime, message, admission, source, selectors, native_source, *, full=False):
+async def submit_computer(service, runtime, message, admission, source, selectors, native_source, *, full=False, natural=False):
     from .commands import submission_receipt
     from .service import Origin
 
@@ -122,7 +123,7 @@ async def submit_computer(service, runtime, message, admission, source, selector
     workspace, window, goal = selectors
     room = message.conversation
     origin = Origin(room.provider.platform, room.provider.instance, room.bot, room.peer, room.thread,
-                    native_message_id=native_source, natural=False)
+                    native_message_id=native_source, natural=natural)
     revision = await asyncio.to_thread(runtime.identities.authorization_revision)
     parameters = {"engine": "dsh", "mode": "background", "workspace_id": workspace,
                   "window_alias": window, "goal": goal, "computer_use": True}
