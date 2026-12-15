@@ -114,4 +114,3 @@ class StorageTest(unittest.TestCase):
             with patch.object(Path, "lstat", linked), self.assertRaises(ValueError):
                 self.paint.os.path.join(self.plugin, "sample.png")
         self.assertEqual((self.plugin / "template.jpg").read_bytes(), b"fixture")
-
