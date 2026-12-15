@@ -235,21 +235,31 @@ def _window_records(*, title_filter=None, dynamic=False):
     return matches
 
 
-def window_candidates(query):
+def window_candidates(query, aliases=()):
     if not query or len(query) > 200 or not query.isprintable():
         raise WorkError("invalid_argument")
     if not desktop_ready():
         raise WorkError("desktop_locked")
     query = query.casefold()
-    apps, captions = [], []
+    if not isinstance(aliases, (tuple, list)) or len(aliases) > 2 or any(
+            not isinstance(a, str) or not 2 <= len(a) <= 64 or a.strip() != a
+            or not all(c.isalnum() or c in " ._+-" for c in a) or not any(c.isalnum() for c in a)
+            or a.casefold() in {"desktop", "primary", "shared"} for a in aliases):
+        raise WorkError("invalid_argument")
+    alternate = {a.casefold() for a in aliases}
+    apps, exact, translated, captions = [], [], [], []
     for identity, image, title in _window_records(dynamic=True):
         path = PureWindowsPath(image)
         row = {"title": title, "executable": image, "_binding": list(identity)}
         if query in {path.stem.casefold(), path.name.casefold()}:
             apps.append(row)
+        elif query == title.casefold():
+            exact.append(row)
+        elif alternate.intersection((path.stem.casefold(), path.name.casefold())):
+            translated.append(row)
         elif len(query) >= 2 and query in title.casefold():
             captions.append(row)
-    return apps or captions
+    return apps or exact or translated or captions
 
 
 def _window(config, alias):
@@ -358,6 +368,29 @@ def inspect_foreground(frame, foreground, temporary):
         return {}
     with frame.crop(bounds) as foreground_image:
         return inspect_frame(foreground_image, title, temporary)
+
+
+def visible_editor_text(identity, start_time=None):
+    """Ask UIA for a bounded visible range; no clipboard, focus or keystrokes."""
+    if not (system := os.environ.get("SystemRoot")):
+        return []
+    host = Path(system) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    request = {"handle": identity[0], "process_id": identity[1], "start_time": start_time}
+    try:
+        completed = subprocess.run(
+            [str(host), "-NoProfile", "-NonInteractive", "-File", str(Path(__file__).with_name("window_text.ps1"))],
+            input=json.dumps(request).encode("ascii"), capture_output=True, timeout=3,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if completed.returncode == 3:
+            raise WorkError("target_changed")
+        if completed.returncode or len(completed.stdout) > 16384:
+            return []
+        lines = json.loads(completed.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+    if not isinstance(lines, list):
+        return []
+    return [s[:120] for s in lines[:12] if isinstance(s, str) and s.strip() and "\x00" not in s]
 
 
 def inspect_frame(frame, title, temporary):

@@ -34,6 +34,16 @@ class WindowSelection(IsolatedAsyncioTestCase):
         self.assertTrue(describe and not shared)
         self.artifacts.publish_stream.assert_called_once()
 
+    async def test_localized_name_uses_exact_process_not_other_apps_titles(self):
+        self.rows.pop(0)
+        await window_capture.capture({}, dict(target="window:编辑工具", app_aliases=["Editor"]),
+                                     self.artifacts, False, lambda: True, request_input=self.ask)
+        self.ask.assert_not_awaited()
+        self.assertEqual(device.window_candidates("Editor", ["Browser"])[0]["_binding"][0], 11)
+        self.assertFalse(device.window_candidates("编辑工具", ["Edit"]))
+        with self.assertRaises(WorkError):
+            device.window_candidates("编辑工具", ["../Editor"])
+
     async def test_unique_and_ambiguous_caption(self):
         self.rows.pop(0)
         await self.capture("editor.exe")
@@ -60,7 +70,8 @@ class WindowSelection(IsolatedAsyncioTestCase):
             await self.capture("editor")
         self.artifacts.publish_stream.assert_not_called()
 
-    def test_describe_uses_bound_image_only(self):
+    @patch.object(device, "visible_editor_text", return_value=[])
+    def test_describe_uses_bound_image_only(self, text):
         with patch.object(device, "_capture_window", return_value=Image.new("RGB", (96, 64))) as image, \
                 patch.object(device, "foreground_window", side_effect=AssertionError), \
                 patch.object(device, "inspect_frame", return_value={"visible_text": ["notes"]}) as inspect:
@@ -69,3 +80,23 @@ class WindowSelection(IsolatedAsyncioTestCase):
             self.assertEqual(inspect.call_args.args[1], "Notes")
             self.assertEqual(meta["visible_text"], ["notes"])
             self.assertTrue(jpeg)
+
+    def test_bound_editor_over_ocr(self):
+        config = {"windows": {"app": {"title": "Report", "_binding": [11, 21, 31]}}}
+        with patch.object(device, "_capture_window", return_value=Image.new("RGB", (96, 64))), \
+                patch.object(device, "visible_editor_text", return_value=["body"]) as text, \
+                patch.object(device, "inspect_frame", side_effect=AssertionError):
+            meta, _ = window_capture.render(config, "app", False, True)
+            text.assert_called_once_with((11, 21), 31)
+            self.assertEqual(meta["visible_text"], ["body"])
+
+    def test_uia_error_and_stale_identity(self):
+        import subprocess
+        with patch.dict(device.os.environ, SystemRoot="fixture"), patch.object(device.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, b'["line",0,""]')
+            self.assertEqual(device.visible_editor_text((1, 2)), ["line"])
+            run.return_value = subprocess.CompletedProcess([], 2)
+            self.assertEqual(device.visible_editor_text((1, 2)), [])
+            run.return_value = subprocess.CompletedProcess([], 3)
+            with self.assertRaisesRegex(WorkError, "target_changed"):
+                device.visible_editor_text((1, 2))

@@ -25,6 +25,7 @@ from fat_fish.external_platform.bili_plain_text import bili_plain_text
 from fat_fish.memory.experience import contains_secret, sensitive_information
 from fat_fish.participation.participation import DEFAULT_COOLDOWN, Participation
 from fat_fish.persona.chat_settings import ChatSettings, feature_enabled
+from fat_fish.commands.progress import compose_for_room, discard_voice, prepare_voice, voice_now, waiting_messages
 from fat_fish.commands.usage_mode import MODES, read_mode, set_mode, system_text
 from fat_fish.persona.persona_settings import effective_notes
 from fat_fish.persona.persona_reply import daily_reply_segments, management_reply, render, reply_segments
@@ -533,8 +534,7 @@ class PlatformGateway:
         worker.add_done_callback(lambda _: self._discovery_replies.pop(task_id, None))
         return True
 
-    async def _bili_wait_notice(self, tasks, runtime, message, principal, task_id, allowed, status):
-        from fat_fish.commands.progress import waiting_messages
+    async def _bili_wait_notice(self, tasks, runtime, message, principal, task_id, allowed, status, voice_task=None):
         from fat_fish.communication.model import Outgoing
 
         target = message.conversation
@@ -551,8 +551,7 @@ class PlatformGateway:
         notes = effective_notes(await asyncio.to_thread(self.chat_settings.read), principal, "")
         exploring = status.get("purpose") == "exploration"
         label = "探索" if exploring else "查询"
-        voice = management_reply(None, notes=notes, previous_notes="", fallback=(
-            "我还在 B 站翻看，等我看完就来跟你说。" if exploring else "我还在 B 站查，等有结果就告诉你。"))
+        voice = voice_now(voice_task, notes, "explore" if exploring else "search")
         for line in waiting_messages(developer, f"B 站{label}仍在进行，完成后会发送结果。", voice):
             if not await asyncio.to_thread(pending):
                 return
@@ -571,6 +570,7 @@ class PlatformGateway:
         operation = "bili-discovery:" + task_id
         store = tasks.store
         ingress_wait_until = None
+        voice_task = None
         # Only a live user request can start a timer. Recovery must not replay stale waits.
         from fat_fish.integrations.web_chat import PROGRESS_SECONDS
         wait_until = (time.monotonic() + PROGRESS_SECONDS if message.text
@@ -667,11 +667,21 @@ class PlatformGateway:
                         # False means the transport already holds the same operation key.
                         await asyncio.to_thread(store.finish_discovery_reply, task_id)
                         return
+                    if (wait_until is not None and voice_task is None and self.context is not None
+                            and status["state"] in {"queued", "leased"}):
+                        activity = "explore" if status.get("purpose") == "exploration" else "search"
+
+                        async def compose_bili():
+                            if await asyncio.to_thread(allowed):
+                                return await compose_for_room(self, target, principal, activity)
+
+                        voice_task = prepare_voice(compose_bili, remaining=wait_until - time.monotonic())
                     if wait_until is not None and time.monotonic() >= wait_until:
                         wait_until = None
                         if status["state"] in {"queued", "leased"}:
                             try:
-                                await self._bili_wait_notice(tasks, runtime, message, principal, task_id, allowed, status)
+                                await self._bili_wait_notice(tasks, runtime, message, principal, task_id, allowed,
+                                                             status, voice_task)
                             except (OSError, LookupError, ValueError, RuntimeError, sqlite3.Error) as exc:
                                 logger.info("Bilibili progress skipped (%s)", type(exc).__name__)
                     await asyncio.sleep(1 if wait_until is None else max(0, min(1, wait_until - time.monotonic())))
@@ -682,6 +692,8 @@ class PlatformGateway:
                     await asyncio.to_thread(store.finish_discovery_reply, task_id)
             except (OSError, RuntimeError, sqlite3.Error) as settle_error:
                 logger.info("FFA Bilibili discovery reply remains pending (%s)", type(settle_error).__name__)
+        finally:
+            discard_voice(voice_task)
 
     async def _deliver_bili_screenshot(self, runtime, tasks, message, principal, task_id, operation, result, allowed):
         from tempfile import TemporaryDirectory
@@ -906,15 +918,19 @@ class PlatformGateway:
                     if direct_file or json.loads(row["params"]).get("operation") == "get":
                         from fat_fish.work.file_observation import observe_file
 
+                        async def compose_file():
+                            if await asyncio.to_thread(allowed):
+                                return await compose_for_room(self, message.conversation, row["principal"], "file")
+
+                        voice_task = prepare_voice(compose_file) if self.context is not None else None
+
                         async def progress():
                             if event is None or not await asyncio.to_thread(allowed):
                                 return
-                            from fat_fish.commands.progress import waiting_messages
 
                             developer = await asyncio.to_thread(read_mode, self.path.parent) == "developer"
                             status = system_text(f"电脑任务 {task_id[:8]} 正在取件或等待平台确认。")
-                            persona = management_reply(None, notes=event.get_extra("_ffa_persona_notes", ""),
-                                                       previous_notes="", fallback="我还在取件，等平台确认后就告诉你。")
+                            persona = voice_now(voice_task, event.get_extra("_ffa_persona_notes", ""), "file")
                             for text in waiting_messages(developer, status, persona):
                                 if not await asyncio.to_thread(allowed):
                                     return
@@ -927,8 +943,11 @@ class PlatformGateway:
                                 finally:
                                     event.set_extra("_ffa_file_progress", None)
 
-                        return await observe_file(service, runtime, row, message, allowed,
-                                                  self._work_project_evidence, progress)
+                        try:
+                            return await observe_file(service, runtime, row, message, allowed,
+                                                      self._work_project_evidence, progress)
+                        finally:
+                            discard_voice(voice_task)
                     evidence = await asyncio.to_thread(self._work_project_evidence, service, runtime, row, message)
                 except (PermissionError, OSError, ValueError):
                     return None
@@ -1074,7 +1093,19 @@ class PlatformGateway:
                             {"核对结果": reason}, notes=notes, instructions=instructions)
         return None if question and (not text or "别名" not in text) else text
 
-    async def _work_progress(self, task_id, *, cancelling=False):
+    async def _compose_work_voice(self, task_id, cancelling):
+        from fat_fish.work.delivery import CANCEL_IN_PROGRESS, IN_PROGRESS, resolve
+
+        service = self._work_service
+        if service is None or self.context is None or (not cancelling and task_id in service.observed_files):
+            return None
+        row = await asyncio.to_thread(service.store.get, task_id)
+        if not row or row["state"] not in (CANCEL_IN_PROGRESS if cancelling else IN_PROGRESS):
+            return None
+        _, room = await asyncio.to_thread(resolve, self.communication(), row)
+        return await compose_for_room(self, room, row["principal"], "cancel" if cancelling else "work")
+
+    async def _work_progress(self, task_id, *, cancelling=False, voice=None):
         from fat_fish.work.delivery import deliver_progress
 
         if self._work_service is not None:
@@ -1084,7 +1115,7 @@ class PlatformGateway:
                     return effective_notes(self.chat_settings.read(), row["principal"], group)
 
                 await deliver_progress(self._work_service, self.communication(), task_id,
-                                       cancelling=cancelling, notes_for=notes_for)
+                                       cancelling=cancelling, notes_for=notes_for, voice=voice)
             except (OSError, PermissionError, ValueError, LookupError, sqlite3.Error) as exc:
                 logger.info("Work progress delivery unavailable (%s)", type(exc).__name__)
 
@@ -1444,6 +1475,10 @@ class PlatformGateway:
                             project=direct_file or reply.result_hint == "project_result")
                         event.set_extra("_ffa_work_chat_evidence", evidence)
                     return reply
+                if (reply is None and command.name == "work" and command.args[:2] == ("computer", "--native")
+                        and not command_event.replies):
+                    event.set_extra("_ffa_computer_preview_sent", True)
+                    return "操作预览已送达，等待主人确认。电脑任务尚未提交或执行。"
                 if isinstance(reply, WorkClarification) and not command_event.replies:
                     return reply
                 receipt = "\n".join(filter(None, (*command_event.replies, reply))) or "程序没有返回可确认的执行结果。"
@@ -1454,6 +1489,9 @@ class PlatformGateway:
         async def deliver(command, receipt):
             from fat_fish.work.commands import DeferredWorkReceipt, WorkClarification, WorkInputQuestion
 
+            if event.get_extra("_ffa_computer_preview_sent") and command.name == "work":
+                event.set_extra("_ffa_management_done", True)
+                return "submitted"
             if isinstance(receipt, WorkInputQuestion):
                 event.set_extra("_ffa_management_done", True)
                 event.set_extra("_ffa_management_followup", True)
@@ -2212,6 +2250,7 @@ class PlatformGateway:
             try:
                 service = WorkService.configured(self.path.parent, recheck=self._work_recheck,
                                                  event=self._work_delivery, progress=self._work_progress,
+                                                 progress_voice=self._compose_work_voice,
                                                  outbound_receipt_id=self.communication().outbound_receipt_id)
                 if service is not None:
                     await service.start()
@@ -3349,6 +3388,7 @@ class PlatformGateway:
             daily_natural = (not explicit_reminder and not message.text.lstrip().startswith("/")
                              and await asyncio.to_thread(read_mode, self.path.parent) == "daily")
             event.set_extra("_ffa_daily_natural", daily_natural)
+            event.set_extra("_ffa_wait_context", self.context)
             self._bind_management(runtime, message, admission, event, allowed, explicit_reminder, management_pending)
             if qq_card_scope is not None and message.conversation.provider.platform == "qq":
                 native_inputs = tuple(item.native for item in turn.items) if turn else (event,)

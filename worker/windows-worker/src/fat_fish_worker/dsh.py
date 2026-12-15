@@ -131,6 +131,8 @@ class ModelRelay:
         status, body = await asyncio.to_thread(self.send, request, self.key)
         if not self.context.authorized():
             raise EngineError("permission_denied")
+        if status == 401:
+            raise EngineError("dsh_api_key_rejected")
         return {"status": status, "body": base64.b64encode(body).decode("ascii")}
 
 
@@ -345,6 +347,29 @@ async def dsh_models(options, state):
             for name in (DEFAULT_MODEL, "deepseek-v4-pro", "deepseek-v4-flash")]
 
 
+def background_api_key(options):
+    """Only the local Worker relay sees this key. Never inherit it into DSH or a tool."""
+    from .files import _safe_read
+
+    try:
+        if "api_key_file" in options:
+            source = Path(options["api_key_file"])
+            if not source.is_absolute() or str(source).startswith(("\\\\", "//")) or not source.is_file():
+                raise ValueError
+            with _safe_read(source) as f:
+                data = f.read(4097)
+            if len(data) > 4096:
+                raise ValueError
+            key = data.decode("utf-8-sig").strip()
+        else:
+            key = os.environ.get("FFA_WORK_DEEPSEEK_API_KEY", "").strip()
+        if not re.fullmatch(r"[!-~]{1,4096}", key):
+            raise ValueError
+        return key
+    except (OSError, ValueError, TypeError, WorkError):
+        raise EngineError("dsh_api_key_missing") from None
+
+
 async def run_dsh(options, workspace, goal, mode, context, state, *, process_factory=None,
                   credentials=None, send=_model_http, tools=None, app_workspace=None):
     model, effort = dsh_selection(options)
@@ -367,11 +392,9 @@ async def run_dsh(options, workspace, goal, mode, context, state, *, process_fac
     if process_factory is None:
         from .scripts import process_stream
         process_factory = process_stream
-    if credentials is None:
-        credentials = lambda: os.environ.get("FFA_WORK_DEEPSEEK_API_KEY")
-    key = credentials()
+    key = credentials() if credentials is not None else await asyncio.to_thread(background_api_key, options)
     if not isinstance(key, str) or not key.strip():
-        raise EngineError("engine_login_required")
+        raise EngineError("dsh_api_key_missing")
     executable, archive = await asyncio.to_thread(verified_installation, options, archive=True)
     task = task_key(context)
     home = Path(state) / "dsh" / task

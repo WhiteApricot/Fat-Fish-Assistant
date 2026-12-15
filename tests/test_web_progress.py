@@ -54,7 +54,7 @@ class WebProgressTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNotNone(timer)
                     # Less than one second left because reception preceded this hook.
                     await asyncio.wait_for(asyncio.shield(timer), 1)
-                    self.assertEqual(self.sent, [(WEB_PROGRESS_TYPE, "喵我还在核对，稍等一下。")])
+                    self.assertEqual(self.sent, [(WEB_PROGRESS_TYPE, "喵我还在翻资料，再给我一点点时间")])
                     return decision
 
                 with patch("fat_fish.commands.contextual_intent.classify_scoped_intent", classify):
@@ -91,6 +91,35 @@ class WebProgressTests(unittest.IsolatedAsyncioTestCase):
             release.set()
             await task
 
+    async def test_scoped_model_voice_is_prepared_without_history_or_request_text(self):
+        from unittest.mock import AsyncMock
+        from fat_fish.commands.progress import compose, voice_now
+
+        provider = SimpleNamespace(text_chat=AsyncMock(return_value=SimpleNamespace(completion_text="我翻得有点慢啦。")))
+        context = SimpleNamespace(
+            get_using_provider_async=AsyncMock(return_value=provider),
+            conversation_manager=SimpleNamespace(get_curr_conversation_id=AsyncMock(return_value=None)),
+            persona_manager=SimpleNamespace(resolve_selected_persona=AsyncMock(
+                return_value=(None, {"prompt": "扮演一条大肥鱼"}, None, None))))
+        for activity in ("web", "search", "explore", "work", "file", "cancel"):
+            task = asyncio.create_task(compose(context, "room", "qq", "", activity))
+            await task
+            self.assertEqual(voice_now(task, "", activity), "我翻得有点慢啦")
+            self.assertNotIn("翻得有点慢", voice_now(task, "已切换人格", activity))
+            args = provider.text_chat.await_args.kwargs
+            self.assertEqual(args["contexts"], [])
+            self.assertIsNone(args["func_tool"])
+            self.assertIn("扮演一条大肥鱼", args["system_prompt"])
+            self.assertNotIn("room", args["prompt"])
+
+    async def test_unfinished_voice_never_delays_timer(self):
+        from fat_fish.commands.progress import prepare_voice, voice_now
+        task = prepare_voice(lambda: asyncio.sleep(60))
+        value = voice_now(task, [False, "喵"], "file")
+        self.assertTrue(value.endswith("喵"))
+        await asyncio.gather(task, return_exceptions=True)
+        self.assertTrue(task.cancelled())
+
     async def test_developer_wait_pair_survives_system_send_failure_and_checks_revocation(self):
         for case in ("normal", "failed", "revoked"):
             self.sent.clear()
@@ -109,7 +138,7 @@ class WebProgressTests(unittest.IsolatedAsyncioTestCase):
             web_chat.start_web_progress(event, "我去翻一下资料。")
             await event.get_extra("_ffa_web_progress_task")
             self.assertTrue(self.sent[0][1].startswith("【系统】"))
-            expected = [] if case == "revoked" else [(WEB_PROGRESS_TYPE, "我去翻一下资料。")]
+            expected = [] if case == "revoked" else [(WEB_PROGRESS_TYPE, "喵我去翻一下资料")]
             self.assertEqual(self.sent[1:], expected)
 
     async def test_quick_completion_unrelated_chat_and_revocation_stay_silent(self):

@@ -37,13 +37,14 @@ class ArtifactUpload:
 
 class WorkService:
     def __init__(self, path, settings, *, recheck=None, event=None, progress=None, config_path=None,
-                 outbound_receipt_id=None):
+                 outbound_receipt_id=None, progress_voice=None):
         self.path = path
         self.settings = settings
         self.config_path = config_path
         self.recheck = recheck
         self.event = event
         self.progress_event = progress
+        self.progress_voice = progress_voice
         self.outbound_receipt_id = outbound_receipt_id
         self.observed_files = set()
         self.progress_tasks = set()
@@ -378,7 +379,12 @@ class WorkService:
         self._schedule(self._pending_progress(key, started_at + PROGRESS_DELAY))
 
     async def _pending_progress(self, key, deadline):
+        from fat_fish.commands.progress import discard_voice, prepare_voice
+
         task_id, cancelling = key
+        voice = None
+        if factory := getattr(self, "progress_voice", None):
+            voice = prepare_voice(lambda: factory(task_id, cancelling), remaining=deadline - time.time())
         try:
             await asyncio.sleep(max(0, deadline - time.time()))
             row = await asyncio.to_thread(self.store.get, task_id)
@@ -386,11 +392,12 @@ class WorkService:
                 return
             if not cancelling and task_id in getattr(self, "observed_files", ()):
                 return
-            if cancelling:
-                await self.progress_event(task_id, cancelling=True)
-            else:
-                await self.progress_event(task_id)
+            options = {"cancelling": True} if cancelling else {}
+            if voice is not None:
+                options["voice"] = voice
+            await self.progress_event(task_id, **options)
         finally:
+            discard_voice(voice)
             self.progress_tasks.discard(key)
 
     def _schedule(self, coroutine):

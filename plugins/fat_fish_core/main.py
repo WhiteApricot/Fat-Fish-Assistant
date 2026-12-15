@@ -219,6 +219,10 @@ class FatFishGuard(Star):
                 "\n此私聊每轮发送一条纯文本。完整回答当前问题，控制在 220 个汉字以内。"
                 "使用自然换行，不把后续内容留给另一条消息，也不要声称发送了图片、语音或附件。")
         notes = event.get_extra("_ffa_persona_notes", "")
+        if not event.get_extra("_ffa_single_native_reply"):
+            request.system_prompt = (request.system_prompt or "") + (
+                "\n聊天表达包括联网结果、工具反馈和进度。每个完整意思独占一行，日常句末不用句号。"
+                "保留引用、代码、数据和用户明确要求的格式。理解表达要求的语义，量词不属于口癖本身。")
         if notes:
             request.system_prompt = (request.system_prompt or "") + "\n[会话表达要求]\n" + notes
         if canonical_group and current_group and current_group():
@@ -359,7 +363,8 @@ class FatFishGuard(Star):
         text=response.completion_text or ''
         clean=clean_reply(text)
         if event.get_extra("_ffa_management_followup"):
-            event.set_extra("_ffa_management_persona_text", clean)
+            from fat_fish.persona.private_persona import chat_lines
+            event.set_extra("_ffa_management_persona_text", chat_lines(clean))
         timeline = event.get_extra("_ffa_lark_latency")
         if timeline is not None and clean.strip():
             timeline.mark("T7")
@@ -370,6 +375,14 @@ class FatFishGuard(Star):
             notes = event.get_extra('_ffa_persona_notes', '')
             clean = apply_affix('这次没拿到有效结果，麻烦再试一下。', notes)
             response.result_chain=MessageChain().message(clean)
+        if (event.get_extra("_ffa_platform_admission") is not None
+                and not event.get_extra("_ffa_single_native_reply") and not event.get_extra("_ffa_management_followup")
+                and not getattr(response, "tools_call_name", None)):
+            from fat_fish.persona.private_persona import chat_lines
+            clean = chat_lines(clean)
+            for part in getattr(response.result_chain, "chain", ()) or ():
+                if part.__class__.__name__ == "Plain":
+                    part.text = chat_lines(part.text)
         if response.result_chain is None:
             response.completion_text=clean
 

@@ -3,9 +3,9 @@
 import asyncio
 import logging
 
-from fat_fish.commands.progress import waiting_messages
+from fat_fish.commands.progress import compose, discard_voice, prepare_voice, voice_now, waiting_messages
 from fat_fish.gateway.reply_schedule import WEB_PROGRESS_TYPE
-from fat_fish.integrations.deepseek_tool_output import clean_reply, user_feedback
+from fat_fish.integrations.deepseek_tool_output import clean_reply
 from fat_fish.memory.experience import contains_secret
 
 _log = logging.getLogger(__name__)
@@ -21,7 +21,20 @@ def start_web_progress(event, proposed=None):
         return
     loop = asyncio.get_running_loop()
     arrived = event.get_extra('_ffa_latest_arrival', loop.time())
-    task = loop.create_task(_send_web_progress(event, arrived + PROGRESS_SECONDS, _progress_text(proposed)))
+    deadline = arrived + PROGRESS_SECONDS
+    context = event.get_extra("_ffa_wait_context")
+    voice = None
+    if context is not None:
+        async def compose_web():
+            if (event.is_stopped() or event.get_extra("_ffa_reply_superseded")
+                    or not await asyncio.to_thread(event.get_extra("_ffa_platform_authorize"))):
+                return None
+            return await compose(context, event.unified_msg_origin, event.get_platform_name(),
+                                 event.get_extra("_ffa_persona_notes", ""), "web")
+
+        voice = prepare_voice(compose_web, remaining=deadline - loop.time())
+    task = loop.create_task(_send_web_progress(event, deadline, _progress_text(proposed), voice))
+    task.add_done_callback(lambda _: discard_voice(voice))
     event.set_extra('_ffa_web_progress_task', task)
 
 
@@ -32,7 +45,7 @@ def _progress_text(text):
     return text if len(text) <= 80 and '://' not in text and not contains_secret(text) else ''
 
 
-async def _send_web_progress(event, deadline, text):
+async def _send_web_progress(event, deadline, text, voice=None):
     try:
         await asyncio.sleep(max(0, deadline - asyncio.get_running_loop().time()))
         allowed = event.get_extra('_ffa_platform_authorize')
@@ -45,7 +58,7 @@ async def _send_web_progress(event, deadline, text):
             return
         from astrbot.api.event import MessageChain
 
-        persona = text or user_feedback(event, "我还在核对，稍等一下。")
+        persona = voice_now(voice, event.get_extra("_ffa_persona_notes", ""), "web", text)
         developer = not event.get_extra('_ffa_daily_natural', False)
         event.set_extra('_ffa_web_progress_sending', True)
         for index, line in enumerate(waiting_messages(developer, "联网查询仍在进行，完成后会发送结果。", persona)):

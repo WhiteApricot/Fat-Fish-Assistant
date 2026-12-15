@@ -1,5 +1,6 @@
 """Private screenshots of named windows, including interactive disambiguation."""
 from dataclasses import replace
+import json
 from pathlib import Path
 import tempfile
 import time
@@ -13,7 +14,7 @@ from fat_fish.core.identity import Role
 from fat_fish.permissions.service import Admission
 from fat_fish.work.approvals import respond
 from fat_fish.work.commands import describe, direct, handle
-from fat_fish.work.screens import observation
+from fat_fish.work.screens import observation, resolve_application
 from fat_fish.work.security import TRUSTED_GROUP, Requester, authorize
 from fat_fish.work.service import Origin, WorkService
 
@@ -73,6 +74,43 @@ class WindowCaptureTests(unittest.IsolatedAsyncioTestCase):
                 direct(args, natural=True)
         self.assertEqual({"target": "window:Visual Studio Code", "describe": True},
                          direct(["screenshot", 'window:"Visual', 'Studio', 'Code"', "describe"])[1])
+
+    async def test_natural_alias_model_sees_only_requested_app_name(self):
+        model = AsyncMock(return_value=SimpleNamespace(
+            completion_text='{"app_aliases":["Notepad","notepad.exe"]}'))
+        context = SimpleNamespace(get_using_provider_async=AsyncMock(return_value=SimpleNamespace(text_chat=model)))
+        await handle(self.service, self.runtime, self.message, self.owner, ["screenshot", "window:记事本", "describe"],
+                     natural=True, original_text="把记事本截给我，告诉我加粗的内容", intent_context=context,
+                     intent_origin="private")
+        self.assertEqual(self.send.await_args.kwargs["params"],
+                         {"target": "window:记事本", "describe": True, "app_aliases": ["Notepad"]})
+        model.assert_awaited_once()
+        call = model.await_args.kwargs
+        self.assertEqual(json.loads(call["prompt"]), {"应用称呼": "记事本"})
+        self.assertEqual(call["contexts"], [])
+        self.assertIsNone(call["func_tool"])
+
+    async def test_title_slash_and_unverified_names_bypass_alias_classifier(self):
+        context = SimpleNamespace(get_using_provider_async=AsyncMock())
+        for target, source in (("title:工作草稿", "截一下工作草稿"), ("primary", "截主屏"),
+                               ("window:Notepad", "截记事本"), ("window:C:/temp", "截 C:/temp"),
+                               ("shared", "共享"), ("window:token=12345", "截 token=12345")):
+            params = await resolve_application({"target": target}, source, context, "private")
+            self.assertEqual(params, {"target": target.replace("title:", "window:")})
+        await handle(self.service, self.runtime, self.message, self.owner, ["screenshot", "window:Typora"],
+                     natural=False, original_text=self.message.text, intent_context=context, intent_origin="private")
+        context.get_using_provider_async.assert_not_awaited()
+
+    async def test_uncertain_unavailable_or_invalid_alias_never_replaces_target(self):
+        model = AsyncMock()
+        context = SimpleNamespace(get_using_provider_async=AsyncMock(return_value=SimpleNamespace(text_chat=model)))
+        params = {"target": "编辑器"}
+        for value in ([], ["编辑器"], ["primary"], ["a", "b", "c"], ["folder/example.exe"],
+                      ["Other", "desktop"], ["app", None], "Other"):
+            model.return_value = SimpleNamespace(completion_text=json.dumps({"app_aliases": value}))
+            self.assertEqual(params, await resolve_application(params, "截编辑器", context, "private"))
+        model.side_effect = TimeoutError
+        self.assertEqual(params, await resolve_application(params, "截编辑器", context, "private"))
 
     async def test_owner_private_only_and_no_foreground_ocr_substitution(self):
         requester = Requester.from_admission(self.owner, self.message)

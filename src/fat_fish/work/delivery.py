@@ -78,9 +78,8 @@ async def _daily_agent(runtime, row):
             and await asyncio.to_thread(read_mode, getattr(runtime, "mode_directory", None)) == "daily")
 
 
-async def deliver_progress(service, runtime, task_id, *, cancelling=False, notes_for=None):
-    from fat_fish.commands.progress import waiting_messages
-    from fat_fish.persona.persona_reply import management_reply
+async def deliver_progress(service, runtime, task_id, *, cancelling=False, notes_for=None, voice=None):
+    from fat_fish.commands.progress import voice_now, waiting_messages
 
     states = CANCEL_IN_PROGRESS if cancelling else IN_PROGRESS
 
@@ -119,9 +118,7 @@ async def deliver_progress(service, runtime, task_id, *, cancelling=False, notes
                 notes = await asyncio.to_thread(notes_for, row, room)
             except (OSError, ValueError, LookupError, sqlite3.Error):
                 logger.info("Work progress persona notes unavailable")
-        fallback = ("正在取消这项电脑任务，我等电脑确认后再告诉你。" if cancelling else
-                    "我还在等电脑那边的结果，等有消息就告诉你。")
-        persona = management_reply(None, notes=notes, previous_notes="", fallback=fallback)
+        persona = voice_now(voice, notes, "cancel" if cancelling else "work")
         for index, line in enumerate(waiting_messages(developer, text, persona)):
             if not await asyncio.to_thread(recheck):
                 break

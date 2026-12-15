@@ -422,6 +422,31 @@ class EngineAuthorization(IsolatedAsyncioTestCase):
             context.request.assert_not_awaited()
             self.assertEqual(path.read_bytes(), b"after\n")
 
+    def test_dsh_worker_reads_local_credential_file_per_request(self):
+        from fat_fish_worker.dsh import background_api_key
+        from fat_fish_worker.engines import process_environment
+
+        with TemporaryDirectory() as folder, patch.dict("os.environ", {"FFA_WORK_DEEPSEEK_API_KEY": "legacy"}):
+            self.assertEqual(background_api_key({}), "legacy")
+            self.assertNotIn("FFA_WORK_DEEPSEEK_API_KEY", process_environment())
+            path = Path(folder) / "credential"
+            options = {"api_key_file": str(path)}
+            with self.assertRaisesRegex(EngineError, "dsh_api_key_missing"):
+                background_api_key(options)
+            for value in ("first", "rotation"):
+                path.write_text(value + "\n", encoding="utf-8-sig")
+                self.assertEqual(background_api_key(options), value)
+            for bad in ("", "mixed\nlines", "x" * 4097):
+                path.write_text(bad, encoding="utf8")
+                with self.assertRaisesRegex(EngineError, "dsh_api_key_missing"):
+                    background_api_key(options)
+
+    async def test_dsh_worker_rejected_credential_is_not_desktop_login(self):
+        relay = ModelRelay("fixture", "deepseek-flash", Context(), send=lambda *_: (401, b"{}"))
+        body = {"model": "deepseek-flash", "stream": True, "messages": [{"role": "user", "content": "test"}]}
+        with self.assertRaisesRegex(EngineError, "dsh_api_key_rejected"):
+            await relay.handle({"method": "worker/model", "id": "worker-model:1", "params": {"body": json.dumps(body)}})
+
     async def test_relay_rejects_tool_or_wrong_identity_and_revocation(self):
         context = Context()
         outbound = []

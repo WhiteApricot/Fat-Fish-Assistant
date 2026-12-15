@@ -26,7 +26,12 @@ try {
     $bitmap = Read-Operation ($decoder.GetSoftwareBitmapAsync()) $bitmapType
     try {
         $result = Read-Operation ($engine.RecognizeAsync($bitmap)) $resultType
-        $lines = @($result.Lines | Select-Object -First 12 | ForEach-Object {
+        # Put the body ahead of title bars, toolbars and the status strip.
+        $ordered = $result.Lines | Sort-Object @{Expression={
+            $top = $_.Words[0].BoundingRect.Y
+            if ($top -lt ($bitmap.PixelHeight * 0.12) -or $top -gt ($bitmap.PixelHeight * 0.95)) { 1 } else { 0 }
+        }}, @{Expression={ $_.Words[0].BoundingRect.Y }}
+        $lines = @($ordered | Select-Object -First 12 | ForEach-Object {
             $_.Text.Substring(0, [Math]::Min($_.Text.Length, 120))
         })
         ConvertTo-Json -InputObject $lines -Compress

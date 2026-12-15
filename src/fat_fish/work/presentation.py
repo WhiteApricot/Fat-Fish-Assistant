@@ -27,6 +27,8 @@ ERROR_TEXT = {
     "engine_effort_unavailable": "任务引擎不支持所选推理强度，请核对引擎设置",
     "engine_model_unavailable": "所选模型不可用，请核对任务引擎的模型设置",
     "engine_input_required": "任务引擎需要补充输入，请打开对应应用查看提示",
+    "dsh_api_key_missing": "后台 DSH 没有可用的 DeepSeek API 密钥，请检查 Worker 凭据配置，无需重新登录桌面应用",
+    "dsh_api_key_rejected": "DeepSeek 拒绝了后台 DSH 的 API 密钥，请检查 Worker 凭据配置",
     "engine_login_required": "请先在电脑上的对应应用完成登录",
     "engine_tool_limit": "本轮使用本机工具的次数已达上限",
     "engine_workspace_unavailable": "该工作区未登记给所选引擎，或项目登记已失效。请核对工作区名称和该引擎的项目授权",

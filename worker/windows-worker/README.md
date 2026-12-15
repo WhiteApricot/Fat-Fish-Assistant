@@ -8,6 +8,8 @@
 
 使用登记的 64 位 Python 3.12 和已核验的离线 wheelhouse 执行 `scripts/Build-Worker.ps1`。使用发布包的 `Install-Worker.ps1`。安装器按发布清单核对 wheel，无需联网。配对由肥鱼助手的本机管理入口完成。设备凭据使用当前用户 DPAPI 保存。
 
+后台 DSH 和官方 Computer Use 由 Worker 调用 DeepSeek。可在本机 Worker 配置中设置 `engines.dsh.api_key_file`，填写仅当前用户可读、仅包含一行密钥的本机绝对路径。Worker 每次任务重新读取，配置的文件缺失时会明确报错。未指定文件时沿用启动进程的 `FFA_WORK_DEEPSEEK_API_KEY`。请勿把密钥写入工作区、任务文本或仓库。修改配置后重启 Worker。
+
 在当前 Windows 用户的 PowerShell 中运行 `./Start-Worker.ps1 -Config <配置文件> -State <状态目录>`。Worker 默认隐藏窗口并在后台运行，启动命令返回后可以关闭终端。每次后台启动分别把标准输出与错误写入状态目录的 `logs`。需要在当前终端看诊断输出时，加 `-Foreground`。
 
 运行 `./Worker.ps1 --help` 查看配对、任务查询、暂停、继续和取消命令。用 `./Worker.ps1 --state <状态目录> --shutdown` 请求停止 Worker。每个已登记脚本提供绝对解释器路径、脚本路径、SHA-256、工作目录和受限参数。配置、凭据、暂存与任务记录留在本机。

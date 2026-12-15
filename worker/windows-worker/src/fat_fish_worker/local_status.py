@@ -43,6 +43,8 @@ FAILURE_TEXT = {
     "no_pending_request": "此任务当前没有等待回答或确认的请求。",
     "agent_execution_failed": "任务引擎没有完成本次请求。请查看本机 Worker 日志。",
     "engine_credentials_missing": "请在 DSH 应用的模型设置中配置 DeepSeek API 密钥。",
+    "dsh_api_key_missing": "后台 DSH 没有可用的 DeepSeek API 密钥，请检查 Worker 凭据配置，无需重新登录桌面应用",
+    "dsh_api_key_rejected": "DeepSeek 拒绝了后台 DSH 的 API 密钥，请检查 Worker 凭据配置",
     "engine_login_required": "后台 DSH 缺少 DeepSeek API 凭据。请检查 Worker 启动配置。",
     "engine_input_required": "DSH 原生任务需要互动。请在 DSH 应用中查看对应工作区。",
     "engine_edit_scope_required": "该工作区尚未登记可编辑文件。",

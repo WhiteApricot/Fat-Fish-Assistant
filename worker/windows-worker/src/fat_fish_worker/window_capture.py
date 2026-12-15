@@ -27,8 +27,16 @@ def render(config, target, shared, describe=False):
         if describe:
             if shared:
                 raise WorkError("permission_denied")
-            with tempfile.TemporaryDirectory() as temp:
-                observation = device.inspect_frame(frame, config["windows"][target]["title"], temp)
+            spec = config["windows"][target]
+            if not device.desktop_ready() or device._window(config, target) != identity:
+                raise WorkError("target_changed")
+            binding = spec.get("_binding")
+            lines = device.visible_editor_text(identity, binding[2] if binding else None)
+            if lines:
+                observation = {"foreground_title": " ".join(spec["title"].split())[:200], "visible_text": lines}
+            else:
+                with tempfile.TemporaryDirectory() as temp:
+                    observation = device.inspect_frame(frame, spec["title"], temp)
         frame.thumbnail((1440, 900))
         data = io.BytesIO()
         frame.save(data, format="JPEG", quality=74, optimize=True)
@@ -55,13 +63,14 @@ async def capture(config, params, artifacts, shared, live, timeout=5, *, request
         if target == "shared":
             raise WorkError("target_missing")
         query = target.removeprefix("window:").strip()
-        choices = await asyncio.to_thread(device.window_candidates, query)
+        aliases = params.get("app_aliases", ())
+        choices = await asyncio.to_thread(device.window_candidates, query, aliases)
         if not choices:
             raise WorkError("target_missing")
         index = 0
         app = PureWindowsPath(choices[0]["executable"])
-        if len(choices) > 1 or query.casefold() not in {
-                app.name.casefold(), app.stem.casefold(), choices[0]["title"].casefold()}:
+        if len(choices) > 1 or not {query.casefold(), *(a.casefold() for a in aliases)}.intersection({
+                app.name.casefold(), app.stem.casefold(), choices[0]["title"].casefold()}):
             if request_input is None or len(choices) > 8:
                 raise WorkError("target_ambiguous")
             labels = [f"{i}. {PureWindowsPath(item['executable']).name[:26]} · {' '.join(item['title'].split())[:92]}"
@@ -76,7 +85,7 @@ async def capture(config, params, artifacts, shared, live, timeout=5, *, request
         raise WorkError("permission_denied")
     request = json.dumps([{"windows": {target: spec}}, target, shared, describe]).encode()
     if describe:
-        timeout += 5
+        timeout += 8
     try:
         async with asyncio.timeout(timeout):
             result = await scripts.run_process(

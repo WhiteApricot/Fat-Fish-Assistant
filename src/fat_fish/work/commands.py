@@ -676,6 +676,13 @@ async def handle(service, runtime, message, admission, args, *, resend=None, eve
             action, params = "agent.run", agent_parameters(args[1:], edit=True, natural=natural is True)
         else:
             action, params = direct(args, command_text=message.text, natural=natural is True)
+        if action == "screen.capture" and natural is True and requester.role == "owner":
+            from .screens import resolve_application
+
+            params = await resolve_application(params, original_text, intent_context, intent_origin)
+            allowed = event.get_extra("_ffa_platform_authorize") if hasattr(event, "get_extra") else None
+            if allowed and not await asyncio.to_thread(allowed):
+                return WorkClarification("当前会话权限已变化，未提交截图。")
         summary_segments = None
         if action == "agent.run":
             intent = None
