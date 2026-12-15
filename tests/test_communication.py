@@ -667,6 +667,71 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("已经提交", invalid.sent[0])
         send.assert_awaited_once()
 
+    async def test_quoted_inline_report_resumes_dsh_using_its_verified_onebot_receipt(self):
+        from hashlib import sha256
+        from uuid import uuid4
+        from fat_fish.adapters.onebot_communication import OneBotCommunication
+        from fat_fish.commands.usage_mode import set_mode
+        from fat_fish.work.security import Requester
+        from fat_fish.work.service import Origin, WorkService
+
+        owner = Account(QQ, "31")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        source = convert(NativeEvent("aiocqhttp", QQ.instance, sender=owner.subject, ident="811"))
+        requester = Requester.from_admission(self.runtime.authorize(source), source)
+        root = self.gateway.path.parent
+        set_mode(root, "daily")
+        service = WorkService(root / "inline", {"worker_id": "pc", "token_sha256": "a" * 64},
+                              progress=AsyncMock())
+        self.gateway._work_service = service
+        self.addAsyncCleanup(service.close)
+        submit = AsyncMock()
+        service.transport.link = SimpleNamespace(worker_id="pc", capabilities={"agent.run", "agent.sessions"},
+                                                 send=submit, socket=SimpleNamespace(close=AsyncMock()))
+        params = {"engine": "dsh", "mode": "app", "workspace_id": "dsh-app-edit", "goal": "选择名称"}
+        origin = Origin.from_message(source, native_quote=True, natural=True)
+        row, _ = service.store.create("dsh", requester, "pc", "agent.run", params, vars(origin))
+        task = row["id"]
+        report = root / "agent-reply.md"
+        content = "已选：青松".encode()
+        report.write_bytes(content)
+        artifact = {"artifact_id": str(uuid4()), "content_type": "text/markdown", "filename": report.name,
+                    "size": len(content), "sha256": sha256(content).hexdigest()}
+        service.store.event(task, "pc", 1, "succeeded", {"result": {
+            "summary": "已选：青松", "can_continue": True, "artifact": artifact,
+        }})
+        service.store.put_artifact(task, artifact["artifact_id"], {**artifact, "path": str(report)})
+        api = AsyncMock(side_effect=[
+            {"message_id": 811, "message_type": "private", "sender": {"user_id": 31}},
+            {"message_id": 912}, {"message_id": -913},
+        ])
+        adapter = SimpleNamespace(get_client=lambda: SimpleNamespace(call_action=api))
+        native = OneBotCommunication(QQ, "900", SimpleNamespace(private_dir=None, platform_instance=lambda: adapter))
+        native.observe(source.conversation, QQ.instance + ":FriendMessage:31")
+        native.healthy = AsyncMock(return_value=True)
+        provider = self.runtime.connections[QQ].provider
+        provider.capabilities |= {Capability.QUOTE}
+        self.gateway._render_work_agent = AsyncMock(return_value="选好了。")
+        with patch.object(provider, "send_checked", native.send_checked):
+            await self.gateway._work_delivery(task)
+            await self.gateway._work_delivery(task)
+        self.assertEqual(api.await_count, 3)
+        self.assertEqual(api.await_args.args, ("send_private_msg",))
+        self.assertEqual([part["type"] for part in api.await_args.kwargs["message"]], ["text"])
+        self.assertIn("Agent回复：已选：青松", api.await_args.kwargs["message"][0]["data"]["text"])
+        operation = sha256(f"work-agent-report:{task}:1".encode()).hexdigest()
+        self.assertEqual(self.runtime.outbound_receipt_id(source.conversation, operation), "-913")
+
+        goal = "继续这个任务，只回复上次我选的颜色或名称"
+        event = NativeEvent("aiocqhttp", QQ.instance, sender=owner.subject, ident="814", text=goal,
+                            parts=[Reply("-913", "900")])
+        downstream = AsyncMock()
+        await self.gateway.run(event, downstream)
+        downstream.assert_not_awaited()
+        self.assertEqual(event.sent, [])
+        submit.assert_awaited_once()
+        self.assertEqual(submit.await_args.kwargs["params"], {**params, "goal": goal, "resume_task_id": task})
+
     async def test_quoted_success_resumes_exact_app_session_before_chat(self):
         from hashlib import sha256
         from fat_fish.commands.usage_mode import set_mode
@@ -709,7 +774,10 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         goal = "继续这个任务，只重复上一轮的代号"
         _, conversational = await quote("811", "901", "这个任务是怎么做的？")
         conversational.assert_awaited_once()
-        rejected, downstream = await quote("812", "999", goal)
+        with patch.object(self.gateway, "_render_natural_feedback", AsyncMock(return_value="错误推断")) as render:
+            rejected, downstream = await quote("812", "999", goal)
+        render.assert_not_awaited()
+        self.assertIn("最初发的任务指令", rejected.sent[0])
         downstream.assert_not_awaited()
         self.assertEqual(len(rejected.sent), 1)
         self.assertIn("核对", rejected.sent[0])

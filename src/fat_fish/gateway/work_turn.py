@@ -23,7 +23,7 @@ async def quoted_work_turn(self, runtime, event, message, admission, turn, allow
         event.stop_event()
         await self._send_command_receipt(event, None, reply)
         return True
-    from fat_fish.work.commands import DeferredWorkReceipt
+    from fat_fish.work.commands import DeferredWorkReceipt, WorkClarification
     from fat_fish.work.retry import continue_quoted, retry_failure
 
     async def before_submit():
@@ -47,6 +47,14 @@ async def quoted_work_turn(self, runtime, event, message, admission, turn, allow
             return True
         from fat_fish.commands.usage_mode import read_mode
         daily = await asyncio.to_thread(read_mode, self.path.parent) == "daily"
+        if isinstance(result, WorkClarification):
+            # A quote mismatch is a routing decision, not a missing detail for the model to infer.
+            if await asyncio.to_thread(allowed):
+                if daily:
+                    await checked_send(event.plain_result(str(result)))
+                else:
+                    await self._send_command_receipt(event, None, result)
+            return True
         if daily:
             event.set_extra("_ffa_daily_natural", True)
         elif await self._send_command_receipt(event, None, result, management=True) != "submitted":

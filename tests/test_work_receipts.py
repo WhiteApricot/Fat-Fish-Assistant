@@ -542,7 +542,9 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
                         count += 1
                         self.assertEqual(count, len(observed))
                         auto_reply = list(observed.values())[-1]
-                        self.assertEqual("Agent回复：public engine final", auto_reply.text)
+                        self.assertIsInstance(auto_reply, WorkAgentReply)
+                        self.assertIsNone(auto_reply.reply_to)
+                        self.assertEqual("【系统】Agent回复：public engine final", auto_reply.text)
                         self.assertFalse(auto_reply.media)
                     fetched = await handle(service, runtime, source, owner, ["fetch", task], resend=resend)
                     self.assertIsInstance(fetched, DeferredWorkReceipt)

@@ -177,6 +177,8 @@ async def choose_session(service, requester, message, params, *, original_text=N
             raise SessionChoiceError("请引用原回执或提供任务编号。")
     if message.reply_to and (summary or original_text or not source):
         quoted = await asyncio.to_thread(_quoted_tasks, service, message, scoped, receipt_lookup)
+        if not quoted and original_text and not summary and not source:
+            raise SessionChoiceError("我没能在这个聊天里核对到这条引用对应的任务，未接续。请改为引用你最初发的任务指令或任务完成提示，再发送接续要求。")
         if len(quoted) > 1 or (summary or original_text) and (not quoted or source and source not in quoted):
             raise SessionChoiceError("请核对引用的原回执和任务编号。")
         if quoted:

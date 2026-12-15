@@ -1,5 +1,6 @@
 """Resolve persisted Work result delivery through the existing FFA communication scope."""
 import asyncio
+from dataclasses import replace
 import hashlib
 import json
 import logging
@@ -294,14 +295,17 @@ async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_
         parts = await asyncio.to_thread(service.store.persona_parts, task_id, row["seq"]) if natural else None
         if parts is None and natural and await _daily_agent(runtime, row):
             primary_parts = []
-            if (row["state"] in {"succeeded", "failed"} and not edit_task and not edit_params.get("computer_use")
+            preserve_notice = edit_task or edit_params.get("computer_use")
+            if (row["state"] in {"succeeded", "failed"}
                     and await asyncio.to_thread(outbound_state, text_key) not in PREVIOUS_DELIVERY):
                 summary = await _agent_summary(row, result, edit_params, render_agent, room,
                                                requested_segments, scope_live, persona_only=True)
                 if summary:
                     primary_parts = reply_segments(summary) if requested_segments else daily_reply_segments(summary)
-            parts = await asyncio.to_thread(service.store.persona_parts, task_id, row["seq"],
-                                            {"primary": primary_parts})
+            frozen = {"primary": primary_parts}
+            if preserve_notice and primary_parts:
+                frozen = {"primary": [], "after_notice": primary_parts}
+            parts = await asyncio.to_thread(service.store.persona_parts, task_id, row["seq"], frozen)
         if isinstance(parts, dict):
             primary_parts = parts["primary"]
             first = primary_parts[0] if primary_parts else text
@@ -313,8 +317,10 @@ async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_
         if not sent and await asyncio.to_thread(outbound_state, text_key) not in ACCEPTED_DELIVERY:
             return
         if isinstance(parts, dict):
-            for index, part in enumerate(primary_parts[1:], start=2):
-                await send(Outgoing(part), f"{summary_key}:{index}", check=scope_live)
+            followups = parts.get("after_notice", primary_parts[1:])
+            for index, part in enumerate(followups, start=1 if "after_notice" in parts else 2):
+                followup = replace(task_reply(row, actor, room, part), reply_to=None)
+                await send(followup, f"{summary_key}:{index}", check=scope_live)
         elif natural is not False and await asyncio.to_thread(outbound_state, summary_key) not in PREVIOUS_DELIVERY:
             if parts is None:
                 summary = await _agent_summary(row, result, edit_params, render_agent,
@@ -329,7 +335,8 @@ async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_
                     await send(Outgoing(part), f"{summary_key}:{index}", check=scope_live)
         if media:
             inline = await asyncio.to_thread(inline_agent_report, artifact, stored)
-            report = Outgoing(inline) if inline else WorkFileReply("", media, excerpt=excerpt)
+            report = (replace(task_reply(row, actor, room, system_text(inline)), reply_to=None)
+                      if inline else WorkFileReply("", media, excerpt=excerpt))
             await send(report, f"work-agent-report:{receipt_id}")
         return
     await send(WorkFileReply(text, media, excerpt=excerpt), previous_key)

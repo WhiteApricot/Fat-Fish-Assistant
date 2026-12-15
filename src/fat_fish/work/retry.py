@@ -9,7 +9,7 @@ from .task_numbers import short_id
 from fat_fish.communication.model import ChatKind
 from fat_fish.core.identity import Role
 
-from .commands import DeferredWorkReceipt, agent_parameters
+from .commands import DeferredWorkReceipt, WorkClarification, agent_parameters
 from .session_router import choose_session, SessionChoiceError
 from .security import Requester
 from .service import Origin
@@ -124,7 +124,7 @@ async def continue_quoted(service, runtime, message, admission, *, enabled, allo
             return "请明确要接续原会话还是新开会话。"
         prior = await service.owned(requester, source)
     except SessionChoiceError as exc:
-        return str(exc)
+        return WorkClarification(str(exc))
     except (PermissionError, ValueError):
         return "无法核对原任务和接续要求，未接续。"
     old = json.loads(prior["params"])

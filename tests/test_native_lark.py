@@ -68,6 +68,13 @@ class WorkLarkDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 await provider.send_checked(origin_event.conversation, reply, lambda: False)
             send.assert_awaited_once()
 
+            report = task_reply({"origin": "{}"}, origin_event.sender, origin_event.conversation, "Agent回复：青松")
+            receipt = await provider.send_checked(origin_event.conversation, report, lambda: True)
+            self.assertTrue(receipt.verified)
+            self.assertEqual(receipt.message_id, "om_receipt")
+            self.assertEqual({"text": report.text}, json.loads(send.await_args.args[0].request_body.content))
+            quote.assert_awaited_once()
+
 
 @unittest.skipIf(LarkPlatformAdapter is None, "Requires pinned AstrBot test runtime")
 class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
