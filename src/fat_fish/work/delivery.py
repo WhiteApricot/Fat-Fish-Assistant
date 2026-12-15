@@ -339,6 +339,11 @@ async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_
                       if inline else WorkFileReply("", media, excerpt=excerpt))
             await send(report, f"work-agent-report:{receipt_id}")
         return
+    if (row["action"] == "project.lookup" and row["state"] == "succeeded" and not media
+            and isinstance(result, dict) and isinstance(result.get("items"), list)):
+        # Keep the native message ID so a later request can refer to this exact list.
+        await send(replace(task_reply(row, actor, room, text), reply_to=None), previous_key)
+        return
     await send(WorkFileReply(text, media, excerpt=excerpt), previous_key)
 
 

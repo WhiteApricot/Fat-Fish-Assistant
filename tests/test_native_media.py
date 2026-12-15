@@ -82,7 +82,14 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
                "message": [{"type": "text", "data": {"text": "verified content"}}]}
         event = NativeEvent(platform="aiocqhttp", parts=[reply])
         event.bot.call_action = AsyncMock(side_effect=[raw, {"messages": []}])
-        quote, _ = await resolve_quote_thread(event, reply, author_allowed=lambda user: user == "32")
+        live = True
+        quote, _ = await resolve_quote_thread(event, reply, author_allowed=lambda user: user == "32",
+                                              message_allowed=lambda *_: live)
+        ident, valid = event.get_extra("_ffa_verified_text_quote")
+        self.assertEqual(ident, "-42")
+        self.assertTrue(valid())
+        live = False
+        self.assertFalse(valid())
         self.assertIn("verified content", quote)
         self.assertNotIn("unverified native content", quote)
         self.assertEqual(event.bot.call_action.await_args_list[0].kwargs, {"message_id": -42})

@@ -8,6 +8,8 @@ QQ 消息由 SnowLuma 经反向 OneBot WebSocket 送到 AstrBot。飞书消息�
 
 适配器转换原生事件为 `MessageEvent`，带上平台实例、机器人、私聊或群聊、账号、消息 ID、@、引用及媒体。私聊以发件人作对端，群聊使用原生群 ID，线程继续区分会话。[AstrBot 补丁](../../patches/astrbot/changes.json) · [事件转换](../../src/fat_fish/adapters/astrbot_communication.py)
 
+QQ 和飞书核验过的纯文字引用沿用聊天的邻近上下文。管理工具独立核对本轮用户要求，引用和邻近消息不能授权操作。主人私聊引用项目查找结果取件时，按当前请求者、Worker 和送达消息 ID 校验原列表，只解析唯一匹配的文件名。正文反馈取自本轮已核验的文件。
+
 ## 身份、权限与回复
 
 1. Gateway 先核对 Provider 与机器人，刷新需要的原生权限。QQ 私聊核对好友，群管理核对对应群的原生身份。飞书同组织用户的已验证私聊可注册普通成员。

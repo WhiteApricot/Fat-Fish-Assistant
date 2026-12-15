@@ -1,5 +1,6 @@
 """Resolve project references within the verified conversation."""
 from datetime import date
+import hashlib
 import asyncio
 import json
 from pathlib import PureWindowsPath
@@ -120,7 +121,7 @@ def _project_remember(params, text, requester, drafts):
 
 
 _PROJECT_FILE_DELIVERY = re.compile(
-    r"(?:原件|文件|脚本).{0,12}(?:发送|发|传)(?:给)?我|(?:发送|发|传)(?:给)?我.{0,12}(?:原件|文件|脚本)"
+    r"(?:原件|文件|脚本|日志).{0,12}(?:发送|发|传)(?:给)?我|(?:发送|发|传)(?:给)?我.{0,12}(?:原件|文件|脚本|日志)"
 )
 _NO_PROJECT_DELIVERY = re.compile(r"(?:不用|不必|不要|暂不|先别|别|不)\s*(?:再\s*)?(?:发送|发|传)")
 _PROJECT_RETRY = re.compile(
@@ -189,3 +190,55 @@ async def _natural_project_search(service, requester, params, text):
         if terms:
             params["terms"] = terms
     return params, delivery
+
+
+# The requesting user supplies the action. Only a recorded result selects files.
+_SEND_LISTED = re.compile(
+    r"^(?:(?:请|麻烦|帮我|你|一下)\s*)*(?:把|将)\s*(.{1,120}?)"
+    r"(?:发送|发|传)(?:一下)?给?我(?:$|[，,。?？!！\s]|并|然后|再)"
+)
+
+
+def quoted_project_file(service, runtime, requester, message):
+    from .presentation import relative_name
+
+    text = message.text.strip()
+    request = _SEND_LISTED.match(text)
+    if not request or _NO_PROJECT_DELIVERY.search(text):
+        return None
+    link = service.transport.link
+    matches = []
+    for row in service.store.list_for(requester, action="project.lookup"):
+        if not link or row["worker_id"] != link.worker_id or row["state"] != "succeeded":
+            continue
+        params = json.loads(row["params"])
+        if params.get("operation") != "find":
+            continue
+        key = hashlib.sha256(f"work:{row['id']}:{row['seq']}:False".encode()).hexdigest()
+        if runtime.outbound_receipt_id(message.conversation, key) == message.reply_to:
+            matches.append((params, json.loads(row["result"] or "{}")))
+    if len(matches) != 1:
+        return "我没能核对这条引用对应的文件列表，未取件。请重新查找并引用新列表，或直接告诉我项目和文件名。"
+    params, result = matches[0]
+    clue = request[1].casefold()
+    candidates = []
+    for item in result.get("items", [])[:10]:
+        path = relative_name(item.get("path")) if isinstance(item, dict) else None
+        if not path:
+            continue
+        file = PureWindowsPath(path)
+        if "日志" in clue and file.suffix.casefold() != ".log":
+            continue
+        if any(token and re.search(r"(?<![a-z0-9_-])" + re.escape(token.casefold()) + r"(?![a-z0-9_-])", clue)
+               for token in (file.name, file.stem)):
+            candidates.append(file)
+    if len(candidates) != 1:
+        return "请在这条列表里明确指定一个文件名，我还没取件。"
+    file = candidates[0]
+    args = ["project", "get", params["project"] or "-"]
+    if len(file.parts) > 2:
+        args.extend(["--location", "/".join(file.parts[1:-1])])
+    if file.suffix:
+        args.extend(["--type", file.suffix[1:]])
+    args.append(file.name)
+    return args
