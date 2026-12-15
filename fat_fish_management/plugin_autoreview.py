@@ -1,0 +1,73 @@
+"""Review staged market packages before handing the same directory to AstrBot."""
+import asyncio
+import logging
+from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
+
+from fat_fish_management import plugin_overlay as overlay, plugin_review as review
+from fat_fish_management.plugin_compatibility import source_key
+from fat_fish_management.plugin_inventory import atomic_json, fingerprint
+
+log = logging.getLogger(__name__)
+
+
+def cache(instance, package, proposal, source, expected):
+    parent = instance / "private/market-staged"
+    parent.mkdir(exist_ok=True)
+    if parent.is_symlink() or parent.is_junction():
+        raise ValueError("暂存目录不可用")
+    target = parent / proposal["sha256"]
+    if target.is_symlink() or target.is_junction():
+        raise ValueError("暂存目录不可用")
+    with TemporaryDirectory(dir=parent) as scratch:
+        folder = Path(scratch) / "entry"
+        package_hash = fingerprint(package)
+        shutil.copytree(package, folder / "package", symlinks=True)
+        if fingerprint(folder / "package") != package_hash:
+            raise ValueError("暂存包已变化")
+        # Drop query parameters and fragments, which may hold credentials.
+        atomic_json(folder / "source.json", dict(
+            name=proposal["plugin"], sha256=proposal["sha256"], release=proposal["release"],
+            expected=expected, source=source_key(source) if source else "",
+        ))
+        if target.exists():
+            target.rename(Path(scratch) / "old")
+        folder.rename(target)
+
+
+async def review_install(instance, manager, row, package, source, expected):
+    try:
+        overlay.request_review(instance, row)
+        return
+    except overlay.PendingReview as notice:
+        if not hasattr(manager, "_pm_lock"):
+            raise
+        pending = notice
+    proposal = overlay.draft(instance, row)
+    try:
+        result = await asyncio.wait_for(review.analyze_decision(instance, proposal), timeout=80)
+    except Exception as exc:
+        log.warning("Market review unavailable (%s)", type(exc).__name__)
+        result = {"decision": "manual", "summary": "这次自动审核没有完成，请核对下方权限后再决定是否安装。"}
+    record = review._request(instance, row["name"], row["sha256"])
+    if record["proposal"] != proposal:
+        raise ValueError("审核内容已变化")
+    decision = result["decision"]
+    allowed = decision == "allow" and not proposal["aliases"] and bool(proposal["review"]) and all(
+        item["capability"] in review.CHECKS for item in proposal["review"]
+    )
+    label = "自动审核通过" if allowed else ("建议暂缓安装" if decision == "deny" else "需要确认")
+    atomic_json(review._path(instance, row["name"]), {
+        **record, "analysis": f"{label}。{result['summary']}",
+    })
+    if allowed:
+        overlay.approve(instance, row, proposal["sha256"])
+        overlay.require_review(instance, row)
+        return
+    try:
+        await asyncio.to_thread(cache, instance, package, proposal, source, expected)
+    except (OSError, ValueError) as exc:
+        log.warning("Market staging unavailable (%s)", type(exc).__name__)
+        pending.public_message += " 暂存未完成，批准后需回市场重试。"
+    raise pending

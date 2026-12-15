@@ -13,7 +13,7 @@ import sys
 from fat_fish_management.lifecycle_lock import exclusive
 from fat_fish_management.plugin_normalize import normalized_package
 from fat_fish_management import plugin_wheels, plugin_overlay
-from fat_fish_management.plugin_compatibility import BlockedOperation, inspect_package, verify_dependencies, source_key
+from fat_fish_management.plugin_compatibility import BlockedOperation, InvalidMetadata, inspect_package, verify_dependencies, source_key
 from fat_fish_management.plugin_inventory import (
     PROTECTED, atomic_json, fingerprint, identifier, inventory, save,
 )
@@ -184,7 +184,7 @@ def installation(native):
             ) as directory:
                 preflight = False
                 return await native(manager, str(directory), ignore_version_check=ignore_version_check)
-        except (BlockedOperation, plugin_overlay.PendingReview) as exc:
+        except (BlockedOperation, InvalidMetadata, plugin_overlay.PendingReview) as exc:
             # The dashboard intentionally hides generic exceptions. Keep non-dashboard
             # installations independent of its optional imports and return only typed notices.
             service = sys.modules.get("astrbot.dashboard.services.plugin_service")
@@ -221,7 +221,8 @@ async def transaction(manager, *, staged=None, source="", expected=None, remove=
                 await asyncio.gather(worker, return_exceptions=True)
                 raise
             name = candidate["name"]
-            plugin_overlay.request_review(instance, candidate)
+            from fat_fish_management import plugin_resume
+            plugin_resume.validate_resume(instance, candidate)
             if expected is not None and expected != name:
                 raise ValueError("更新包标识与原插件不符")
         if candidate and hasattr(manager, "_load_plugin_metadata"):
@@ -233,6 +234,9 @@ async def transaction(manager, *, staged=None, source="", expected=None, remove=
             raise ValueError("不能替换宿主或发行组件")
         if name in records and candidate and records[name]["source"] != candidate["source"]:
             raise ValueError("插件来源变化，请先卸载原版本并复核授权")
+        if candidate:
+            from fat_fish_management.plugin_autoreview import review_install
+            await review_install(instance, manager, candidate, Path(staged), source, expected)
         change = prepare(instance, name, candidate, native=True)
         try:
             yield directory if candidate else None

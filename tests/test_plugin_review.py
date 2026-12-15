@@ -26,7 +26,7 @@ class DesktopReview(unittest.TestCase):
     def test_analysis_is_advisory_and_redacted(self):
         row = self.request()
         worker = AsyncMock()
-        worker._complete.return_value = "检查任务是否可以停止"
+        worker._complete.return_value = '{"decision":"allow","summary":"检查任务是否可以停止"}'
         with patch("fat_fish.external_platform.dsh_launcher.configured_dsh", return_value=worker):
             review.action(self.root, "plugin-analyze", "demo", row["sha256"])
         prompt = worker._complete.await_args.args[1]
@@ -34,7 +34,7 @@ class DesktopReview(unittest.TestCase):
         for forbidden in ("demo", "must never run", "main.py", str(self.root)):
             self.assertNotIn(forbidden, prompt)
         item, = review.reviews(self.root)
-        self.assertEqual(item["analysis"], worker._complete.return_value)
+        self.assertEqual(item["analysis"], "检查任务是否可以停止")
         self.assertEqual(item["status"], "pending")
         with self.assertRaises(ValueError):
             market.plugin_overlay.require_review(self.root, row)

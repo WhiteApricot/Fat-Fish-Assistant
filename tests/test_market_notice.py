@@ -94,4 +94,3 @@ const """ + code + "," + handler + """;
 })(JSON.parse(process.argv[1])).catch(e=>{console.error(e);process.exitCode=1});
 """
             subprocess.run(["node", "-e", script, json.dumps(messages)], check=True, timeout=15)
-

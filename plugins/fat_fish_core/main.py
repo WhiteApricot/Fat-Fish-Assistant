@@ -12,6 +12,10 @@ class FatFishGuard(Star):
         self.meme_requests=MemeRequestState()
 
     async def initialize(self):
+        manager = getattr(self.context, "_star_manager", None)
+        if manager is not None and hasattr(manager, "_pm_lock"):
+            from fat_fish_management import plugin_resume
+            plugin_resume.start(manager)
         from fat_fish.integrations.core.health import FatFishHealth
         from fat_fish.integrations.core.forwards import FatFishForwards
         from fat_fish.integrations.core.reminders import FatFishReminders

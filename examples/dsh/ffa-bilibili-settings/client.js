@@ -432,7 +432,7 @@ window.__ModuleLoader__.load({
           items.length?h("ul",{className:"fb-list"},...items.map((line,index)=>h("li",{key:index},line))):
             h("p",{className:"fb-muted"},empty));
       }
-      const states={pending:"待审核",approved:"已批准，尚未安装。请回 AstrBot 市场再次安装同一版本",installed:"已安装"};
+      const states={pending:"待审核",approved:"已批准，请刷新查看安装结果",installed:"已安装"};
       return h(Card,{title:"市场插件审核",hint:"批准仅适用于列出的插件包。普通命令限全局管理员使用，审核不会扩大其他权限。",
         action:h("button",{type:"button",className:"fb-btn",disabled:busy,onClick:()=>run()},"刷新审核列表")},
         busy?h("p",{className:"fb-note",role:"status"},active==="plugin-analyze"?
@@ -450,12 +450,12 @@ window.__ModuleLoader__.load({
             h("summary",null,h("bdi",null,plugin)," · ",states[status]),
             h("p",{className:"fb-muted"},"SHA-256 ",h("code",null,sha256)),
             lines("发现的问题",item.issues,"未报告问题。"),
-            h("div",{className:"fb-review-block"},h("strong",null,"分析结论（仅供参考）"),
+            h("div",{className:"fb-review-block"},h("strong",null,"审核说明"),
               h("p",null,item.analysis||"暂无分析结论。")),
             lines("权限范围",item.permissions,"未列出额外权限。"),
             lines("适配方案",item.adaptations,"无需额外适配。"),
             item.can_analyze?h("p",{className:"fb-muted"},
-              "点击分析后，DSH 仅接收能力名、数量、别名冲突数量和规则检查项。不会发送插件名、源码、配置或用户消息。"):null,
+              "审核时，DSH 仅接收能力名、数量、别名冲突数量和规则检查项。不会发送插件名、源码、配置或用户消息。"):null,
             tools.length?h("div",{className:"fb-review-block"},
               lines("插件声明的工具",tools,""),
               h("p",{className:"fb-muted"},enabled?"已启用，仅主人私聊可用。撤回无需停机。":"工具权限已关闭。启用无需停机。"),
@@ -469,7 +469,7 @@ window.__ModuleLoader__.load({
             status==="installed"&&can_revoke?h("p",{className:"fb-note"},
               "先在上方关闭核心。撤销会隔离已安装的插件并保留插件数据，完成后可重新启动核心。"):null,
             status!=="installed"?h("p",{className:"fb-muted"},
-              "批准后请回到 AstrBot 市场，重新安装相同摘要的插件包。"):null,
+              "批准后会自动继续安装。若未收到结果，请刷新已安装插件列表。"):null,
             aliases&&can_approve?h("label",{className:"fb-review-check"},
               h("input",{type:"checkbox",disabled:!allow,checked:!!verified[plugin+sha256],
                 onChange:e=>setVerified({...verified,[plugin+sha256]:e.target.checked})}),

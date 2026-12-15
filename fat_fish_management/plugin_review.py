@@ -119,25 +119,69 @@ def reviews(instance):
     return result
 
 
-async def advise(instance, p):
+def _parse_decision(text):
+    def unique_fields(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("重复字段")
+        return result
+
+    invalid = "DSH 未返回有效的审核结论，请人工核对"
+    if not isinstance(text, str) or len(text) > 2048:
+        raise ValueError(invalid)
+    try:
+        value = json.loads(text, object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError):
+        raise ValueError(invalid) from None
+    if (not isinstance(value, dict) or set(value) != {"decision", "summary"}
+            or value["decision"] not in ("allow", "manual", "deny")):
+        raise ValueError(invalid)
+    summary = value["summary"]
+    if (not isinstance(summary, str) or len(summary) > 300 or not summary.isprintable()
+            or not re.search(r"[\u4e00-\u9fff]", summary)
+            or re.search(r"://|www\.|[<>{}\x60]", summary, re.I)):
+        raise ValueError(invalid)
+    return {"decision": value["decision"], "summary": summary.strip()}
+
+
+async def analyze_decision(instance, p):
+    """Assess capabilities alone. Never grant permissions or execute model output."""
     from fat_fish.external_platform.dsh_launcher import configured_dsh, SessionScope
+
+    async def current():
+        return _request(instance, p["plugin"], p["sha256"])["proposal"] == p
+
+    if not await current():
+        raise ValueError("审核内容已变化，请重新检查")
     worker = configured_dsh(scratch_root=instance / "private")
     if worker is None:
         raise ValueError("未启用 DSH")
     counts = Counter(i["capability"] if i["capability"] in CHECKS else "other" for i in p["review"])
     facts = {"调用计数": counts, "命令冲突数": len(p["aliases"])}
-    prompt = ("请复核 AstrBot 插件的静态检查结果。仅依据下列计数，给出简短中文风险说明及"
-              "两项具体的隔离测试步骤。冲突先检查原生别名，仍不满足时只允许给命令加命名空间。"
-              "不要声称已测试、已批准或安全。不要执行操作、调用工具、输出代码或链接。"
-              "返回纯文本。资料：" + json.dumps(facts, ensure_ascii=False))
-    async def current():
-        return _request(instance, p["plugin"], p["sha256"])["proposal"] == p
-
+    prompt = (
+        "你负责评估 AstrBot 插件的安装风险。只根据末尾的静态调用计数判断，计数不代表实际发生次数。"
+        "只返回一个 JSON 对象，恰好两个键。decision 取 allow、manual 或 deny，summary 是一句或两句"
+        "面向普通用户的中文纯文本，合计不超过120字，说明插件可能做什么、有什么影响、需要留意什么。"
+        "不要使用技术术语、代码、网址、换行或 Markdown。不要执行操作、调用工具或声称测试过、已安装或绝对安全。"
+        "allow 表示已有信息显示风险低，可在现有权限内继续安装，例如只创建后台任务。"
+        "manual 表示风险需要用户判断，例如可能读取私聊、主动发消息且范围不清、存在未知调用或信息不足。"
+        "deny 仅用于明确存在严重风险的情形。不要把能力本身当作恶意证据。"
+        "是否需要改指令名称与安全判断分开，命令冲突要人工确认，不要将没有冲突当作安全依据。"
+        "资料：" + json.dumps(facts, ensure_ascii=False)
+    )
     scope = SessionScope("market", "local", "review", p["sha256"])
-    text = await worker._complete(scope, prompt, current)
-    if not text or not text.strip() or re.search(r"https?://|\x00", text, re.I):
-        raise ValueError("DSH 未返回有效建议")
-    return text.strip()[:1800]
+    result = _parse_decision(await worker._complete(scope, prompt, current))
+    if not await current():
+        raise ValueError("审核内容已变化，请重新检查")
+    if p["aliases"] or not counts or "other" in counts:
+        reason = ("有指令重名，请先核对原来的指令和新名称。" if p["aliases"]
+                  else "现有检查信息不足，请先核对插件会执行的操作。")
+        return {"decision": "manual", "summary": reason + result["summary"]}
+    return result
+
+
+async def advise(instance, p):
+    return (await analyze_decision(instance, p))["summary"]
 
 
 def action(instance, command, name, digest, alias_verified=False):
@@ -195,4 +239,6 @@ def action(instance, command, name, digest, alias_verified=False):
                             isolated_pass=True, combined_pass=True, permissions_unchanged=True)
         overlay.approve(instance, _as_row(p), digest, evidence)
         atomic_json(_path(instance, name), {**data, "alias_attestation": evidence})
-        return {"ok": True, "message": "已批准此版本，请返回 AstrBot 市场重新安装同一包。"}
+        from fat_fish_management import plugin_resume
+        request = plugin_resume.enqueue(instance, p)
+    return {"ok": True, "message": plugin_resume.result(request)}

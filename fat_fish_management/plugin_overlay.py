@@ -60,7 +60,7 @@ class PendingReview(ValueError):
                 labels.append(label)
         reason = "、".join(labels[:3]) + ("等" if len(labels) > 3 else "")
         self.public_message = (f"FFA 暂停安装：{reason}。请在 DSH → 肥鱼助手设置 → 聊天 → 市场插件审核中"
-                               f"刷新列表，核对包摘要 {row['sha256'][:12]}，批准后重新安装。")
+                               f"刷新列表，核对包摘要 {row['sha256'][:12]}，批准后会自动继续安装。")
         super().__init__(self.public_message + " 也可使用 plugin-inspect 和 plugin-approve。")
 
 

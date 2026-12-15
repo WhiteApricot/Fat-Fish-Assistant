@@ -14,6 +14,14 @@ RISK = {"exec", "eval", "system", "Popen", "create_subprocess_shell", "run_until
 REGISTRIES = {"star_registry", "star_map", "star_handlers_registry", "sys.modules", "llm_tools"}
 
 
+class InvalidMetadata(ValueError):
+    public_message = ("FFA 已阻止安装：插件元数据中的名称无效或与受保护组件重名。"
+                      "请联系作者修正 metadata.yaml 的 name 后重试，无需前往 DSH 审核。")
+
+    def __init__(self):
+        super().__init__(self.public_message)
+
+
 class BlockedOperation(ValueError):
     """Expose only an unambiguous package-relative source location and a policy label."""
 
@@ -221,7 +229,10 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
     meta = yaml.safe_load(metadata[0].read_text(encoding="utf-8-sig"))
     if not isinstance(meta, dict) or not str(meta.get("version") or "").strip():
         raise ValueError("缺少插件元数据或版本")
-    name = identifier(meta.get("name"))
+    try:
+        name = identifier(meta.get("name"))
+    except ValueError as exc:
+        raise InvalidMetadata() from exc
     if HOST not in SpecifierSet(str(meta.get("astrbot_version") or "")):
         raise ValueError(f"metadata.yaml 需要不同的 AstrBot 版本，当前为 {HOST}")
     from fat_fish_management.plugin_wheels import DIRECTORY, NATIVE_SUFFIXES, stage
