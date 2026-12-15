@@ -1125,16 +1125,12 @@ class BilibiliFavoriteReceiptTests(unittest.IsolatedAsyncioTestCase):
 
 class BilibiliChatRoutingTests(unittest.IsolatedAsyncioTestCase):
     async def test_dynamic_body_questions_and_comments_have_separate_capture_scope(self):
-        from fat_fish.integrations.web_search import explicit_link_read
+        from fat_fish.integrations.web_search import verified_link_read
         from unittest.mock import patch
 
         url = "https://www.bilibili.com/opus/1234?spm_id_from=333.1387.0.0"
-        for question in ("再看看这条{url} 写的是啥，评论里都在说啥", "{url} 这条动态主要讲了什么？",
-                         "正文说了些啥？{url}", "评论在说什么，原文写了什么？{url}"):
-            self.assertTrue(explicit_link_read(question.format(url=url)), question)
-        for question in ("{url}", "请阅读这条动态的评论区 {url}", "这条评论写的啥 {url}",
-                         "请搜索这条动态写了什么 {url}", "不用看正文，只看评论 {url}", "看看这条{url}，评论说了啥"):
-            self.assertFalse(explicit_link_read(question.format(url=url)), question)
+        # A text-only request cannot authorize capture without a verified semantic decision.
+        self.assertFalse(await verified_link_read(None, None, "再看看这条" + url + "写的是啥，评论里都在说啥"))
         with patch("fat_fish.integrations.bili_chat_card.card_text", return_value=("摘要", ())) as summary:
             await self.check_dynamic_route(revoke=False, complete=True, comments=True,
                                            question="再看看这条{url}?spm_id_from=333.1387.0.0 写的是啥，评论里都在说啥")
@@ -1268,11 +1264,14 @@ class BilibiliChatRoutingTests(unittest.IsolatedAsyncioTestCase):
         text = f"{url} {question}" if question else f"{'请搜索' if search else '请阅读'} {url}"
         if "{url}" in question:
             text = question.format(url=url)
-        source = SimpleNamespace(text=text, conversation=SimpleNamespace(storage_key="test"))
+        source = SimpleNamespace(text=text, conversation=SimpleNamespace(storage_key="test", kind=None))
         state = {"_ffa_platform_admission": SimpleNamespace(principal_id="test"),
                  "_ffa_message_event": source, "_ffa_websearch_show_sources": False}
         event = SimpleNamespace(message_str=source.text, get_extra=state.get, set_extra=state.__setitem__)
         request = SimpleNamespace(func_tool=None, system_prompt="")
+        decision = ("external" if search else ("both" if expect_card else "comments") if comments else "body")
+        with patch("fat_fish.commands.contextual_intent.classify_scoped_intent", AsyncMock(return_value=decision)):
+            await web_search.prepare_external_scope(None, event)
         result = json.dumps({"source": {"url": url}, "status": "complete" if complete else "partial",
                              "body_available": complete, "body_field": "desc.text" if complete else None,
                              "authentication": "anonymous", "text": "公开正文材料", "metadata": {"author": "示例"}})

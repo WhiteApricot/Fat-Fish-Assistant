@@ -1,13 +1,44 @@
 import json
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 from fat_fish.work.commands import _route_agent, agent_parameters, direct
 
 
+CLASSIFIER = "fat_fish.commands.contextual_intent.classify_scoped_intent"
+
+
 class SessionAndProjectRoutingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unavailable_and_invalid_model_decisions_cannot_resume(self):
+        from fat_fish.work.session_router import session_intent
+        text = "请让刚才的应用查一下最新进度"
+        for decision in (None, {"action": "resume", "workspace": "invented"},
+                         {"action": "resume", "segments": True}, {"action": "resume", "goal": "other"},
+                         {"action": "resume", "task": "12345678"}):
+            with patch(CLASSIFIER, return_value=decision):
+                self.assertIsNone(await session_intent(None, None, text))
+        for intent in (None, {"action": "chat"}, {"action": "clarify"}):
+            with self.assertRaisesRegex(ValueError, "新开还是接续"):
+                await _route_agent(None, None, SimpleNamespace(reply_to=None), agent_parameters(["dsh", "lab", text]),
+                                   original_text=text, intent=intent)
+
+    async def test_schema_and_context_are_limited_to_current_request(self):
+        from fat_fish.work.session_router import session_intent
+        text = "能让前面那个桌面应用把进度分两条给我吗"
+        decision = {"action": "resume", "segments": 2, "_selected": "forged-id"}
+        model = SimpleNamespace(text_chat=AsyncMock(return_value=SimpleNamespace(completion_text=json.dumps(decision))))
+        context = SimpleNamespace(get_using_provider_async=AsyncMock(return_value=model))
+        actual = await session_intent(context, "room", text, quoted=True)
+        self.assertEqual(actual, {"action": "resume", "segments": 2})
+        args = model.text_chat.await_args.kwargs
+        self.assertEqual(json.loads(args["prompt"]), {"本轮用户原话": text, "是否带引用": True})
+        self.assertEqual(args["contexts"], [])
+        self.assertIsNone(args["func_tool"])
+        model.text_chat.side_effect = TimeoutError
+        self.assertIsNone(await session_intent(context, "room", text))
+
     async def test_quote_same_project_resumes_but_new_and_unrelated_work_are_independent(self):
         previous = agent_parameters(["dsh", "research", "检查训练脚本"])
         ident = str(uuid4())
@@ -24,7 +55,9 @@ class SessionAndProjectRoutingTests(unittest.IsolatedAsyncioTestCase):
             (["dsh", "--continue", ident[:8], "research", "复查"], None, ident),
         ):
             params = agent_parameters(argv)
-            await _route_agent(service, None, SimpleNamespace(reply_to=quote), params)
+            with patch(CLASSIFIER, return_value={"action": "resume"}) as classifier:
+                await _route_agent(service, None, SimpleNamespace(reply_to=quote), params, context=object())
+                self.assertEqual(classifier.await_count, int(not quote and "--continue" not in argv))
             self.assertEqual(params.get("resume_task_id"), expected)
             self.assertNotIn("new", params)
 
@@ -65,17 +98,20 @@ class SessionAndProjectRoutingTests(unittest.IsolatedAsyncioTestCase):
         service = SimpleNamespace(store=SimpleNamespace(session_history=lambda _: history))
         message = SimpleNamespace(reply_to=None)
         params = agent_parameters(["codex", "lab", "继续"])
-        await _route_agent(service, None, message, params)
+        with patch(CLASSIFIER, return_value={"action": "resume"}):
+            await _route_agent(service, None, message, params, context=object())
         self.assertEqual(params["resume_task_id"], latest["id"])
         fresh = task("另一个话题 train.py")
         history.insert(0, fresh)
-        with self.assertRaisesRegex(ValueError, "多个匹配"):
-            await _route_agent(service, None, message, agent_parameters(["codex", "lab", "继续"]))
+        with patch(CLASSIFIER, side_effect=[{"action": "resume"}, "ambiguous"]), self.assertRaisesRegex(ValueError, "多个匹配"):
+            await _route_agent(service, None, message, agent_parameters(["codex", "lab", "继续"]), context=object())
         params = agent_parameters(["codex", "lab", "继续检查 train.py"])
-        await _route_agent(service, None, message, params)
+        with patch(CLASSIFIER, side_effect=[{"action": "resume"}, "1"]):
+            await _route_agent(service, None, message, params, context=object())
         self.assertEqual(params["resume_task_id"], fresh["id"])
         params = agent_parameters(["dsh", "lab", "继续"])
-        await _route_agent(service, None, message, params, original_text="刚才的新会话继续")
+        await _route_agent(service, None, message, params, original_text="刚才的新会话继续",
+                           intent={"action": "resume", "latest": True})
         self.assertEqual(params["resume_task_id"], fresh["id"])
 
     async def test_new_summary_scopes_task_prefix_and_receipt(self):
@@ -93,7 +129,10 @@ class SessionAndProjectRoutingTests(unittest.IsolatedAsyncioTestCase):
             params = agent_parameters(["codex", "lab-codex", "告诉我当时答了什么，不修改文件"])
             message = SimpleNamespace(reply_to=quote, conversation="room")
             text = f"让 Codex 在 lab-codex 新开一个会话，{reference}，{params['goal']}"
-            result = await _route_agent(service, None, message, params, original_text=text)
+            intent = {"action": "summary"}
+            if not quote:
+                intent["task"] = reference.split()[1]
+            result = await _route_agent(service, None, message, params, original_text=text, intent=intent)
             self.assertEqual(result[:2], ("new", row["id"]))
             self.assertNotIn("resume_task_id", params)
             self.assertTrue(params["goal"].endswith("answer"))

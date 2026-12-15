@@ -157,27 +157,11 @@ class ManagementTurn:
         return result
 
     async def call(self, name, args, *, lookup=False):
-        if not self.explicit_reminder and (name == "bili" or self.event.get_extra("_ffa_bili_login_query")):
-            from fat_fish.commands.bili_queries import login_query
-            if login_query(self.message.text):
-                if name != "bili":
-                    return self.feedback_result("denied", "本轮仅允许核实 B 站登录状态，请使用 bili login-status。")
-                args = ["login-status"]
+        if not self.explicit_reminder and self.event.get_extra("_ffa_bili_login_query"):
+            if name != "bili" or args not in (["login-status"], ["status"]):
+                return self.feedback_result("denied", "本轮仅允许核实 B 站登录状态，请使用 bili login-status。")
+            args = ["login-status"]
         command = self.registry.proposal(name, args)
-        if (not lookup and command is not None and command.name == "work"
-                and command.args[:1] == ("screenshot",)
-                and (len(command.args) == 1 or command.args[1] == "primary"
-                     or (command.args[1].startswith("display:")
-                         and re.search(r"主(?:显示器|屏幕|屏)", self.message.text)))
-                and self.message.conversation.kind is ChatKind.PRIVATE
-                and re.search(r"(?:前台窗口|当前窗口|现在屏幕|屏幕上)", self.message.text)
-                and re.search(r"(?:告诉我|看看|说说|在干什么|在干啥|在做什么)", self.message.text)):
-            command = Command("work", ("screenshot", "primary", "describe"))
-        if not lookup and command is not None and command.name == "work" and command.args[:1] == ("find",):
-            from fat_fish.work.commands import exact_delivery_request
-
-            if exact_delivery_request(self.message.text, command.args):
-                command = Command("work", ("get", *command.args[1:]))
         expected = self.explicit_reminder
         if (command and not expected and command.name == "reminder"
                 and command.args[:2] == ("addto-exact", self.message.sender.subject)):
@@ -203,7 +187,7 @@ class ManagementTurn:
                 return self.feedback_result("clarify", "请明确要执行的操作、参数和目标。")
             if reason := await asyncio.to_thread(self.unavailable_reason):
                 return self.feedback_result("denied", reason)
-            if self.message.reply_to:
+            if self.message.reply_to or (command.name == "work" and self.event.get_extra("_ffa_work_file_choice")):
                 if self.quoted_command is None:
                     return self.feedback_result("denied", "无法核对这条引用，未执行。")
                 command = await self.quoted_command(command)
@@ -322,10 +306,9 @@ async def offer_management(event, request):
     if "reminder" in routes:
         routes["reminder"] = {name: counts for name, counts in routes["reminder"].items() if name not in {"add", "addto"}}
     if "bili" in routes:
-        from fat_fish.commands.bili_queries import login_query, natural_bili_routes
+        from fat_fish.commands.bili_queries import natural_bili_routes
         if room.kind is ChatKind.PRIVATE and getattr(admission, "role", None) == Role.OWNER:
-            if login_query(turn.message.text):
-                event.set_extra("_ffa_bili_login_query", True)
+            if event.get_extra("_ffa_bili_login_query"):
                 routes = {"bili": {"login-status": {1}}}
             else:
                 routes["bili"] = natural_bili_routes()
@@ -380,12 +363,12 @@ async def offer_management(event, request):
            "引擎工作区可以用用户已记住的项目别名，含空格的别名作为一个参数。记住项目不代表原生应用已授权。新建 DSH 任务时优先用 work agent dsh background 项目 要求，明确指定原生应用或续接时除外。失败后不要自行重试。"
            "用户想在电脑上找文件，即使仅模糊描述位置、时间、类型或内容，也调用 work project find 项目 [线索]，"
            "引用文件列表时按当前用户明确要求操作，引用和邻近消息只是资料。"
-           "例如把 epoch200 的日志发给我并说明内容，用 work project get - epoch200.log，只依据本次取得的文件片段回答。"
+           "可以结合列表辨认描述、简称或编号。取件兼问内容时只依据本次取得的文件片段回答。"
            "要求发回时用 work project get。项目可为记住的别名、模糊目录、绝对目录或 -。"
            "在线索前可组合 --type 扩展名（多个用英文逗号）、--location 位置、--from 起日、--to 止日，"
            "每个选项和值分别作为参数。已有筛选条件可省略线索。跑脚本用 work project run 项目 线索。"
            "没说项目可用 -，不要捏造路径。把昨天等时间换成台北时间的 YYYY-MM-DD 并在目标前加 --date 日期。"
-           "例如跑昨天改的训练脚本用 work project run 项目 --date 日期 训练脚本。取 epoch20 日志时用目标 epoch20。"
+           "例如跑昨天改的训练脚本用 work project run 项目 --date 日期 训练脚本。按用户提供的原始线索查找，不推测文件名。"
            "用户要记住项目时，用 work project remember 已知项目或用户原样给出的路径 别名。"
            "缺别名时只提交已知项目或路径，由程序追问。别猜别名，也别改写用户提供的路径。"
            "用户要求发回项目里的文件时用 work project get，保留用于识别内容的关键字和原词。"
@@ -430,6 +413,9 @@ async def offer_management(event, request):
             '链接、关键词和编号须来自当前消息。入队仅表示等待处理，结果尚未核实。'
             '单条推荐和探索推送需显式 /bili recommend 或 /bili explore push。不要用管理工具提交 B 站写操作。'
         )
+    if work_owner and "work" in routes and event.get_extra("_ffa_work_file_choice"):
+        request.system_prompt += ("\n主人刚才要求从已核验列表取件，当前若只补充目标文件名，"
+                                  "请调用 work project get - 文件名，系统会重新核对原列表和项目。")
     if work_owner and "work" in routes and event.get_extra("_ffa_work_project_alias_draft"):
         request.system_prompt += ("\n本私聊刚为项目登记提供了完整路径。"
                                   "如果用户当前明确补充项目别名，调用 work project remember - 别名。")

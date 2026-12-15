@@ -13,13 +13,6 @@ EFFECTS = {**ANIMATIONS, **{key: label for key, label in EFFECT_SWITCHES.items()
 DANMAKU_MAX_TEXTS = 40
 DANMAKU_ARGUMENT_LIMIT = 2 * DANMAKU_MAX_TEXTS + 17
 DANMAKU_JSON_LIMIT = 50_000
-_TEXT_COUNT = r"([0-9]+|[零一二两三四五六七八九十百千万]+)\s*(?:条|句)"
-_DANMAKU_COUNT = re.compile(
-    r"(?:再来|生成|准备|播放|展示|追加|写|发|放|来)\s*(?:一共|总计|共)?\s*" + _TEXT_COUNT
-)
-_DANMAKU_COUNT_WITH_TYPE = re.compile(_TEXT_COUNT + r"(?:不同的|短|新的|滚动的)?弹幕")
-_DANMAKU_THEME = re.compile(r"以([^，。？！!？\r\n]{1,120}?)为主题")
-_CN_DIGITS = dict(zip("一二三四五六七八九", range(1, 10), strict=True), 两=2)
 TARGET = re.compile(r"primary|all|display:[1-9][0-9]{0,3}")
 NATURAL_PRIMARY = {"主屏", "主屏幕", "主显示器", "电脑屏幕", "群主电脑", "群主电脑屏幕", "群主电脑主屏"}
 COLOR = re.compile(r"#[0-9a-fA-F]{6}")
@@ -172,42 +165,41 @@ def _validate_parsed(params, natural):
     return validate(params, preparing=True)
 
 
-def _count_number(value):
-    if value.isdecimal():
-        significant = value.lstrip("0")
-        return DANMAKU_MAX_TEXTS + 1 if len(significant) > 2 else int(significant or "0")
-    if any(unit in value for unit in "百千万"):
-        return DANMAKU_MAX_TEXTS + 1
-    if value == "零":
-        return 0
-    left, ten, right = value.partition("十")
-    if not ten:
-        return _CN_DIGITS.get(value)
-    if (left and left not in _CN_DIGITS) or (right and right not in _CN_DIGITS):
-        return None
-    return 10 * _CN_DIGITS.get(left, 1) + _CN_DIGITS.get(right, 0)
-
-
-def bind_danmaku_count(params, original_text):
-    """Honor an unambiguous quantity from the current user's creative request."""
+async def bind_danmaku_count(params, original_text, context, origin):
+    """Check creative intent without letting the classifier change the display or effect."""
     if params["effect"] != "danmaku" or not original_text:
         return params
-    quantities = _DANMAKU_COUNT.findall(original_text) or _DANMAKU_COUNT_WITH_TYPE.findall(original_text)
-    matches = {_count_number(match) for match in quantities}
-    matches.discard(None)
-    if len(matches) != 1:
+    from fat_fish.commands.contextual_intent import classify_scoped_intent
+
+    def parse(value):
+        if not isinstance(value, dict) or set(value) != {"count", "theme"}:
+            return None
+        count, theme = value["count"], value["theme"]
+        if count is not None and type(count) is not int:
+            return None
+        if theme is not None and (not plain(theme, 120) or theme not in original_text):
+            return None
+        return count, theme
+
+    result = await classify_scoped_intent(
+        context, origin, data={"本轮弹幕请求": original_text}, parse=parse,
+        guidance=('只提取用户明确要求的弹幕总条数和创作主题。只返回 JSON {"count":整数或null,"theme":字符串或null}。'
+                  '主题必须逐字摘自用户要求创作的主题。指定原文、没有创作要求时主题填 null。'
+                  '不能从内容中的数字推断条数，未指定则填 null。'),
+    )
+    if result is None:
+        raise EffectPreparationError("暂时无法核对弹幕要求，未播放。请稍后重试或用 /work effect 指定内容。")
+    count, theme = result
+    if count is None:
         return params
-    count = matches.pop()
     if not 1 <= count <= DANMAKU_MAX_TEXTS:
         raise EffectPreparationError(f"滚动弹幕一次可播放 1 到 {DANMAKU_MAX_TEXTS} 条。")
     if "theme" in params:
         return dict(params, count=count)
     if len(params["texts"]) == count:
         return params
-    themes = _DANMAKU_THEME.findall(original_text)
-    if len(themes) == 1 and plain(themes[0], 120) and re.search(r"写|生成|编", original_text):
-        return {**{key: value for key, value in params.items() if key != "texts"},
-                "theme": themes[0].strip(), "count": count}
+    if theme:
+        return {**{k: v for k, v in params.items() if k != "texts"}, "theme": theme, "count": count}
     raise EffectPreparationError(f"你要求 {count} 条弹幕，这次只准备了 {len(params['texts'])} 条，请重试。")
 
 

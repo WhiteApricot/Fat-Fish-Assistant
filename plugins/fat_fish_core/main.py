@@ -233,6 +233,8 @@ class FatFishGuard(Star):
     async def add_scoped_memory(self, event, request):
         if event.get_extra('_ffa_platform_admission') is not None:
             from astrbot.core.fat_fish_gateway import gateway
+            from fat_fish.integrations.web_search import prepare_external_scope
+            await prepare_external_scope(self.context, event)
             await gateway.memory_bridge.augment(event, request)
 
     @filter.on_llm_request(priority=99998)

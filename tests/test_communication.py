@@ -433,6 +433,10 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private-file-location", context)
 
     async def test_natural_work_sends_an_exact_requested_file_without_submitting_a_search(self):
+        classifier = patch("fat_fish.commands.contextual_intent.classify_scoped_intent",
+                           AsyncMock(side_effect=[{'action': 'get'}, {'action': 'find'}]))
+        classifier.start()
+        self.addCleanup(classifier.stop)
         owner = Account(self.providers[0], "31")
         self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
         async def deferred_row(requester, source, action, params, origin, **options):
@@ -458,6 +462,7 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         submit = AsyncMock(side_effect=lambda requester, source, action, params, origin, **_:
                            {"id": "fixture", "action": action, "params": json.dumps(params)})
         self.gateway._work_service = SimpleNamespace(submit=submit, progress_event=AsyncMock())
+        self.enterContext(patch("fat_fish.commands.contextual_intent.classify_scoped_intent", return_value={"action": "new"}))
         natural = await self.event(owner, "请帮我检查项目", proposal=("work", "agent", "codex", "safe", "检查"))
         self.assertEqual("deferred", natural.tool_result["delivery"])
         self.assertIs(submit.await_args.args[4].natural, True)
@@ -498,6 +503,11 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         goal = "复述上一轮验收码，再加 THREAD_MARKER_B。请用三句简短的话说明结果，每句单独一段。"
         wording = "让 Codex 在刚才那个原会话继续，使用low思考强度。" + goal
         proposed = ("work", "agent", "dsh", "app", "--effort", "high", "codex", goal)
+        continuation = {"action": "resume", "engine": "codex", "effort": "low", "segments": 3}
+        verify = self.enterContext(patch("fat_fish.commands.contextual_intent.classify_scoped_intent", side_effect=[
+            continuation, {"action": "resume", "engine": "dsh", "workspace": "lab-codex"},
+            continuation, {"action": "new", "engine": "codex", "effort": "high"},
+        ]))
         result = await self.event(owner, wording, proposal=proposed)
         self.assertEqual("deferred", result.tool_result["delivery"])
         self.assertEqual([], result.sent)
@@ -560,6 +570,7 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         new_params = service.transport.link.send.await_args.kwargs["params"]
         self.assertEqual(("codex", "high"), (new_params["engine"], new_params["effort"]))
         self.assertNotIn("resume_task_id", new_params)
+        self.assertEqual(verify.await_count, 4)
 
     async def test_disabled_hearts_reports_state_and_segments_only_natural_feedback(self):
         owner = Account(QQ, "31")
@@ -645,6 +656,9 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(other["status"], "already_submitted")
             self.assertFalse(turn.feedback)
 
+        self.enterContext(patch("fat_fish.commands.contextual_intent.classify_scoped_intent", return_value={
+            "action": "new", "mode": "app", "engine": "dsh", "workspace": "dsh-app-edit", "goal": goal,
+        }))
         await self.gateway.run(event, downstream)
         self.assertEqual(event.sent, [])
         send.assert_awaited_once()
@@ -691,7 +705,12 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
                   "date": "2026-12-11", "query": ""}
         origin = Origin.from_message(source, native_quote=True)
         listing, _ = service.store.create("listing", requester, "pc", "project.lookup", params, vars(origin))
-        items = [{"path": f"N04-training/outputs/epoch{epoch}.log"} for epoch in (200, 20)]
+        files = {
+            "epoch200.log": b"epoch=200 accuracy=98%",
+            "epoch20.log": b"epoch=20 accuracy=73%",
+            "baseline.log": b"control accuracy=50%",
+        }
+        items = [{"path": f"N04-training/outputs/{name}"} for name in files]
         service.store.event(listing["id"], "pc", 1, "succeeded", {"result": {"items": items}})
         provider = self.runtime.connections[QQ].provider
 
@@ -709,7 +728,8 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(action, "project.lookup")
             row, _ = service.store.create(event_id, actor, "pc", action, args, vars(origin))
             task, ident = row["id"], str(uuid4())
-            data = b"epoch=20 accuracy=73%" if args["query"] == "epoch20.log" else b"epoch=200 accuracy=98%"
+            self.assertEqual(actor, requester)
+            data = files[args["query"]]
             meta = {"artifact_id": ident, "filename": args["query"], "size": len(data),
                     "sha256": sha256(data).hexdigest(), "content_type": "text/plain"}
             path = service.artifacts.path / f"{task}.{ident}.bin"
@@ -745,51 +765,105 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         for ident, proof, material in (("853", False, False), ("854", True, True)):
             event = await quote(ident, "852", wording, proposal, proof=proof, material=material)
             self.assertEqual(event.tool_result["status"], "denied")
-        stale = await quote("855", "990", wording, proposal)
-        self.assertIn("重新查找", stale.tool_result["receipt"])
-        with patch("fat_fish.commands.contextual_intent.classify_scoped_intent", AsyncMock(return_value="deny")) as verify:
+        candidates = {str(i): row["path"] for i, row in enumerate(items, 1)}
+        classify = "fat_fish.commands.contextual_intent.classify_scoped_intent"
+        proposed = ("work", "project", "get", "-", "epoch20.log")
+        with patch(classify, AsyncMock(return_value="1")) as verify:
+            stale = await quote("855", "990", wording, proposed)
+            self.assertEqual(stale.tool_result["status"], "clarify")
+            with patch.object(service.transport.link, "worker_id", "other-pc"):
+                wrong_worker = await quote("881", "852", wording, proposed)
+            self.assertEqual(wrong_worker.tool_result["status"], "clarify")
+            verify.assert_not_awaited()
+        with patch(classify, AsyncMock(return_value="deny")) as verify:
             denied = await quote("856", "852", "这条是什么意思？", ("naturalcommand", "off"))
             self.assertEqual(denied.tool_result["status"], "clarify")
             self.assertNotIn("epoch20.log", str(verify.await_args.kwargs["data"]))
         service.submit.assert_not_awaited()
-        with patch("fat_fish.commands.contextual_intent.classify_scoped_intent", AsyncMock(return_value="allow")) as verify:
+        with patch(classify, AsyncMock(return_value="allow")) as verify:
             status = await quote("858", "852", "查一下我的权限", ("role",))
             self.assertEqual(status.tool_result["status"], "receipt")
             self.assertEqual(verify.await_args.kwargs["data"], {"当前用户原话": "查一下我的权限", "拟执行操作": ["role"]})
-        sent = await quote("857", "852", wording, proposal)
-        service.submit.assert_awaited_once()
-        self.assertEqual(service.submit.await_args.args[3], {
-            "operation": "get", "project": "N04-training", "query": "epoch200.log", "location": "outputs",
-            "extensions": [".log"], "search_text": wording,
-        })
-        self.assertEqual(sent.tool_result["observation"]["file_excerpt"], "epoch=200 accuracy=98%")
-        self.assertIn("accuracy=98%", "".join(sent.sent))
 
-        short = "把epoch20的日志给我，并告诉里边写了什么"
-        proposed = ("work", "project", "get", "-", "epoch20.log")
-        with patch("fat_fish.commands.contextual_intent.classify_scoped_intent", AsyncMock(return_value="deny")) as verify:
-            sent = await quote("859", "852", short, proposed)
-            verify.assert_not_awaited()
+        def check_submission(filename, text):
             self.assertEqual(service.submit.await_args.args[3], {
-                "operation": "get", "project": "N04-training", "query": "epoch20.log", "location": "outputs",
-                "extensions": [".log"], "search_text": short,
+                "operation": "get", "project": "N04-training", "query": filename, "location": "outputs",
+                "extensions": [".log"], "search_text": text,
             })
-            self.assertIn("accuracy=73%", "".join(sent.sent))
-            ambiguous = await quote("860", "852", "把epoch20和epoch200的日志给我", proposed)
-            self.assertIn("明确指定一个文件名", ambiguous.tool_result["receipt"])
-            summary = await quote("861", "852", "把epoch20的日志摘要给我", proposed)
-            self.assertEqual(summary.tool_result["status"], "clarify")
-            idle = await quote("862", "852", "epoch20.log 是哪个文件？", proposed)
-            self.assertEqual(idle.tool_result["status"], "clarify")
-            followup = "再把epoch200的日志也发给我，并告诉我里面写了什么"
-            sent = await quote("863", "852", followup, proposed)
-            self.assertEqual(service.submit.await_args.args[3], {
-                "operation": "get", "project": "N04-training", "query": "epoch200.log", "location": "outputs",
-                "extensions": [".log"], "search_text": followup,
+
+        for ident, text, decision, filename in (
+            ("857", wording, "1+read", "epoch200.log"),
+            ("859", "把epoch20的日志给我，并告诉里边写了什么", "2+read", "epoch20.log"),
+            ("863", "再把epoch200的日志也发给我，并告诉我里面写了什么", "1+read", "epoch200.log"),
+            ("864", "再把20轮的日志发我一下，看看里边有没有更新内容", "2+read", "epoch20.log"),
+            ("865", "请把第 20 轮的日志给我", "2", "epoch20.log"),
+            ("866", "200轮的日志也发给我", "1", "epoch200.log"),
+            ("867", "我需要对照组那份，请传过来", "3", "baseline.log"),
+        ):
+            with self.subTest(text=text), patch(classify, AsyncMock(return_value=decision)) as verify:
+                count = service.submit.await_count
+                sent = await quote(ident, "852", text, proposal if ident == "857" else proposed)
+                verify.assert_awaited_once()
+                self.assertEqual(verify.await_args.kwargs["data"], {
+                    "本轮原话": text, "上一轮待澄清的取件要求": "", "文件候选": candidates,
+                })
+                parse = verify.await_args.kwargs["parse"]
+                self.assertEqual(parse(dict(action="get", matches=["3", "1"], position=2, read=True)), "3+read")
+                self.assertEqual(parse(dict(action="get", matches=["1", "3"], read=False)), "ambiguous")
+                self.assertIsNone(parse(dict(action="get", matches=["other"], read=False)))
+                self.assertIsNone(parse(dict(action="get", matches=["1", "1"], read=False)))
+                self.assertEqual(parse(dict(action="deny")), "deny")
+                self.assertEqual(parse(dict(action="get", matches=[candidates["1"]], read=True)), "1+read")
+                self.assertIsNone(parse(dict(action="get", matches=["outside/epoch20.log"], read=True)))
+                self.assertEqual(service.submit.await_count, count + 1)
+                check_submission(filename, text)
+                self.assertEqual(sent.tool_result["observation"]["file_excerpt"], files[filename].decode())
+                if ident in {"857", "859", "863"}:
+                    self.assertIn(files[filename].decode(), "".join(sent.sent))
+
+        for ident, text, decision in (
+            ("861", "把epoch20的日志摘要给我", "deny"),
+            ("862", "epoch20.log 是哪个文件？", "deny"),
+            ("871", "先不要把第20轮的日志发给我", "deny"),
+            ("874", wording, None),
+        ):
+            with self.subTest(text=text), patch(classify, AsyncMock(return_value=decision)) as verify:
+                rejected = await quote(ident, "852", text, proposed)
+                verify.assert_awaited_once()
+                self.assertEqual(rejected.tool_result["status"], "clarify")
+                self.assertNotIn(requester, self.gateway._work_file_choices)
+        self.assertEqual(service.submit.await_count, 7)
+
+        async def disconnect_during_selection(*args, **kwargs):
+            service.transport.link.worker_id = "retired"
+            return "1"
+
+        with patch(classify, AsyncMock(side_effect=disconnect_during_selection)):
+            stale = await quote("882", "852", wording, proposed)
+            self.assertEqual(stale.tool_result["status"], "clarify")
+            self.assertEqual(service.submit.await_count, 7)
+        service.transport.link.worker_id = "pc"
+        with patch(classify, AsyncMock(side_effect=["ambiguous", "2"])) as verify:
+            ambiguous = await quote("872", "852", "把日志发我一下", proposed)
+            self.assertEqual(ambiguous.tool_result["status"], "clarify")
+            self.assertIn(requester, self.gateway._work_file_choices)
+            self.assertEqual(service.submit.await_count, 7)
+            clarify = NativeEvent("aiocqhttp", QQ.instance, sender=owner.subject, ident="873",
+                                  text="我说的是较早收集到的那一份呀，不是最后那个。")
+
+            async def answer():
+                turn = clarify.get_extra("_ffa_management_turn")
+                self.assertTrue(clarify.get_extra("_ffa_work_file_choice"))
+                await turn.call("work", ["project", "get", "-", "epoch200.log"])
+
+            await self.gateway.run(clarify, answer)
+            self.assertEqual(verify.await_count, 2)
+            self.assertEqual(verify.await_args.kwargs["data"], {
+                "本轮原话": clarify.message_str, "上一轮待澄清的取件要求": "把日志发我一下", "文件候选": candidates,
             })
-            self.assertIn("accuracy=98%", "".join(sent.sent))
-            verify.assert_not_awaited()
-        self.assertEqual(service.submit.await_count, 3)
+            check_submission("epoch20.log", clarify.message_str)
+            self.assertNotIn(requester, self.gateway._work_file_choices)
+            self.assertEqual(service.submit.await_count, 8)
 
     async def test_quoted_inline_report_resumes_dsh_using_its_verified_onebot_receipt(self):
         from hashlib import sha256
@@ -850,7 +924,8 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         event = NativeEvent("aiocqhttp", QQ.instance, sender=owner.subject, ident="814", text=goal,
                             parts=[Reply("-913", "900")])
         downstream = AsyncMock()
-        await self.gateway.run(event, downstream)
+        with patch("fat_fish.commands.contextual_intent.classify_scoped_intent", return_value={"action": "resume"}):
+            await self.gateway.run(event, downstream)
         downstream.assert_not_awaited()
         self.assertEqual(event.sent, [])
         submit.assert_awaited_once()
@@ -887,16 +962,17 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
             self.runtime.seen.begin_delivery(target, operation)
             self.runtime.seen.finish_delivery(target, operation, "submitted", receipt=receipt)
 
-        async def quote(ident, parent, text):
+        async def quote(ident, parent, text, action="resume"):
             event = NativeEvent("aiocqhttp", QQ.instance, sender=owner.subject, ident=ident, text=text,
                                 parts=[Reply(parent, "900")])
             downstream = AsyncMock()
-            with patch("fat_fish.gateway.platform_gateway.render", AsyncMock(return_value=None)):
+            with (patch("fat_fish.gateway.platform_gateway.render", AsyncMock(return_value=None)),
+                  patch("fat_fish.commands.contextual_intent.classify_scoped_intent", return_value={"action": action})):
                 await self.gateway.run(event, downstream)
             return event, downstream
 
-        goal = "继续这个任务，只重复上一轮的代号"
-        _, conversational = await quote("811", "901", "这个任务是怎么做的？")
+        goal = "麻烦原先那个应用把上一轮的代号再念一遍"
+        _, conversational = await quote("811", "901", "这个任务是怎么做的？", "chat")
         conversational.assert_awaited_once()
         with patch.object(self.gateway, "_render_natural_feedback", AsyncMock(return_value="错误推断")) as render:
             rejected, downstream = await quote("812", "999", goal)
@@ -963,11 +1039,12 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
             self.runtime.seen.finish_delivery(target, operation, "submitted", receipt=receipt)
         failure = row["id"]
 
-        async def quote(account, ident, parent, *, text="再试一次"):
+        async def quote(account, ident, parent, *, text="照原样再跑一回", action="retry"):
             event = NativeEvent("aiocqhttp" if account.provider == QQ else "lark", account.provider.instance,
                                 sender=account.subject, ident=ident, text=text, parts=[Reply(parent, "900")])
             downstream = AsyncMock()
-            await self.gateway.run(event, downstream)
+            with patch("fat_fish.commands.contextual_intent.classify_scoped_intent", return_value={"action": action}):
+                await self.gateway.run(event, downstream)
             return event, downstream
 
         for parent in ("901", "903"):
@@ -976,7 +1053,7 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         _, wrong_chat = await quote(linked, "71904", "902")
         wrong_chat.assert_awaited_once()
         send.assert_not_awaited()
-        _, conversational = await quote(owner, "71905", "902", text="之后再试一次好吗")
+        _, conversational = await quote(owner, "71905", "902", text="之后再试一次好吗", action="chat")
         conversational.assert_awaited_once()
         send.assert_not_awaited()
 
@@ -1015,11 +1092,15 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         with patch("fat_fish.gateway.platform_gateway.render", render_feedback):
             await self.gateway.run(event, downstream)
         self.assertEqual(2, len(event.sent))
-        self.assertIn("【系统】无法核对这条引用对应可重试", event.sent[0])
+        self.assertIn("【系统】无法核对这条引用与本次操作的关系", event.sent[0])
         self.assertEqual("这条引用还没对上任务，换成系统失败回执我再帮你看。", event.sent[1])
         render_feedback.assert_awaited_once()
 
     async def test_natural_project_remember_uses_literal_path_and_explicit_same_chat_alias(self):
+        classifier = patch("fat_fish.commands.contextual_intent.classify_scoped_intent",
+                           AsyncMock(side_effect=['deny', 'bind']))
+        classifier.start()
+        self.addCleanup(classifier.stop)
         from fat_fish.work.service import WorkService
 
         owner, linked = Account(QQ, "31"), Account(self.providers[0], "ou_owner")
@@ -1068,6 +1149,10 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         service.submit.assert_not_awaited()
 
     async def test_natural_project_original_file_delivery_retains_content_cues(self):
+        classifier = patch("fat_fish.commands.contextual_intent.classify_scoped_intent",
+                           AsyncMock(side_effect=[{'action': 'get', 'terms': ['iter', 'next']}, {'action': 'find'}]))
+        classifier.start()
+        self.addCleanup(classifier.stop)
         owner = Account(QQ, "31")
         self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
         def submit(requester, source, action, params, origin, **_):
@@ -1088,6 +1173,10 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
                           "search_text": "在课程示例项目里找讲迭代器的课"})
 
     async def test_natural_project_lesson_followup_retries_the_same_original_file_request(self):
+        classifier = patch("fat_fish.commands.contextual_intent.classify_scoped_intent",
+                           AsyncMock(side_effect=[{'action': 'get', 'same_project': True, 'filename_hint': 'lesson9.py'}, {'action': 'retry'}, {'action': 'find'}, {'action': 'find'}, {'action': 'find', 'filename_hint': 'lesson9.py'}]))
+        classifier.start()
+        self.addCleanup(classifier.stop)
         from fat_fish.work.security import Requester
         from fat_fish.work.service import Origin, WorkService
 
@@ -1098,6 +1187,7 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
             "worker_id": "pc", "token_sha256": "a" * 64,
         }, progress=AsyncMock())
         self.gateway._work_service = service
+        service.transport.link = SimpleNamespace(worker_id="pc")
         name = "课程示例"
         source = convert(NativeEvent("aiocqhttp", QQ.instance, sender=owner.subject, ident="804"))
         actor = Requester.from_admission(self.runtime.authorize(source), source)
@@ -1196,7 +1286,9 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("/work status", "".join(help_result.sent))
         service.submit.assert_not_awaited()
 
-    async def test_natural_project_current_turn_uses_own_cached_file_and_pending_approval(self):
+    @patch("fat_fish.commands.contextual_intent.classify_scoped_intent", new_callable=AsyncMock)
+    async def test_natural_project_current_turn_uses_own_cached_file_and_pending_approval(self, classify):
+        classify.return_value = {"action": "get"}
         from hashlib import sha256
         from uuid import uuid4
 
@@ -1312,10 +1404,10 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
 
         async def downstream():
             turn = event.get_extra("_ffa_management_turn")
-            first = await turn.call("work", ["screenshot", "primary"])
+            first = await turn.call("work", ["screenshot", "primary", "describe"])
             self.assertEqual("deferred", first["delivery"])
             self.assertEqual(evidence, first["observation"])
-            self.assertIs(first, await turn.call("work", ["screenshot", "primary"]))
+            self.assertIs(first, await turn.call("work", ["screenshot", "primary", "describe"]))
             for command, args, lookup in (("work", ["status"], False), ("help", [], False),
                                           ("work", ["show", "dummy"], True), ("invalid-command", [], False)):
                 rejected = await turn.call(command, args, lookup=lookup)
@@ -1443,7 +1535,9 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
             service.store.event(project, "pc", 2, "running", {})
         downstream.assert_not_awaited()
 
-    async def test_trusted_qq_natural_danmaku_preserves_five_structured_texts(self):
+    @patch("fat_fish.commands.contextual_intent.classify_scoped_intent", new_callable=AsyncMock)
+    async def test_trusted_qq_natural_danmaku_preserves_five_structured_texts(self, classify):
+        classify.side_effect = [(n, None) for n in (5, 5, 3, 40, 40, 10)]
         owner, member = (Account(QQ, subject) for subject in ("31", "33"))
         self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
         self.ids.observe(member)
@@ -1493,7 +1587,9 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("你要求 10 条", result.tool_result["receipt"])
         self.assertEqual(5, submit.await_count)
 
-    async def test_natural_twelve_danmaku_accepts_model_options_on_either_side_of_primary(self):
+    @patch("fat_fish.commands.contextual_intent.classify_scoped_intent", new_callable=AsyncMock)
+    async def test_natural_twelve_danmaku_accepts_model_options_on_either_side_of_primary(self, classify):
+        classify.return_value = (12, "周末")
         owner, member = (Account(QQ, subject) for subject in ("31", "33"))
         self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
         self.ids.observe(member)
@@ -1594,7 +1690,9 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("开启", (await self.event(owner, "/websearch sources on")).sent[0])
         self.assertIs((await self.event(owner, "普通消息")).get_extra("_ffa_websearch_show_sources"), True)
 
-    async def test_memory_search_receipt_only_reaches_relevant_followup(self):
+    @patch("fat_fish.commands.contextual_intent.classify_scoped_intent", new_callable=AsyncMock)
+    async def test_memory_search_receipt_only_reaches_relevant_followup(self, classify):
+        classify.side_effect = ["chat", "chat", "followup", "followup"]
         owner = Account(self.providers[0], "31")
         self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
         await self.event(owner, "/memory search sleep")

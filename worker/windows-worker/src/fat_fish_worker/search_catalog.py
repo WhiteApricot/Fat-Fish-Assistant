@@ -13,9 +13,17 @@ from .document_text import DOCUMENTS, TEXT, extract
 from .policy import WorkError, reparse
 
 IGNORED = {".git", ".venv", "venv", "node_modules", "__pycache__", ".tox", ".cache"}
-LOG_SUFFIXES = {".log", ".txt", ".jsonl", ".csv", ".out", ".json", ".tsv"}
-EPOCH = re.compile(r"epoch[\s_-]*(\d+)(?:\s*(?:日志|log))?", re.I)
-LESSON = re.compile(r"lesson(0?[1-9][0-9]{0,2})(\.py)?", re.I)
+# Match numbered identifiers across separators and zero-padding, without
+# interpreting language, file category or extension from domain terminology.
+_NUMBERED = re.compile(r"([^\W\d_]+)[ _.-]*([0-9]+)(\.[A-Za-z0-9_+-]{1,16})?")
+
+
+def numbered_token(value):
+    if match := _NUMBERED.fullmatch(value.casefold()):
+        digits = match[2].lstrip("0") or "0"
+        return (re.compile(r"(?<![a-z0-9])" + re.escape(match[1]) + r"[\s_:=.-]*0*" + digits + r"(?!\d)"),
+                match[3])
+    return None, None
 
 
 def walk(root, depth, budget, scan=None):
@@ -102,10 +110,16 @@ class Catalog:
         self.remaining = 512
         start, end, extensions, location = filters(params)
         query = params.get("query", "")
-        self.epoch = EPOCH.fullmatch(query)
-        self.lesson = LESSON.fullmatch(params.get("filename_hint", query))
-        if "filename_hint" in params and not self.lesson:
+        hint = params.get("filename_hint")
+        if hint is not None and (not isinstance(hint, str) or not 1 <= len(hint) <= 120
+                                 or not hint.isprintable() or any(c in hint for c in '/\\:*?"<>|')):
             raise WorkError("invalid_argument")
+        self.hint = hint.casefold() if hint else ""
+        self.token, suffix_filter = numbered_token(self.hint or query)
+        if not hint and suffix_filter:
+            self.token = None
+        if hint:
+            suffix_filter = Path(self.hint).suffix
         self.terms = params.get("terms", [])
         if (not isinstance(self.terms, list) or len(self.terms) > 6 or
                 any(not isinstance(t, str) or not t.strip() or len(t) > 48 for t in self.terms)):
@@ -124,7 +138,7 @@ class Catalog:
                     suffix = item.suffix.casefold()
                     if item in seen or (extensions and suffix not in extensions):
                         continue
-                    if self.epoch and suffix not in LOG_SUFFIXES or self.lesson and self.lesson[2] and suffix != ".py":
+                    if suffix_filter and suffix != suffix_filter:
                         continue
                     try:
                         if reparse(item) or not item.is_file():
@@ -174,16 +188,14 @@ class Catalog:
 
     def local(self, query):
         query = query.strip().casefold()
-        token = None
-        if self.epoch:
-            token = re.compile(r"(?<![a-z0-9])epoch[\s_:=.-]*" + self.epoch[1] + r"(?!\d)")
-        elif self.lesson:
-            token = re.compile(r"(?<![a-z0-9])lesson[\s_.-]*0*" + str(int(self.lesson[1])) + r"(?!\d)")
+        token = self.token
         matches = []
         for e in self.entries:
             relative = e.path.relative_to(e.root).as_posix().casefold()
             if query and query in (relative, e.path.name.casefold()):
                 matches.append(e.result(5))
+            elif self.hint and self.hint == e.path.name.casefold():
+                matches.append(e.result(4))
             elif (token and token.search(relative)) or (not token and query and query in relative):
                 matches.append(e.result(4))
             elif not query and not self.terms:
@@ -193,9 +205,9 @@ class Catalog:
         words = literals(query) + self.terms
         if not words or (not self.terms and re.fullmatch(r"\S+\.[a-z0-9]{1,10}", query)):
             return []
-        checks = [token] if self.epoch else list(patterns(words))
+        checks = [token, *patterns(self.terms)] if token and not self.hint else list(patterns(words))
         targets = [e for e in self.readable if e.path.suffix.casefold() in TEXT | DOCUMENTS]
-        if not self.epoch and len(targets) >= 32:
+        if not token and len(targets) >= 32:
             paths = [e.path for e in targets if e.path.suffix.casefold() in TEXT and e.version[3] <= 524288]
             hits = search_tools.rg_files(paths[:512], words) if paths else None
             if hits is not None:

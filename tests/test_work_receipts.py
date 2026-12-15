@@ -18,7 +18,7 @@ from fat_fish.gateway.platform_gateway import PlatformGateway
 from fat_fish.permissions.service import Admission
 from fat_fish.work.artifacts import ARTIFACT_RETENTION_SECONDS
 from fat_fish.work.approvals import ApprovalPreview
-from fat_fish.work.commands import DeferredWorkReceipt, describe, exact_delivery_request, handle, submission_receipt
+from fat_fish.work.commands import DeferredWorkReceipt, describe, handle, submission_receipt
 from fat_fish.work.context import WorkAgentReply
 from fat_fish.work.delivery import _deliver, deliver, deliver_progress
 from fat_fish.work.patches import decide_patch
@@ -716,13 +716,28 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(path.is_file())
                 self.assertEqual(native.await_count, 3)
 
-    def test_exact_attachment_delivery_cannot_be_downgraded_to_search(self):
-        phrasing = "请把 reports 目录里的 sample.txt 发给我"
-        search = ("find", "reports", "sample.txt")
-        self.assertTrue(exact_delivery_request(phrasing, search))
-        self.assertFalse(exact_delivery_request("帮我查找这个文件", search))
-        self.assertFalse(exact_delivery_request("请把 reports 目录里的 sample.txt 不要发给我", search))
-        self.assertFalse(exact_delivery_request(phrasing, ("find", "other", "sample.txt")))
+    def test_file_intent_accepts_only_bounded_clues_not_paths(self):
+        from fat_fish.work.project_intent import _parse_file_intent
+
+        example = {"action": "find", "terms": ["景深"], "filename_hint": "photo7.jpg"}
+        self.assertEqual(_parse_file_intent(example), example)
+        for bad in ({"action": "run"}, {"terms": "bad"}, {"terms": ["x"] * 7}, {"terms": [""]},
+                    {"filename_hint": "../secret.txt"}, {"filename_hint": "file.txt:stream"},
+                    {"filename_hint": "x" * 121}, {"filename_hint": None}):
+            self.assertIsNone(_parse_file_intent({**example, **bad}))
+
+    async def test_exact_attachment_delivery_requires_intent_and_matching_target(self):
+        from fat_fish.work.project_intent import natural_file_intent, WorkFileArgumentError
+
+        async def decide(text, root, result):
+            with patch("fat_fish.commands.contextual_intent.classify_scoped_intent", AsyncMock(return_value=result)):
+                return await natural_file_intent(None, None, "file.find", {"root": root, "query": "sample.txt"},
+                                                 text, None, None, None)
+        text = "请把 reports 目录里的 sample.txt 发给我"
+        self.assertEqual((await decide(text, "reports", {"action": "get"}))[0], "file.get")
+        for root, result in (("other", {"action": "get"}), ("reports", None), ("reports", {"action": "clarify"})):
+            with self.assertRaises(WorkFileArgumentError):
+                await decide(text, root, result)
 
     def task(self, *, action="device.status", state="succeeded", result=None):
         return {"id": "task-fixture", "action": action, "state": state, "role": "owner", "seq": 2,

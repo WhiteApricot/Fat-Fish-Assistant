@@ -95,6 +95,7 @@ class PlatformGateway:
         self.participation.salt = secrets.token_hex(32)
         self.pending = PendingActions()
         self._work_project_drafts = {}
+        self._work_file_choices = {}
         self._recent_bili_sources = OrderedDict()
         self._qq_card_reads = RecentCardReads()
         self._bili_draft_quotes = OrderedDict()
@@ -158,7 +159,7 @@ class PlatformGateway:
         cutoff = time.monotonic() - 1800
         return [receipt for recorded, receipt in self._command_receipts.get(key, ()) if recorded > cutoff and not receipt.startswith("助手回复：")]
 
-    def _followup_receipts(self, key, text, *, timed=False):
+    def _followup_receipts(self, key, text, *, timed=False, memory_followup=False):
         now = time.monotonic()
         history = [(recorded, receipt) for recorded, receipt in self._command_receipts.get(key, ())
                    if recorded > now - 1800]
@@ -166,13 +167,10 @@ class PlatformGateway:
         latest = [index for index, item in enumerate(receipts) if "正文已隐藏]" not in item and not item.startswith("助手回复：")][-2:]
         files = [index for index, item in enumerate(receipts) if item.startswith(("收到的文件：", "发出的文件："))]
         latest = sorted({*latest, *files[-2:]})
-        text = text.casefold()
-        if (re.search(r"刚才|上一条|上一次|此前|之前|刚刚|\blast\b|\bprevious\b|\bjust now\b", text)
-                and re.search(r"记忆.*(?:搜索|查询|查找)|(?:搜索|查询|查找).*记忆|\bmemory search\b", text)):
-            memory = [index for index, item in enumerate(receipts) if item.startswith("memory search：")]
-            if memory:
-                # Preserve the redacted memory receipt for this explicit request without replacing the latest safe result.
-                latest = sorted({memory[-1], *latest[-1:]})
+        memory = [index for index, item in enumerate(receipts) if item.startswith("memory search：")
+                  and "正文已隐藏]" in item]
+        if memory_followup:
+            latest = sorted({*latest, *memory[-1:]})
         if timed:
             replies = [i for i, item in enumerate(receipts) if item.startswith("助手回复：") and "正文已隐藏]" not in item]
             latest = sorted({*latest, *replies[-4:]})
@@ -752,15 +750,15 @@ class PlatformGateway:
         if len(self._recent_bili_sources) > 128:
             self._recent_bili_sources.popitem(last=False)
 
-    def _remember_bili_quote(self, event, message, admission):
+    async def _remember_bili_quote(self, event, message, admission):
         if message.conversation.kind is not ChatKind.PRIVATE or admission.role != Role.OWNER or not message.reply_to:
             return
         from fat_fish.integrations.bilibili_read import resolve
-        from fat_fish.integrations.web_search import URL, explicit_link_read
+        from fat_fish.integrations.web_search import URL, verified_link_read
 
         quote = event.get_extra("_ffa_verified_own_quote") or ""
         urls = URL.findall(quote)
-        if (len(urls) == 1 and explicit_link_read(quote)
+        if (len(urls) == 1 and await verified_link_read(self.context, event.unified_msg_origin, quote)
                 and (source := resolve(urls[0])) is not None):
             self._remember_bili_source(message, admission.principal_id, source.url)
 
@@ -815,7 +813,10 @@ class PlatformGateway:
                             pending_actions=self.pending if explicit_sensitive else None,
                             effect_generate=effect_generate, natural=isinstance(event, _ManagementEvent),
                             original_text=event.original_text if isinstance(event, _ManagementEvent) else None,
-                            project_drafts=self._work_project_drafts)
+                            project_drafts=self._work_project_drafts, intent_context=self.context,
+                            intent_origin=getattr(event, "unified_msg_origin", None),
+                            verified_selection=bool(isinstance(event, _ManagementEvent)
+                                                    and event.get_extra("_ffa_verified_file_selection")))
 
     async def _work_recheck(self, row):
         from fat_fish.work.delivery import resolve
@@ -1280,25 +1281,50 @@ class PlatformGateway:
             return
         scope = admission.principal_id if private else room.storage_key
         receipt_key = admission.principal_id, room.storage_key
+        choice = None
         if private and admission.role == Role.OWNER:
             from fat_fish.work.security import Requester
 
             requester = Requester.from_admission(admission, message)
+            now = time.monotonic()
+            self._work_file_choices = {k: v for k, v in self._work_file_choices.items() if v[0] > now}
+            previous = self._work_file_choices.pop(requester, None)
+            if previous and message.reply_to in (None, previous[1]):
+                choice = previous
+                event.set_extra("_ffa_work_file_choice", True)
             draft = self._work_project_drafts.get(requester)
             event.set_extra("_ffa_work_project_alias_draft", bool(draft and draft[0] > time.monotonic()))
 
         async def quoted_command(command):
             from fat_fish.commands.contextual_intent import classify_scoped_intent
-            from fat_fish.work.project_intent import quoted_project_file
+            from fat_fish.work.project_intent import PROJECT_FILE_AMBIGUOUS, quoted_project_file
 
             if (self._work_service and private and admission.role == Role.OWNER and command.name == "work"
                     and (command.args[:2] in {("project", "find"), ("project", "get")}
                          or command.args[:1] in {("get",), ("find",)})):
-                target = await asyncio.to_thread(quoted_project_file, self._work_service, runtime, requester, message)
+                selection = message
+                if choice:
+                    if not choice[2]():
+                        return "原文件列表已不可用，请重新查找。"
+                    selection = replace(message, reply_to=choice[1])
+                target = await quoted_project_file(
+                    self._work_service, runtime, requester, selection, self.context,
+                    event.unified_msg_origin, choice[3] if choice else "", event=event)
+                if choice and not choice[2]():
+                    return "原文件列表已不可用，请重新查找。"
+                if target == PROJECT_FILE_AMBIGUOUS and not choice:
+                    proof = event.get_extra("_ffa_verified_text_quote")
+                    if proof and proof[0] == message.reply_to and proof[1]():
+                        self._work_file_choices[requester] = (time.monotonic() + 120, proof[0], proof[1], message.text[:1200])
+                if choice and not target:
+                    return "无法核对原列表，请重新查找。"
                 if isinstance(target, str):
                     return target
                 if target:
+                    event.set_extra("_ffa_verified_file_selection", True)
                     return self.commands.proposal("work", target) or "请核对文件名和项目后再取件。"
+            if not message.reply_to:
+                return command
             # No quoted text, neighbors, search results or chat history enter the independent intent check.
             if sensitive_information(message.text) or any(sensitive_information(arg) for arg in command.args):
                 return "请单独发送不含敏感信息的操作要求。"
@@ -1315,7 +1341,8 @@ class PlatformGateway:
         async def validate_work(args):
             if self._work_service and private and admission.role == Role.OWNER:
                 from fat_fish.work.commands import validate_agent_proposal
-                return await validate_agent_proposal(self._work_service, requester, message, args)
+                return await validate_agent_proposal(self._work_service, requester, message, args,
+                                                     context=self.context, event=event)
 
         async def execute(command, *, visible=True):
             from fat_fish.work.commands import DeferredWorkReceipt, WorkClarification
@@ -1329,6 +1356,8 @@ class PlatformGateway:
                 reply = await self._dispatch_command(runtime, message, admission, selected, command_event, allowed,
                                                      pending=pending)
                 event.set_extra("_ffa_arm_preview", command_event.get_extra("_ffa_arm_preview"))
+                if command_event.get_extra("_ffa_work_requested_excerpt"):
+                    event.set_extra("_ffa_work_requested_excerpt", True)
                 event.set_extra("_ffa_persona_changed", command_event.get_extra("_ffa_persona_changed", False))
                 if isinstance(reply, DeferredWorkReceipt):
                     if reply.result_hint in {"screen_description", "project_result"}:
@@ -1370,7 +1399,7 @@ class PlatformGateway:
                             "rejected": f"已经找到「{filename}」，但平台拒绝了这次文件发送。",
                             "pending": f"已经找到「{filename}」，文件的发送状态稍后确认。",
                         }[evidence["file_delivery"]]
-                        if re.search(r"写了什么|内容|摘要|概括|总结|解读", message.text):
+                        if event.get_extra("_ffa_work_requested_excerpt"):
                             excerpt = evidence.get("file_excerpt")
                             fallback += (" 文件片段：" + excerpt) if excerpt else " 目前没有可核对的文件正文。"
                     elif evidence["state"] == "succeeded" and evidence["operation"] == "remember":
@@ -3144,7 +3173,7 @@ class PlatformGateway:
                     if not prepared_publication_quote:
                         await media(event, message, allowed, author_allowed)
                     if private and message.reply_to and admission.role == Role.OWNER and await asyncio.to_thread(allowed):
-                        self._remember_bili_quote(event, message, admission)
+                        await self._remember_bili_quote(event, message, admission)
                 if private:
                     await self.group_media.transcribe(event, None, self.context, allowed,
                                                      room=message.conversation.storage_key)
@@ -3204,8 +3233,20 @@ class PlatformGateway:
                 completed = True
                 return None
             await asyncio.to_thread(self.chat_settings.prepare, event, message, admission)
-            event.set_extra("_ffa_recent_command_receipts", self._followup_receipts(receipt_key, message.text))
-            event.set_extra("_ffa_timed_program_receipts", self._followup_receipts(receipt_key, message.text, timed=True))
+            memory_followup = False
+            if (not message.media and not sensitive_information(message.text)
+                    and any(item.startswith("memory search：") and "正文已隐藏]" in item
+                            for item in self._recent_commands(receipt_key)[-2:])):
+                from fat_fish.commands.contextual_intent import classify_scoped_intent
+
+                memory_followup = await classify_scoped_intent(
+                    self.context, event.unified_msg_origin, data={"用户原话": message.text},
+                    guidance="仅当用户在追问之前那次长期记忆检索的结果时输出 followup，其他情况输出 chat。",
+                    choices={"followup", "chat"}) == "followup"
+            event.set_extra("_ffa_recent_command_receipts", self._followup_receipts(
+                receipt_key, message.text, memory_followup=memory_followup))
+            event.set_extra("_ffa_timed_program_receipts", self._followup_receipts(
+                receipt_key, message.text, timed=True, memory_followup=memory_followup))
             event.set_extra("_ffa_command_intent_receipts", tuple(self._recent_commands(receipt_key)[-2:]))
             from fat_fish.gateway.pending_publication_intent import PENDING_PUBLICATION_ACTIONS
 
@@ -3257,10 +3298,8 @@ class PlatformGateway:
             management = event.get_extra("_ffa_management_turn")
             if (not submitted and management is not None and event.get_extra("_ffa_unoffered_management")
                     and management.receipt is None and await asyncio.to_thread(allowed)):
-                from fat_fish.work.retry import explicit_retry
-
-                if message.reply_to and explicit_retry(message.text):
-                    reason = "无法核对这条引用对应可重试的电脑任务。请引用该任务的系统失败回执再试。"
+                if message.reply_to:
+                    reason = "无法核对这条引用与本次操作的关系，请引用原回执并说明要做的事。"
                 else:
                     reason = await asyncio.to_thread(management.unavailable_reason)
                     if reason is None:

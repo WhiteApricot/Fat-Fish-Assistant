@@ -341,6 +341,8 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.bridge.reply_valid(event))
 
     async def test_external_read_does_not_recall_even_without_cards(self):
+        from fat_fish.integrations.web_search import prepare_external_scope
+        from unittest.mock import patch
         from unittest.mock import AsyncMock
 
         recall = self.bridge.runtime.recall = AsyncMock(return_value=())
@@ -348,13 +350,20 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
             self.bridge.settings["content_cards"] = cards
             for text in ("请完整阅读这个网页 https://example.com/", "帮我联网查天气",
                          "https://bili2233.cn/WwyB8Wv 看一下这个视频，说说晓燕老师的主要观点是啥"):
-                await self.bridge.augment(self.event(text), SimpleNamespace(system_prompt=""))
+                event = self.event(text)
+                with patch("fat_fish.commands.contextual_intent.classify_scoped_intent", AsyncMock(return_value="external")):
+                    await prepare_external_scope(None, event)
+                await self.bridge.augment(event, SimpleNamespace(system_prompt=""))
             follow = self.event("看一下这个视频，说说晓燕老师的主要观点是啥")
             follow.set_extra("_ffa_qq_previous_card_read", ("url", lambda: True))
             await self.bridge.augment(follow, SimpleNamespace(system_prompt=""))
         recall.assert_not_awaited()
         for text in ("你还记得上次读过什么吗 https://example.com/", "我喜欢什么茶"):
-            await self.bridge.augment(self.event(text), SimpleNamespace(system_prompt=""))
+            event = self.event(text)
+            with patch("fat_fish.commands.contextual_intent.classify_scoped_intent", AsyncMock(return_value="recall")) as classify:
+                await prepare_external_scope(None, event)
+                self.assertEqual(classify.await_count, int("https://" in text))
+            await self.bridge.augment(event, SimpleNamespace(system_prompt=""))
         self.assertEqual(recall.await_count, 2)
 
     async def test_current_bilibili_comments_exclude_general_memory_recall(self):
@@ -368,6 +377,7 @@ class GatewayMemoryTests(unittest.IsolatedAsyncioTestCase):
         for question in cases:
             with self.subTest(question=question):
                 event = self.event(question)
+                event.set_extra("_ffa_external_scope", "external")
                 request = SimpleNamespace(system_prompt="当前人格")
                 await self.bridge.augment(event, request)
                 self.assertIn("当前人格", request.system_prompt)

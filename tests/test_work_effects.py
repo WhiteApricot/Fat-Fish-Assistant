@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import asyncio
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
 from fat_fish.core.identity import Role
@@ -58,7 +58,9 @@ class WorkEffectsTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(opts=opts), self.assertRaises(ValueError):
                 direct(["effect"], command_text=f"/work effect danmaku {opts}")
 
-    async def test_danmaku_accepts_forty_lines_and_binds_the_current_requested_count(self):
+    @patch("fat_fish.commands.contextual_intent.classify_scoped_intent", new_callable=AsyncMock)
+    async def test_danmaku_accepts_forty_lines_and_binds_the_current_requested_count(self, classify):
+        classify.side_effect = [(40, "周末"), (40, "周末"), *((v, None) for v in (10, 10, 1, 41, 100, 1040))]
         texts = [f"周末快乐 {index}" for index in range(40)]
         for count, effect in ((40, "danmaku"), (5, "floating")):
             args = ["effect", effect, json.dumps({"texts": texts[:count]})]

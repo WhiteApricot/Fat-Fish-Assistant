@@ -38,11 +38,11 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(screenshot("发一张 8 秒的截图，也发 10 秒的截图"))
         self.assertIsNone(screenshot("这个截图里的字是什么"))
 
-    def test_requested_fields_and_negations_control_sampling(self):
-        self.assertEqual(bili_chat_video.video_focus("不要弹幕，只看字幕"), (frozenset({"subtitles"}), 1))
-        self.assertEqual(bili_chat_video.video_focus("P2 的弹幕和楼中楼说了什么？"),
-                         (frozenset({"danmaku", "thread"}), 2))
-        self.assertEqual(bili_chat_video.video_focus("这条评论不错"), (frozenset(), 1))
+    def test_only_model_selected_fields_are_sampled(self):
+        for fields, part in ((["subtitles"], 1), (["danmaku", "thread"], 2), (["danmaku", "hotspots"], 2)):
+            parsed = web_search._parse_bili_video_intent(
+                {"intent": "evidence", "fields": fields, "local_fallback": False, "part": part})
+            self.assertEqual((parsed[1], parsed[3]), (frozenset(fields), part))
 
     def test_video_model_part_must_be_a_supported_integer(self):
         value = {"intent": "evidence", "fields": ["subtitles"], "local_fallback": False, "part": 2}
@@ -225,6 +225,10 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
                         patch.object(bili_chat_video, "focused_video_read", focused):
                     tool = web_search.offer_search(event, request, {}, may_search=lambda: True, resolved_key="")
                     await web_search.read_requested_page(event, request, tool)
+                if selection is None:
+                    focused.assert_not_awaited()
+                    self.assertNotIn("实际热评甲", request.system_prompt)
+                    continue
                 self.assertIn("实际热评甲", request.system_prompt)
                 self.assertIn("内部编号或取样数量", request.system_prompt)
                 self.assertNotIn("评论样本 3 条", request.system_prompt)
@@ -265,6 +269,7 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
                          "_ffa_platform_admission": SimpleNamespace(principal_id="owner", role=Role.OWNER)}
                 event = SimpleNamespace(message_str=text, get_extra=state.get, set_extra=state.__setitem__)
                 request = SimpleNamespace(func_tool=None, system_prompt="")
+                event.set_extra("_ffa_external_scope", "body" if "/opus/" in target else "read")
                 payload = {"source": {"url": target, "native_id": "1234"}, **data}
                 read = AsyncMock(return_value=json.dumps(payload))
                 with patch.dict(sys.modules, {module.__name__: module}), patch.object(web_search, "bind_native_tool"), \
@@ -392,6 +397,7 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
             event = SimpleNamespace(message_str=text, get_extra=state.get, set_extra=state.__setitem__)
             request = SimpleNamespace(func_tool=None, system_prompt="", image_urls=[])
             card = AsyncMock()
+            event.set_extra("_ffa_bili_video_intent", ("evidence", frozenset({"subtitles", "cover"}), False, 2))
             focused = AsyncMock(return_value=json.dumps(PUBLIC_META))
             with patch.dict(sys.modules, {module.__name__: module}), patch.object(
                 web_search, "bind_native_tool"
@@ -528,6 +534,7 @@ class BiliChatFocusTests(unittest.IsolatedAsyncioTestCase):
         )}
         event = SimpleNamespace(message_str=text, get_extra=state.get, set_extra=state.__setitem__)
         request = SimpleNamespace(func_tool=None, system_prompt="")
+        event.set_extra("_ffa_external_scope", "read")
         receipt = AsyncMock()
         failure = {"source": VIDEO_SOURCE, **bilibili_read._video_failure("bot_auth")}
         read = AsyncMock(side_effect=(json.dumps(PUBLIC_META), json.dumps(failure)))

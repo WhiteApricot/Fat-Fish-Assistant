@@ -165,6 +165,7 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNone(event.get_extra("_ffa_verified_qq_quote_card"))
                     continue
                 await provider.prepare_media(event, message, lambda: True, lambda user: user == "32")
+                event.set_extra("_ffa_bili_video_intent", ("read" if expected else "chat", frozenset(), False))
                 evidence = json.dumps({"status": "partial", "source": {"url": url}, "text": "字幕样本"},
                                       ensure_ascii=False)
                 request = SimpleNamespace(func_tool=None, system_prompt="")
@@ -388,6 +389,8 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
                 event.set_extra("_ffa_qq_previous_card_read", previous)
                 request = SimpleNamespace(func_tool=None, system_prompt="")
                 needs_source = not group and text.startswith(("我是说", "再看一下", "再看看呢"))
+                if expected or needs_source:
+                    event.set_extra("_ffa_bili_video_intent", ("evidence", frozenset({"comments"}), False))
                 self.assertEqual(web_search.scoped_bili_comment_question(event, text), bool(expected or needs_source))
                 focused = AsyncMock(side_effect=evidence)
                 with patch("fat_fish.integrations.bili_chat_video.focused_video_read", focused):
@@ -408,6 +411,7 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
         event.set_extra("_ffa_message_event", convert(event))
         event.set_extra("_ffa_platform_admission", SimpleNamespace(principal_id="owner", role=Role.OWNER))
         event.set_extra("_ffa_qq_previous_card_read", anchor)
+        event.set_extra("_ffa_bili_video_intent", ("evidence", frozenset({"comments"}), False))
         request = SimpleNamespace(func_tool=None, system_prompt="")
         tool = web_search.offer_search(event, request, {}, resolved_key="", may_search=lambda: True)
         self.assertIsNotNone(tool)
@@ -485,6 +489,7 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
             {"messages": []},
         ])
         await provider.prepare_media(event, message, lambda: True, lambda author: author == "32")
+        event.set_extra("_ffa_bili_video_intent", ("read", frozenset(), False))
         request = SimpleNamespace(func_tool=None, system_prompt="")
         tool = web_search.offer_search(event, request, {}, resolved_key="", may_search=lambda: True)
         self.assertIsNotNone(tool)

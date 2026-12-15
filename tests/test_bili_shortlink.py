@@ -128,6 +128,11 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
             event = SimpleNamespace(message_str=source.text, get_extra=state.get, set_extra=state.__setitem__)
             request = SimpleNamespace(func_tool=None, system_prompt="")
 
+            if mode == "coalesced":
+                event.set_extra("_ffa_bili_video_intent", ("content", frozenset(), False))
+            elif mode not in {"bare", "search"}:
+                event.set_extra("_ffa_external_scope", "read")
+
             async def expand(url, allowed):
                 self.assertEqual(url, shared if mode == "shared" else short)
                 self.assertTrue(allowed())
@@ -154,8 +159,6 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
             else:
                 self.assertIsNone(tool)
                 read.assert_not_awaited()
-            self.assertEqual(web_search.explicit_link_read(text),
-                             mode not in {"coalesced", "bare", "search"})
 
     def test_qq_card_followup_expires_and_cannot_reuse_an_intervening_turn(self):
         from fat_fish.integrations.qq_bili_card import RecentCardReads
@@ -222,11 +225,13 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
         evidence = json.dumps({"source": {"url": url}, "status": "partial",
                                "metadata": {"title": "指定视频"}, "danmaku": {"status": "sampled"}}, ensure_ascii=False)
 
-        def entry(text, **extras):
+        def entry(text, *, intent="content", **extras):
             room = SimpleNamespace(kind=ChatKind.PRIVATE, storage_key="scope", provider=SimpleNamespace(platform="qq"))
             state = {"_ffa_message_event": SimpleNamespace(text=text, conversation=room),
                      "_ffa_platform_admission": SimpleNamespace(principal_id="principal", role=Role.OWNER), **extras}
             event = SimpleNamespace(message_str=text, get_extra=state.get, set_extra=state.__setitem__)
+            event.set_extra("_ffa_bili_video_intent",
+                            (intent, frozenset({"comments"}) if intent == "evidence" else frozenset(), False))
             request = SimpleNamespace(func_tool=None, system_prompt=f"另一视频 {old} 的上下文。")
             return event, request, state
 
@@ -268,7 +273,7 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("只回答这条视频", request.system_prompt)
                     self.assertNotIn("上次留存的字幕", request.system_prompt)
             expand.assert_awaited_once()
-            event, request, state = entry("重新看一下，看看评论区最好笑的评论是啥",
+            event, request, state = entry("重新看一下，看看评论区最好笑的评论是啥", intent="evidence",
                                           _ffa_qq_previous_card_read=linked)
             with patch("fat_fish.integrations.bili_chat_video.focused_video_read",
                        new=AsyncMock(return_value=evidence)) as focused:
@@ -281,7 +286,7 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
             comments = json.dumps({"source": {"url": url}, "status": "partial",
                                    "comments": {"status": "sampled", "items": [{"text": "新热评"}]}},
                                   ensure_ascii=False)
-            event, request, state = entry("重新看一下，评论区最好笑的评论是哪条",
+            event, request, state = entry("重新看一下，评论区最好笑的评论是哪条", intent="evidence",
                                           _ffa_verified_qq_quote_card=(short, linked[1]))
             with patch("fat_fish.integrations.bili_chat_video.focused_video_read",
                        new=AsyncMock(return_value=comments)) as focused:
@@ -295,7 +300,7 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(request.system_prompt.count("像平时聊天一样先回答用户问的内容"), 1)
                 self.assertEqual(state["_ffa_qq_card_read_receipt"], (url, False, None))
             for question in ("晚安", "请再搜一下这个梗", "其他视频的评论区最好笑的评论是啥"):
-                event, request, _ = entry(question, _ffa_qq_previous_card_read=linked)
+                event, request, _ = entry(question, intent="chat", _ffa_qq_previous_card_read=linked)
                 self.assertIsNone(web_search.offer_search(event, request, {}, may_search=lambda: True, resolved_key=""))
             event, request, state = entry("求笑点解析", _ffa_qq_previous_card_read=linked)
             tool = web_search.offer_search(event, request, {}, may_search=lambda: True, resolved_key="")

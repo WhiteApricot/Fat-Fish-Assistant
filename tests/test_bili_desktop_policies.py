@@ -10,7 +10,6 @@ from zoneinfo import ZoneInfo
 from fat_fish.external_platform.dsh_bili_settings import SettingsRequest, desktop_values
 from fat_fish.external_platform.interaction_settings import InteractionSettings
 from fat_fish.external_platform.policy import Admission
-from fat_fish.integrations.bili_chat_video import video_focus
 from fat_fish.integrations.bilibili_read import project_danmaku
 from fat_fish.persona.chat_settings import ChatSettings
 from fat_fish.tasks.daily_summaries import DailySummaries
@@ -190,9 +189,6 @@ class DesktopPolicyTests(unittest.TestCase):
         self.assertEqual(result["hotspots"][1]["count"], 52)
         self.assertEqual(result["hotspots"][1]["effective_count"], 0)
         self.assertEqual(len(result["items"]), 50)
-        fields, part = video_focus("分析第2P的弹幕热区，不看评论")
-        self.assertEqual(part, 2)
-        self.assertEqual(fields, {"danmaku", "hotspots"})
 
 
 class DesktopInteractionTests(unittest.IsolatedAsyncioTestCase):

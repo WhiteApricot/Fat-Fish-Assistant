@@ -11,20 +11,6 @@ from fat_fish.integrations.bilibili_read import resolve
 
 _SHORT = re.compile(r"/[A-Za-z0-9]{2,32}/?")
 _BV = re.compile(r"BV[0-9A-Za-z]{10}")
-_FOLLOWUP = re.compile(
-    r"(?:(?:请|求|帮我|再|继续)\s*)*"
-    r"(?:(?:说说|讲讲|解释(?:一下)?|分析(?:一下)?|解析(?:一下)?|拆解(?:一下)?|解读(?:一下)?)\s*)?"
-    r"(?:(?:这个|这条|这段|刚才的|刚看过的)(?:视频|片段)?\s*(?:的)?)?"
-    r"(?:笑点(?:解析|在哪(?:儿|里)?|是什么)?|梗(?:解析|是什么|在哪(?:儿|里)?)?|"
-    r"看点(?:是什么|在哪(?:儿|里)?)?|为什么(?:好笑|搞笑)|哪里好笑)(?:啊|呢|吗|呀)?",
-)
-
-
-def is_card_followup(question, focus=()):
-    from fat_fish.integrations.bili_chat_video import video_evidence_followup
-
-    return ((len(question) <= 48 and _FOLLOWUP.fullmatch(question) is not None)
-            or video_evidence_followup(question, focus))
 
 
 @dataclass(frozen=True)

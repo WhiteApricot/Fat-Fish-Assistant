@@ -22,13 +22,16 @@ class DynamicFollowupTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.dict(sys.modules, {module.__name__: module}))
         self.enterContext(patch.object(web_search, "bind_native_tool"))
 
-    def entry(self, text, previous=None, platform="qq"):
+    async def entry(self, text, previous=None, platform="qq", decision="1"):
         room = SimpleNamespace(kind=ChatKind.PRIVATE, storage_key="room", provider=SimpleNamespace(platform=platform))
-        state = {"_ffa_message_event": SimpleNamespace(text=text, conversation=room),
+        state = {"_ffa_message_event": SimpleNamespace(text=text, conversation=room, media=(), reply_to=None),
                  "_ffa_platform_admission": SimpleNamespace(principal_id="principal", role=Role.OWNER),
                  "_ffa_previous_dynamic_comments": previous}
         event = SimpleNamespace(message_str=text, get_extra=state.get, set_extra=state.__setitem__)
         request = SimpleNamespace(func_tool=None, system_prompt="")
+        with patch("fat_fish.commands.contextual_intent.classify_scoped_intent", AsyncMock(
+                return_value=decision if previous else "both")):
+            await web_search.prepare_external_scope(None, event)
         tool = web_search.offer_search(event, request, {}, may_search=lambda: True, resolved_key="")
         return event, request, tool
 
@@ -36,7 +39,7 @@ class DynamicFollowupTests(unittest.IsolatedAsyncioTestCase):
         sample = {"source": {"url": self.url}, "authentication": "anonymous", "status": "complete",
                   "comments": {"authentication": "anonymous", "status": "sampled",
                                "items": [dict(id=k, text=v) for k, v in self.comments]}}
-        event, request, tool = self.entry("再看看这条" + self.url + "?spm_id_from=1 写的是啥，评论里都在说啥")
+        event, request, tool = await self.entry("再看看这条" + self.url + "?spm_id_from=1 写的是啥，评论里都在说啥")
         with patch.object(web_search.bilibili_read, "read_target", AsyncMock(return_value=json.dumps(sample))):
             await web_search.read_requested_page(event, request, tool)
         self.assertEqual(event.get_extra("_ffa_dynamic_comments"), self.comments)
@@ -49,7 +52,7 @@ class DynamicFollowupTests(unittest.IsolatedAsyncioTestCase):
         previous = reads.begin("scope")[1]
         context = (previous.url, previous.comments, lambda: reads.current(previous))
         for platform in ("qq", "lark"):
-            event, request, tool = self.entry(self.question, context, platform)
+            event, request, tool = await self.entry(self.question, context, platform)
             self.assertIsNotNone(tool)
             self.assertTrue(web_search.scoped_bili_comment_question(event, self.question))
             payload = dict(sample, thread={"status": "sampled", "root": "76543",
@@ -62,15 +65,15 @@ class DynamicFollowupTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("76543", request.system_prompt)
             self.assertNotIn("重新提供链接", request.system_prompt)
         now[0] += 121
-        self.assertIsNone(self.entry(self.question, context)[2])
+        self.assertIsNone((await self.entry(self.question, context, decision=None))[2])
 
     async def test_ambiguous_and_revoked(self):
         ambiguous = (self.url, self.comments + (("10", "也有意思"),), lambda: True)
-        _, request, tool = self.entry(self.question, ambiguous)
+        _, request, tool = await self.entry(self.question, ambiguous, decision="ambiguous")
         self.assertIsNone(tool)
         self.assertIn("补充评论原文", request.system_prompt)
         current = [True]
-        event, request, tool = self.entry(self.question, (self.url, self.comments, lambda: current[0]))
+        event, request, tool = await self.entry(self.question, (self.url, self.comments, lambda: current[0]))
         current[0] = False
         with patch("fat_fish.integrations.bili_chat_dynamic.read_dynamic_thread") as read:
             await web_search.read_requested_page(event, request, tool)

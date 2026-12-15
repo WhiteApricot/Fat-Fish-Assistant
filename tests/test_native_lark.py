@@ -568,8 +568,9 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
                   "server_tool_calls": [{"calls": [{"kind": "read_link", "status": "completed",
                                                    "page": {"url": url, "title": "Fixture"}}]}]}
 
-        async def call(text, name, *, proactive=False, sources=True):
+        async def call(text, name, *, proactive=False, sources=True, intent="read"):
             event = NativeEvent(text=text)
+            event.set_extra("_ffa_external_scope", intent)
             event.set_extra("_ffa_websearch_show_sources", sources)
             event.set_extra("_ffa_platform_admission", SimpleNamespace(principal_id="fixture"))
             event.set_extra("_ffa_message_event", convert(event))
@@ -585,7 +586,7 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
 
         with patch("fat_fish.integrations.web_search.DeepSeekChatBot.web", new=AsyncMock(return_value=result)):
             await call("Search for papers related to " + url, "ffa_web_search")
-            await call("Search for papers related to " + url, "ffa_read_url")
+            await call("Search for papers related to " + url, "ffa_read_url", intent="external")
             await call(url, "ffa_read_url")
             callback.assert_not_awaited()
             reply = await call("Please read " + url, "ffa_read_url")

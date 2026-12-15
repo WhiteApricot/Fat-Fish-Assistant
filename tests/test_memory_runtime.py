@@ -317,15 +317,20 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
         repaired = await self.evidence("Article\nfirst\nhttps://example.org/article")
         self.assertEqual(repaired[0].card_id, first[0].card_id)
 
-    def test_card_intent_requires_link_and_excludes_search(self):
-        from fat_fish.integrations.web_search import explicit_link_read
+    async def test_card_intent_requires_link_and_excludes_search(self):
+        from unittest.mock import AsyncMock
+        from fat_fish.integrations.web_search import verified_link_read
 
         url = "https://example.org/article"
-        self.assertTrue(explicit_link_read("Please read " + url))
-        self.assertTrue(explicit_link_read("\u8bf7\u9605\u8bfb " + url))
-        self.assertFalse(explicit_link_read(url))
-        self.assertFalse(explicit_link_read("Search for pages related to " + url))
-        self.assertFalse(explicit_link_read("Search for more and read " + url))
+        with patch("fat_fish.commands.contextual_intent.classify_scoped_intent",
+                   AsyncMock(side_effect=["read", "read", "other", None])) as model:
+            self.assertFalse(await verified_link_read(None, "origin", url))
+            self.assertFalse(await verified_link_read(None, "origin", "请读 " + url + " " + url))
+            model.assert_not_called()
+            self.assertTrue(await verified_link_read(None, "origin", "Please read " + url))
+            self.assertTrue(await verified_link_read(None, "origin", "请阅读 " + url))
+            self.assertFalse(await verified_link_read(None, "origin", "Search for pages related to " + url))
+            self.assertFalse(await verified_link_read(None, "origin", "Search for more and read " + url))
 
     async def test_recall_uses_persisted_platform_and_leaves_legacy_origin_unknown(self):
         from fat_fish.communication.model import key

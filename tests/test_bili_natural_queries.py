@@ -4,7 +4,7 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from fat_fish.commands.agent_tool import ManagementTurn, offer_management
 from fat_fish.commands.registry import Command, is_lookup
@@ -77,7 +77,7 @@ class BiliNaturalQueries(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(is_lookup(Command("bili", ("daily-recommendation", "on"))))
 
     async def test_login_status_is_distinct_from_task_progress_and_search(self):
-        from fat_fish.commands.bili_queries import login_query
+        from fat_fish.integrations.web_search import prepare_external_scope
         from fat_fish.gateway.bili_search_intent import is_new_bili_search_candidate
 
         class Tools(list):
@@ -85,6 +85,8 @@ class BiliNaturalQueries(unittest.IsolatedAsyncioTestCase):
 
         text = "帮我查一下现在 B 站的登录状态，不要更改设置"
         turn = self.turn(text)
+        with patch("fat_fish.commands.contextual_intent.classify_scoped_intent", AsyncMock(return_value="login")):
+            await prepare_external_scope(None, turn.event)
         request = SimpleNamespace(system_prompt="", func_tool=None)
         turn.event.set_extra("_ffa_work_enabled", True)
         module = SimpleNamespace(FunctionTool=SimpleNamespace, ToolSet=Tools)
@@ -94,9 +96,12 @@ class BiliNaturalQueries(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tool.parameters["properties"]["command"]["enum"], ["bili"])
         self.assertIn('args=["login-status"]', request.system_prompt)
         self.assertTrue(is_lookup(Command("bili", ("login-status",))))
-        self.assertFalse(is_new_bili_search_candidate("查询B站登录状态"))
+        self.assertTrue(is_new_bili_search_candidate("查询B站登录状态"))
         for other in ("请不要查询B站登录状态", "查看B站探索进度", "搜索B站登录状态教程", "查询B站登录状态后发布动态"):
-            self.assertFalse(login_query(other))
+            check = self.turn(other)
+            with patch("fat_fish.commands.contextual_intent.classify_scoped_intent", AsyncMock(return_value="chat")):
+                await prepare_external_scope(None, check.event)
+            self.assertFalse(check.event.get_extra("_ffa_bili_login_query"))
         self.assertEqual((await turn.call("memory", ["reset"]))["status"], "denied")
         self.assertIsNone(turn.command)
         with patch("fat_fish.external_platform.bili_search.login_status", return_value="实时结果") as check:

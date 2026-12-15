@@ -6,7 +6,7 @@ import shlex
 import time
 
 from .context import WorkClarification, WorkFileArgumentError, WorkInputQuestion
-from .project_intent import project_search, workspace_alias, _natural_project_search, _project_remember, _recent_project
+from .project_intent import project_search, workspace_alias, natural_file_intent, _project_remember, _recent_project
 
 from . import effects
 from .presentation import (
@@ -106,19 +106,6 @@ def submission_receipt(service, row):
     if action == "project.lookup" and params.get("operation") in {"get", "find", "run", "remember"}:
         hint = "project_result"
     return DeferredWorkReceipt(row["id"], action, hint)
-
-
-def exact_delivery_request(text, args):
-    """Correct a search proposal only when the user's exact transfer target is stated."""
-    match = re.fullmatch(
-        r"(?:请\s*|麻烦\s*)?(?:把|将)\s*([A-Za-z0-9_-]{1,64})\s*"
-        r"(?:目录里的|目录中的|目录下的)\s*(.+?)\s*(?:发送给我|发给我|传给我)[。！!]?",
-        text.strip(),
-    )
-    if match is None or len(args) < 3:
-        return False
-    path = match[2].strip().strip('"“”')
-    return match[1] == args[1] and path == " ".join(args[2:])
 
 
 def task_type_text(row):
@@ -293,25 +280,32 @@ def agent_parameters(args, *, edit=False, natural=False):
             **({"edit_workspace": True} if edit else {})}
 
 
-async def _route_agent(service, requester, message, params, *, original_text=None):
+async def _route_agent(service, requester, message, params, **routing):
     from .session_router import SessionChoiceError, choose_session
     try:
-        return await choose_session(service, requester, message, params, original_text=original_text)
+        return await choose_session(service, requester, message, params, **routing)
     except SessionChoiceError as exc:
         raise WorkFileArgumentError(str(exc)) from exc
 
 
-async def validate_agent_proposal(service, requester, message, args):
+async def validate_agent_proposal(service, requester, message, args, *, context=None, event=None):
     """Only read session state here. Dispatch rechecks it before creating the task."""
-    from .session_router import desktop_task
+    from .session_router import session_intent
 
-    if desktop_task(message.text) and args[:1] != ("agent",):
+    if args[:1] == ("computer",):
         return "桌面应用新任务请使用 work agent，引擎后依次提供 app、--new、工作区别名和完整任务。"
     if args[:1] not in {("agent",), ("edit",)}:
         return None
+    if requester.role != "owner":
+        return "当前身份无权执行此操作。"
     try:
         params = agent_parameters(args[1:], edit=args[0] == "edit", natural=True)
-        await _route_agent(service, requester, message, params, original_text=message.text)
+        origin = getattr(event, "unified_msg_origin", None)
+        intent = await session_intent(context, origin, message.text, quoted=bool(message.reply_to))
+        await _route_agent(service, requester, message, params, original_text=message.text,
+                           intent=intent, context=context, origin=origin)
+        if event is not None:
+            event.set_extra("_ffa_work_session_intent", (message.text, tuple(args), intent))
     except (WorkFileArgumentError, TaskNumberError) as error:
         return str(error)
     except PermissionError:
@@ -510,7 +504,8 @@ def work_help(role, path):
 
 
 async def handle(service, runtime, message, admission, args, *, resend=None, event=None,
-                 pending_actions=None, effect_generate=None, natural=None, original_text=None, project_drafts=None):
+                 pending_actions=None, effect_generate=None, natural=None, original_text=None, project_drafts=None,
+                 intent_context=None, intent_origin=None, verified_selection=False):
     requester = Requester.from_admission(admission, message)
     if service is None:
         return WorkClarification("电脑任务入口尚未启用。")
@@ -659,9 +654,21 @@ async def handle(service, runtime, message, admission, args, *, resend=None, eve
             action, params = "agent.run", agent_parameters(args[1:], edit=True, natural=natural is True)
         else:
             action, params = direct(args, command_text=message.text, natural=natural is True)
+        summary_segments = None
         if action == "agent.run":
+            intent = None
+            text = original_text if natural is True else None
+            if text is not None:
+                from .session_router import session_intent
+                cached = event.get_extra("_ffa_work_session_intent") if hasattr(event, "get_extra") else None
+                if cached and cached[:2] == (text, tuple(args)):
+                    intent = cached[2]
+                else:
+                    intent = await session_intent(intent_context, intent_origin, text, quoted=bool(message.reply_to))
+                summary_segments = (intent or {}).get("segments")
             _, session_source, session_reason = await _route_agent(
-                service, requester, message, params, original_text=original_text if natural is True else None)
+                service, requester, message, params, original_text=text,
+                intent=intent, context=intent_context, origin=intent_origin)
             link = getattr(getattr(service, "transport", None), "link", None)
             if (link is not None and params.keys() & {"model", "effort", "reuse_model", "resume_task_id"}
                     and "agent.sessions" not in link.capabilities):
@@ -669,16 +676,21 @@ async def handle(service, runtime, message, admission, args, *, resend=None, eve
         project_delivery = None
         if action == "project.lookup":
             if params["operation"] == "remember":
-                params = _project_remember(params, original_text if natural is True else None, requester, project_drafts)
+                params = await _project_remember(params, original_text if natural is True else None, requester,
+                                                 project_drafts, intent_context, intent_origin)
                 if isinstance(params, WorkInputQuestion):
                     return params if natural is True else WorkInputQuestion(_work_usage(str(params), args))
+            elif params["operation"] == "run" and not params["project"]:
+                params["project"] = await _recent_project(service, requester, message)
+        if natural is True and original_text and (action in {"file.get", "file.find"}
+                or action == "project.lookup" and params["operation"] in {"get", "find"}):
+            if verified_selection:
+                if action == "project.lookup":
+                    params["search_text"] = original_text.strip()[:1200]
+                    project_delivery = params["operation"] == "get"
             else:
-                if natural is True:
-                    params, project_delivery = await _natural_project_search(service, requester, params, original_text)
-                if (params["operation"] in {"get", "find", "run"} and not params["project"]
-                        and (params["operation"] == "run" or natural is True and not params.get("location")
-                             and re.search(r"这个项目|该项目|刚才|上次|接着|继续|还有|另外", original_text or ""))):
-                    params["project"] = await _recent_project(service, requester, message)
+                action, params, project_delivery = await natural_file_intent(
+                    service, requester, action, params, original_text, intent_context, intent_origin, event)
         if action == "effect.play":
             await asyncio.to_thread(effects.check_enabled, service, params["effect"])
             if effects.interactive_popup(params) and message.conversation.provider.platform not in {"qq", "lark"}:
@@ -686,7 +698,7 @@ async def handle(service, runtime, message, admission, args, *, resend=None, eve
             if requester.role != "owner" and params.get("target", "primary") != "primary":
                 raise PermissionError("Only primary display effects are allowed")
             if natural is True:
-                params = effects.bind_danmaku_count(params, original_text)
+                params = await effects.bind_danmaku_count(params, original_text, intent_context, intent_origin)
             if "theme" in params or (params["effect"] == "popup" and "title" not in params):
                 if requester.role == TRUSTED_GROUP:
                     await verify_group_member(runtime, message.sender, message.conversation)
@@ -695,13 +707,6 @@ async def handle(service, runtime, message, admission, args, *, resend=None, eve
                     raise PermissionError("Work effect authorization changed")
         if action == "agent.run" and natural is None:
             natural = not message.text.lstrip().startswith("/")
-        summary_segments = None
-        if action == "agent.run" and natural and original_text:
-            layout = re.search(r"([一二两三四五1-5])\s*句.{0,24}(?:每句单独|每句一段|分别.{0,4}一段)", original_text)
-            if layout:
-                summary_segments = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5}.get(layout[1])
-                if summary_segments is None:
-                    summary_segments = int(layout[1])
         origin = Origin.from_message(message, trust_revision=requester.trust_revision,
                                      native_quote=(action in {"agent.run", "project.lookup"}
                                                    or (requester.role == TRUSTED_GROUP and effects.interactive_popup(params))),
@@ -718,6 +723,10 @@ async def handle(service, runtime, message, admission, args, *, resend=None, eve
             if Requester.from_conversation(current, actor, room) != requester:
                 raise PermissionError("Work group authorization changed")
         revision = await asyncio.to_thread(runtime.identities.authorization_revision)
+        if action == "agent.run" and hasattr(event, "get_extra"):
+            allowed = event.get_extra("_ffa_platform_authorize")
+            if allowed and not await asyncio.to_thread(allowed):
+                return WorkClarification("当前会话权限已变化，未提交电脑任务。")
         row = await service.submit(requester, message.event_id, action, params, origin, policy_revision=revision)
         if project_drafts is not None and action == "project.lookup" and params["operation"] == "remember":
             project_drafts.pop(requester, None)

@@ -24,7 +24,7 @@ async def quoted_work_turn(self, runtime, event, message, admission, turn, allow
         await self._send_command_receipt(event, None, reply)
         return True
     from fat_fish.work.commands import DeferredWorkReceipt, WorkClarification
-    from fat_fish.work.retry import continue_quoted, retry_failure
+    from fat_fish.work.retry import route_quoted
 
     async def before_submit():
         if turn is not None:
@@ -36,11 +36,10 @@ async def quoted_work_turn(self, runtime, event, message, admission, turn, allow
     def enabled():
         return feature_enabled(self.chat_settings.read(), "naturalcommand", admission.principal_id)
 
-    for route in (continue_quoted, retry_failure):
-        result = await route(self._work_service, runtime, message, admission, allowed=allowed,
-                             before_submit=before_submit, enabled=enabled)
-        if result is None:
-            continue
+    result = await route_quoted(self._work_service, runtime, message, admission, allowed=allowed,
+                                before_submit=before_submit, enabled=enabled, context=self.context,
+                                origin=getattr(event, "unified_msg_origin", None))
+    if result is not None:
         event.set_extra("_ffa_reply_is_command", True)
         event.stop_event()
         if isinstance(result, DeferredWorkReceipt):

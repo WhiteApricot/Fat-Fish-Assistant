@@ -18,7 +18,7 @@ class WebCardIsolationTests(unittest.IsolatedAsyncioTestCase):
 
     async def capture(self, url, *, signature="signed", override=None, **metadata):
         text = f"请阅读 {url} 我觉得这篇很糟糕，私聊代号松果。作者怎么说？"
-        state = {"_ffa_platform_admission": SimpleNamespace(principal_id="user"),
+        state = {"_ffa_external_scope": "read", "_ffa_platform_admission": SimpleNamespace(principal_id="user"),
                  "_ffa_message_event": SimpleNamespace(text=text, conversation=SimpleNamespace(storage_key="room"))}
         event = SimpleNamespace(message_str=text, get_extra=state.get, set_extra=state.__setitem__)
         request = SimpleNamespace(func_tool=None, system_prompt="")
