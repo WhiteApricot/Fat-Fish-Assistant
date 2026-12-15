@@ -672,7 +672,7 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
             service = WorkService.__new__(WorkService)
             service.store = WorkStore(base / "work.sqlite")
             service.delivery_locks = {}
-            gateway = SimpleNamespace(_work_service=service, communication=lambda: runtime, _render_work_agent=None)
+            gateway = SimpleNamespace(_work_service=service, communication=lambda: runtime, _render_work_agent=None, _render_work_screen=None)
             resend = partial(PlatformGateway._work_delivery, gateway)
             original = MessageEvent(room, actor, "source", 1.0, "/work get safe report.txt")
             requester = Requester.from_admission(admission, original)
