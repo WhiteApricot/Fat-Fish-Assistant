@@ -145,6 +145,54 @@ class Market(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(market.inventory(self.root), {})
 
 
+    async def test_dashboard_distinguishes_non_approvable_operation_from_pending_review(self):
+        import sys
+        from unittest.mock import AsyncMock
+        from fat_fish_management.plugin_review import reviews
+
+        class PluginServiceError(Exception):
+            def __init__(self, reason, public_message):
+                self.public_message = public_message
+
+        native = AsyncMock()
+        install = market.installation(native)
+        module = SimpleNamespace(PluginServiceError=PluginServiceError)
+        with patch.dict(sys.modules, {"astrbot.dashboard.services.plugin_service": module}):
+            folder = self.package / "webui"
+            folder.mkdir()
+            source = folder / "server.py"
+            source.write_text("\n" * 59 + "asyncio.set_event_loop(secret_token)")
+            with self.assertRaises(PluginServiceError) as error:
+                await install(self.manager, self.package, ignore_version_check=True)
+            notice = error.exception.public_message
+            self.assertIn("webui/server.py:60 set_event_loop", notice)
+            self.assertIn("不能通过 DSH 批准", notice)
+            self.assertNotIn("secret_token", notice)
+            self.assertNotIn(str(self.root), notice)
+            self.assertEqual(reviews(self.root), [])
+            source.write_text("asyncio.create_task(job())")
+            with self.assertRaises(PluginServiceError) as error:
+                await install(self.manager, self.package)
+            pending, = reviews(self.root)
+            self.assertEqual(pending["status"], "pending")
+            self.assertIn(pending["sha256"][:12], error.exception.public_message)
+            self.assertIn("市场插件审核", error.exception.public_message)
+            self.assertIn("异步任务", error.exception.public_message)
+            self.assertNotIn("不能通过", error.exception.public_message)
+            native.assert_not_awaited()
+            self.assertFalse(market.inventory(self.root))
+            self.assertFalse((self.root / "private/plugin-journal.json").exists())
+            with patch.object(market, "inspect_package", side_effect=ValueError("private error")):
+                with self.assertRaisesRegex(ValueError, "private error"):
+                    await install(self.manager, self.package)
+
+    def test_preflight_notice_redacts_untrusted_labels(self):
+        for path in ("../secret/key.py", "C:/keys.py", "web/<b>unsafe.py", "web/\nlabel.py", "z" * 121):
+            error = market.BlockedOperation(path, 42, operation="untrusted_expression")
+            self.assertIn("插件源码:42", error.public_message)
+            self.assertNotIn(path, error.public_message)
+            self.assertNotIn("untrusted_expression", error.public_message)
+
     async def test_review_and_revocation(self):
         self.code.write_text("asyncio.create_task(job())")
         row = market.inspect_offline(self.root, self.package)

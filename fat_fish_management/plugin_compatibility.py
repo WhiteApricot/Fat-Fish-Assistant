@@ -14,6 +14,29 @@ RISK = {"exec", "eval", "system", "Popen", "create_subprocess_shell", "run_until
 REGISTRIES = {"star_registry", "star_map", "star_handlers_registry", "sys.modules", "llm_tools"}
 
 
+class BlockedOperation(ValueError):
+    """Expose only an unambiguous package-relative source location and a policy label."""
+
+    def __init__(self, file, line, *, operation=None, registry_write=False):
+        if registry_write:
+            reason = "写入宿主注册表"
+        elif operation is None:
+            reason = "访问宿主控制台并含写入操作，不能修改随包界面"
+        elif operation == "set_event_loop":
+            reason = "set_event_loop 可能改变宿主事件循环"
+        elif operation in RISK:
+            reason = f"{operation} 涉及后台、外发或宿主状态"
+        else:
+            reason = "调用宿主注册表的非只读接口"
+        # Package paths and arbitrary call expressions are controlled by the archive.
+        location = "插件源码"
+        if (len(file) <= 120 and all(re.fullmatch(r"[A-Za-z0-9_\-\u4e00-\u9fff][A-Za-z0-9_.\-\u4e00-\u9fff]*", part)
+                                    for part in file.split("/"))):
+            location = file
+        self.public_message = f"FFA 已阻止安装：{location}:{line} {reason}。不能通过 DSH 批准，请在隔离环境复核。"
+        super().__init__(self.public_message)
+
+
 def _registry_fallbacks(tree):
     """Only a failed import's own name can be rebound without touching the host."""
     for block in ast.walk(tree):
@@ -50,7 +73,7 @@ def _check_dashboard_writes(tree, file):
             continue
         op = ast.unparse(n.func).split(".")[-1]
         if op in {"write_text", "write_bytes", "unlink", "rmtree", "move", "rename"}:
-            raise ValueError(f"{file}:{n.lineno} 访问宿主控制台并含写入操作，不能修改随包界面")
+            raise BlockedOperation(file, n.lineno)
 
 
 def _local_tool_lists(tree):
@@ -252,7 +275,7 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
                     review.append({"file": file, "line": node.lineno, "capability": "dependency_" + key})
                     continue
                 if key in RISK or registry_call:
-                    raise ValueError(f"{file}:{node.lineno} {key} 涉及后台、外发或宿主状态，请隔离复核")
+                    raise BlockedOperation(file, node.lineno, operation=key)
                 if key == "llm_tool" and not file.startswith(DIRECTORY + "/"):
                     arg = next((kw.value for kw in node.keywords if kw.arg == "name"),
                                node.args[0] if node.args else None)
@@ -272,7 +295,7 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
                            or (isinstance(part, ast.Attribute) and
                                (part.attr in REGISTRIES or ast.unparse(part) in REGISTRIES))
                            for part in ast.walk(target)):
-                        raise ValueError(f"{file}:{node.lineno} 写入宿主注册表，请隔离复核")
+                        raise BlockedOperation(file, node.lineno, registry_write=True)
     for other, row in (installed or {}).items():
         if other == name:
             continue

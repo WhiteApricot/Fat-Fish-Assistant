@@ -274,6 +274,40 @@ def selected_sources(sources, plugins):
     return [entry for entry in sources if entry['name'] in names]
 
 
+def patch_market_notice(dashboard):
+    """Use the pinned dashboard's dismissible operation dialog for FFA decisions."""
+    asset = dashboard / "assets/ExtensionPage-D3XSZnUj.js"
+    source = asset.read_bytes()
+    original = 'g=(e,t)=>{bt.value=e,Je.value=!0,Sa.value=t}'
+    updated = (
+        'g=(e,t)=>{if(typeof e==="string"&&/^FFA (?:暂停安装|已阻止安装)：/.test(e)){'
+        'const review=e.startsWith("FFA 暂停安装：");'
+        'Je.value=!1;N.title=review?"等待 DSH 审核":"插件安装已阻止";'
+        'N.show=!0;Se(review?3:2,e,-1);return}bt.value=e,Je.value=!0,Sa.value=t}'
+    )
+    # A pending timer from another completed operation must not dismiss a review.
+    edits = [(original, updated),
+             ("l!==-1&&setTimeout(Yt,l)", "l!==-1&&setTimeout(()=>{N.result===t&&N.statusCode===e&&Yt()},l)")]
+    for prop, value in [("color", "warning"), ("icon", "mdi-shield-alert-outline")]:
+        prefix = prop + ":a(ue).statusCode===1?"
+        edits.append((prefix, prop + ':a(ue).statusCode===3?"' + value + '":a(ue).statusCode===1?'))
+    raw = source
+    for old, new in reversed(edits):
+        raw = raw.replace(new.encode(), old.encode())
+    if hashlib.sha256(raw).hexdigest() != "8638b7064938f92fe21f8b1d55166c79ec82a6dae9e26e4ce2c2208816cdb2ef":
+        raise ValueError("Unrecognized AstrBot extension page")
+    result = raw
+    for old, new in edits:
+        if result.count(old.encode()) != 1:
+            raise ValueError("Unexpected dashboard notice selector")
+        result = result.replace(old.encode(), new.encode())
+    if source == result:
+        return
+    if source != raw:
+        raise ValueError("Incomplete dashboard notice patch")
+    asset.write_bytes(result)
+
+
 def build_release(destination,cache,plugins=None,offline=False,progress=None,*,reuse=None):
     destination=external(destination)
     if destination.exists():raise ValueError('Release destination exists')
@@ -331,6 +365,7 @@ def build_release(destination,cache,plugins=None,offline=False,progress=None,*,r
             unpack(archive,target,dashboard['strip_prefix'])
         if (target/'assets/version').read_text(encoding='utf-8').strip()!=dashboard['version'] or not (target/'index.html').is_file():
             raise ValueError('Pinned dashboard version/content mismatch')
+        patch_market_notice(target)
         shutil.copytree(PROJECT/'plugins/fat_fish_core',stage/'plugins/fat_fish_core',ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
         if 'meme_manager' in plugins:
             catalog=load('starter-memes.json')

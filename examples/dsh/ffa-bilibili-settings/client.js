@@ -432,7 +432,7 @@ window.__ModuleLoader__.load({
           items.length?h("ul",{className:"fb-list"},...items.map((line,index)=>h("li",{key:index},line))):
             h("p",{className:"fb-muted"},empty));
       }
-      const states={pending:"待审核",approved:"已批准",installed:"已安装"};
+      const states={pending:"待审核",approved:"已批准，尚未安装。请回 AstrBot 市场再次安装同一版本",installed:"已安装"};
       return h(Card,{title:"市场插件审核",hint:"批准仅适用于列出的插件包。普通命令限全局管理员使用，审核不会扩大其他权限。",
         action:h("button",{type:"button",className:"fb-btn",disabled:busy,onClick:()=>run()},"刷新审核列表")},
         busy?h("p",{className:"fb-note",role:"status"},active==="plugin-analyze"?

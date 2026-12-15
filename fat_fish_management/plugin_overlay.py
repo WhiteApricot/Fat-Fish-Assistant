@@ -47,6 +47,23 @@ def approve(instance, row, expected, evidence=None):
     return proposal
 
 
+class PendingReview(ValueError):
+    """Raised only after persisting a reviewable proposal and its summary."""
+
+    def __init__(self, row):
+        from fat_fish_management.plugin_review import CHECKS
+
+        labels = ["命令别名冲突"] if row["aliases"] else []
+        for item in row["review"]:
+            label = CHECKS.get(item["capability"], "需复核的额外调用").split("，", 1)[0]
+            if label not in labels:
+                labels.append(label)
+        reason = "、".join(labels[:3]) + ("等" if len(labels) > 3 else "")
+        self.public_message = (f"FFA 暂停安装：{reason}。请在 DSH → 肥鱼助手设置 → 聊天 → 市场插件审核中"
+                               f"刷新列表，核对包摘要 {row['sha256'][:12]}，批准后重新安装。")
+        super().__init__(self.public_message + " 也可使用 plugin-inspect 和 plugin-approve。")
+
+
 def request_review(instance, row):
     """Save only a local summary. Never turn a dashboard read into approval."""
     try:
@@ -61,7 +78,7 @@ def request_review(instance, row):
             "checks": sorted({item["capability"] for item in row["review"]}),
         }
         atomic_json(instance / "private/plugin-last-review.json", summary)
-        raise
+        raise PendingReview(row)
 
 
 def review_summary(instance):

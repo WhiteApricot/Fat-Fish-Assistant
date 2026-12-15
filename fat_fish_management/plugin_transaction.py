@@ -8,11 +8,12 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import sys
 
 from fat_fish_management.lifecycle_lock import exclusive
 from fat_fish_management.plugin_normalize import normalized_package
 from fat_fish_management import plugin_wheels, plugin_overlay
-from fat_fish_management.plugin_compatibility import inspect_package, verify_dependencies, source_key
+from fat_fish_management.plugin_compatibility import BlockedOperation, inspect_package, verify_dependencies, source_key
 from fat_fish_management.plugin_inventory import (
     PROTECTED, atomic_json, fingerprint, identifier, inventory, save,
 )
@@ -174,12 +175,22 @@ def installation(native):
     async def wrapped(manager, plugin_path, ignore_version_check=False):
         task = asyncio.current_task()
         origin, expected = _origin.get(), _expected.get()
-        async with transaction(
-            manager, staged=plugin_path,
-            source=origin[1] if origin and origin[0] is task else "",
-            expected=expected[1] if expected and expected[0] is task else None,
-        ) as directory:
-            return await native(manager, str(directory), ignore_version_check=ignore_version_check)
+        preflight = True
+        try:
+            async with transaction(
+                manager, staged=plugin_path,
+                source=origin[1] if origin and origin[0] is task else "",
+                expected=expected[1] if expected and expected[0] is task else None,
+            ) as directory:
+                preflight = False
+                return await native(manager, str(directory), ignore_version_check=ignore_version_check)
+        except (BlockedOperation, plugin_overlay.PendingReview) as exc:
+            # The dashboard intentionally hides generic exceptions. Keep non-dashboard
+            # installations independent of its optional imports and return only typed notices.
+            service = sys.modules.get("astrbot.dashboard.services.plugin_service")
+            if not preflight or service is None:
+                raise
+            raise service.PluginServiceError("FFA plugin preflight", public_message=exc.public_message) from exc
     return wrapped
 
 
