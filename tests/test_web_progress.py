@@ -30,7 +30,7 @@ class WebProgressTests(unittest.IsolatedAsyncioTestCase):
                      _ffa_platform_admission=SimpleNamespace(role=Role.OWNER),
                      _ffa_latest_arrival=asyncio.get_running_loop().time() - elapsed,
                      _ffa_webresearch=lambda: True, _ffa_platform_authorize=lambda: True,
-                     _ffa_persona_notes=[True, "喵"])
+                     _ffa_daily_natural=True, _ffa_persona_notes=[True, "喵"])
         state.update(extras)
         event = SimpleNamespace(get_extra=state.get, set_extra=state.__setitem__,
                                 send=send, is_stopped=lambda: False)
@@ -90,6 +90,27 @@ class WebProgressTests(unittest.IsolatedAsyncioTestCase):
         finally:
             release.set()
             await task
+
+    async def test_developer_wait_pair_survives_system_send_failure_and_checks_revocation(self):
+        for case in ("normal", "failed", "revoked"):
+            self.sent.clear()
+            event = self.event("查一下外部页面", elapsed=7, _ffa_daily_natural=False)
+            send = event.send
+
+            async def checked(chain):
+                await send(chain)
+                if len(self.sent) == 1:
+                    if case == "revoked":
+                        event.set_extra("_ffa_reply_superseded", True)
+                    if case == "failed":
+                        raise OSError("send failed")
+
+            event.send = checked
+            web_chat.start_web_progress(event, "我去翻一下资料。")
+            await event.get_extra("_ffa_web_progress_task")
+            self.assertTrue(self.sent[0][1].startswith("【系统】"))
+            expected = [] if case == "revoked" else [(WEB_PROGRESS_TYPE, "我去翻一下资料。")]
+            self.assertEqual(self.sent[1:], expected)
 
     async def test_quick_completion_unrelated_chat_and_revocation_stay_silent(self):
         event = self.event("快速回答", elapsed=0)

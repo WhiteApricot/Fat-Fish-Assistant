@@ -363,7 +363,8 @@ class Runtime:
             if isinstance(target, str) and (ctx.role == "global_admin" or (
                     target not in {"primary", "desktop"} and not target.startswith("display:"))):
                 from .window_capture import capture
-                return await capture(config, params, self.artifacts, ctx.role == "global_admin", ctx.live)
+                return await capture(config, params, self.artifacts, ctx.role != "owner", ctx.live,
+                                     request_input=ctx.request)
             return await self._thread(device.capture, config, params, self.artifacts,
                                       shared_only=ctx.role == "global_admin")
         if action == "effect.play":

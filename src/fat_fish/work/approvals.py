@@ -51,6 +51,9 @@ async def preview_computer(runtime, pending_actions, message, admission, selecto
     args = message.event_id, workspace, window, goal, Origin.quote_message_id(message)
     body = (f"DSH 将操作已登记窗口「{window}」，工作区「{workspace}」。\n"
             f"任务：{goal}\n请发送 /confirm 开始，或发送 /cancel 取消。")
+    if workspace == "@official-cua":
+        body = ("DSH 原生 Computer Use 将按以下要求操作桌面应用，可能读取窗口内容并交给模型处理。"
+                f"\n任务：{goal}\n请发送 /confirm 开始，或发送 /cancel 取消。应用授权会另行询问。")
     return await send_preview(runtime, pending_actions, message, admission, "work-computer", args, body)
 
 

@@ -533,6 +533,36 @@ class PlatformGateway:
         worker.add_done_callback(lambda _: self._discovery_replies.pop(task_id, None))
         return True
 
+    async def _bili_wait_notice(self, tasks, runtime, message, principal, task_id, allowed, status):
+        from fat_fish.commands.progress import waiting_messages
+        from fat_fish.communication.model import Outgoing
+
+        target = message.conversation
+
+        def pending():
+            if not allowed():
+                return False
+            current = tasks.status(message, principal, task_id)
+            return bool(current and current["state"] in {"queued", "leased"})
+
+        if not await runtime.ready_for_push(target):
+            return
+        developer = await asyncio.to_thread(read_mode, self.path.parent) == "developer"
+        notes = effective_notes(await asyncio.to_thread(self.chat_settings.read), principal, "")
+        exploring = status.get("purpose") == "exploration"
+        label = "探索" if exploring else "查询"
+        voice = management_reply(None, notes=notes, previous_notes="", fallback=(
+            "我还在 B 站翻看，等我看完就来跟你说。" if exploring else "我还在 B 站查，等有结果就告诉你。"))
+        for line in waiting_messages(developer, f"B 站{label}仍在进行，完成后会发送结果。", voice):
+            if not await asyncio.to_thread(pending):
+                return
+            kind = "system" if line.startswith("【系统】") else "persona"
+            try:
+                await runtime.send(message.sender, target, Outgoing(line),
+                                   f"bili-wait:{kind}:{task_id}", recheck=pending)
+            except (OSError, LookupError, ValueError, RuntimeError, sqlite3.Error) as exc:
+                logger.info("Bilibili progress unavailable (%s)", type(exc).__name__)
+
     async def _deliver_bili_discovery(self, tasks, runtime, message, principal, task_id):
         from fat_fish.communication.model import Outgoing
 
@@ -541,6 +571,10 @@ class PlatformGateway:
         operation = "bili-discovery:" + task_id
         store = tasks.store
         ingress_wait_until = None
+        # Only a live user request can start a timer. Recovery must not replay stale waits.
+        from fat_fish.integrations.web_chat import PROGRESS_SECONDS
+        wait_until = (time.monotonic() + PROGRESS_SECONDS if message.text
+                      and getattr(target.provider, "platform", None) != "bilibili" else None)
 
         def permission_current():
             slot = runtime.connections.get(target.provider)
@@ -633,7 +667,14 @@ class PlatformGateway:
                         # False means the transport already holds the same operation key.
                         await asyncio.to_thread(store.finish_discovery_reply, task_id)
                         return
-                    await asyncio.sleep(1)
+                    if wait_until is not None and time.monotonic() >= wait_until:
+                        wait_until = None
+                        if status["state"] in {"queued", "leased"}:
+                            try:
+                                await self._bili_wait_notice(tasks, runtime, message, principal, task_id, allowed, status)
+                            except (OSError, LookupError, ValueError, RuntimeError, sqlite3.Error) as exc:
+                                logger.info("Bilibili progress skipped (%s)", type(exc).__name__)
+                    await asyncio.sleep(1 if wait_until is None else max(0, min(1, wait_until - time.monotonic())))
         except (LookupError, OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
             logger.info("FFA Bilibili discovery result delivery unconfirmed (%s)", type(exc).__name__)
             try:
@@ -824,7 +865,8 @@ class PlatformGateway:
 
         return await handle(self._work_service, runtime, message, admission, words[1:],
                             resend=self._work_delivery, event=event,
-                            pending_actions=self.pending if explicit_sensitive else None,
+                            pending_actions=self.pending if (explicit_sensitive or (isinstance(event, _ManagementEvent)
+                                and tuple(words[1:3]) == ("computer", "--native"))) else None,
                             effect_generate=effect_generate, natural=isinstance(event, _ManagementEvent),
                             original_text=event.original_text if isinstance(event, _ManagementEvent) else None,
                             project_drafts=self._work_project_drafts, intent_context=self.context,
@@ -867,19 +909,23 @@ class PlatformGateway:
                         async def progress():
                             if event is None or not await asyncio.to_thread(allowed):
                                 return
-                            if event.get_extra("_ffa_daily_natural"):
-                                text = management_reply(None, notes=event.get_extra("_ffa_persona_notes", ""),
-                                                        previous_notes="", fallback="我还在取件，等平台确认后就告诉你。")
-                            else:
-                                text = system_text(f"电脑任务 {task_id[:8]} 正在取件或等待平台确认。")
-                            result = event.plain_result(text)
-                            event.set_extra("_ffa_file_progress", result)
-                            try:
-                                await event.send(result)
-                            except (OSError, NotSubmitted):
-                                logger.info("File progress delivery unavailable")
-                            finally:
-                                event.set_extra("_ffa_file_progress", None)
+                            from fat_fish.commands.progress import waiting_messages
+
+                            developer = await asyncio.to_thread(read_mode, self.path.parent) == "developer"
+                            status = system_text(f"电脑任务 {task_id[:8]} 正在取件或等待平台确认。")
+                            persona = management_reply(None, notes=event.get_extra("_ffa_persona_notes", ""),
+                                                       previous_notes="", fallback="我还在取件，等平台确认后就告诉你。")
+                            for text in waiting_messages(developer, status, persona):
+                                if not await asyncio.to_thread(allowed):
+                                    return
+                                result = event.plain_result(text)
+                                event.set_extra("_ffa_file_progress", result)
+                                try:
+                                    await event.send(result)
+                                except (OSError, NotSubmitted):
+                                    logger.info("File progress delivery unavailable")
+                                finally:
+                                    event.set_extra("_ffa_file_progress", None)
 
                         return await observe_file(service, runtime, row, message, allowed,
                                                   self._work_project_evidence, progress)
@@ -890,13 +936,17 @@ class PlatformGateway:
                     return evidence if await asyncio.to_thread(allowed) else None
                 await asyncio.sleep(0.15)
                 continue
+            if row["state"] == "waiting_input":
+                return {"state": "waiting_input", "reason": "需要选择要截图的窗口，请引用电脑任务提问回复序号。"}
             if row["state"] in TERMINAL:
                 try:
                     await asyncio.to_thread(resolve, runtime, row)
                 except PermissionError:
                     return None
                 if row["state"] != "succeeded":
-                    return {"state": row["state"]}
+                    from fat_fish.work.presentation import failure_text
+
+                    return {"state": row["state"], "reason": failure_text(action, row["state"], row["code"])}
                 result = json.loads(row["result"] or "null")
                 artifact = result.get("artifact") if isinstance(result, dict) else None
                 ident = artifact.get("artifact_id") if isinstance(artifact, dict) else None
@@ -904,12 +954,9 @@ class PlatformGateway:
                     await self._work_delivery(task_id)
                     if not await asyncio.to_thread(allowed):
                         return None
-                    title = result.get("foreground_title")
-                    lines = result.get("visible_text")
-                    return {"state": "succeeded", "foreground_title": title[:200] if isinstance(title, str)
-                            and not sensitive_information(title) else "", "visible_text": [line[:120]
-                            for line in lines[:8] if isinstance(line, str) and not sensitive_information(line)]
-                            if isinstance(lines, list) else []}
+                    from fat_fish.work.screens import observation, window_target
+
+                    return observation(result, window=window_target(json.loads(row["params"]).get("target")))
             await asyncio.sleep(0.2)
         return None
 
@@ -1032,7 +1079,12 @@ class PlatformGateway:
 
         if self._work_service is not None:
             try:
-                await deliver_progress(self._work_service, self.communication(), task_id, cancelling=cancelling)
+                def notes_for(row, room):
+                    group = room.storage_key if room.kind == ChatKind.GROUP else ""
+                    return effective_notes(self.chat_settings.read(), row["principal"], group)
+
+                await deliver_progress(self._work_service, self.communication(), task_id,
+                                       cancelling=cancelling, notes_for=notes_for)
             except (OSError, PermissionError, ValueError, LookupError, sqlite3.Error) as exc:
                 logger.info("Work progress delivery unavailable (%s)", type(exc).__name__)
 
@@ -1437,8 +1489,14 @@ class PlatformGateway:
                     else:
                         fallback = "这次电脑任务没有完成。" + evidence.get("reason", "")
                 elif evidence is not None:
-                    if evidence["state"] != "succeeded":
-                        fallback = "这次没有拿到截图内容。"
+                    if evidence["state"] == "waiting_input":
+                        fallback = evidence["reason"]
+                    elif evidence["state"] != "succeeded":
+                        fallback = "这次没有拿到截图内容。" + evidence.get("reason", "")
+                    elif "window_title" in evidence:
+                        from fat_fish.work.screens import window_description
+
+                        fallback = window_description(evidence)
                     elif title := evidence.get("foreground_title"):
                         fallback = f"截图当时的前台窗口是「{title[:110]}」。"
                         if lines := evidence.get("visible_text"):

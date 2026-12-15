@@ -360,7 +360,8 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
                     task = row["id"]
                     service.store.event(task, "pc", 1, "running", {})
                     await deliver_progress(service, runtime, task)
-                    self.assertEqual(len(sent), int(not natural))
+                    self.assertEqual(len(sent), 1)
+                    self.assertNotIn("【系统】", next(iter(sent.values())).text)
                     sent.clear()
                     detail = {"result": {"summary": "结果是三。"}} if state == "succeeded" else {
                         "code": "engine_login_required"}
@@ -766,6 +767,7 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
         service.progress_tasks = set()
         service.callbacks = set()
         row = dict(self.task(action="agent.run", state="pending_submit"), created=100)
+        service.store = SimpleNamespace(get=lambda _: row)
         with patch("fat_fish.work.service.time.time", return_value=100), patch(
                 "fat_fish.work.service.asyncio.sleep", new_callable=AsyncMock) as timer:
             service.schedule_progress(row)
@@ -781,13 +783,16 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
         runtime = SimpleNamespace(send=AsyncMock())
         with patch("fat_fish.work.delivery.resolve", return_value=("requester", "private")):
             await deliver_progress(service, runtime, running["id"])
-            call = runtime.send.await_args
+            call, persona = runtime.send.await_args_list
             self.assertIn("仍在处理中", call.args[2].text)
+            self.assertTrue(call.args[2].text.startswith("【系统】"))
+            self.assertNotIn("【系统】", persona.args[2].text)
+            self.assertNotEqual(call.args[3], persona.args[3])
             self.assertTrue(call.kwargs["recheck"]())
             running["state"] = "waiting_approval"
             self.assertFalse(call.kwargs["recheck"]())
             await deliver_progress(service, runtime, running["id"])
-            runtime.send.assert_awaited_once()
+            self.assertEqual(2, runtime.send.await_count)
 
     async def test_fast_cancel_while_control_send_is_in_progress_only_delivers_final_state(self):
         with TemporaryDirectory() as temporary:
@@ -865,7 +870,7 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(initial.args[3], cancellation.args[3])
             self.assertIn("正在取消", cancellation.args[2].text)
             await deliver_progress(service, runtime, row["id"], cancelling=True)
-            self.assertEqual(2, runtime.send.await_count)
+            self.assertEqual(3, runtime.send.await_count)
 
 
 class AgentReportBoundary(unittest.TestCase):

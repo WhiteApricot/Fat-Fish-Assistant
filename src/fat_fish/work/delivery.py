@@ -78,7 +78,10 @@ async def _daily_agent(runtime, row):
             and await asyncio.to_thread(read_mode, getattr(runtime, "mode_directory", None)) == "daily")
 
 
-async def deliver_progress(service, runtime, task_id, *, cancelling=False):
+async def deliver_progress(service, runtime, task_id, *, cancelling=False, notes_for=None):
+    from fat_fish.commands.progress import waiting_messages
+    from fat_fish.persona.persona_reply import management_reply
+
     states = CANCEL_IN_PROGRESS if cancelling else IN_PROGRESS
 
     def pending(row):
@@ -89,7 +92,7 @@ async def deliver_progress(service, runtime, task_id, *, cancelling=False):
 
     async with service.task_lock(task_id):
         row = await asyncio.to_thread(service.store.get, task_id)
-        if not pending(row) or (not cancelling and await _daily_agent(runtime, row)):
+        if not pending(row):
             return
         actor, room = await asyncio.to_thread(resolve, runtime, row)
         if row["role"] == TRUSTED_GROUP:
@@ -109,7 +112,21 @@ async def deliver_progress(service, runtime, task_id, *, cancelling=False):
         operation = hashlib.sha256(f"{key}:{task_id}".encode()).hexdigest()
         status = "正在取消，等待电脑确认停止。" if cancelling else "仍在处理中，完成后会发送结果。"
         text = system_text(f"电脑任务 {short_id(task_id)} {status}")
-        await runtime.send(actor, room, Outgoing(text), operation, proactive=True, recheck=recheck)
+        developer = await asyncio.to_thread(read_mode, getattr(runtime, "mode_directory", None)) == "developer"
+        notes = ""
+        if notes_for:
+            try:
+                notes = await asyncio.to_thread(notes_for, row, room)
+            except (OSError, ValueError, LookupError, sqlite3.Error):
+                logger.info("Work progress persona notes unavailable")
+        fallback = ("正在取消这项电脑任务，我等电脑确认后再告诉你。" if cancelling else
+                    "我还在等电脑那边的结果，等有消息就告诉你。")
+        persona = management_reply(None, notes=notes, previous_notes="", fallback=fallback)
+        for index, line in enumerate(waiting_messages(developer, text, persona)):
+            if not await asyncio.to_thread(recheck):
+                break
+            key_id = operation if not index else hashlib.sha256(f"{key}:persona:{task_id}".encode()).hexdigest()
+            await runtime.send(actor, room, Outgoing(line), key_id, proactive=True, recheck=recheck)
 
 
 def _edit_patch_notice(task_id, result, params, has_patch):

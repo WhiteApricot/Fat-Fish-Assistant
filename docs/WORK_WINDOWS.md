@@ -86,6 +86,7 @@ $homeDir = Join-Path $env:LOCALAPPDATA 'FatFishWorker'
 - QQ 私聊中，引用自己发送的文件并发 `/work save inbox`。无法引用时，若 90 秒内在这个私聊只发过一份可用文件，可发 `/work save inbox recent`。要替换同名文件用 `/work overwrite inbox recent`，核对文件名和路径后再确认。普通保存会保留编号副本。目标有变化、被占用或磁盘不支持安全替换时，覆盖会停止。
 - 在助手回复之前补发关联的保存命令，助手只处理文件操作。只发文件时仍可正常聊天。后续对话可参考回执、文件名以及核验过的短文本内容。
 - 主人用 `/work screenshot primary` 截主屏，或说「请截主屏，告诉我前台窗口在做什么」。解读依据包括 Windows 从画面中识别的文字。成功提示和图片分开发送。
+- 主人私聊可用 `/work screenshot window:Typora` 截取已打开的应用，不必预先登记。`/work screenshot "Visual Studio Code" describe` 还会识别所选窗口中的文字。优先按程序名查找，其次按窗口标题匹配。若需选择，请在五分钟内引用提问回复序号。窗口过多时可改用更完整的标题。定位失败时不会改截主屏。
 - 分享前，主人要在 `windows` 里登记窗口标题、程序位置、`share_safe` 和 `share_region`。区域按窗口内的像素坐标填写。全局管理员私聊和可信 QQ 群的成员可用 `/work screenshot shared`，只会收到登记区域。群里所有人都看得见这张图。授权方式见[账号与群管理](commands/ACCOUNT.md)。
 
 取到文件后，可以在同一段聊天里追问“刚才那份文档讲了什么”。助手会参考已发送文件的开头片段，最多 600 个字符。支持常见文本、代码、Word、Excel、PowerPoint 和带文字的 PDF。扫描件、加密文档或含敏感信息的片段可能只有文件名可用。
@@ -150,3 +151,9 @@ Windows 后台任务使用 Codex 的非提权沙箱，无需在电脑前批准�
 - 任务结束与附件送达分开记录。未收到文件时先核对状态，再用 `/work fetch 任务号` 重取。断线后不会自动重跑原任务。
 - 锁屏会阻止截图和窗口操作。电脑睡眠期间，同机运行的肥鱼助手和 Worker 都无法处理新请求。唤醒后等待重新连接。
 - 重新配对时，用上文的 `setup_work.py --instance 实例目录 --status` 查看状态。`--rotate 新邀请文件` 会撤销旧连接，导入新邀请后重启 Worker。`--revoke` 停用设备。重新启用已停用服务时，先轮换再重启肥鱼助手。
+
+### 官方 Windows Computer Use
+
+本版本验证了官方 `@deepseek-ai/dsh@0.3.0-rc.2` 和 `node-win-x64@24.22.3` 的独立安装。将这两个包安装到受保护的独立目录，保留 peer dependencies。核对供应方发布摘要和 Windows helper 签名。Worker 状态目录下的 `official-cua.json` 需包含 `root`（独立目录绝对路径）、`node`（node_modules/node-win-x64/bin/node.exe 的 SHA-256）和 `cli`（node_modules/@deepseek-ai/dsh/lib/bin.js 的 SHA-256）。不接受聊天传来的可执行路径。升级后重新核对摘要。
+
+每个任务启动独立的 `--profile cua-mcp`，使用 `elicit` 逐项转交应用授权，保留官方的应用选择、窗口对象和程序上下文。原有登记窗口方式仍可用。Windows 文件沙箱为部分隔离，不能保证阻止读取本机其他文件。应只向可信主人开放，避免在敏感应用上测试。

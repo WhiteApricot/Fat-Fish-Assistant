@@ -5,6 +5,7 @@ import json
 from fat_fish.communication.model import ChatKind
 from fat_fish.core.identity import Role
 from .effects import validate as validate_effect
+from .screens import window_target
 
 TRUSTED_GROUP = "trusted_group"
 
@@ -71,8 +72,9 @@ def authorize(requester, action, params):
         return effect
     if requester.role == "owner":
         if (action == "screen.capture" and "describe" in params
-                and (params.get("target") != "primary" or params["describe"] is not True)):
-            raise PermissionError("Work screenshot description is limited to the primary display")
+                and (params["describe"] is not True
+                     or params.get("target") != "primary" and not window_target(params.get("target")))):
+            raise PermissionError("Work description requires the primary display or a window")
         return dict(params)
     if requester.role not in {"global_admin", TRUSTED_GROUP}:
         raise PermissionError("Work action denied")

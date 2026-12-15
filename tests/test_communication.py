@@ -1383,7 +1383,7 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
 
     @patch("fat_fish.commands.contextual_intent.classify_scoped_intent", new_callable=AsyncMock)
     @patch("fat_fish.work.service.PROGRESS_DELAY", 0.15)
-    async def test_file_upload_waits_for_native_receipt_with_one_progress_message(self, classify):
+    async def test_file_upload_waits_for_native_receipt_with_mode_specific_progress(self, classify):
         from hashlib import sha256
         from uuid import uuid4
         from fat_fish.commands.usage_mode import set_mode
@@ -1439,7 +1439,8 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
                 event.sent.append(text)
                 if not accepted.is_set():
                     sequence.append("progress")
-                    progress.set()
+                    if "【系统】" not in text:
+                        progress.set()
                 else:
                     sequence.append("reply")
 
@@ -1459,9 +1460,11 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
 
             with patch.object(provider, "send_checked", upload):
                 await asyncio.wait_for(self.gateway.run(event, downstream), 5)
-            self.assertEqual(sequence, ["progress", "file", "model", "reply"])
+            count = 2 if mode == "developer" else 1
+            self.assertEqual(sequence, ["progress"] * count + ["file", "model", "reply"])
+            self.assertNotIn("【系统】", event.sent[count - 1])
             self.assertEqual("【系统】" in event.sent[0], mode == "developer")
-            self.assertIn("已把日志提交给平台", event.sent[1])
+            self.assertIn("已把日志提交给平台", event.sent[count])
             service.progress_event.assert_not_awaited()
             self.assertFalse(service.observed_files)
 
@@ -3613,7 +3616,9 @@ class CommunicationTests(unittest.IsolatedAsyncioTestCase):
             event.set_extra("_ffa_agent_running", True)
             web_chat.start_web_progress(event)
             await asyncio.wait_for(event.get_extra("_ffa_web_progress_task"), 2)
-            self.assertEqual([m.type for m in event.sent], [WEB_PROGRESS_TYPE])
+            self.assertEqual([m.type for m in event.sent], [WEB_PROGRESS_TYPE, WEB_PROGRESS_TYPE])
+            self.assertTrue(event.sent[0].text.startswith('【系统】'))
+            self.assertFalse(event.sent[1].text.startswith('【系统】'))
             self.assertIsNone(event.get_extra("_ffa_native_reply_complete"))
             web_chat.start_web_progress(event, "重复提示")
             event.set_extra("_ffa_agent_finished", True)
@@ -3621,7 +3626,7 @@ class CommunicationTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.dict(sys.modules, {"astrbot.api.event": SimpleNamespace(MessageChain=Chain)}):
             await self.gateway.run(event, downstream)
-        self.assertEqual(event.sent[1:], ["最终回答"])
+        self.assertEqual(event.sent[2:], ["最终回答"], (event.sent, event.get_extra("_ffa_daily_natural")))
         self.assertIsNotNone(event.get_extra("_ffa_native_reply_complete"))
 
     async def test_concurrent_events_and_fault_isolation(self):

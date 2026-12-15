@@ -94,7 +94,7 @@ TARGET_MISSING_TEXT = {
     "file.list": "找不到指定目录，请核对登记目录和子目录",
     "file.put": "找不到保存目录或要替换的文件，请核对登记目录",
     "file.stat": "找不到要覆盖的同名文件，可以先保存一份新文件",
-    "screen.capture": "找不到指定的显示器或已登记的窗口",
+    "screen.capture": "找不到指定的显示器或窗口，请核对应用名或窗口标题",
     "script.run": "找不到登记脚本或运行它所需的程序",
     "workspace.apply": "找不到登记工作区或应用补丁所需的程序",
 }
@@ -130,6 +130,8 @@ def failure_text(action, state, code, *, shared=False):
     fallback = CANCELLED_OR_INTERRUPTED.get(state, "电脑没有提供明确原因，请核对本机状态后再试")
     if shared and action == "screen.capture":
         return SHARED_CAPTURE_TEXT.get(code, ERROR_TEXT.get(code, fallback))
+    if action == "screen.capture" and code == "target_ambiguous":
+        return "匹配到多个窗口，无法确认目标，请提供更具体的窗口标题"
     if code == "target_missing":
         return TARGET_MISSING_TEXT.get(action, ERROR_TEXT[code])
     if code == "target_changed" and action == "workspace.apply":

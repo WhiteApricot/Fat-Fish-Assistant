@@ -23,6 +23,7 @@ WORK_MENU = (
     ("screens", "列出显示器"),
     ("screenshot [对象]", "截取画面"),
     ("screenshot primary describe", "解读主屏画面"),
+    ("screenshot window:应用名 [describe]", "截指定窗口，可解读文字"),
     ("list 目录 [子目录]", "浏览登记目录"),
     ("find 目录 关键词", "按名称查找文件"),
     ("get 目录 文件", "领取原文件"),
@@ -180,6 +181,13 @@ def describe(row, *, details=False, show_type=False):
                 if displays:
                     reply += "\n显示器：" + "、".join(displays)
             return reply
+        if row["action"] == "screen.capture" and row["state"] == "succeeded":
+            from .screens import observation, window_description, window_target
+
+            params = json.loads(row.get("params") or "{}")
+            if params.get("describe") is True and window_target(params.get("target")):
+                reply += "\n" + window_description(observation(result, window=True))
+            return reply
         if row["action"] == "screen.list" and isinstance(result.get("targets"), list):
             targets = [label for name in result["targets"][:32] if (label := screen_target_text(name))]
             return reply + "\n" + ("可用截图目标：" + "、".join(targets) if targets else "没有可用的截图目标。")
@@ -292,8 +300,15 @@ async def validate_agent_proposal(service, requester, message, args, *, context=
     """Only read session state here. Dispatch rechecks it before creating the task."""
     from .session_router import session_intent
 
+    if tuple(args[:2]) == ("computer", "--native") and len(args) == 3:
+        if requester.role != "owner" or message.conversation.provider.platform != "qq":
+            return "仅支持 QQ 主人私聊。"
+        intent = await session_intent(context, event.unified_msg_origin, message.text)
+        if not intent or intent["action"] != "desktop":
+            return "请明确要操作的桌面应用与目标，单纯截图请用 work screenshot。"
+        return None
     if args[:1] == ("computer",):
-        return "桌面应用新任务请使用 work agent，引擎后依次提供 app、--new、工作区别名和完整任务。"
+        return "操作普通应用请使用 work computer --native 操作要求。项目任务才使用 work agent。"
     if args[:1] not in {("agent",), ("edit",)}:
         return None
     if requester.role != "owner":
@@ -322,10 +337,9 @@ def direct(args, *, command_text=None, natural=False):
     if sub == "screens" and len(args) == 1:
         return "screen.list", {}
     if sub == "screenshot":
-        if tuple(args[1:]) in (("describe",), ("primary", "describe")):
-            return "screen.capture", {"target": "primary", "describe": True}
-        if len(args) in {1, 2}:
-            return "screen.capture", {"target": args[1]} if len(args) == 2 else {}
+        from .screens import capture_params
+
+        return "screen.capture", capture_params(args[1:], natural=natural)
     if sub == "list" and len(args) >= 2:
         return "file.list", _file_argument(args, command_text)
     if sub in {"find", "get"} and len(args) >= 3:
@@ -417,7 +431,7 @@ def _invalid_work_argument(sub, args, error):
     if sub in {"status", "screens", "tasks"}:
         return f"/work {sub} 不需要附加参数。"
     if sub == "screenshot":
-        return "请提供一个截图目标。需要解读主屏时使用 /work screenshot primary describe。"
+        return "请指定截图目标，例如 /work screenshot window:Typora describe 或 /work screenshot primary describe。"
     if sub == "list":
         return "请提供已登记的目录别名。"
     if sub in {"find", "get"}:
@@ -485,9 +499,9 @@ def work_help(role, path):
                 f"[--model 模型] [--effort 强度] 工作区或项目别名 任务内容 — {verb}。"
                 "接续原会话请使用 app。含空格的别名请用英文双引号括起。")
     if sub == "screenshot" and role == "owner":
-        return "/work screenshot [primary|shared|显示器编号|窗口别名] — 截图。用 /work screenshot primary describe 解读主屏。"
+        return "/work screenshot [primary|shared|显示器编号|窗口别名|window:应用名] [describe] — 截图。主屏或指定窗口可加 describe 解读，例如 /work screenshot window:Typora describe。"
     if sub == "computer":
-        return "/work computer [--full] 工作区别名 窗口别名 要求 — 完全模式需本机允许。"
+        return "/work computer --native 要求 — 委托官方 DSH 操作应用，无需项目别名。\n/work computer [--full] 工作区别名 窗口别名 要求 — 使用登记窗口。"
     if sub == "project":
         rows = [row for row in PROJECT_MENU if not tail or row[0].split()[1] == tail[0]]
         body = render_help("work", rows or PROJECT_MENU)
@@ -537,6 +551,14 @@ async def handle(service, runtime, message, admission, args, *, resend=None, eve
 
             if pending_actions is None:
                 return "请在原私聊直接发送 /work computer [--full] 工作区别名 窗口别名 操作要求。"
+            if tuple(args[1:2]) == ("--native",):
+                goal = original_text if natural else " ".join(args[2:])
+                if not goal or not goal.strip() or len(goal) > 1200 or "\x00" in goal:
+                    raise ValueError("Invalid native goal")
+                return await preview_computer(runtime, pending_actions, message, admission,
+                                              ("@official-cua", "@native", goal))
+            if natural:
+                return "自然语言仅支持原生窗口操作预览。"
             full = args[1:2] == ["--full"]
             inputs = args[2:] if full else args[1:]
             if (len(inputs) < 3 or any(not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", alias) for alias in inputs[:2])):

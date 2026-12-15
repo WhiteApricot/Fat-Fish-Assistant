@@ -3,6 +3,7 @@
 import asyncio
 import logging
 
+from fat_fish.commands.progress import waiting_messages
 from fat_fish.gateway.reply_schedule import WEB_PROGRESS_TYPE
 from fat_fish.integrations.deepseek_tool_output import clean_reply, user_feedback
 from fat_fish.memory.experience import contains_secret
@@ -44,10 +45,18 @@ async def _send_web_progress(event, deadline, text):
             return
         from astrbot.api.event import MessageChain
 
-        if not text:
-            text = user_feedback(event, "我还在核对，稍等一下。")
+        persona = text or user_feedback(event, "我还在核对，稍等一下。")
+        developer = not event.get_extra('_ffa_daily_natural', False)
         event.set_extra('_ffa_web_progress_sending', True)
-        await event.send(MessageChain(type=WEB_PROGRESS_TYPE).message(text))
+        for index, line in enumerate(waiting_messages(developer, "联网查询仍在进行，完成后会发送结果。", persona)):
+            if index and (event.is_stopped() or event.get_extra('_ffa_reply_superseded')
+                          or not await asyncio.to_thread(allowed)
+                          or web is not None and not await asyncio.to_thread(web)):
+                break
+            try:
+                await event.send(MessageChain(type=WEB_PROGRESS_TYPE).message(line))
+            except Exception as exc:
+                _log.info('Web progress send unavailable: %s', type(exc).__name__)
     except Exception as exc:
         _log.info('Web progress unavailable: %s', type(exc).__name__)
     finally:

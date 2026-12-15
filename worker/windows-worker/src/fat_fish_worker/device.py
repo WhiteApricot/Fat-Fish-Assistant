@@ -179,13 +179,8 @@ def monitors():
     return displays
 
 
-def _window(config, alias):
-    spec = config.get("windows", {}).get(alias)
-    if not isinstance(spec, dict) or not spec.get("title") or not spec.get("executable"):
-        raise WorkError("target_missing", "unknown registered window")
-    expected = Path(spec["executable"])
-    if not expected.is_absolute():
-        raise WorkError("invalid_configuration")
+def _window_records(*, title_filter=None, dynamic=False):
+    """Inspect top-level identities only. Never focus, restore or capture a window here."""
     api = _windows()
     api.GetWindowTextW.argtypes = (w.HWND, w.LPWSTR, ctypes.c_int)
     api.GetWindowThreadProcessId.argtypes = (w.HWND, ctypes.POINTER(w.DWORD))
@@ -197,14 +192,25 @@ def _window(config, alias):
     matches = []
     callback_type = ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
     api.EnumWindows.argtypes = (callback_type, w.LPARAM)
+    if dynamic:
+        api.IsIconic.argtypes = (w.HWND,)
+        dwm = ctypes.WinDLL("dwmapi", use_last_error=True)
+        dwm.DwmGetWindowAttribute.argtypes = (w.HWND, w.DWORD, ctypes.c_void_p, w.DWORD)
+        k.GetProcessTimes.argtypes = (w.HANDLE,) + (ctypes.POINTER(w.FILETIME),) * 4
 
     @callback_type
     def inspect(hwnd, _):
         title = ctypes.create_unicode_buffer(512)
         if not api.IsWindowVisible(hwnd) or not api.GetWindowTextW(hwnd, title, len(title)):
             return True
-        if title.value != spec["title"]:
+        if title_filter is not None and title.value != title_filter:
             return True
+        if dynamic:
+            cloaked = w.DWORD()
+            if (api.IsIconic(hwnd) or len(title.value) >= len(title) - 1
+                    or dwm.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+                    or cloaked.value):
+                return True
         pid = w.DWORD()
         api.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         process = k.OpenProcess(0x1000, False, pid.value)
@@ -213,13 +219,53 @@ def _window(config, alias):
                 name = ctypes.create_unicode_buffer(32768)
                 size = w.DWORD(len(name))
                 if k.QueryFullProcessImageNameW(process, 0, name, ctypes.byref(size)):
-                    if os.path.normcase(name.value) == os.path.normcase(str(expected)):
-                        matches.append((hwnd, pid.value))
+                    identity = (hwnd, pid.value)
+                    if dynamic:
+                        times = [w.FILETIME() for _ in range(4)]
+                        if not k.GetProcessTimes(process, *(ctypes.byref(v) for v in times)):
+                            return True
+                        identity += ((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime,)
+                    matches.append((identity, name.value, title.value))
             finally:
                 k.CloseHandle(process)
         return True
 
-    api.EnumWindows(inspect, 0)
+    if not api.EnumWindows(inspect, 0):
+        raise WorkError("capture_unavailable")
+    return matches
+
+
+def window_candidates(query):
+    if not query or len(query) > 200 or not query.isprintable():
+        raise WorkError("invalid_argument")
+    if not desktop_ready():
+        raise WorkError("desktop_locked")
+    query = query.casefold()
+    apps, captions = [], []
+    for identity, image, title in _window_records(dynamic=True):
+        path = PureWindowsPath(image)
+        row = {"title": title, "executable": image, "_binding": list(identity)}
+        if query in {path.stem.casefold(), path.name.casefold()}:
+            apps.append(row)
+        elif len(query) >= 2 and query in title.casefold():
+            captions.append(row)
+    return apps or captions
+
+
+def _window(config, alias):
+    spec = config.get("windows", {}).get(alias)
+    if not isinstance(spec, dict) or not spec.get("title") or not spec.get("executable"):
+        raise WorkError("target_missing", "unknown registered window")
+    expected = Path(spec["executable"])
+    if not expected.is_absolute():
+        raise WorkError("invalid_configuration")
+    binding = spec.get("_binding")
+    matches = [identity[:2] for identity, image, _ in _window_records(
+        title_filter=spec["title"], dynamic=binding is not None)
+        if os.path.normcase(image) == os.path.normcase(str(expected))
+        and (binding is None or tuple(binding) == identity)]
+    if binding is not None and not matches:
+        raise WorkError("target_changed")
     if len(matches) != 1:
         raise WorkError("target_ambiguous" if matches else "target_missing")
     return matches[0]
@@ -310,13 +356,18 @@ def inspect_foreground(frame, foreground, temporary):
     bounds = max(0, left), max(0, top), min(frame.width, right), min(frame.height, bottom)
     if bounds[2] <= bounds[0] or bounds[3] <= bounds[1]:
         return {}
+    with frame.crop(bounds) as foreground_image:
+        return inspect_frame(foreground_image, title, temporary)
+
+
+def inspect_frame(frame, title, temporary):
     result = {"foreground_title": " ".join(title.split())[:200]}
     if not (system := os.environ.get("SystemRoot")):
         return result
     source = Path(temporary) / "visible-foreground.png"
-    with frame.crop(bounds) as foreground_image:
-        foreground_image.thumbnail((1600, 1600))
-        foreground_image.save(source)
+    with frame.copy() as image:
+        image.thumbnail((1600, 1600))
+        image.save(source)
     host = Path(system) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     script = Path(__file__).with_name("screen_ocr.ps1")
     try:

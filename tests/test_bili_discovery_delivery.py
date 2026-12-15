@@ -39,6 +39,36 @@ class BiliDiscoveryDeliveryTests(unittest.IsolatedAsyncioTestCase):
             store=SimpleNamespace(discovery_reply_origin=Mock(return_value=""), finish_discovery_reply=Mock()),
         )
 
+    async def test_pending_bili_task_waits_once_by_mode_before_separate_final_result(self):
+        from fat_fish.commands.usage_mode import set_mode
+
+        self.message.text = "/bili explore"
+        for mode in ("daily", "developer"):
+            set_mode(self.folder, mode)
+            self.runtime.send.reset_mock()
+            waiting = {"state": "leased", "purpose": "exploration"}
+            finished = {"state": "succeeded", "purpose": "exploration",
+                        "result": {"status": "partial", "text": "本次摘要"}}
+            self.tasks.status.side_effect = [waiting] * 4 + [finished]
+            with (patch("fat_fish.integrations.web_chat.PROGRESS_SECONDS", 0),
+                  patch("fat_fish.gateway.platform_gateway.asyncio.sleep", new=AsyncMock())):
+                await self.gateway._deliver_bili_discovery(self.tasks, self.runtime, self.message, "principal", "task")
+            sent = self.runtime.send.await_args_list
+            self.assertEqual(len(sent), 3 if mode == "developer" else 2)
+            if mode == "developer":
+                self.assertTrue(sent[0].args[2].text.startswith("【系统】"))
+            self.assertFalse(sent[-2].args[2].text.startswith("【系统】"))
+            self.assertEqual(sent[-1].args[2].text, "【系统】本次摘要")
+            self.assertEqual(len(set(call.args[3] for call in sent)), len(sent))
+
+    async def test_bili_wait_rechecks_task_before_each_send(self):
+        waiting = {"state": "queued"}
+        self.tasks.status.side_effect = [waiting, {"state": "cancelled"}]
+        await self.gateway._bili_wait_notice(self.tasks, self.runtime, self.message, "principal", "task",
+                                             lambda: True, waiting)
+        self.runtime.send.assert_awaited_once()
+        self.assertTrue(self.runtime.send.await_args.args[2].text.startswith("【系统】"))
+
     async def test_manual_exploration_starts_outbox_and_describes_receipts_in_chinese(self):
         from fat_fish.communication.model import ProviderId
 

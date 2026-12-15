@@ -221,6 +221,21 @@ class WorkApprovalTests(unittest.IsolatedAsyncioTestCase):
         if self.verified:
             after_submit(NativeReplyReceipt("47", True))
 
+    async def test_native_computer_preview_uses_owner_words_and_no_project(self):
+        service = SimpleNamespace(submit=AsyncMock(return_value={"id": "task", "state": "queued"}))
+        self.verified = True
+        await handle(service, self.runtime, self.message, self.admission,
+                     ["computer", "--native", "expanded goal"], pending_actions=self.pending,
+                     natural=True, original_text="原始要求")
+        service.submit.assert_not_awaited()
+        operation, pending = self.pending.consume_latest(self.actor, self.scope)
+        self.assertEqual("work-computer", operation)
+        await decide_computer(service, self.runtime, self.message, self.admission, pending, approved=True)
+        params = service.submit.await_args.args[3]
+        self.assertEqual(params["goal"], "原始要求")
+        self.assertEqual(params["workspace_id"], "@official-cua")
+        self.assertTrue(params["computer_use"])
+
     async def test_computer_requires_owner_supplied_selectors_and_verified_preview(self):
         service = SimpleNamespace(submit=AsyncMock(return_value={"id": "task", "state": "queued"}))
         args = ["computer", "lab", "editor", "Read an open file"]

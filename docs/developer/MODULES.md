@@ -111,6 +111,7 @@
 
 | 文件 | 修改什么时看这里 | 关键符号 |
 | --- | --- | --- |
+| [progress.py](../../src/fat_fish/commands/progress.py) | 按模式生成等待提示 | `waiting_messages` |
 | [agent_tool.py](../../src/fat_fish/commands/agent_tool.py) | 模型提出的指令及结果 | `ManagementTurn`、`offer_management`、`install_native_tool_boundary` |
 | [bili_help.py](../../src/fat_fish/commands/bili_help.py) | B 站帮助菜单 | `bili_help` |
 | [bili_schedule.py](../../src/fat_fish/commands/bili_schedule.py) | 解析日程命令 | `expand_schedule`、`local_zone`、`delivery_channel` |
@@ -233,6 +234,7 @@
 | [artifacts.py](../../src/fat_fish/work/artifacts.py) | 收发产物与临时文件 | `ArtifactReceiver`、`Download`、`prune_completed` |
 | [commands.py](../../src/fat_fish/work/commands.py) | 电脑命令解析和分派 | `handle`、`DeferredWorkReceipt`、`describe` |
 | [context.py](../../src/fat_fish/work/context.py) | 把已核验的结果提供给聊天 | `ReceivedWorkFile`、`WorkAgentReply`、`WorkFileReply` |
+| [screens.py](../../src/fat_fish/work/screens.py) | 窗口截图参数与 OCR 数据校验 | 运行时 |
 | [delivery.py](../../src/fat_fish/work/delivery.py) | 状态、摘要与文件投递 | `DeliveryDeferred`、`deliver_progress`、`resolve` |
 | [file_followup.py](../../src/fat_fish/work/file_followup.py) | 从已送达记录核验附件并读取缓存原件 | — |
 | [file_observation.py](../../src/fat_fish/work/file_observation.py) | 等待平台文件回执和进度通知 | — |
@@ -461,6 +463,7 @@
 | [client.py](../../worker/windows-worker/src/fat_fish_worker/client.py) | 连接、收发与重放 | `Client`、`unique_object`、`reject_constant` |
 | [codex.py](../../worker/windows-worker/src/fat_fish_worker/codex.py) | Codex 可执行文件、代理与运行环境 | `CodexEvents`、`run_codex`、`codex_proxy_environment` |
 | [codex_app_server.py](../../worker/windows-worker/src/fat_fish_worker/codex_app_server.py) | 处理 Codex 原生会话和异步提问 | `AppServer`、`open_server` |
+| [official_cua.py](../../worker/windows-worker/src/fat_fish_worker/official_cua.py) | 官方 DSH cua-mcp 会话与原生授权转发 | 运行时 |
 | [computer_use.py](../../worker/windows-worker/src/fat_fish_worker/computer_use.py) | 限定窗口操作范围 | `ComputerUse`、`WindowIdentity` |
 | [device.py](../../worker/windows-worker/src/fat_fish_worker/device.py) | 检查桌面与截图 | `capture`、`monitors`、`inspect_foreground` |
 | [document_text.py](../../worker/windows-worker/src/fat_fish_worker/document_text.py) | 提取 Office、PDF 和日志正文 | `extract` |

@@ -127,6 +127,8 @@ class WorkService:
         if action not in ACTIONS or upload is not None and action not in {"file.put", "file.stat"}:
             raise ValueError("Unknown Work action")
         args = authorize(requester, action, params)
+        if action == "screen.capture" and requester.role == "owner" and origin.kind != "private":
+            raise PermissionError("Owner screenshots require a private chat")
         if action == "effect.play":
             from .effects import check_enabled
 
@@ -158,6 +160,11 @@ class WorkService:
             timeout = {"agent.run": 3600, "script.run": 1800, "screen.capture": 10,
                        "file.get": 30, "file.stat": 30, "file.put": 1800, "workspace.apply": 60,
                        "project.lookup": 1800, "agent.models": 30}.get(action, 10)
+            if action == "screen.capture":
+                from .screens import window_target
+
+                if window_target(args.get("target")):
+                    timeout = 330  # Up to five minutes for window selection, then capture and OCR.
             if action == "effect.play" and interactive_popup(args):
                 timeout = args.get("seconds", 45) + 8
             deadline = datetime.now(timezone.utc) + timedelta(seconds=15 if action == "effect.play" else 30)
@@ -374,6 +381,9 @@ class WorkService:
         task_id, cancelling = key
         try:
             await asyncio.sleep(max(0, deadline - time.time()))
+            row = await asyncio.to_thread(self.store.get, task_id)
+            if not row or row["state"] in TERMINAL:
+                return
             if not cancelling and task_id in getattr(self, "observed_files", ()):
                 return
             if cancelling:

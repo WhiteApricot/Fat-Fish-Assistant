@@ -16,6 +16,7 @@
 ## 查看画面和播放彩蛋
 
 - `/work screenshot shared` 取已共享的画面。主人可用 `/work status` 看设备状态，`/work screens` 列屏幕，`/work screenshot primary` 截主屏，也可换成显示器编号或窗口别名。`/work screenshot primary describe` 请求解读画面。
+- 主人私聊可直接说「截一下 Typora 窗口，告诉我里面写了什么」，或发 `/work screenshot window:Typora describe`。也可直接写应用名，如 `/work screenshot Typora`。不加 `describe` 时只截图。匹配到多个窗口时，引用提问回复序号，或发 `/work answer 任务号 序号`。无法确认目标时不会改截主屏。
 - `/work effect fireworks --seconds 5` 放五秒烟花，换成 `hearts` 显示爱心。`/work effect floating --text "周末快乐" --position center` 居中显示文字。`/work effect danmaku --theme "毕业" --count 12` 生成滚动弹幕，也可重复传 `--text` 自填文字。主人可选 `primary`、`all` 或 `display:N` 指定屏幕。
 - 在 QQ 或飞书发 `/work effect popup --text "现在开始吗？" --button 开始 --button 稍后`，让电脑前的人点选。最多四个按钮，默认等待 45 秒，超时不会自动选择。
 - 主人用 `/work effects status` 查看总开关，`/work effects on` 开启，`/work effects off` 暂停并保留分项设置。单项用 `/work effects popup off`，也可换成 `on` 或 `status`。
@@ -70,6 +71,11 @@
 
 用 `/work models` 看两个引擎的模型和思考强度，也可用 `/work models codex` 或 `/work models dsh`。例如 `/work agent codex --new demo 检查日志` 发起新任务。继续时用 `/work agent codex --continue 12ab34cd demo 解释第二处错误`。引擎后可选 `app` 或 `background`，工作区名前可加 `--model 模型名 --effort 强度`。
 ### 编辑项目和操作窗口
+
+QQ 主人私聊可直接描述要操作的应用和目标，或发 `/work computer --native 操作要求`。核对原文预览，发 `/confirm` 后由官方 DSH Computer Use 处理，发 `/cancel` 放弃。无需登记工作区或指定项目引擎。应用访问授权由官方组件发起，请引用对应问题按序号选择。关闭应用可能涉及未保存的内容，遇到保存提示时先核对再决定。
+
+原生任务使用独立的临时目录和官方文件沙箱。Windows 下文件沙箱只提供部分隔离，应用内容可能交给模型处理。仅在可信电脑上启用。模型通路接受文字和辅助功能树，图片不转成文本发给模型。需要直接查看画面时使用截图命令。
+
 
 需要改文件时用 `/work edit dsh demo 修正标题`。默认在应用会话中编辑，可以在引擎名后加 `--background` 选择后台编辑，或用 `--app` 明确在应用中编辑。需要人工应用时，用 `/work fetch 来源任务号` 取补丁，发送 `/work apply 来源任务号`，看完完整改动后再确认。
 
