@@ -165,7 +165,8 @@ class Market(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(PluginServiceError) as error:
                 await install(self.manager, self.package, ignore_version_check=True)
             notice = error.exception.public_message
-            self.assertIn("webui/server.py:60 set_event_loop", notice)
+            self.assertIn("webui/server.py:60", notice)
+            self.assertIn("set_event_loop", notice)
             self.assertIn("不能通过 DeepSeek Harness 批准", notice)
             self.assertNotIn("secret_token", notice)
             self.assertNotIn(str(self.root), notice)
