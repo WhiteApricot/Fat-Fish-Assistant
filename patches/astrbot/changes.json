@@ -195,7 +195,7 @@
   {
     "path": "astrbot/core/pipeline/waking_check/stage.py",
     "before": "d880be8a1e23561f86c3883cedad65c7e7be34fc2eeccec647bd2ddfc1b55a65",
-    "after": "07edb6454ebaf38a5d2d3235689898196f2dcdf5c1d008cc70197b1742431541",
+    "after": "edc748fa122b80938803ecf0a421f8b070b5ecba58d94e0a66c15ebea4c07965",
     "edits": [
       {
         "start": 0,
@@ -253,10 +253,28 @@
         "end": 155,
         "old": [],
         "new": [
-          "        from fat_fish.permissions.native_plugins import command_allowed, filter_matches, reserved_command, visible_plugins\n",
+          "        from fat_fish.permissions.native_plugins import command_allowed, filter_matches, prefer_specific_commands, reserved_command, visible_plugins\n",
           "        event.plugins_name = visible_plugins(event, event.plugins_name)\n",
-          "        command_only = event.get_extra(\"_ffa_native_command_only\", False)\n",
+          "        fallback = event.get_extra(\"_ffa_native_command_fallback\", False)\n",
+          "        command_only = fallback or event.get_extra(\"_ffa_native_command_only\", False)\n",
           "        native_command = None\n"
+        ]
+      },
+      {
+        "start": 157,
+        "end": 161,
+        "old": [
+          "        for handler in star_handlers_registry.get_handlers_by_event_type(\n",
+          "            EventType.AdapterMessageEvent,\n",
+          "            plugins_name=event.plugins_name,\n",
+          "        ):\n"
+        ],
+        "new": [
+          "        candidates = star_handlers_registry.get_handlers_by_event_type(\n",
+          "            EventType.AdapterMessageEvent,\n",
+          "            plugins_name=event.plugins_name,\n",
+          "        )\n",
+          "        for handler in prefer_specific_commands(event, candidates, star_map, CommandFilter):\n"
         ]
       },
       {
@@ -312,6 +330,8 @@
         "old": [],
         "new": [
           "        if command_only and native_command is None:\n",
+          "            if fallback and not event.is_stopped():\n",
+          "                event.set_extra(\"_ffa_native_command_missing\", True)\n",
           "            event.stop_event()\n",
           "            return\n",
           "        if native_command is not None:\n",

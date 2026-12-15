@@ -2737,6 +2737,55 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("persona list：", history)
         self.assertNotIn("先说结论", history)
 
+    async def test_unregistered_command_help_reaches_native_dispatch_with_original_text_and_grants(self):
+        from fat_fish.permissions.native_plugins import command_allowed
+
+        owner = Account(QQ, "31")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        room = Conversation(QQ, "900", ChatKind.GROUP, "123", "123")
+        self.ids.set_room(owner, room, "smart", [owner])
+        self.enterContext(patch("fat_fish.permissions.native_plugins.active_plugins", return_value={"example"}))
+        self.enterContext(patch("fat_fish.permissions.native_plugins.load_grants",
+                                return_value={"example": {"commands": True}}))
+        cases = (("/sample_lookup help", "", (), True),
+                 ("/OtherPlugin  help", "123", ("900",), True),
+                 ("/sample_lookup help", "123", (), False),
+                 ("/sample_lookup nested help", "", (), True),
+                 ("/unregistered", "", (), True))
+        for index, (text, group, mentions, fallback) in enumerate(cases):
+            event = NativeEvent("aiocqhttp", QQ.instance, sender=owner.subject, text=text,
+                                group=group, ident=str(index + 501), parts=[At(x) for x in mentions])
+
+            async def native():
+                self.assertFalse(event.stopped)
+                self.assertEqual(event.message_str, text)
+                self.assertEqual(event.get_extra("_ffa_native_command_fallback", False), fallback)
+                self.assertTrue(command_allowed(event, "example"))
+                self.assertFalse(command_allowed(event, "unauthorized"))
+                if fallback:
+                    await event.send("native")
+                else:
+                    self.assertTrue(event.get_extra("_ffa_native_command_only"))
+
+            dispatch = AsyncMock(side_effect=native)
+            await self.gateway.run(event, dispatch)
+            dispatch.assert_awaited_once()
+            self.assertEqual(event.sent, ["native"] if fallback else [])
+        event = NativeEvent("aiocqhttp", QQ.instance, sender=owner.subject, text="/unknown_probe", ident="599")
+
+        async def missing():
+            event.set_extra("_ffa_native_command_missing", True)
+            event.stop_event()
+
+        await self.gateway.run(event, missing)
+        self.assertEqual(len(event.sent), 1)
+        self.assertTrue(event.sent[0].startswith("【系统】当前会话没有此指令"))
+        for text in ("/owner help", "/webresearch help", "/help sample_lookup"):
+            event = await self.event(owner, text)
+            self.assertFalse(event.get_extra("_ffa_native_command_fallback"))
+            self.assertTrue(event.stopped)
+            self.assertTrue(event.sent[0].startswith("【系统】"))
+
     async def test_registered_command_reaches_help_and_natural_dispatch_with_authorization(self):
         from unittest.mock import AsyncMock
 
@@ -2748,6 +2797,11 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.gateway.commands.register("sample", routes={"show": {1}}, help="/sample show",
                                        authorize=self.runtime.permissions.is_global_admin, handle=handler)
         self.assertEqual((await self.event(owner, "/help sample")).sent, ["【系统】/sample show"])
+        self.assertEqual((await self.event(owner, "/sample help")).sent, ["【系统】/sample show"])
+        denied = await self.event(member, "/sample help")
+        self.assertTrue(denied.stopped)
+        self.assertFalse(denied.get_extra("_ffa_native_command_fallback"))
+        self.assertNotIn("/sample show", denied.sent[0])
         self.assertEqual((await self.event(member, "请查询扩展状态", proposal=("sample", "show"))).sent,
                          ["【系统】当前会话权限不足。"])
         handler.assert_not_awaited()

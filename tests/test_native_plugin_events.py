@@ -168,6 +168,28 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
             await stage.process(event)
             self.assertEqual(self.data["activated_handlers"], [handler])
             self.assertTrue(event.call_llm)
+            self.data["_ffa_native_command_fallback"] = True
+            event.is_stopped = lambda: False
+            child = CommandFilter("probe help")
+            child.handler_params = {}
+            detail = SimpleNamespace(handler_module_path="example.main", handler_full_name="example.main.detail",
+                                     event_filters=[child])
+            for candidates in ([handler, detail], [detail, handler]):
+                star_handlers_registry.get_handlers_by_event_type.return_value = candidates
+                event.message_str = "/probe help"
+                await stage.process(event)
+                self.assertEqual(self.data["activated_handlers"], [detail])
+            self.data.pop("activated_handlers")
+            star_handlers_registry.get_handlers_by_event_type.return_value = []
+            event.message_str = "/probe"
+            await stage.process(event)
+            self.assertTrue(self.data.pop("_ffa_native_command_missing"))
+            self.assertNotIn("activated_handlers", self.data)
+            event.stop_event.reset_mock()
+            star_handlers_registry.get_handlers_by_event_type.return_value = [handler]
+            self.data.pop("_ffa_native_command_fallback")
+            event.message_str = "/probe"
+            await stage.process(event)
             self.assertEqual(event.role, "member")
             self.data.pop("activated_handlers")
             event.message_str = "/probe"

@@ -3299,7 +3299,9 @@ class PlatformGateway:
                 event.is_at_or_wake_command = True
             if words and words[0].startswith("/") and not explicit_reminder:
                 name = words[0][1:].lower()
-                if self.commands.find(name) is not None or words[1:] == ["help"]:
+                # Identity commands are handled before normal admission, except for their help.
+                identity_help = words[1:] == ["help"] and IDENTITY_REQUEST.fullmatch(words[0])
+                if self.commands.find(name) is not None or identity_help:
                     event.stop_event()
                     command = Command(name, tuple(words[1:]))
                     receipt = await self._dispatch_command(runtime, message, admission, command, event, allowed)
@@ -3307,6 +3309,10 @@ class PlatformGateway:
                         await self._send_command_receipt(event, command, receipt)
                     completed = True
                     return None
+                # Native filters retain the original command and enforce their own grants.
+                # Unaddressed group commands can match a plugin but must fail silently.
+                if private or message.conversation.bot in message.mentions:
+                    event.set_extra("_ffa_native_command_fallback", True)
             if timeline is not None:
                 timeline.mark("memory_start")
             try:
@@ -3445,6 +3451,11 @@ class PlatformGateway:
             from fat_fish.permissions.native_plugins import origin
             with reply_scope(event, allowed), origin(event, allowed):
                 result = await downstream()
+            if event.get_extra("_ffa_native_command_missing"):
+                if await asyncio.to_thread(allowed):
+                    await self._send_command_receipt(event, None, "当前会话没有此指令。发送 /help 查看可用指令。")
+                completed = True
+                return None
             management = event.get_extra("_ffa_management_turn")
             if (not submitted and management is not None and event.get_extra("_ffa_unoffered_management")
                     and management.receipt is None and await asyncio.to_thread(allowed)):

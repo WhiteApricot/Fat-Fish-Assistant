@@ -142,6 +142,24 @@ def filter_matches(event, plugin, matcher, config):
         return matcher.filter(event, config)
 
 
+def prefer_specific_commands(event, handlers, stars, command_type):
+    """Within a plugin a multiword command takes precedence over its parent."""
+    if not event.get_extra("_ffa_native_command_fallback"):
+        return handlers
+    text = " ".join(event.message_str.strip().split())
+    selected = []
+    longest = {}
+    for handler in handlers:
+        name = stars[handler.handler_module_path].name
+        width = max((len(alias) for matcher in handler.event_filters
+                     if isinstance(matcher, command_type)
+                     for alias in matcher.get_complete_command_names()
+                     if text == alias or text.startswith(alias + " ")), default=0)
+        longest[name] = max(longest.get(name, 0), width)
+        selected.append((handler, name, width))
+    return [h for h, name, width in selected if not width or width == longest[name]]
+
+
 def reserved_command(event, name, command_filters):
     """Identify a raw slash command before invoking any handler or custom filter."""
     if not event.get_extra("_ffa_reply_is_command") or name not in grants(event):
