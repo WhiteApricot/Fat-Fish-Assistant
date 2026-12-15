@@ -125,7 +125,8 @@ async def submit_computer(service, runtime, message, admission, source, selector
     origin = Origin(room.provider.platform, room.provider.instance, room.bot, room.peer, room.thread,
                     native_message_id=native_source, natural=natural)
     revision = await asyncio.to_thread(runtime.identities.authorization_revision)
-    parameters = {"engine": "dsh", "mode": "background", "workspace_id": workspace,
+    parameters = {"engine": "dsh", "mode": "app" if workspace == "@official-cua" else "background",
+                  "workspace_id": workspace,
                   "window_alias": window, "goal": goal, "computer_use": True}
     if full:
         parameters["approval_mode"] = "full"
@@ -222,15 +223,42 @@ def preview_operation(task_id, request_id):
     return hashlib.sha256(f"work-preview:{task_id}:{request_id}".encode()).hexdigest()
 
 
+def _unbound_choice(service, requester, text):
+    """Recognize only options from live Worker questions, never grant a decision."""
+    answer = text.strip()
+    waiting = getattr(getattr(service, "store", None), "waiting_for", None)
+    if not waiting or not answer or len(answer) > 1200 or answer.startswith("/"):
+        return None
+    matches = []
+    for row in waiting(requester):
+        if row["state"] != "waiting_input" or not (request := pending_request(row)):
+            continue
+        # Existing Worker versions render numbered options in the question itself.
+        options = re.findall(r"^([1-9][0-9]*)[.] +([^\r\n]+)", request[2], re.MULTILINE)
+        if not options:
+            choices = json.loads(row["result"]).get("choices")
+            if isinstance(choices, list) and all(isinstance(item, str) and item.strip() for item in choices):
+                options = [(str(i), label) for i, label in enumerate(choices, 1)]
+        if any(answer == number or answer == label.strip() for number, label in options):
+            matches.append(short_id(row["id"]))
+    if len(matches) > 1:
+        return "多项电脑任务都包含这个选项，尚未转交。请引用对应提问回答，或发送 /work answer 任务号 回答。"
+    if matches:
+        return (f"这条选择没有绑定电脑任务，尚未转交。请引用任务 {matches[0]} 的提问回答，"
+                f"或发送 /work answer {matches[0]} 选项序号。")
+    return None
+
+
 async def respond(service, runtime, pending_actions, message, admission, *, approval=None, before_control=None):
     """Route a native reply through the verified receipt for the exact active request."""
     option = project_answer(message.text) if approval is None else None
     room = message.conversation
     if (service is None or admission.role != Role.OWNER or room.kind.value != "private"
-            or room.provider.platform not in {"qq", "lark"} or message.media
-            or message.reply_to is None and approval is None and not option):
+            or room.provider.platform not in {"qq", "lark"} or message.media):
         return None
     requester = Requester.from_admission(admission, message)
+    if message.reply_to is None and approval is None and not option:
+        return await asyncio.to_thread(_unbound_choice, service, requester, message.text)
 
     def select():
         candidates = []

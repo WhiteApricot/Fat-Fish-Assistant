@@ -58,6 +58,38 @@ class WindowCaptureTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("前台", receipt)
         self.assertNotIn("乙窗口内容", describe(dict(row, role="global_admin"), details=True))
 
+    async def test_unbound_choices_are_local_live_and_never_forwarded(self):
+        requester = Requester.from_admission(self.owner, self.message)
+        async def attempt(text):
+            return await respond(self.service, self.runtime, None, replace(self.message, text=text), self.owner)
+
+        def waiting(actor, *, seconds=90):
+            row, _ = self.service.store.create(str(uuid4()), actor, "pc", "screen.capture",
+                                               {"target": "window:Editor"}, vars(Origin.from_message(self.message)))
+            self.service.store.event(row["id"], "pc", 1, "waiting_input", {"result": {
+                "prompt": "请选择窗口", "choices": ["甲", "乙"], "request_id": str(uuid4()),
+                "digest": "a" * 64, "expires_at": time.time() + seconds}})
+            return row["id"]
+
+        waiting(replace(requester, conversation="other"))
+        waiting(replace(requester, account="other"))
+        waiting(replace(requester, principal="other"))
+        waiting(requester, seconds=-1)
+        self.assertIsNone(await attempt("2"))
+        task = waiting(requester)
+        self.assertIsNone(await attempt("7"))
+        self.assertIsNone(await attempt("其他话题"))
+        self.assertIn(task[:8], await attempt("乙"))
+        notice = await handle(self.service, self.runtime, self.message, self.owner, ["answer", task, "2"],
+                              natural=True, original_text="2")
+        self.assertIn("请引用", notice)
+        waiting(requester)
+        self.assertIn("多项", await attempt("2"))
+        self.send.assert_not_awaited()
+        await handle(self.service, self.runtime, self.message, self.owner, ["answer", task[:8], "2"])
+        self.send.assert_awaited_once()
+        self.assertEqual(self.send.await_args.kwargs["task_id"], task)
+
     async def test_natural_direct_name_and_ambiguity_do_not_fall_back_to_desktop(self):
         await handle(self.service, self.runtime, self.message, self.owner, ["screenshot", "Typora"],
                      natural=True, original_text="截一下 Typora")

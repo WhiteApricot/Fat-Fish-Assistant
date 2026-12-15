@@ -105,7 +105,7 @@ class _Job:
 
 
 @asynccontextmanager
-async def process_stream(argv, *, cwd, env=None):
+async def process_stream(argv, *, cwd, env=None, limit=1024 * 1024):
     if not argv or not Path(argv[0]).is_absolute():
         raise WorkError("invalid_argument", "an absolute registered executable is required")
     windows = os.name == "nt"
@@ -116,7 +116,7 @@ async def process_stream(argv, *, cwd, env=None):
     try:
         start = asyncio.create_task(asyncio.create_subprocess_exec(
             *argv, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE, limit=1024 * 1024, **options
+            stderr=asyncio.subprocess.PIPE, limit=limit, **options
         ))
         try:
             process = await asyncio.shield(start)

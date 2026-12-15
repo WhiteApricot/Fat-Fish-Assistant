@@ -123,7 +123,7 @@ async def desktop_host(options, state):
                 await asyncio.gather(*drains, return_exceptions=True)
 
 
-async def run_desktop_dsh(options, workspace, goal, context, *, edit=None, model=None, effort=None):
+async def run_desktop_dsh(options, workspace, goal, context, *, edit=None, cua=None, model=None, effort=None):
     desktop, port = desktop_settings(options)
     token = await asyncio.to_thread(read_desktop_token, desktop)
     task = task_key(context)
@@ -209,6 +209,10 @@ async def run_desktop_dsh(options, workspace, goal, context, *, edit=None, model
         try:
             sent = True
             request = {"task_id": task, "cwd": str(workspace), "goal": goal}
+            if cua is not None:
+                if edit is not None:
+                    raise EngineError("permission_denied")
+                request["cua"] = cua
             if edit is not None:
                 request["edit"] = edit
             if options.get("_resume"):

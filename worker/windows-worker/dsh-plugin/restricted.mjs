@@ -20,6 +20,66 @@ export function bindEdit(sessionId, taskId, transport, turn = 1) {
   };
 }
 
+const cuaNames = new Set(["cua_get_api_reference", "cua_run_code", "cua_reset"]);
+
+async function cuaRpc(transport, method, params, signal) {
+  const response = await fetch(`http://127.0.0.1:${transport.port}/mcp`, {
+    method: "POST", redirect: "error", signal,
+    headers: { Authorization: "Bearer " + transport.token, "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  if (!response.ok) throw new Error("Worker CUA transport rejected the request");
+  const packet = await response.json();
+  if (packet?.jsonrpc !== "2.0" || packet.id !== 1 || packet.error || !packet.result) {
+    throw new Error("Invalid Worker CUA response");
+  }
+  return packet.result;
+}
+
+export async function bindCua(sessionId, taskId, transport, turn, signal) {
+  const { tools, nextCursor } = await cuaRpc(transport, "tools/list", {},
+    AbortSignal.any([signal, AbortSignal.timeout(10_000)]));
+  if (nextCursor || !Array.isArray(tools) || tools.length !== cuaNames.size ||
+      new Set(tools.map(tool => tool?.name)).size !== cuaNames.size ||
+      !tools.every(tool => cuaNames.has(tool?.name) && typeof tool.description === "string" &&
+        tool.description.trim() && tool.inputSchema?.type === "object")) {
+    throw new Error("Invalid Worker CUA catalog");
+  }
+  signal.throwIfAborted();
+  return bindEdit(sessionId, taskId, { cua: { transport, tools, signal } }, turn);
+}
+
+function registerCua(agent, session, lease, installed) {
+  const { transport, tools, signal } = lease.cua;
+  const valid = caller => caller === agent && caller.session === session && !signal.aborted &&
+    editLeases.get(session.id) === lease && scopedTurn(session, lease);
+  for (const { name, description, inputSchema } of tools) {
+    if (installed.has(name)) continue;
+    const dispose = agent.ctx.tools.register({
+      name, description, parameters: inputSchema, timeoutMs: 660_000,
+      output: { schema: { type: "string" }, render: (_args, value) => [{ type: "text", text: value }] },
+      async execute(args, exec) {
+        if (!valid(exec.agent)?.owned) throw new Error("Inactive Worker CUA turn");
+        const combined = exec.signal ? AbortSignal.any([signal, exec.signal]) : signal;
+        const result = await cuaRpc(transport, "tools/call", { name, arguments: args }, combined);
+        combined.throwIfAborted();
+        if (!valid(exec.agent)?.owned || !Array.isArray(result.content) ||
+            !result.content.every(part => part.type === "text" && typeof part.text === "string")) {
+          throw new Error("Invalid Worker CUA result");
+        }
+        const text = result.content.map(part => part.text).join("\n");
+        if (result.isError) throw new Error(text || "Worker CUA call failed");
+        return text;
+      },
+    }, { when: ({ agent: caller }) => Boolean(valid(caller)) });
+    installed.add(name);
+    lease.disposers.push(() => {
+      installed.delete(name);
+      dispose();
+    });
+  }
+}
+
 function scopedTurn(session, { taskId, turn }) {
   let open = false;
   let owned = false;
@@ -123,6 +183,7 @@ const definitions = [
 async function invoke(tool, args, exec) {
   const session = exec.agent?.session;
   const lease = editLeases.get(session?.id);
+  if (lease?.cua) throw new Error("No project operations during CUA");
   const active = lease && scopedTurn(session, lease)?.owned;
   if (tool === "ask_user") {
     const question = args?.question;
@@ -166,6 +227,7 @@ export function registerEditAgent(agent) {
   if (!lease && !continuationSnapshot(session)?.size) return;
   const installed = registrations.get(agent) ?? new Set();
   registrations.set(agent, installed);
+  if (lease?.cua) return registerCua(agent, session, lease, installed);
     // Register in the exact Agent so the preset's inherited-tool mask stays intact.
     const available = [];
     if (lease?.port || continuationSnapshot(session)?.size) available.push(...definitions);
@@ -186,6 +248,7 @@ export function registerEditAgent(agent) {
         when({ agent: caller }) {
           if (caller?.session !== session) return false;
           const current = editLeases.get(session.id);
+          if (current?.cua) return false;
           return Boolean((current && (!temporary || current === lease) &&
               (tool === "ask_user" || current.port) && scopedTurn(session, current)) ||
             (!temporary && continuationSnapshot(session)?.size));

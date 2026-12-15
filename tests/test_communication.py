@@ -1573,7 +1573,7 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
             return NativeEvent("lark", account.provider.instance, sender=account.subject, ident=ident,
                                text=text, raw=raw)
 
-        async def request(account, ident, state, action="agent.run", choices=()):
+        async def request(account, ident, state, action="agent.run", choices=(), prompt="请确认测试选项。"):
             source = convert(event(account, ident, "请执行工作"))
             admission = self.runtime.authorize(source)
             origin = Origin.from_message(source, native_quote=True)
@@ -1581,7 +1581,7 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
                                           "pc", action, {}, vars(origin))
             request_id = str(uuid4())
             service.store.event(row["id"], "pc", 1, state, {"result": {
-                "request_id": request_id, "digest": "b" * 64, "prompt": "请确认测试选项。", "choices": list(choices),
+                "request_id": request_id, "digest": "b" * 64, "prompt": prompt, "choices": list(choices),
                 "expires_at": time.time() + 90,
             }})
             await self.gateway._work_delivery(row["id"])
@@ -1636,7 +1636,23 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
             link.send.assert_awaited_once_with("task.approval", task_id=project, request_id=token,
                                                digest="b" * 64, approved=True, preference=preference)
             service.store.event(project, "pc", 2, "running", {})
+        link.send.reset_mock()
+        prompt = "操作授权请求\n1. 取消\n2. 仅此一次\n3. 允许本轮操作\n请选择。"
+        pending, request_id = await request(owner, "221", "waiting_input", prompt=prompt)
+        for ident, text in (("222", "3"), ("223", "仅此一次")):
+            unbound = event(owner, ident, text)
+            await self.gateway.run(unbound, downstream)
+            self.assertEqual(len(unbound.sent), 1)
+            self.assertIn("请引用", unbound.sent[0])
+            self.assertIn("/work answer " + pending[:8], unbound.sent[0])
+        link.send.assert_not_awaited()
         downstream.assert_not_awaited()
+        await self.gateway.run(event(owner, "224", "3", "505"), downstream)
+        link.send.assert_awaited_once_with("task.answer", task_id=pending, request_id=request_id, answer="3")
+        service.store.event(pending, "pc", 2, "running", {})
+        downstream.assert_not_awaited()
+        await self.gateway.run(event(owner, "225", "3"), downstream)
+        downstream.assert_awaited_once()
 
     @patch("fat_fish.commands.contextual_intent.classify_scoped_intent", new_callable=AsyncMock)
     async def test_trusted_qq_natural_danmaku_preserves_five_structured_texts(self, classify):

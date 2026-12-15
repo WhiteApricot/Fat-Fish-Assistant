@@ -1,3 +1,4 @@
+import asyncio
 import json
 import hashlib
 import os
@@ -466,13 +467,89 @@ class EngineAuthorization(IsolatedAsyncioTestCase):
             await relay.handle(frame("worker-model:2", request))
         with self.assertRaises(EngineError):
             await relay.handle(frame("worker-model:1", {**request, "tools": [{}]}))
-        result = await relay.handle(frame("worker-model:1", {**request, "arbitrary": "not forwarded"}))
+        envelope = frame("worker-model:1", {**request, "max_tokens": 8192})
+        result = await relay.handle(envelope)
         self.assertEqual(result["status"], 200)
-        self.assertNotIn("arbitrary", outbound[0][0])
+        self.assertEqual(outbound[0][0], envelope["params"]["body"].encode())
         context.allowed = False
         with self.assertRaises(EngineError):
             await relay.handle(frame("worker-model:2", request))
         self.assertEqual(len(outbound), 1)
+
+    @skipUnless(shutil.which("node"), "Node runtime needed for SDK bridge")
+    async def test_dsh_bridge_forwards_full_native_body_past_nine_requests(self):
+        from fat_fish_worker import dsh
+        bridge = Path(dsh.__file__).with_name("dsh_model_bridge.cjs")
+        # Use the real preload bridge with a fake SDK and a local model responder.
+        script = r"""
+        (async () => {
+          for (let i = 1; i <= 16; i++) {
+            const messages = Array.from({length: 31}, () => ({role: "user", content: "message"}));
+            messages.push({role: "user", content: i === 10 ? "长".repeat(400000) : "latest"});
+            const body = JSON.stringify({model: "deepseek-flash", stream: true, messages,
+              max_tokens: 23456, thinking: {type: "enabled"}, metadata: {user_id: "fixture"}});
+            const response = await fetch("https://worker-model.invalid/anthropic/v1/messages", {
+              method: "POST", body, headers: {"content-type": "application/json"}});
+            if (await response.text() !== String(i)) throw new Error("mismatch");
+          }
+          process.stdout.write(JSON.stringify({jsonrpc: "2.0", id: 1, result: {ok: true}}) + "\n");
+        })();
+        """
+        context = Context()
+        requests = []
+
+        def send(body, key):
+            requests.append(json.loads(body))
+            return 200, str(len(requests)).encode()
+
+        relay = ModelRelay("synthetic", "deepseek-flash", context, send)
+        process = await asyncio.create_subprocess_exec(
+            shutil.which("node"), "--require", str(bridge), "-e", script,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=dsh._FRAME_BYTES,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        try:
+            session = DshSession(process, relay, context.task_id, context)
+            async with asyncio.timeout(20):
+                self.assertEqual(await session.call("session/wait", {}), {"ok": True})
+        finally:
+            process.stdin.close()
+            if process.returncode is None:
+                process.kill()
+            await process.wait()
+        self.assertEqual(len(requests), 16)
+        self.assertEqual(requests[9]["messages"][-1]["content"], "长" * 400000)
+        self.assertEqual(requests[9]["max_tokens"], 23456)
+        self.assertEqual(requests[9]["metadata"], {"user_id": "fixture"})
+
+    async def test_dsh_long_session_consumes_events_without_retaining_history(self):
+        context = Context()
+        relay = ModelRelay("fixture", "deepseek-flash", context, permitted={"cua_run_code"})
+        process = SimpleNamespace(stdin=Mock(drain=AsyncMock()), stdout=Mock())
+        session = DshSession(process, relay, context.task_id, context)
+
+        def frames():
+            def reply(i, **result):
+                return {"id": i, "result": result}
+
+            def event(kind, **data):
+                return {"method": "session.event", "params": {"sessionId": session.session,
+                        "event": {"type": kind, "data": data}}}
+
+            yield reply(1, serverInfo={"name": "deepseek-harness-sdk-runtime"})
+            yield event("turn/start", turn=1)
+            yield event("user/message", id="m1")
+            yield reply(2, messageId="m1")
+            for _ in range(300):
+                yield event("tool/result", turn=1)
+            yield event("assistant/message", turn=1, message={"content": [{"type": "text", "text": "done"}]})
+            yield event("turn/end", turn=1, reason={"kind": "completed"})
+            yield reply(3)
+            yield reply(4)
+
+        process.stdout.readline = AsyncMock(side_effect=(
+            json.dumps({"jsonrpc": "2.0", **frame}).encode() for frame in frames()))
+        self.assertEqual((await session.run(".", "test", "deepseek-flash")).summary, "done")
+        self.assertEqual(session.events, [])
 
     async def test_unavailable_computer_use_prevents_execution(self):
         class FakeProvider:

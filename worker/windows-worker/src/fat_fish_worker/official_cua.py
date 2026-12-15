@@ -148,7 +148,7 @@ class OfficialCUA(ProjectTools):
                     pass
             reader = asyncio.create_task(drain())
             try:
-                async with asyncio.timeout(40):
+                async with asyncio.timeout(120):
                     await self.rpc("initialize", dict(protocolVersion="2025-06-18",
                                    capabilities={"elicitation": {"form": {}}},
                                    clientInfo={"name": "ffa-worker", "version": "1"}))

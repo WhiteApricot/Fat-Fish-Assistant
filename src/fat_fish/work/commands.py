@@ -526,6 +526,11 @@ async def handle(service, runtime, message, admission, args, *, resend=None, eve
     if requester.role != "owner" and sub not in {"screenshot", "effect", "fetch"}:
         raise PermissionError("Work action denied")
     try:
+        if sub == "answer" and natural is True:
+            # The management model must not supply a task ID or decision from chat history.
+            if (len(args) < 3 or not original_text or args[1] not in original_text
+                    or " ".join(args[2:]) not in original_text.replace(args[1], "")):
+                return WorkClarification("请引用电脑任务提问直接回答，或发送 /work answer 任务号 回答。")
         if sub in {"apply", "show", "fetch", "answer", "cancel"} and len(args) >= 2:
             args = [sub, await resolve_number(service.store, requester, args[1]), *args[2:]]
         if sub == "effects":

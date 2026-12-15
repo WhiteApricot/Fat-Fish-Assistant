@@ -63,12 +63,35 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_only_owner_can_use_provider_and_no_extra_grants(self):
         engines = Engines({"dsh": {"enabled": True}}, Path("."))
-        task = dict(engine="dsh", mode="background", workspace_id="@official-cua",
+        task = dict(engine="dsh", mode="app", workspace_id="@official-cua",
                     window_alias="@native", computer_use=True, goal="test")
-        for role, extra in [("admin", {}), ("owner", {"approval_mode": "full"}),
+        for role, extra in [("owner", {"mode": "background"}), ("admin", {}), ("owner", {"approval_mode": "full"}),
                             ("owner", {"edit_workspace": True}), ("owner", {"window_alias": "other"})]:
             with self.assertRaises(EngineError):
                 await engines.run({**task, **extra}, SimpleNamespace(role=role))
+
+    async def test_native_cua_uses_desktop_without_model_relay(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from uuid import uuid4
+        from fat_fish_worker.engines import EngineResult
+        with TemporaryDirectory() as folder:
+            state = Path(folder)
+            cwd = state / "Computer Use"
+            cwd.mkdir()
+            engines = Engines({"dsh": {"enabled": True, "desktop": {"app_verified": True, "port": 12345}}}, state)
+            context = SimpleNamespace(task_id=str(uuid4()), role="owner", live=lambda: True,
+                                      authorized=lambda: True, publish=AsyncMock(return_value={}))
+            with patch.object(OfficialCUA, "connect") as connect, patch(
+                    "fat_fish_worker.handoff.run_desktop_dsh", new_callable=AsyncMock) as run:
+                connect.return_value.__aenter__.return_value = OfficialCUA(context, state)
+                run.return_value = EngineResult("391", "desktop", can_continue=True)
+                result = await engines.run(dict(engine="dsh", mode="app", workspace_id="@official-cua",
+                                                window_alias="@native", computer_use=True, goal="test"), context)
+                self.assertEqual(result["native_session_id"], "desktop")
+                self.assertEqual(run.await_args.args[1], cwd)
+                self.assertEqual(set(run.await_args.kwargs["cua"]), {"port", "token"})
+                self.assertNotIn("edit", run.await_args.kwargs)
 
     async def test_tools_preserve_one_session_and_reject_unknown_methods(self):
         tools = OfficialCUA(SimpleNamespace(authorized=lambda: True), Path("."))

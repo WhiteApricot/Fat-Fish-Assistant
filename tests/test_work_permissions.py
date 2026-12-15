@@ -234,6 +234,7 @@ class WorkApprovalTests(unittest.IsolatedAsyncioTestCase):
         params = service.submit.await_args.args[3]
         self.assertTrue(service.submit.await_args.args[4].natural)
         self.assertEqual(params["goal"], "原始要求")
+        self.assertEqual(params["mode"], "app")
         self.assertEqual(params["workspace_id"], "@official-cua")
         self.assertTrue(params["computer_use"])
 

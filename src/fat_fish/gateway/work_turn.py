@@ -23,6 +23,8 @@ async def quoted_work_turn(self, runtime, event, message, admission, turn, allow
         event.stop_event()
         await self._send_command_receipt(event, None, reply)
         return True
+    if not message.reply_to:
+        return False
     from fat_fish.work.commands import DeferredWorkReceipt, WorkClarification
     from fat_fish.communication.model import ChatKind
     from fat_fish.core.identity import Role

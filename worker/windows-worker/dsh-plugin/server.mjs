@@ -4,7 +4,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpat
 import { realpath } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { bindEdit, registerEditAgent } from "./restricted.mjs";
+import { bindCua, bindEdit, registerEditAgent } from "./restricted.mjs";
 
 export const name = "ffa-work-desktop";
 export const inject = ["sessionController", "workspaceRegistry", "agentPresets"];
@@ -133,14 +133,18 @@ export function makeBridge(controller, policy) {
           return;
         }
       }
-      if (body.edit || body.model) unbind = bindEdit(sessionId, body.task_id, body.edit, turnNumber);
+      if (body.cua) {
+        unbind = await bindCua(sessionId, body.task_id, body.cua, turnNumber, task.cua.signal);
+      } else if (body.edit || body.model) {
+        unbind = bindEdit(sessionId, body.task_id, body.edit, turnNumber);
+      }
       if (!body.session_id) {
         const created = await controller.create({ workspaceId: allowed.workspaceId, agentPreset: allowed.preset, sessionId });
         if (created.agentPreset !== allowed.preset || created.sessionId !== sessionId) {
           throw new Error("Preset or session mismatch");
         }
       }
-      if (body.model || body.session_id || body.edit && turnNumber > 1) {
+      if (body.cua || body.model || body.session_id || body.edit && turnNumber > 1) {
         entry ??= await controller.resolveAgent(sessionId);
         if (!entry.agent?.session || entry.agent.session.id !== sessionId) throw new Error("Missing native agent");
         if (body.model) {
@@ -181,10 +185,20 @@ export function makeBridge(controller, policy) {
         }
         if (result.reason !== "idle" || task.stop) break;
         // An accepted prompt can still be entering the driver when wait first reports idle.
-        const history = await controller.events({
-          address: { kind: "session", sessionId: task.session_id }, maxMessages: 24,
-        }, signal);
-        turn = committedTurn(history, body.task_id);
+        const address = { kind: "session", sessionId: task.session_id };
+        const history = await controller.events({ address, maxMessages: 24 }, signal);
+        // The original user message may precede the last page of a long tool turn.
+        let page = history;
+        const pages = [page.records ?? []];
+        let previous = Infinity;
+        while (body.cua && page.hasMore && !page.records.some(({ event }) => event.type === "turn/start")) {
+          const beforeSeq = page.records[0]?.event?.seq;
+          if (!Number.isSafeInteger(beforeSeq) || beforeSeq <= 0 || beforeSeq >= previous) throw new Error("Invalid history");
+          previous = beforeSeq;
+          page = await controller.events({ address, beforeSeq, throughSeq: history.cursor, maxMessages: 24 }, signal);
+          pages.push(page.records);
+        }
+        turn = committedTurn({ records: pages.reverse().flat() }, body.task_id);
         if (turn) break;
         await delay(250, undefined, { signal });
       }
@@ -198,9 +212,10 @@ export function makeBridge(controller, policy) {
         task.state = "outcome_unknown";
       }
     } catch {
-      task.state = task.session_id ? "outcome_unknown" : "failed";
+      task.state = task.session_id ? "outcome_unknown" : task.stop ? "cancelled" : "failed";
     } finally {
       task.pending?.settle(undefined);
+      task.cua?.abort();
       unbind?.();
     }
   }
@@ -213,13 +228,16 @@ export function makeBridge(controller, policy) {
     if (operation === "start") {
       if (typeof body.cwd !== "string" || !isAbsolute(body.cwd) || typeof body.goal !== "string" ||
           !body.goal.trim() || Buffer.byteLength(body.goal) > 16000) throw new Error("Invalid prompt");
-      if (body.edit !== undefined && (!body.edit || Object.keys(body.edit).length !== 2 ||
-          !Number.isInteger(body.edit.port) || body.edit.port < 1024 || body.edit.port > 65535 ||
-          typeof body.edit.token !== "string" || body.edit.token.length !== 43 ||
-          !/^[A-Za-z0-9_-]{43}$/.test(body.edit.token))) throw new Error("Invalid edit transport");
+      if (body.edit !== undefined && body.cua !== undefined) throw new Error("Conflicting transports");
+      for (const transport of [body.edit, body.cua]) {
+        if (transport !== undefined && (!transport || Object.keys(transport).length !== 2 ||
+            !Number.isInteger(transport.port) || transport.port < 1024 || transport.port > 65535 ||
+            typeof transport.token !== "string" || transport.token.length !== 43 ||
+            !/^[A-Za-z0-9_-]{43}$/.test(transport.token))) throw new Error("Invalid Worker transport");
+      }
       const digest = createHash("sha256").update(JSON.stringify(
         [body.cwd, body.goal, body.edit?.port ?? null, body.edit?.token ?? null,
-          body.session_id ?? null, body.model ?? null, body.effort ?? null],
+          body.cua?.port ?? null, body.cua?.token ?? null, body.session_id ?? null, body.model ?? null, body.effort ?? null],
       )).digest("hex");
       if (body.session_id !== undefined && (typeof body.session_id !== "string" || body.session_id.length !== 45 ||
           !body.session_id.startsWith("ffa-work-") || !UUID.test(body.session_id.slice(9)))) throw new Error("Invalid session");
@@ -232,12 +250,13 @@ export function makeBridge(controller, policy) {
       }
       const path = await realpath(body.cwd);
       const allowed = await policy.get(path.toLowerCase());
-      if (!allowed || (body.edit && allowed.allowEdit !== true)) throw new Error("Unregistered workspace");
+      if (!allowed || (body.edit && allowed.allowEdit !== true) || (body.cua && allowed.allowCua !== true)) throw new Error("Unregistered workspace");
       const expected = body.session_id ?? ("ffa-work-" + body.task_id);
       if ([...tasks.values()].some((item) => item.expected === expected && !terminal.has(item.state))) {
         return { state: "failed", code: "native_session_busy" };
       }
       const task = { state: "starting", digest, stop: false, expected };
+      if (body.cua) task.cua = new AbortController();
       if (tasks.size >= 64) {
         for (const [id, item] of tasks) {
           if (terminal.has(item.state)) tasks.delete(id);
@@ -263,6 +282,7 @@ export function makeBridge(controller, policy) {
     }
     if (operation === "cancel" && !terminal.has(prior.state)) {
       prior.stop = true;
+      prior.cua?.abort();
       if (prior.state === "waiting_input") {
         prior.state = "cancelling";
         try {

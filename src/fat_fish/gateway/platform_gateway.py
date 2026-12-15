@@ -3269,7 +3269,8 @@ class PlatformGateway:
                     return None
             from fat_fish.work.approvals import project_answer
             if (private and self._work_service and not message.text.lstrip().startswith("/")
-                    and (message.reply_to or project_answer(message.text))):
+                    and (message.reply_to or project_answer(message.text)
+                         or admission.role == Role.OWNER and not message.media)):
                 from .work_turn import quoted_work_turn
 
                 if await quoted_work_turn(self, runtime, event, message, admission, turn, allowed, checked_send):
