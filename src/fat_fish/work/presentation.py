@@ -29,6 +29,7 @@ ERROR_TEXT = {
     "engine_input_required": "任务引擎需要补充输入，请打开对应应用查看提示",
     "engine_login_required": "请先在电脑上的对应应用完成登录",
     "engine_tool_limit": "本轮使用本机工具的次数已达上限",
+    "engine_workspace_unavailable": "该工作区未登记给所选引擎，或项目登记已失效。请核对工作区名称和该引擎的项目授权",
     "engine_unavailable": "电脑上的任务引擎不可用，请核对它的安装和启动状态",
     "execution_error": "电脑执行时遇到错误，请查看 Worker 日志",
     "execution_timeout": "电脑未在任务时限内完成操作",

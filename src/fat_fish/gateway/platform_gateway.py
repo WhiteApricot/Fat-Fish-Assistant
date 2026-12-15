@@ -982,6 +982,8 @@ class PlatformGateway:
                         "省略本轮模型、思考强度、工具细节及在哪里继续会话的提示。")
         if segments is not None:
             instructions += f"用户要求 {segments} 句简短的话，每句话独立成一行。"
+        else:
+            instructions += "有多条短消息时每条独立成一行，原因和后续建议分行写。"
         return await render(
             self.context, origin, "aiocqhttp" if room.provider.platform == "qq" else room.provider.platform,
             {"电脑任务结果": summary}, notes=notes, instructions=instructions,
@@ -1285,6 +1287,11 @@ class PlatformGateway:
             draft = self._work_project_drafts.get(requester)
             event.set_extra("_ffa_work_project_alias_draft", bool(draft and draft[0] > time.monotonic()))
 
+        async def validate_work(args):
+            if self._work_service and private and admission.role == Role.OWNER:
+                from fat_fish.work.commands import validate_agent_proposal
+                return await validate_agent_proposal(self._work_service, requester, message, args)
+
         async def execute(command, *, visible=True):
             from fat_fish.work.commands import DeferredWorkReceipt, WorkClarification
 
@@ -1390,6 +1397,7 @@ class PlatformGateway:
             event, self.commands, message, allowed,
             lambda: feature_enabled(self.chat_settings.read(), "naturalcommand", scope),
             execute, explicit_reminder=explicit_reminder, deliver=deliver, confirmation_pending=pending is not None,
+            validate_work=validate_work,
         ))
 
     async def _memory_command(self, runtime, message, admission, words, event):
@@ -3236,6 +3244,7 @@ class PlatformGateway:
                 if daily_natural or await self._send_command_receipt(event, None, management.feedback, management=True) == "submitted":
                     event.set_extra("_ffa_management_followup", True)
                     fallback = ("这次操作的结果还需要核对。" if "无法确认" in management.feedback
+                                else "这次没能提交电脑任务。" if event.get_extra("_ffa_work_proposal_invalid")
                                 else "这次没能执行这项操作。")
                     event.set_extra("_ffa_management_early_reply", fallback)
                     event.set_extra("_ffa_management_early_reason", management.feedback)

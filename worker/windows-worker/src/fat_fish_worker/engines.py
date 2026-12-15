@@ -219,7 +219,7 @@ class Engines:
         else:
             cwd = await asyncio.to_thread(remembered_directory, self.worker_config, self.state, alias)
             if cwd is None:
-                raise EngineError("engine_unavailable")
+                raise EngineError("engine_workspace_unavailable")
         if not context.authorized():
             raise EngineError("permission_denied")
         model, effort = params.get("model"), params.get("effort")

@@ -10,11 +10,11 @@ from .task_numbers import short_id
 from fat_fish.commands.usage_mode import read_mode
 from fat_fish.communication.model import DeliveryRejected, NotSubmitted
 from fat_fish.communication.model import Account, ChatKind, Conversation, Media, Outgoing, ProviderId, identifier
-from fat_fish.persona.persona_reply import reply_segments
+from fat_fish.persona.persona_reply import daily_reply_segments, reply_segments
 
 from .artifacts import ARTIFACT_RETENTION_SECONDS
 from .commands import describe, system_text
-from .context import WorkFileReply, WorkGroupPopup, WorkGroupScreenshot, public_agent_artifact, task_reply, artifact_excerpt
+from .context import WorkFileReply, WorkGroupPopup, WorkGroupScreenshot, public_agent_artifact, task_reply, artifact_excerpt, inline_agent_report
 from .effects import interactive_popup, popup_selection
 from .presentation import agent_receipt_text, edit_summary_text, evidence_text, failure_text
 from .security import TRUSTED_GROUP, Requester, authorize, authorize_artifact_retry, verify_group_member
@@ -299,7 +299,7 @@ async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_
                 summary = await _agent_summary(row, result, edit_params, render_agent, room,
                                                requested_segments, scope_live, persona_only=True)
                 if summary:
-                    primary_parts = reply_segments(summary) if requested_segments else [summary]
+                    primary_parts = reply_segments(summary) if requested_segments else daily_reply_segments(summary)
             parts = await asyncio.to_thread(service.store.persona_parts, task_id, row["seq"],
                                             {"primary": primary_parts})
         if isinstance(parts, dict):
@@ -328,7 +328,9 @@ async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_
                 for index, part in enumerate(parts, start=1):
                     await send(Outgoing(part), f"{summary_key}:{index}", check=scope_live)
         if media:
-            await send(WorkFileReply("", media, excerpt=excerpt), f"work-agent-report:{receipt_id}")
+            inline = await asyncio.to_thread(inline_agent_report, artifact, stored)
+            report = Outgoing(inline) if inline else WorkFileReply("", media, excerpt=excerpt)
+            await send(report, f"work-agent-report:{receipt_id}")
         return
     await send(WorkFileReply(text, media, excerpt=excerpt), previous_key)
 

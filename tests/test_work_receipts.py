@@ -323,6 +323,10 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
             requester = Requester("principal", actor.storage_key, room.storage_key, "owner")
             for state, natural, answer, expected in (
                 ("failed", True, "执行失败。需要重新登录。", "执行失败。需要重新登录。"),
+                ("failed", True, "电脑那边没跑起来\n\n任务引擎不可用，得看看它装没装、启没启动",
+                 ["电脑那边没跑起来", "任务引擎不可用，得看看它装没装、启没启动"]),
+                ("succeeded", True, "查到了！结果是三。\n```python\nprint(3)\n```\n完成啦",
+                 ["查到了！结果是三。", "```python\nprint(3)\n```", "完成啦"]),
                 ("failed", True, "【系统】", "【系统】"),
                 ("succeeded", True, "我查到了。结果是三。", "我查到了。结果是三。"),
                 ("succeeded", True, OSError(), "【系统】"),
@@ -332,10 +336,15 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(state=state, natural=natural, answer=answer):
                     set_mode(root, "daily")
                     sent = {}
+                    interrupt = isinstance(expected, list)
 
                     async def record(account, target, outgoing, operation, *, proactive, recheck):
+                        nonlocal interrupt
                         self.assertTrue(proactive and recheck())
                         if operation in sent:
+                            return False
+                        if interrupt and sent:
+                            interrupt = False
                             return False
                         sent[operation] = outgoing
                         return True
@@ -357,13 +366,22 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
                         "code": "engine_login_required"}
                     service.store.event(task, "pc", 2, state, detail)
                     persona = AsyncMock(side_effect=[answer])
-                    await deliver(service, runtime, task, render_agent=persona)
+                    issue = await deliver(service, runtime, task, render_agent=persona)
+                    if isinstance(expected, list):
+                        self.assertEqual(issue, "retry")
+                        self.assertEqual(len(sent), 1)
+                        self.assertEqual(service.store.persona_parts(task, 2), {"primary": expected})
                     set_mode(root, "developer")
                     await deliver(service, runtime, task, render_agent=persona)
-                    self.assertEqual(len(sent), 1)
+                    await deliver(service, runtime, task, render_agent=persona)
                     key = hashlib.sha256(f"work-agent-text:{task}:2".encode()).hexdigest()
                     self.assertEqual(sent[key].reply_to, "701")
-                    self.assertTrue(sent[key].text.startswith(expected))
+                    if isinstance(expected, list):
+                        self.assertEqual([part.text for part in sent.values()], expected)
+                        self.assertTrue(all(part.reply_to is None for part in list(sent.values())[1:]))
+                    else:
+                        self.assertEqual(len(sent), 1)
+                        self.assertTrue(sent[key].text.startswith(expected))
                     if expected == "【系统】":
                         self.assertIn(describe(service.store.get(task), details=True), sent[key].text)
                     self.assertEqual(persona.await_count, int(natural and state != "cancelled"))
@@ -473,8 +491,10 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
                 worker_result = dict(engine="dsh", summary=model_summary,
                                      applied=applied, artifact=metadata, patch=patch_record, apply_error=apply_error)
                 if mode == "app":
+                    report_data = b"public engine final\n"
                     worker_result["public_report"] = dict(artifact_id=str(uuid4()), filename="agent-reply.md",
-                                                          content_type="text/markdown")
+                                                          content_type="text/markdown", size=len(report_data),
+                                                          sha256=hashlib.sha256(report_data).hexdigest())
                 with patch("fat_fish.work.store.time.time", return_value=1000):
                     service.store.event(task, "pc", 1, "succeeded", {"result": worker_result})
 
@@ -521,9 +541,9 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
                         await deliver(service, runtime, task)
                         count += 1
                         self.assertEqual(count, len(observed))
-                        auto_file = list(observed.values())[-1].media[0]
-                        self.assertEqual(("agent-reply.md", b"public engine final\n"),
-                                         (auto_file.filename, Path(auto_file.reference).read_bytes()))
+                        auto_reply = list(observed.values())[-1]
+                        self.assertEqual("Agent回复：public engine final", auto_reply.text)
+                        self.assertFalse(auto_reply.media)
                     fetched = await handle(service, runtime, source, owner, ["fetch", task], resend=resend)
                     self.assertIsInstance(fetched, DeferredWorkReceipt)
                     self.assertEqual(count + 1, len(observed))
@@ -826,3 +846,22 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("正在取消", cancellation.args[2].text)
             await deliver_progress(service, runtime, row["id"], cancelling=True)
             self.assertEqual(2, runtime.send.await_count)
+
+
+class AgentReportBoundary(unittest.TestCase):
+    def test_public_answer_threshold_and_metadata(self):
+        from fat_fish.work.context import inline_agent_report
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "agent-reply.md"
+            for length in (1499, 1500, 1501):
+                for ending in ("\n", "\r\n"):
+                    body = "鱼" * (length - 1) + "🐟"
+                    report = (body + "\n\n---\n\n- 模型 `gpt-6.2-sol`\n- 思考强度 `medium`\n").replace("\n", ending)
+                    raw = report.encode()
+                    path.write_bytes(raw)
+                    meta = dict(filename=path.name, sha256=hashlib.sha256(raw).hexdigest(), size=len(raw))
+                    stored = dict(meta, path=str(path))
+                    expected = f"Agent回复：{body}\n\n模型：gpt-6.2-sol\n思考强度：medium" if length <= 1500 else None
+                    self.assertEqual(expected, inline_agent_report(meta, stored))
+                    path.write_bytes(b"x" * len(raw))
+                    self.assertIsNone(inline_agent_report(meta, stored))

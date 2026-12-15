@@ -25,6 +25,17 @@ _EFFORT_REQUEST = re.compile(
     rf"({_EFFORT_VALUE})\s*(?:的|档)?\s*{_EFFORT_KIND}|"
     rf"{_EFFORT_KIND}\s*(?:设为|设成|改为|调到|使用|用|为|[:：])?\s*({_EFFORT_VALUE})", re.IGNORECASE,
 )
+_DESKTOP_TASK = re.compile(
+    r"^(?:请|麻烦)?\s*(?:用|使用|让)\s*(codex|dsh)\s*(?:桌面应用|桌面端|原生应用|app)\s*"
+    r"在\s*([a-z0-9_-]{1,80})\s*工作区\s*(?:新开|新建|创建)(?:一个|一项)?任务[，,。:：\s]+(.+)$",
+    re.I | re.S,
+)
+
+
+def desktop_task(text):
+    return _DESKTOP_TASK.fullmatch(text.strip())
+
+
 _NEW_AGENT_SESSION = re.compile(r"(?:新开|另开|另起|新建|开启|创建|单独开|重新开|开(?:启|始)?(?:一|另)个)\s*(?:一个|个)?\s*(?:新(?:的)?)?(?:会话|对话)")
 _SAME_AGENT_SESSION = re.compile(
     r"(?:原|同一(?:个)?|刚才(?:那个)?|之前(?:那个)?|上一(?:个|轮))(?:的)?\s*(?:(?:Codex|DSH)\s*)?(?:会话|对话)|"
@@ -85,6 +96,14 @@ async def choose_session(service, requester, message, params, *, original_text=N
     named_engine = None
     engines = set()
     if original_text:
+        desktop = desktop_task(original_text)
+        if desktop and not params.get("edit_workspace"):
+            goal = desktop[3].strip()
+            if not 0 < len(goal) <= 1200 or "\x00" in goal:
+                raise SessionChoiceError("任务内容需为 1 到 1,200 个字符，且不得包含空字符。")
+            params.update(engine=desktop[1].lower(), mode="app", workspace_id=desktop[2], goal=goal)
+            params.pop("resume_task_id", None)
+            return "new", None, "明确新开"
         engine_mentions = _NAMED_AGENT_REQUEST.findall(original_text) or _NAMED_AGENT.findall(original_text)
         engines = {value.lower() for value in engine_mentions}
         named_engine = next(iter(engines)) if len(engines) == 1 else None

@@ -65,7 +65,7 @@ def external_material(event):
 
 class ManagementTurn:
     def __init__(self, event, registry, message, allowed, enabled, execute, *, explicit_reminder=(), deliver=None,
-                 confirmation_pending=False):
+                 confirmation_pending=False, validate_work=None):
         self.event = event
         self.registry = registry
         self.message = message
@@ -73,6 +73,7 @@ class ManagementTurn:
         self.enabled = enabled
         self.execute = execute
         self.deliver = deliver
+        self.validate_work = validate_work
         self.confirmation_pending = confirmation_pending
         self.explicit_reminder = explicit_reminder
         self.lock = asyncio.Lock()
@@ -131,6 +132,7 @@ class ManagementTurn:
 
     async def publish(self, command, result):
         self.feedback = None
+        self.event.set_extra("_ffa_work_proposal_invalid", False)
         self.event.set_extra("_ffa_management_feedback_pending", False)
         if self.deliver is not None:
             result["delivery"] = await self.deliver(command, result["receipt"])
@@ -220,6 +222,11 @@ class ManagementTurn:
                 if command == self.command and self.receipt is not None:
                     return self.receipt
                 return self.feedback_result("denied", "这一条消息已经提交过管理操作，请单独发送下一项操作。")
+            if command.name == "work" and self.validate_work is not None:
+                problem = await self.validate_work(command.args)
+                if problem:
+                    self.event.set_extra("_ffa_work_proposal_invalid", True)
+                    return self.feedback_result("clarify", problem)
             turn = self.event.get_extra("_ffa_chat_turn")
             if turn is not None:
                 while True:
@@ -343,6 +350,8 @@ async def offer_management(event, request):
            "需要自主规划的本机工作用"
            " work agent dsh|codex 工作区别名 目标。续接原会话时保留用户的原话和明确指定的引擎；"
            "未指定工作区别名时可省略，由程序匹配原会话。用户明确给出任务号才加 --continue 任务号。"
+           '桌面应用新开任务用 ["agent","dsh","app","--new","工作区别名","完整任务"]，'
+           "提问或等待选择的要求放在任务原文内，不要另加参数。参数校验不通过且未提交时可纠正后再调用。"
            "新对话用 --new，模型与思考强度用 --model 或 --effort，均放在工作区别名前。默认用 DSH，仅明确点名 Codex 或委托 GPT"
            "执行本机任务时用 Codex。复杂任务提交后的系统状态和结果摘要会分开发送。普通问答保持聊天；新任务缺少必要参数时询问。"
            if "work" in routes and work_owner else "")

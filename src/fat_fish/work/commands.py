@@ -263,7 +263,7 @@ def agent_parameters(args, *, edit=False, natural=False):
         if natural and option == "--continue" and (not args or args[0].startswith("--")):
             options["resume_requested"] = True
             continue
-        if not args:
+        if not args or natural and args[0].startswith("--"):
             raise WorkFileArgumentError(f"请在 {option} 后填写对应的值。")
         value = args.pop(0)
         key = {"--continue": "resume_task_id", "--model": "model", "--effort": "effort"}[option]
@@ -272,6 +272,8 @@ def agent_parameters(args, *, edit=False, natural=False):
         elif not re.fullmatch(r"[\w./:-]{1,100}", value):
             raise WorkFileArgumentError(f"{option} 的值含有不支持的字符或超出长度限制。")
         options[key] = value
+    if natural and any(arg.startswith("--") for arg in args):
+        raise WorkFileArgumentError("不支持该引擎选项或顺序。请在工作区前使用 app、background、--new、--continue、--model 或 --effort。")
     if natural and len(args) == 1:
         workspace, goal = "", args[0]
     elif len(args) >= 2 and (natural or workspace_alias(args[0])):
@@ -297,6 +299,23 @@ async def _route_agent(service, requester, message, params, *, original_text=Non
         return await choose_session(service, requester, message, params, original_text=original_text)
     except SessionChoiceError as exc:
         raise WorkFileArgumentError(str(exc)) from exc
+
+
+async def validate_agent_proposal(service, requester, message, args):
+    """Only read session state here. Dispatch rechecks it before creating the task."""
+    from .session_router import desktop_task
+
+    if desktop_task(message.text) and args[:1] != ("agent",):
+        return "桌面应用新任务请使用 work agent，引擎后依次提供 app、--new、工作区别名和完整任务。"
+    if args[:1] not in {("agent",), ("edit",)}:
+        return None
+    try:
+        params = agent_parameters(args[1:], edit=args[0] == "edit", natural=True)
+        await _route_agent(service, requester, message, params, original_text=message.text)
+    except (WorkFileArgumentError, TaskNumberError) as error:
+        return str(error)
+    except PermissionError:
+        return "无法核对这个聊天中的原任务。"
 
 
 def direct(args, *, command_text=None, natural=False):

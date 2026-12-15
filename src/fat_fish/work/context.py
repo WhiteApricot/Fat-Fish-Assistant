@@ -1,6 +1,8 @@
 """File references and bounded plain-text excerpts for same-chat Work context."""
 from dataclasses import dataclass
+import hashlib
 import json
+import re
 from pathlib import Path
 
 from fat_fish.communication.model import Account, Outgoing
@@ -51,6 +53,36 @@ def public_agent_artifact(result):
     if (isinstance(artifact, dict) and artifact.get("filename") == "agent-reply.md"
             and artifact.get("content_type") in ("text/markdown", "text/plain", "application/octet-stream")):
         return artifact
+
+
+_AGENT_FOOTER = re.compile(
+    r"\n---\n\n- 模型 `([A-Za-z0-9_.-]{1,120})`\n- 思考强度 `([A-Za-z0-9_.-]{1,120})`\n?\Z"
+)
+
+
+def inline_agent_report(artifact, stored):
+    """Read the verified public answer, never a truncated summary or an edit patch."""
+    if (not stored or stored.get("filename") != "agent-reply.md"
+            or any(stored.get(k) != artifact.get(k) for k in ("filename", "size", "sha256"))
+            or not isinstance(stored.get("size"), int) or not 0 < stored["size"] <= 65536):
+        return None
+    try:
+        with Path(stored["path"]).open("rb") as stream:
+            raw = stream.read(stored["size"] + 1)
+        if len(raw) != stored["size"] or hashlib.sha256(raw).hexdigest() != stored.get("sha256"):
+            return None
+        body = raw.decode("utf-8-sig").replace("\r\n", "\n")
+    except (OSError, UnicodeError):
+        return None
+    footer = _AGENT_FOOTER.search(body)
+    metadata = ""
+    if footer:
+        body = body[:footer.start()]
+        metadata = f"\n\n模型：{footer[1]}\n思考强度：{footer[2]}"
+    body = body.rstrip("\n")
+    if not body.strip() or len(body) > 1500 or "\x00" in body:
+        return None
+    return "Agent回复：" + body + metadata
 
 
 def artifact_excerpt(result, stored):

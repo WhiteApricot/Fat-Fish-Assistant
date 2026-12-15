@@ -607,6 +607,66 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(draw.await_count, 2)
         self.gateway._work_service.submit.assert_not_awaited()
 
+    async def test_daily_desktop_agent_invalid_proposal_can_be_corrected_once(self):
+        from fat_fish.commands.usage_mode import set_mode
+        from fat_fish.work.service import WorkService
+
+        owner = Account(QQ, "31")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        root = self.gateway.path.parent
+        set_mode(root, "daily")
+        service = WorkService(root / "desktop", {"worker_id": "pc", "token_sha256": "a" * 64},
+                              progress=AsyncMock())
+        self.gateway._work_service = service
+        self.addAsyncCleanup(service.close)
+        send = AsyncMock()
+        service.transport.link = SimpleNamespace(worker_id="pc", capabilities={"agent.run", "agent.sessions"},
+                                                 send=send, socket=SimpleNamespace(close=AsyncMock()))
+        goal = "不读写文件。必须先用提问工具让我选『青松』或『白帆』，等我选择后再回复『已选：选项名』"
+        request = "请用 DSH 桌面应用在 dsh-app-edit 工作区新开任务，" + goal
+        event = NativeEvent("aiocqhttp", QQ.instance, sender=owner.subject, ident="831", text=request)
+
+        async def downstream():
+            turn = event.get_extra("_ffa_management_turn")
+            for invalid in (["agent", "dsh", "app", "--new", "--ask", "dsh-app-edit", goal],
+                            ["agent", "dsh", "app", "--new", "--continue", "12345678", "lab", goal],
+                            ["computer", "lab", "window", goal]):
+                result = await turn.call("work", invalid)
+                self.assertEqual("clarify", result["status"])
+                self.assertIsNone(turn.command)
+                self.assertFalse(event.get_extra("_ffa_mutating_tool_started"))
+                self.assertFalse(event.get_extra("_ffa_daily_results"))
+                send.assert_not_awaited()
+            args = ["agent", "dsh", "background", "other", "只回复选项"]
+            result = await turn.call("work", args)
+            self.assertEqual(result["delivery"], "deferred")
+            self.assertEqual(await turn.call("work", args), result)
+            other = await turn.call("work", ["agent", "dsh", "app", "other", "再开任务"])
+            self.assertEqual(other["status"], "already_submitted")
+            self.assertFalse(turn.feedback)
+
+        await self.gateway.run(event, downstream)
+        self.assertEqual(event.sent, [])
+        send.assert_awaited_once()
+        task = send.await_args.kwargs
+        self.assertEqual(task["params"], {"mode": "app", "engine": "dsh", "workspace_id": "dsh-app-edit",
+                                          "goal": goal})
+        self.assertEqual(json.loads(service.store.get(task["task_id"])["origin"])["session_reason"], "明确新开")
+
+        invalid = NativeEvent("aiocqhttp", QQ.instance, sender=owner.subject, ident="832", text=request)
+
+        async def invalid_only():
+            turn = invalid.get_extra("_ffa_management_turn")
+            await turn.call("work", ["agent", "dsh", "app", "--bad", "lab", goal])
+            await turn.call("work", ["agent", "dsh", "app", "--other", "lab", goal])
+
+        with patch("fat_fish.gateway.platform_gateway.render", AsyncMock(return_value=None)):
+            await self.gateway.run(invalid, invalid_only)
+        self.assertEqual(len(invalid.sent), 1)
+        self.assertIn("不支持", invalid.sent[0])
+        self.assertNotIn("已经提交", invalid.sent[0])
+        send.assert_awaited_once()
+
     async def test_quoted_success_resumes_exact_app_session_before_chat(self):
         from hashlib import sha256
         from fat_fish.commands.usage_mode import set_mode
