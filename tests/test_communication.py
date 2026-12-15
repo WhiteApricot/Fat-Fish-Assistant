@@ -2737,6 +2737,39 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("persona list：", history)
         self.assertNotIn("先说结论", history)
 
+    async def test_market_rechecks_keep_owner_scope_and_observe_revocation(self):
+        import json
+        from fat_fish.permissions.native_plugins import command_allowed, grants
+
+        owner = Account(QQ, "31")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        inventory = self.gateway.path.with_name("plugin-inventory.json")
+        tools = inventory.with_name("plugin-owner-tools.json")
+        inventory.write_text(json.dumps({"schema": 1, "plugins": {
+            "catalog": {"sha256": "a" * 64, "tools": ["inspect_catalog"]},
+            "notes": {"sha256": "b" * 64},
+        }}))
+        self.enterContext(patch("fat_fish.permissions.native_plugins.active_plugins",
+                                return_value={"catalog", "notes"}))
+        for i, digest in enumerate(("a" * 64, "c" * 64, None)):
+            tools.write_text(json.dumps({"catalog": digest} if digest else {}))
+            event = NativeEvent("aiocqhttp", QQ.instance, sender=owner.subject,
+                                text="/notes", ident=str(880 + i))
+
+            async def native():
+                self.assertTrue(command_allowed(event, "notes"))
+                self.assertEqual(grants(event)["catalog"].get("tools"), ["inspect_catalog"] if not i else None)
+                authorized = event.get_extra("_ffa_platform_authorize")
+                self.assertTrue(authorized())
+                if not i:
+                    tools.write_text("{}")
+                    self.assertFalse(authorized())
+                    self.assertEqual(grants(event), {})
+
+            dispatch = AsyncMock(side_effect=native)
+            await self.gateway.run(event, dispatch)
+            dispatch.assert_awaited_once()
+
     async def test_unregistered_command_help_reaches_native_dispatch_with_original_text_and_grants(self):
         from fat_fish.permissions.native_plugins import command_allowed
 

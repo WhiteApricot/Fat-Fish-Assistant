@@ -2875,12 +2875,17 @@ class PlatformGateway:
         from fat_fish.permissions.native_plugins import active_plugins, load_grants
         grant_path = self.path.with_name("ffa-native-plugins.json")
         private_owner = admission.role == Role.OWNER and message.conversation.kind is ChatKind.PRIVATE
-        original_grants = await asyncio.to_thread(load_grants, grant_path, message.conversation, private_owner)
+
+        # Bind the scope once, never the permissions. Every check must see revocations.
+        def current_grants():
+            return load_grants(grant_path, message.conversation, owner_private=private_owner)
+
+        original_grants = await asyncio.to_thread(current_grants)
         active = await active_plugins(self.context, event, original_grants)
         event.set_extra("_ffa_native_selected", frozenset(active))
 
         def unchanged():
-            return not original_grants or load_grants(grant_path, message.conversation, private_owner) == original_grants
+            return not original_grants or current_grants() == original_grants
 
         def allowed():
             current = runtime.authorize(message)
@@ -2893,7 +2898,7 @@ class PlatformGateway:
         def read_grants():
             if not active:
                 return {}
-            current = load_grants(grant_path, message.conversation)
+            current = current_grants()
             return {k: current[k] for k in active} if current == original_grants else {}
 
         event.set_extra("_ffa_native_grants", read_grants)
