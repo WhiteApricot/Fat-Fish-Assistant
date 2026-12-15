@@ -1295,6 +1295,7 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         service.submit.assert_not_awaited()
 
     @patch("fat_fish.commands.contextual_intent.classify_scoped_intent", new_callable=AsyncMock)
+    @patch("fat_fish.work.file_observation.CHAT_WINDOW", 1.5)
     async def test_natural_project_current_turn_uses_own_cached_file_and_pending_approval(self, classify):
         classify.return_value = {"action": "get"}
         from hashlib import sha256
@@ -1309,7 +1310,7 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         }, progress=AsyncMock())
         self.gateway._work_service = service
         data = b"THIS TURN HAS THE VERIFIED FIXTURE\n"
-        receipt_states = iter(("submitted", None, "late", "rejected"))
+        receipt_states = iter(("submitted", None, "late", "rejected", "unknown"))
         delayed = []
 
         async def submit(requester, source, action, params, origin, **_):
@@ -1328,7 +1329,7 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
                 state = next(receipt_states)
 
                 async def accept_after_observation_begins():
-                    await asyncio.sleep(0.1)
+                    await asyncio.sleep(0.45)
                     self.runtime.seen.begin_delivery(outbound, operation)
                     self.runtime.seen.finish_delivery(outbound, operation, "submitted")
 
@@ -1361,10 +1362,12 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
             self.runtime, ident, source, lambda: False, project=True))
 
         for status, sentence in (("pending", "发送状态稍后确认"), ("submitted", "已提交发送"),
-                                 ("rejected", "平台拒绝")):
+                                 ("rejected", "平台拒绝"), ("unknown", "无法确认文件是否发出")):
             outcome = await self.event(owner, "把 epoch20 日志发我",
                                        proposal=("work", "project", "get", "training", "epoch20"),
-                                       persona_text="file_submitted 为 false，所以未发送。" if status == "pending" else None)
+                                       persona_text="已经发给你了。" if status != "submitted" else None)
+            self.assertEqual(len(outcome.sent), 1, outcome.sent)
+            self.assertNotIn("已经发给你了", outcome.sent[0])
             self.assertEqual(status, outcome.tool_result["observation"]["file_delivery"])
             self.assertIn(sentence, "".join(outcome.sent))
             self.assertIn("epoch20.log", "".join(outcome.sent))
@@ -1377,6 +1380,90 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("waiting_approval", waiting.tool_result["observation"]["state"])
         self.assertIn("train.py", waiting.tool_result["observation"]["prompt"])
         self.assertIn("已经找到候选", "".join(waiting.sent))
+
+    @patch("fat_fish.commands.contextual_intent.classify_scoped_intent", new_callable=AsyncMock)
+    @patch("fat_fish.work.service.PROGRESS_DELAY", 0.15)
+    async def test_file_upload_waits_for_native_receipt_with_one_progress_message(self, classify):
+        from hashlib import sha256
+        from uuid import uuid4
+        from fat_fish.commands.usage_mode import set_mode
+        from fat_fish.work.service import WorkService
+
+        classify.return_value = {"action": "get"}
+        owner = Account(QQ, "31")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        service = WorkService(self.gateway.path.parent / "file-progress", {
+            "worker_id": "pc", "token_sha256": "a" * 64,
+        }, event=self.gateway._work_delivery, progress=AsyncMock())
+        self.addAsyncCleanup(service.close)
+        self.gateway._work_service = service
+        provider = self.runtime.connections[QQ].provider
+        provider.capabilities |= {Capability.MEDIA, Capability.FILE}
+        data = b"fixture" * 150
+
+        async def submit(requester, source, action, params, origin, **_):
+            row, _ = service.store.create(source, requester, "pc", action, params, vars(origin))
+            service.schedule_progress(row)
+            task, ident = row["id"], str(uuid4())
+            artifact = {"artifact_id": ident, "filename": "fixture.log", "size": len(data),
+                        "sha256": sha256(data).hexdigest(), "content_type": "text/plain"}
+            path = service.artifacts.path / f"{task}.{ident}.bin"
+            path.write_bytes(data)
+            service.store.event(task, "pc", 1, "succeeded", {"result": {
+                "artifact": artifact, "file_excerpt": data.decode(), "file_complete": True,
+                "file_chars": len(data), "file_lines": 1,
+            }})
+            service.store.put_artifact(task, ident, {**artifact, "path": str(path)})
+            service.notify(task)
+            return row
+
+        service.submit = submit
+        for mode, proposal in (("daily", ("work", "project", "get", "training", "fixture.log")),
+                               ("developer", ("work", "get", "reports", "fixture.log"))):
+            set_mode(self.gateway.path.parent, mode)
+            accepted = asyncio.Event()
+            progress = asyncio.Event()
+            sequence = []
+
+            async def upload(room, outgoing, check):
+                self.assertTrue(check())
+                self.assertEqual(outgoing.media[0].filename, "fixture.log")
+                await asyncio.wait_for(progress.wait(), 2)
+                accepted.set()
+                sequence.append("file")
+
+            event = NativeEvent("aiocqhttp", QQ.instance, sender=owner.subject, ident=str(uuid4().int)[:10],
+                                text="把 reports 里的 fixture.log 发我")
+
+            async def send(text):
+                event.sent.append(text)
+                if not accepted.is_set():
+                    sequence.append("progress")
+                    progress.set()
+                else:
+                    sequence.append("reply")
+
+            event.send = send
+
+            async def downstream():
+                turn = event.get_extra("_ffa_management_turn")
+                receipt = await turn.call(proposal[0], list(proposal[1:]))
+                self.assertEqual(receipt["observation"]["file_delivery"], "submitted")
+                self.assertTrue(accepted.is_set())
+                evidence = receipt["observation"]
+                self.assertEqual(data.decode(), evidence["file_excerpt"])
+                self.assertIs(evidence["file_complete"], True)
+                self.assertIn(str(len(data)), evidence["file_scope"])
+                sequence.append("model")
+                event.set_extra("_ffa_management_persona_text", "已把日志提交给平台。")
+
+            with patch.object(provider, "send_checked", upload):
+                await asyncio.wait_for(self.gateway.run(event, downstream), 5)
+            self.assertEqual(sequence, ["progress", "file", "model", "reply"])
+            self.assertEqual("【系统】" in event.sent[0], mode == "developer")
+            self.assertIn("已把日志提交给平台", event.sent[1])
+            service.progress_event.assert_not_awaited()
+            self.assertFalse(service.observed_files)
 
     async def test_natural_work_screen_observation_returns_one_artifact_and_no_extra_management_feedback(self):
         from uuid import uuid4

@@ -997,7 +997,9 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
             path.write_bytes(payload)
             send.return_value = SimpleNamespace(success=lambda: True, data=SimpleNamespace(message_id="om_report"))
             media = Media("file", str(path), "text/markdown", "agent-reply.md")
-            receipt = await provider.send_checked(room, Outgoing("", (media,)), lambda: True)
+            from fat_fish.work.context import WorkFileReply
+            receipt = await provider.send_checked(room, WorkFileReply("context", (media,)), lambda: True)
+            send.assert_awaited_once()
             request = send.await_args.args[0]
             self.assertEqual(request.receive_id_type, "open_id")
             self.assertEqual(json.loads(request.request_body.content), {"file_key": "file_report"})

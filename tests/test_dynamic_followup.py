@@ -63,6 +63,7 @@ class DynamicFollowupTests(unittest.IsolatedAsyncioTestCase):
                 await web_search.read_requested_page(event, request, tool)
             self.assertEqual(read.await_args.args, (self.url, "76543"))
             self.assertIn("实际公开回复", request.system_prompt)
+            self.assertIn("已核验原评论下有回复", request.system_prompt)
             self.assertNotIn("76543", request.system_prompt)
             self.assertNotIn("重新提供链接", request.system_prompt)
         now[0] += 121

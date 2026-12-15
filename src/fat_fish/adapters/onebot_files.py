@@ -16,7 +16,7 @@ from aiohttp.resolver import DefaultResolver
 from yarl import URL
 
 from fat_fish.adapters.onebot_retraction import qq_id, signed_id
-from fat_fish.communication.model import ChatKind, NotSubmitted
+from fat_fish.communication.model import ChatKind, NativeReplyReceipt, NotSubmitted
 from fat_fish.work.protocol import ARTIFACT_LIMIT
 
 QQ_FILE_DOMAINS = ("qq.com", "qpic.cn", "tenpay.com", "weiyun.com")
@@ -345,8 +345,12 @@ async def upload_private_file(provider, target, message, allowed):
     adapter = provider.context.platform_instance()
     if adapter is None or not path.is_file() or not allowed():
         raise NotSubmitted("Private file submission revoked")
+    # SnowLuma uploads and sends this segment once. upload_private_file only returns a file ID.
     receipt = await asyncio.wait_for(adapter.get_client().call_action(
-        "upload_private_file", user_id=int(target.peer), file=path.as_uri(), name=filename,
+        "send_private_msg", user_id=int(target.peer),
+        message=[{"type": "file", "data": {"file": path.as_uri(), "name": filename}}],
     ), timeout=120)
-    if not isinstance(receipt, dict) or not receipt.get("file_id"):
+    ident = signed_id(receipt.get("message_id")) if isinstance(receipt, dict) else None
+    if ident is None:
         raise ConnectionError("OneBot file acceptance unconfirmed")
+    return NativeReplyReceipt(ident, True)

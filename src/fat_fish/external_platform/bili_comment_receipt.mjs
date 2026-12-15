@@ -1,5 +1,6 @@
 // Public receipt lookup using BiliWhale's fixed traffic limiter and exact IDs.
 import path from 'node:path'
+import { videoAccess } from './bili_video_access.mjs'
 import { pathToFileURL } from 'node:url'
 
 const [, , tools, target, oid, type, reply, root] = process.argv
@@ -10,11 +11,12 @@ const isTarget = type === '1'
 if (!path.isAbsolute(tools) || !isTarget || !id.test(oid) || !id.test(reply) || (root && !id.test(root))) process.exit(2)
 const { guardedFetch } = await import(pathToFileURL(path.join(tools, 'lib', 'traffic.mjs')).href)
 const { exactJson } = await import(pathToFileURL(path.join(tools, 'lib', 'json-exact.mjs')).href)
+const session = await videoAccess(tools)
 const getId = row => String(row?.rpid_str ?? row?.rpid ?? '')
 async function read(endpoint, args) {
-  const response = await guardedFetch('https://api.bilibili.com' + endpoint + '?' + args, {
-    headers: { referer: target }, redirect: 'error',
-  })
+  const url = 'https://api.bilibili.com' + endpoint + '?' + args
+  const options = { headers: { referer: target }, redirect: 'error' }
+  const response = await guardedFetch(url, session ? session.request(url, options) : options)
   if (!response.ok) process.exit(3)
   return await exactJson(response)
 }
@@ -37,6 +39,13 @@ for (let pn = 1; pn <= 3 && !found; pn += 1) {
   if (!Array.isArray(rows) || rows.length === 0) break
   found = rows.find(item => getId(item) === reply)
 }
+if (found && session) {
+  if (found.state !== 0 || found.in_audit || found.is_private || found.only_self || found.is_only_self ||
+      found.visible === false || found.reply_control?.is_only_self) process.exit(4)
+  // A publisher can see a hidden comment. Never settle a write without an explicit public flag.
+  if (String(found.mid ?? found.member?.mid) === process.env.FFA_VIDEO_READER_UID &&
+      found.is_public !== true && found.visibility !== 'public') process.exit(4)
+}
 const members = found?.content?.members
 const mentionIds = Array.isArray(members) && members.length <= 10
   ? members.map(member => String(member?.mid ?? member?.uid ?? '')) : []
@@ -56,6 +65,7 @@ if (mentionIds.length > 0) {
   }
 }
 const receipt = found ? {
+  ...session?.proof,
   oid: String(found.oid), type: found.type, reply: getId(found),
   root: String(found.root_str ?? found.root), parent: String(found.parent_str ?? found.parent),
   author: String(found.mid ?? found.member?.mid), body: found.content?.message,

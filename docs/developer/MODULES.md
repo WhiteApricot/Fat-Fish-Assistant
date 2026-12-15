@@ -234,6 +234,8 @@
 | [commands.py](../../src/fat_fish/work/commands.py) | 电脑命令解析和分派 | `handle`、`DeferredWorkReceipt`、`describe` |
 | [context.py](../../src/fat_fish/work/context.py) | 把已核验的结果提供给聊天 | `ReceivedWorkFile`、`WorkAgentReply`、`WorkFileReply` |
 | [delivery.py](../../src/fat_fish/work/delivery.py) | 状态、摘要与文件投递 | `DeliveryDeferred`、`deliver_progress`、`resolve` |
+| [file_followup.py](../../src/fat_fish/work/file_followup.py) | 从已送达记录核验附件并读取缓存原件 | — |
+| [file_observation.py](../../src/fat_fish/work/file_observation.py) | 等待平台文件回执和进度通知 | — |
 | [effects.py](../../src/fat_fish/work/effects.py) | 彩蛋开关、参数和主题文字 | `EffectPreparationError`、`EffectDisabledError`、`validate` |
 | [overwrite.py](../../src/fat_fish/work/overwrite.py) | 文件覆盖预览与确认 | `decide_overwrite`、`replacement`、`preview_overwrite` |
 | [patches.py](../../src/fat_fish/work/patches.py) | 补丁预览及应用确认 | `verified_patch`、`decide_patch`、`preview_patch` |
@@ -261,6 +263,10 @@
 | [autonomous_favorites.py](../../src/fat_fish/external_platform/autonomous_favorites.py) | 自动收藏决策 | `AutonomousFavorites` |
 | [autonomous_likes.py](../../src/fat_fish/external_platform/autonomous_likes.py) | 自动点赞决策 | `AutonomousLikes` |
 | [bili_access.py](../../src/fat_fish/external_platform/bili_access.py) | B 站访问控制 | `BiliAccessStore`、`BiliRole`、`BiliPeerIdentity` |
+| [bili_read_access.py](../../src/fat_fish/external_platform/bili_read_access.py) | 核验读取账号、登录状态与匿名降级条件 | — |
+| [bili_discovery_access.mjs](../../src/fat_fish/external_platform/bili_discovery_access.mjs) | 搜索与发现的访问范围 | — |
+| [bili_video_access.mjs](../../src/fat_fish/external_platform/bili_video_access.mjs) | 视频与媒体读取账号校验 | — |
+| [bili_public_page.mjs](../../src/fat_fish/external_platform/bili_public_page.mjs) | 公开页面的登录态读取与地址限制 | — |
 | [bili_audio_transcription.py](../../src/fat_fish/external_platform/bili_audio_transcription.py) | 音频转写 | `transcribe_public_video`、`audio_transcription_configured` |
 | [bili_card_evidence.py](../../src/fat_fish/external_platform/bili_card_evidence.py) | 卡片提供的内容依据 | `evidence_versions`、`card_provenance`、`preferred_card_provenance` |
 | [bili_comment_post.mjs](../../src/fat_fish/external_platform/bili_comment_post.mjs) | 提交评论的平台调用 | `ToolExit` |

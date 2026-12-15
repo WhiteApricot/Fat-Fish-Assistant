@@ -3,7 +3,6 @@
 import re
 
 from fat_fish.commands.contextual_intent import classify_scoped_intent
-from fat_fish.external_platform.bili_search import natural_search_query
 from fat_fish.memory.experience import sensitive_information
 
 
@@ -95,7 +94,6 @@ async def classify_new_bili_search(context, origin, text, *, chat=()):
     return await classify_scoped_intent(
         context, origin, data={
             "当前用户消息": text,
-            "可能的关键词": natural_search_query(text),
             "同一私聊近期消息": chat[-4:],
         },
         guidance=_NEW_SEARCH_PROMPT, parse=parse,

@@ -8,7 +8,7 @@ from . import bilibili_read
 
 
 async def read_dynamic_thread(target: str, root: str, *, allowed) -> str:
-    """Return only the selected root and its first anonymous reply page."""
+    """Return only the selected root and its first public reply page."""
     reference = bilibili_read.resolve(target)
     if (reference is None or reference.kind != "dynamic" or not isinstance(root, str)
             or not re.fullmatch(r"[1-9][0-9]{0,23}", root)):
@@ -56,7 +56,10 @@ async def read_dynamic_thread(target: str, root: str, *, allowed) -> str:
         return unavailable("未能核验这条评论的公开回复页，无法确认是否有人回复。")
     return json.dumps({
         "source": source, "status": "partial", "authentication": "anonymous",
-        "comments": {"status": "sampled", "items": matches},
-        "thread": {key: thread[key] for key in ("status", "items", "page", "root", "collected_at")
+        "visibility": "public", "transport_authentication": thread.get("transport_authentication", "anonymous"),
+        "comments": {"status": "sampled", "items": matches,
+                     "transport_authentication": comments.get("transport_authentication", "anonymous")},
+        "thread": {key: thread[key] for key in ("status", "items", "page", "root", "collected_at",
+                                                  "transport_authentication", "visibility")
                    if key in thread},
     }, ensure_ascii=False)

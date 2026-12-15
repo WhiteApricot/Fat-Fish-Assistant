@@ -1,4 +1,4 @@
-"""Model observations of explicitly authorized anonymous public video frames."""
+"""Model observations of explicitly authorized public video frames."""
 
 import asyncio
 import base64
@@ -142,7 +142,7 @@ async def analyze_public_video(target, *, cid, duration, config, workspace, look
             arguments += (view,)
         times, images = await _finish_blocking_read(_capture_frames, *arguments)
     except (OSError, ValueError, subprocess.TimeoutExpired):
-        return {"status": "unavailable", "reason": "未取得匿名可播放的画面样本"}
+        return {"status": "unavailable", "reason": "未取得公开可播放的画面样本"}
     if not await asyncio.to_thread(allowed):
         raise PermissionError("Vision upload authorization changed")
     if not await asyncio.to_thread(claim):
@@ -174,5 +174,5 @@ async def analyze_public_video(target, *, cid, duration, config, workspace, look
         "coverage": ("四个时间点的硬字幕区域模型观察，只覆盖常见的画面下部。"
                      if view == "subtitle-strip" else
                      "四格公开视频分镜的模型观察，未覆盖时间点之间的内容。" if view == "storyboard" else
-                     "四张匿名可播放画面的模型观察，时间为抽帧请求点，内容未经独立核验。"),
+                     "四张公开可播放画面的模型观察，时间为抽帧请求点，内容未经独立核验。"),
     }

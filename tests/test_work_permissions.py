@@ -659,7 +659,7 @@ class NativeFileAdapterTests(unittest.IsolatedAsyncioTestCase):
             private_attachment(event, incoming(ChatKind.GROUP))
 
     async def test_upload_uses_checked_private_route_and_reports_uncertain_response(self):
-        action = AsyncMock(return_value={"file_id": "native-file"})
+        action = AsyncMock(return_value={"message_id": -17})
         native = SimpleNamespace(get_client=lambda: SimpleNamespace(call_action=action))
         provider = SimpleNamespace(context=SimpleNamespace(platform_instance=lambda: native),
                                    outbound_origin=lambda _: "observed", healthy=AsyncMock(return_value=True))
@@ -672,9 +672,10 @@ class NativeFileAdapterTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(NotSubmitted):
                 await upload_private_file(provider, room, message, lambda: False)
             action.assert_not_awaited()
-            await upload_private_file(provider, room, message, lambda: True)
-            action.assert_awaited_once_with("upload_private_file", user_id=456, file=path.as_uri(),
-                                            name="sample.txt")
-            action.return_value = {}
+            self.assertEqual(await upload_private_file(provider, room, message, lambda: True),
+                             NativeReplyReceipt("-17", True))
+            action.assert_awaited_once_with("send_private_msg", user_id=456, message=[
+                {"type": "file", "data": {"file": path.as_uri(), "name": "sample.txt"}}])
+            action.return_value = {"file_id": "native-file"}
             with self.assertRaises(ConnectionError):
                 await upload_private_file(provider, room, message, lambda: True)

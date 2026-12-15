@@ -42,7 +42,7 @@ async def transcribe_public_video(target, *, cid, duration, workspace, authorize
     try:
         pcm = await _finish_blocking_read(_capture_audio, reference, cid, duration, workspace)
     except (OSError, ValueError, subprocess.TimeoutExpired):
-        return {"status": "unavailable", "reason": "未取得匿名可播放的音频样本"}
+        return {"status": "unavailable", "reason": "未取得公开可播放的音频样本"}
     if not await asyncio.to_thread(authorize):
         raise PermissionError("Audio transcription authorization changed")
     key = os.getenv("FFA_BILI_ASR_KEY", "").strip()
@@ -63,4 +63,4 @@ async def transcribe_public_video(target, *, cid, duration, workspace, authorize
     return {"status": "partial", "source": asdict(reference), "cid": cid,
             "audio": {"status": "transcribed", "begin_seconds": 0, "covered_seconds": len(pcm) / 32_000,
                       "text": text, "engine": "deepseek_asr"},
-            "coverage": "匿名可播放视频的开头语音样本。转写未复核，不含画面、逐句时间戳或完整阅读结论。"}
+            "coverage": "公开可播放视频的开头语音样本。转写未复核，不含画面、逐句时间戳或完整阅读结论。"}

@@ -45,6 +45,7 @@ class WorkService:
         self.event = event
         self.progress_event = progress
         self.outbound_receipt_id = outbound_receipt_id
+        self.observed_files = set()
         self.progress_tasks = set()
         self.cancel_requests = {}
         self.store = WorkStore(path / "work.sqlite3")
@@ -373,6 +374,8 @@ class WorkService:
         task_id, cancelling = key
         try:
             await asyncio.sleep(max(0, deadline - time.time()))
+            if not cancelling and task_id in getattr(self, "observed_files", ()):
+                return
             if cancelling:
                 await self.progress_event(task_id, cancelling=True)
             else:

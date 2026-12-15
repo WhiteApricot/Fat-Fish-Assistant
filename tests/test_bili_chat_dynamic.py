@@ -22,6 +22,7 @@ class DynamicThreadTests(unittest.IsolatedAsyncioTestCase):
         self.result = {"source": self.source, "comment_target": self.target, "authentication": "anonymous",
                        "status": "sampled", "page": 1, "root": "55",
                        "items": [{"id": "56", "parent": "55", "text": "回复"}]}
+        self.read_target = bilibili_read.read_target
         self.read = self.enterContext(patch.object(bilibili_read, "read_target"))
         self.thread = self.enterContext(patch.object(bilibili_read, "read_target_thread"))
 
@@ -29,6 +30,64 @@ class DynamicThreadTests(unittest.IsolatedAsyncioTestCase):
         self.read.return_value = json.dumps(self.dynamic)
         self.thread.return_value = self.result
         return json.loads(await read_dynamic_thread(self.url + "?spm_id_from=123", root, allowed=allowed))
+
+    async def test_public_dynamic_verified_before_use_and_no_fallback_on_account_error(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import AsyncMock
+
+        with TemporaryDirectory() as root:
+            cli = Path(root, "bili.mjs")
+            cli.touch()
+            env = {"FFA_BILI_WHALE_CLI": str(cli), "FFA_BILI_WHALE_PROFILE_DIR": root, "FFA_BILI_BOT_UID": "42"}
+            item = {"id_str": "123", "visible": True, "type": "DYNAMIC_TYPE_WORD",
+                    "basic": {"in_audit": False, "is_only_fans": False},
+                    "modules": {"module_dynamic": {"desc": {"text": "body"}}}}
+            with patch.dict("os.environ", env), patch(
+                    "fat_fish.external_platform.bili_dynamic_detail.WhalePublicDynamicReader") as reader, patch(
+                    "fat_fish.external_platform.bili_read_access.read_access", return_value="authenticated") as access:
+                reader.return_value.read = AsyncMock()
+                reader.return_value.read_authenticated = AsyncMock(return_value={"code": 0, "data": {"item": item}})
+                result = json.loads(await self.read_target(self.url, public_only=True))
+                self.assertEqual((result["visibility"], result["transport_authentication"]), ("public", "verified_bot"))
+                item["basic"]["is_only_fans"] = True
+                result = json.loads(await self.read_target(self.url, public_only=True))
+                self.assertNotIn("text", result)
+                access.side_effect = ValueError()
+                result = json.loads(await self.read_target(self.url))
+                self.assertEqual(result["status"], "unavailable")
+                reader.return_value.read.assert_not_awaited()
+
+    async def test_public_reader_requires_visibility_without_anonymous_retry(self):
+        from unittest.mock import AsyncMock, Mock
+        from fat_fish.external_platform.bili_dynamic_detail import WhalePublicDynamicReader
+
+        reader = object.__new__(WhalePublicDynamicReader)
+        item = {"id_str": "123", "visible": True, "modules": {},
+                "basic": {"in_audit": False, "is_only_fans": False}}
+        reader.read_authenticated = AsyncMock(return_value={"code": 0, "data": {"item": item}})
+        reader._read_public_receipt = Mock(return_value={"anonymous": True})
+        with patch("fat_fish.external_platform.bili_read_access.read_access", return_value="authenticated"), patch.dict(
+                "os.environ", {"FFA_BILI_WHALE_PROFILE_DIR": "profile", "FFA_BILI_BOT_UID": "42"}):
+            self.assertEqual((await reader.read("123"))["transport_authentication"], "verified_bot")
+            item["basic"]["in_audit"] = True
+            with self.assertRaises(ValueError):
+                await reader.read("123")
+            reader._read_public_receipt.assert_not_called()
+            with self.assertRaises(ValueError):
+                await reader.read_text_detail("123")
+            reader._read_public_receipt.assert_not_called()
+
+    async def test_logged_in_thread_retains_reply_relationship_without_raw_ids(self):
+        from fat_fish.integrations.web_search import _bili_chat_evidence
+
+        self.result.update(transport_authentication="verified_bot", visibility="public")
+        self.result["items"].append({"id": "57", "parent": "56", "text": "补充"})
+        answer = await self.query()
+        self.assertEqual(answer["transport_authentication"], "verified_bot")
+        items = _bili_chat_evidence(answer, ())["thread"]["items"]
+        self.assertEqual([row["回复对象"] for row in items], ["原评论", "本页第1条回复"])
+        self.assertTrue(all("parent" not in row and "id" not in row for row in items))
 
     async def test_exact_root_rechecked_and_body_excluded(self):
         answer = await self.query()

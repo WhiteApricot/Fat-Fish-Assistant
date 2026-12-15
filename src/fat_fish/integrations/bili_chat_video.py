@@ -112,8 +112,8 @@ def _public_media(reference, kind, part, *, hotspots=False, expanded=False):
         argv.append(part["cid"])
     with tool_scratch("ffa-bili-chat-evidence-") as directory:
         run = bilibili_read._run_read_process(argv, cwd=directory,
-                                              env=bilibili_read.whale_public_tool_environment(directory))
-    if run.returncode == 5:
+                                              env=bilibili_read.video_read_environment(directory))
+    if run.returncode in (4, 5):
         raise bilibili_read.BiliTrafficPaused("Public video media restricted")
     if run.returncode or not 0 < len(run.stdout) <= (3_200_000 if kind == "danmaku" else 360_000):
         return None
@@ -200,13 +200,13 @@ def _read_throttled(result):
 
 def _public_video_document(document, reference):
     if not _matches_video(document, reference) or document.get("authentication") != "anonymous":
-        raise ValueError("Preloaded Bilibili video must match the anonymous source")
+        raise ValueError("Preloaded Bilibili video must match the public source")
     return dict(document)
 
 
 async def video_overview(target, *, account_reads, allowed=None, authorize=None, public=None,
                          extended=False) -> tuple[BiliEvidence, BiliEvidence]:
-    """Read the anonymous overview first and retain it separately from account-only evidence."""
+    """Read the public overview using the selected session and retain it separately from account-only evidence."""
     await _check_video_read(allowed, authorize)
     reference = bilibili_read.resolve(target)
     if reference is None or reference.kind != "video":
@@ -216,7 +216,7 @@ async def video_overview(target, *, account_reads, allowed=None, authorize=None,
                                                           read_subtitles=not extended))
         await _check_video_read(allowed, authorize)
         if not _matches_video(public, reference):
-            raise ValueError("Anonymous video overview identity changed")
+            raise ValueError("Public video overview identity changed")
     else:
         public = _public_video_document(public, reference)
     if extended and public.get("status") == "partial":
@@ -246,7 +246,7 @@ async def video_overview(target, *, account_reads, allowed=None, authorize=None,
 
 async def read_video_subtitle_part(reference, part, *, authorize, account_reads=False, include_incomplete=True,
                                    public_attempt=None, extended=False):
-    """Share one part's public-first subtitle lookup without promoting Bot samples to public evidence."""
+    """Share one part's public-scope subtitle lookup without promoting Bot samples to public evidence."""
     await _check_video_read(authorize=authorize)
     result = public_attempt
     if result is None:
@@ -319,7 +319,7 @@ async def _read_video_danmaku(reference, part, *, hotspots=False, expanded=False
 
 async def focused_video_read(target, fields, part_number, *, account_reads, allowed=None, cover_attachment=None,
                              authorize=None, preloaded=None, expanded=False):
-    """Read selected categories, optionally using separately verified anonymous metadata."""
+    """Read selected categories, optionally using separately verified public metadata."""
     async def check():
         await _check_video_read(allowed, authorize)
         return True

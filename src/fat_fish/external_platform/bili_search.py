@@ -11,8 +11,9 @@ import unicodedata
 from fat_fish.integrations.bilibili_read import (
     BiliTrafficPaused, MAX_PUBLIC_SUBTITLE_TOTAL_SECONDS, _check_bili_cooldown, _finish_blocking_read,
     _run_read_process, read_public_video, resolve,
-    whale_public_tool_environment, whale_tool_environment,
+    whale_tool_environment,
 )
+from fat_fish.external_platform.bili_read_access import VerificationError, discovery_environment, read_access
 from fat_fish.external_platform.tool_scratch import tool_scratch
 from fat_fish.memory.experience import contains_secret
 
@@ -85,14 +86,6 @@ def search_failure_message(error):
 
 def _search_unavailable(error="tool_unavailable"):
     return {"status": "unavailable", "error": error, "reason": _SEARCH_FAILURES[error]}
-_SEARCH_REQUEST = re.compile(
-    r"^(?:请|麻烦)?\s*(?:帮我|替我|给我)?\s*(?:在|去)?\s*(?:B\s*站|哔哩哔哩)"
-    r"\s*(?:搜索|搜一搜|搜一下|搜)\s*[:：]?\s*(.+)$", re.I)
-
-
-def natural_search_query(text):
-    match = _SEARCH_REQUEST.fullmatch(text.strip())
-    return match[1].strip() if match else None
 
 
 def format_search_result(result):
@@ -218,6 +211,12 @@ async def discover_videos(query, seen):
         return project_candidates(json.loads(result.stdout), 1)
 
     try:
+        if await _finish_blocking_read(read_access) == "anonymous":
+            # The personal feed requires authentication. Use only public search candidates.
+            result = await search_videos(query)
+            if result.get("items"):
+                result["items"] = [item for item in result["items"] if resolve(item["url"]).native_id not in seen]
+            return result
         result = await _finish_blocking_read(discover)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         result = None
@@ -252,16 +251,14 @@ async def search_videos(query, page=1):
 
     def search():
         cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
-        profile = Path(os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "")
-        account = os.getenv("FFA_BILI_BOT_UID", "")
-        if (cli.name != "bili.mjs" or not cli.is_absolute() or not cli.is_file()
-                or not profile.is_absolute() or not re.fullmatch(r"[1-9][0-9]{0,23}", account)):
+        if cli.name != "bili.mjs" or not cli.is_absolute() or not cli.is_file():
             return None
-        if not (profile / ".bili-ai" / "credentials.json").is_file():
-            return _search_unavailable("bot_auth")
         bridge = Path(__file__).with_name("bili_search.mjs")
-        run = _run_read_process(["node", str(bridge), str(cli.parent), account, str(page), query],
-                                cwd=cli.parent, env=whale_tool_environment(profile), timeout=SEARCH_TIMEOUT_SECONDS)
+        with tool_scratch("ffa-bili-search-") as folder:
+            env = discovery_environment(folder)
+            account = env.get("FFA_DISCOVERY_READER_UID", "anonymous")
+            run = _run_read_process(["node", str(bridge), str(cli.parent), account, str(page), query],
+                                    cwd=folder, env=env, timeout=SEARCH_TIMEOUT_SECONDS)
         if run.returncode or not 0 < len(run.stdout) < 65536:
             return None
         document = json.loads(run.stdout)
@@ -275,6 +272,10 @@ async def search_videos(query, page=1):
 
     try:
         result = await _finish_blocking_read(search)
+    except VerificationError as exc:
+        return _search_unavailable(exc.code)
+    except BiliTrafficPaused:
+        return _search_unavailable("rate_limited")
     except subprocess.TimeoutExpired:
         return _search_unavailable("tool_timeout")
     except (OSError, ValueError):
@@ -289,7 +290,7 @@ def _read_related(reference):
     bridge = Path(__file__).with_name("bili_related_videos.mjs")
     with tool_scratch("ffa-bili-related-") as folder:
         result = _run_read_process(["node", str(bridge), str(cli.parent), reference.native_id],
-                                   cwd=folder, env=whale_public_tool_environment(folder))
+                                   cwd=folder, env=discovery_environment(folder))
     if result.returncode or not 0 < len(result.stdout) <= 65_536:
         raise OSError("Related video candidates unavailable")
     document = json.loads(result.stdout)

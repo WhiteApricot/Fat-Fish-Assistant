@@ -1,6 +1,7 @@
 """Bounded attachment download and turn-scoped DeepSeek file references."""
 import asyncio
 from contextvars import ContextVar
+from dataclasses import dataclass
 import ipaddress
 from pathlib import Path, PureWindowsPath
 from urllib.parse import urljoin, urlparse
@@ -85,6 +86,12 @@ def decode_text(data):
     raise ValueError("Unknown text encoding")
 
 
+@dataclass(frozen=True)
+class VerifiedAttachment:
+    name: str
+    data: bytes
+
+
 async def upload_attachments(event, context, allowed):
     parts = event.get_extra("_ffa_document_parts", ())
     if not parts:
@@ -112,7 +119,17 @@ async def upload_attachments(event, context, allowed):
             raise PermissionError("Attachment access revoked")
         try:
             path = getattr(part, "file_", None)
-            if path and temp_root is not None:
+            if isinstance(part, VerifiedAttachment):
+                data = part.data
+                if not native_file and len(data) > text_remaining:
+                    from fat_fish.memory.experience import sensitive_information
+
+                    full = await asyncio.to_thread(decode_text, data)
+                    if sensitive_information(full):
+                        raise ValueError("Sensitive cached attachment")
+                    native_file = True
+                    limit = remaining
+            elif path and temp_root is not None:
                 data = await asyncio.to_thread(read_materialized, path, temp_root, limit)
             else:
                 data = await fetch_bytes(str(getattr(part, "url", "") or ""), limit)
@@ -141,13 +158,20 @@ async def upload_attachments(event, context, allowed):
             continue
         try:
             text = decode_text(data)
+            if isinstance(part, VerifiedAttachment):
+                from fat_fish.memory.experience import sensitive_information
+                if sensitive_information(text):
+                    raise ValueError("Sensitive cached attachment")
         except ValueError:
             failures += 1
             continue
         if not await asyncio.to_thread(allowed):
             raise PermissionError("Attachment access revoked")
         text_remaining -= len(data)
-        texts.append({"name": name, "text": text})
+        document = {"name": name, "text": text}
+        if isinstance(part, VerifiedAttachment):
+            document["读取范围"] = f"原件全文，共 {len(text)} 字符、{len(text.splitlines())} 行"
+        texts.append(document)
     if not (file_ids or texts):
         raise UnsupportedMedia("没能读取附件。请检查文件类型、大小、访问权限或稍后重试。")
     if failures:

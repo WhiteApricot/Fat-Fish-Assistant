@@ -218,11 +218,28 @@ def _public_html(reference):
         return response.read(1_500_001)
 
 
+def _session_html(reference):
+    cli = Path(os.environ["FFA_BILI_WHALE_CLI"])
+    profile = Path(os.environ["FFA_BILI_WHALE_PROFILE_DIR"])
+    bridge = Path(__file__).parent.parent / "external_platform" / "bili_public_page.mjs"
+    result = _run_read_process(["node", str(bridge), str(cli.parent), reference.kind, reference.native_id,
+                                os.environ["FFA_BILI_BOT_UID"]], cwd=cli.parent, env=whale_tool_environment(profile))
+    if result.returncode or not result.stdout or len(result.stdout) > 1_500_000:
+        raise ValueError("Unable to verify Bilibili page")
+    return result.stdout
+
+
 def read_article(reference):
-    html = _public_html(reference)
+    from fat_fish.external_platform.bili_read_access import read_access
+
+    authenticated = read_access() == "authenticated"
+    html = _session_html(reference) if authenticated else _public_html(reference)
     if len(html) > 1_500_000:
         return {"status": "unavailable", "reason": "专栏页面超过读取上限"}
-    return article_evidence(html.decode("utf-8", "replace"), reference)
+    result = article_evidence(html.decode("utf-8", "replace"), reference)
+    if result.get("body_text_available"):
+        result.update(transport_authentication="verified_bot" if authenticated else "anonymous", visibility="public")
+    return result
 
 
 class OpusState(HTMLParser):
@@ -378,6 +395,18 @@ def read_public_opus_detail(reference, receipt_links=False, *, receipt_images=Fa
 
 def read_public_opus(reference):
     return _opus_evidence(reference, read_public_opus_detail(reference))
+
+
+def public_dynamic_access(item):
+    """A successful Bot read alone does not prove that other readers have access."""
+    if not isinstance(item, dict):
+        return False
+    basic = item.get("basic")
+    return (isinstance(basic, dict) and isinstance(item.get("modules"), dict)
+            and item.get("visible") is True and basic.get("is_only_fans") is False
+            and basic.get("in_audit") is False and not basic.get("is_private")
+            and not item.get("is_private") and not item.get("is_preview")
+            and not item["modules"].get("module_tag"))
 
 
 def dynamic_evidence(reference, response):
@@ -723,19 +752,31 @@ def _video_tool_context(reference, cli):
     return (tool, home, uid), None
 
 
+def _transport_proof(evidence, document, env):
+    if evidence is None:
+        return None
+    if "FFA_VIDEO_READER_UID" in env and document.get("transport_authentication") != "verified_bot":
+        raise ValueError("Bilibili session proof unavailable")
+    return {**evidence, "visibility": "public",
+            "transport_authentication": "verified_bot" if "FFA_VIDEO_READER_UID" in env else "anonymous"}
+
+
 async def read_public_comments(reference, tool, target, *, expanded=False):
 
     def read_page():
         bridge = Path(__file__).parent.parent / "external_platform" / "bili_dynamic_comments.mjs"
         with tool_scratch("ffa-bili-dynamic-comments-") as home:
+            env = video_read_environment(home)
             result = _run_read_process(["node", str(bridge), str(tool.parent), reference.native_id,
                                         target["oid"], str(target["type"]), *(["20"] if expanded else [])],
-                                       cwd=home, env=whale_public_tool_environment(home))
+                                       cwd=home, env=env)
         if result.returncode == 5:
             raise BiliTrafficPaused("Public comments restricted")
         if result.returncode or len(result.stdout) > 64000:
             return None
-        return project_comment_page(json.loads(result.stdout), reference, target["oid"], page=1, sort="hot")
+        document = json.loads(result.stdout)
+        evidence = project_comment_page(document, reference, target["oid"], page=1, sort="hot")
+        return _transport_proof(evidence, document, env)
 
     try:
         evidence = await _finish_blocking_read(read_page)
@@ -784,12 +825,14 @@ async def read_target_thread(target, aid, root, *, page, comment_type=1):
             return None
         bridge = Path(__file__).parent.parent / "external_platform" / "bili_thread_page.mjs"
         with tool_scratch("ffa-bili-thread-") as home:
+            env = video_read_environment(home)
             result = _run_read_process(["node", str(bridge), str(cli.parent), aid, reference.native_id,
-                                        root, str(page), str(comment_type)], cwd=home,
-                                       env=whale_public_tool_environment(home))
+                                        root, str(page), str(comment_type)], cwd=home, env=env)
         if result.returncode or len(result.stdout) > 256000:
             return None
-        return project_thread_page(json.loads(result.stdout), aid, root, page, comment_type=comment_type)
+        document = json.loads(result.stdout)
+        evidence = project_thread_page(document, aid, root, page, comment_type=comment_type)
+        return _transport_proof(evidence, document, env)
 
     try:
         result = await _finish_blocking_read(read_page)
@@ -798,7 +841,7 @@ async def read_target_thread(target, aid, root, *, page, comment_type=1):
     if result:
         result["collected_at"] = evidence_collection_time()
     return {"source": asdict(reference), "comment_target": {"oid": aid, "type": comment_type},
-            **(result or {"status": "unavailable", "reason": "无法取得与目标内容和根评论匹配的匿名楼中楼证据"})}
+            **(result or {"status": "unavailable", "reason": "无法取得与目标内容和根评论匹配的公开楼中楼证据"})}
 
 
 def project_thread_page(document, aid, root, page, *, comment_type=1):
@@ -1149,11 +1192,21 @@ def project_public_video_reading(reference, metadata, payload, *, extended=False
                         "完成首分 P 公开字幕阅读。未核验画面、音频、评论或弹幕。"}
 
 
+def video_read_environment(scratch):
+    """Public visibility is independent of which session transports the request."""
+    from fat_fish.external_platform.bili_read_access import read_access
+
+    if read_access() == "anonymous":
+        return whale_public_tool_environment(scratch)
+    home = Path(os.environ["FFA_BILI_WHALE_PROFILE_DIR"])
+    return {**whale_tool_environment(home), "FFA_VIDEO_READER_UID": os.environ["FFA_BILI_BOT_UID"]}
+
+
 def _read_public_video_track(cli, reference, part, *options):
     bridge = Path(__file__).parent.parent / "external_platform" / "bili_public_video_subtitles.mjs"
     with tool_scratch("ffa-bili-public-subtitles-") as scratch:
         return _run_read_process(["node", str(bridge), str(cli.parent), reference.native_id, part["cid"], *options],
-                                 cwd=scratch, env=whale_public_tool_environment(scratch))
+                                 cwd=scratch, env=video_read_environment(scratch))
 
 
 def read_public_video_part(reference, part, *, include_incomplete=False, extended=False):
@@ -1172,7 +1225,17 @@ def read_public_video_part(reference, part, *, include_incomplete=False, extende
         if result.returncode or not 0 < len(result.stdout) <= (2_100_000 if extended else 150_000):
             return {"subtitle_read": "unavailable"}
         payload = json.loads(result.stdout)
+        if isinstance(payload, dict) and payload.get("transport_authentication") == "verified_bot":
+            from .bili_chat_card import redact_track
+
+            rows = payload.get("body")
+            if (not isinstance(rows, list) or len(rows) > (6000 if extended else 400)
+                    or any(not isinstance(row, dict) or not isinstance(row.get("content"), str) for row in rows)
+                    or not redact_track(rows)):
+                return {"subtitle_read": "incomplete", "transport_authentication": "verified_bot"}
         projected = project_public_video_reading(reference, {"parts": [part]}, payload, extended=extended)
+        if isinstance(payload, dict) and payload.get("transport_authentication") == "verified_bot":
+            projected.update(transport_authentication="verified_bot", visibility="public")
         if include_incomplete and projected["subtitle_read"] == "incomplete":
             sampled = project_subtitle_track(payload, payload["language"], extended=extended)
             if (sampled and any(cue["text"].strip() for cue in sampled["sample"])
@@ -1201,7 +1264,7 @@ def _read_public_video_metadata(native_id):
     bridge = Path(__file__).parent.parent / "external_platform" / "bili_public_video_metadata.mjs"
     with tool_scratch("ffa-bili-public-video-") as scratch:
         result = _run_read_process(["node", str(bridge), str(cli.parent), native_id],
-                                   cwd=scratch, env=whale_public_tool_environment(scratch))
+                                   cwd=scratch, env=video_read_environment(scratch))
     if result.returncode == 4:
         return None, "rate_limited"
     if result.returncode or not 0 < len(result.stdout) <= 400_000:
@@ -1210,7 +1273,7 @@ def _read_public_video_metadata(native_id):
 
 
 async def canonical_video_reference(reference):
-    """Resolve an av alias only after an anonymous response binds it to the BV."""
+    """Resolve an av alias only after a public response binds it to the BV."""
     if reference.kind != "video" or not reference.native_id.startswith("av"):
         return reference
     aid = int(reference.native_id[2:])
@@ -1242,11 +1305,11 @@ def read_public_video(reference, read_subtitles=False, *, subtitle_catalog=False
         return _video_failure("read_unavailable")
     metadata = video_metadata(reference, document, None)
     if metadata is None:
-        return {"status": "unavailable", "reason": "匿名视频与请求标识不匹配"}
+        return {"status": "unavailable", "reason": "公开视频与请求标识不匹配"}
     video = document["data"]
     part_count = video.get("part_count")
     if type(part_count) is not int or len(metadata["parts"]) != min(part_count, 100):
-        return {"status": "unavailable", "reason": "匿名视频分 P 元数据不完整"}
+        return {"status": "unavailable", "reason": "公开视频分 P 元数据不完整"}
     metadata["part_count"] = part_count
     description = video.get("desc")
     evidence = {"status": "partial", "authentication": "anonymous", "metadata": metadata,
@@ -1254,6 +1317,9 @@ def read_public_video(reference, read_subtitles=False, *, subtitle_catalog=False
                 "description": _SENSITIVE_URL.sub("[已隐藏授权链接]", description[:5000])
                 if isinstance(description, str) else "",
                 "coverage": "仅核实公开视频元数据和简介，未读取字幕、视频画面、音频或互动区。"}
+    # "authentication" is the historical public-evidence scope, not the transport.
+    if document.get("transport_authentication") == "verified_bot":
+        evidence.update(transport_authentication="verified_bot", visibility="public")
     if not (read_subtitles or subtitle_catalog):
         return evidence
     parts = metadata["parts"]
@@ -1314,42 +1380,50 @@ async def read(reference, *, include_comments=False, owner_dynamic=False, public
                 result = {"status": "unavailable", "reason": "B 站动态读取尚未就绪，请检查肥鱼助手的 Bilibili 设置。"}
             else:
                 reader = WhalePublicDynamicReader(cli.parent)
-                detail = await reader.read(reference.native_id)
+                from fat_fish.external_platform.bili_read_access import read_access
+
+                logged_in = await _finish_blocking_read(read_access) == "authenticated"
+                if logged_in:
+                    detail = await reader.read_authenticated(reference.native_id,
+                                                             profile=os.environ["FFA_BILI_WHALE_PROFILE_DIR"],
+                                                             account=os.environ["FFA_BILI_BOT_UID"])
+                else:
+                    detail = await reader.read(reference.native_id)
                 result = dynamic_evidence(reference, detail)
                 public_comment_target = result.get("metadata", {}).get("comment_target")
-                if result["status"] == "partial" and (result.get("body_field") != "desc.text" or result.get("truncated")):
+                if logged_in and result["status"] in {"complete", "partial"}:
+                    item = detail["data"]["item"]
+                    public = public_dynamic_access(item)
+                    if not public:
+                        public_comment_target = None
+                        if not owner_dynamic:
+                            result = {"status": "unavailable", "reason": "无法核验动态公开范围"}
+                        else:
+                            result.update(authentication="verified_bot", status="partial", visibility="restricted",
+                                          coverage="仅限主人私聊，不可用于公开摘要或共享记忆。")
+                if result["status"] == "partial" and result.get("visibility") != "restricted" and (
+                        result.get("body_field") != "desc.text" or result.get("truncated")):
                     try:
-                        page = await _finish_blocking_read(read_public_opus, reference)
+                        if logged_in:
+                            html = await _finish_blocking_read(_session_html, reference)
+                            page = public_opus_evidence(reference, html.decode("utf-8", "strict"))
+                        else:
+                            page = await _finish_blocking_read(read_public_opus, reference)
                     except (OSError, ValueError, subprocess.TimeoutExpired):
                         page = None
                     if page is not None:
-                        # The anonymous API is authoritative for the comment coordinates.
                         author_id = result["metadata"]["author_id"]
-                        if not author_id or author_id != page["metadata"]["author_id"]:
+                        same_author = bool(author_id and author_id == page["metadata"]["author_id"])
+                        if not same_author:
                             public_comment_target = None
-                        page["metadata"]["comment_target"] = public_comment_target
-                        result = page
-                account, profile = os.getenv("FFA_BILI_BOT_UID"), os.getenv("FFA_BILI_WHALE_PROFILE_DIR")
-                if (owner_dynamic and account and profile and result["status"] == "partial"
-                        and (result.get("body_field") != "desc.text" or result.get("truncated"))):
-                    try:
-                        authenticated = dynamic_evidence(reference, await reader.read_authenticated(
-                            reference.native_id, profile=profile, account=account))
-                    except (OSError, ValueError, subprocess.TimeoutExpired):
-                        authenticated = {"status": "unavailable"}
-                    public_author = result.get("metadata", {}).get("author_id")
-                    account_author = authenticated.get("metadata", {}).get("author_id")
-                    if (authenticated.get("body_field") == "desc.text"
-                            and (not public_author or not account_author or account_author == public_author)):
-                        result = {**authenticated, "authentication": "verified_bot",
-                                  "status": authenticated["status"] if account_author else "partial",
-                                  "authenticated_read_status": "body_available",
-                                  "coverage": "已核验 Bot 登录。此正文仅限主人私聊，公共可见性与媒体仍未核验。"}
-                    else:
-                        result["authenticated_read_status"] = (
-                            "body_missing" if authenticated["status"] == "partial" else "unavailable"
-                        )
+                        if not logged_in or same_author:
+                            page["metadata"]["comment_target"] = public_comment_target
+                            result = page
                 if result["status"] in {"partial", "complete"}:
+                    result.setdefault("visibility", "public")
+                    result["transport_authentication"] = "verified_bot" if logged_in else "anonymous"
+                    if logged_in:
+                        result["coverage"] = result["coverage"].replace("匿名详情", "登录核验详情")
                     result["collected_at"] = evidence_collection_time()
                 if include_comments and result["status"] in {"partial", "complete"}:
                     result["comments"] = (await read_public_comments(reference, cli, public_comment_target)

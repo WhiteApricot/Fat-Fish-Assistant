@@ -133,6 +133,7 @@ class PlatformGateway:
         self._external_dm = external_dm
         self._room_signatures = {}
         self._command_receipts = OrderedDict()
+        self._sent_work_files = OrderedDict()
         self._reminder_undo = OrderedDict()
         self._last_operation = OrderedDict()
         self.chat_turns = ChatTurns()
@@ -224,7 +225,20 @@ class PlatformGateway:
                  if item.filename or not text]
         if names:
             excerpt = message.excerpt if isinstance(message, WorkFileReply) else ""
-            detail = "、".join(names[:8]) + (f"\n附件文本片段（仅供引用）：{excerpt}" if excerpt else "")
+            if isinstance(message, WorkFileReply) and room.kind is ChatKind.PRIVATE:
+                for item in message.media:
+                    if item.kind != "file" or not item.reference:
+                        continue
+                    task = Path(item.reference).name.split(".")[0]
+                    if re.fullmatch(r"[a-f0-9-]{36}", task):
+                        self._sent_work_files.setdefault(key, deque(maxlen=3)).append((time.monotonic(), task))
+                        self._sent_work_files.move_to_end(key)
+                        if len(self._sent_work_files) > 128:
+                            self._sent_work_files.popitem(last=False)
+            scope = message.file_scope if isinstance(message, WorkFileReply) else ""
+            if not scope or len(excerpt) > 1200:
+                scope = "仅保留文本片段"
+            detail = "、".join(names[:8]) + (f"\n附件文本（{scope}，仅供引用）：{excerpt[:1200]}" if excerpt else "")
             self._append_program_receipt(key, "发出的文件", detail)
 
     def _record_work_inbound_file(self, principal, room, name, excerpt=""):
@@ -828,7 +842,8 @@ class PlatformGateway:
             return None
         return await asyncio.to_thread(runtime.identities.authorization_revision)
 
-    async def _work_chat_observation(self, runtime, task_id, message, allowed, *, project=False):
+    async def _work_chat_observation(self, runtime, task_id, message, allowed, *, project=False,
+                                     direct_file=False, event=None):
         from fat_fish.work.delivery import resolve
         from fat_fish.work.protocol import TERMINAL
 
@@ -836,7 +851,7 @@ class PlatformGateway:
         if service is None or not task_id or message.conversation.kind is not ChatKind.PRIVATE:
             return None
         deadline = time.monotonic() + (3 if project else 13)
-        action = "project.lookup" if project else "screen.capture"
+        action = "file.get" if direct_file else "project.lookup" if project else "screen.capture"
         while time.monotonic() < deadline and await asyncio.to_thread(allowed):
             row = await asyncio.to_thread(service.store.get, task_id)
             if (row is None or row["action"] != action or row["role"] != "owner"
@@ -846,15 +861,32 @@ class PlatformGateway:
                 return None
             if project:
                 try:
+                    if direct_file or json.loads(row["params"]).get("operation") == "get":
+                        from fat_fish.work.file_observation import observe_file
+
+                        async def progress():
+                            if event is None or not await asyncio.to_thread(allowed):
+                                return
+                            if event.get_extra("_ffa_daily_natural"):
+                                text = management_reply(None, notes=event.get_extra("_ffa_persona_notes", ""),
+                                                        previous_notes="", fallback="我还在取件，等平台确认后就告诉你。")
+                            else:
+                                text = system_text(f"电脑任务 {task_id[:8]} 正在取件或等待平台确认。")
+                            result = event.plain_result(text)
+                            event.set_extra("_ffa_file_progress", result)
+                            try:
+                                await event.send(result)
+                            except (OSError, NotSubmitted):
+                                logger.info("File progress delivery unavailable")
+                            finally:
+                                event.set_extra("_ffa_file_progress", None)
+
+                        return await observe_file(service, runtime, row, message, allowed,
+                                                  self._work_project_evidence, progress)
                     evidence = await asyncio.to_thread(self._work_project_evidence, service, runtime, row, message)
                 except (PermissionError, OSError, ValueError):
                     return None
                 if evidence is not None:
-                    if evidence.get("file_delivery") == "pending" and (remaining := deadline - time.monotonic()) > 0:
-                        await asyncio.sleep(min(remaining, 0.25))
-                        evidence["file_delivery"] = await asyncio.to_thread(
-                            self._work_project_delivery_state, runtime, message, row,
-                        )
                     return evidence if await asyncio.to_thread(allowed) else None
                 await asyncio.sleep(0.15)
                 continue
@@ -882,20 +914,10 @@ class PlatformGateway:
         return None
 
     @staticmethod
-    def _work_project_delivery_state(runtime, message, row):
-        from fat_fish.work.delivery import ACCEPTED_DELIVERY
-
-        key = hashlib.sha256(f"work:{row['id']}:{row['seq']}:True".encode()).hexdigest()
-        state = runtime.outbound_state(message.conversation, key)
-        if state in ACCEPTED_DELIVERY:
-            return "submitted"
-        return "rejected" if state == "rejected" else "pending"
-
-    @staticmethod
     def _work_project_evidence(service, runtime, row, message):
         from fat_fish.work.approvals import pending_request, preview_operation
         from fat_fish.work.artifacts import ARTIFACT_RETENTION_SECONDS
-        from fat_fish.work.context import artifact_excerpt
+        from fat_fish.work.context import artifact_evidence
         from fat_fish.work.delivery import resolve
         from fat_fish.work.presentation import evidence_text, failure_text, relative_name
         from fat_fish.work.protocol import TERMINAL, uuid_text
@@ -903,7 +925,8 @@ class PlatformGateway:
         resolve(runtime, row)
         state, task = row["state"], row["id"]
         params = json.loads(row["params"])
-        evidence = {"type": "project", "state": state, "operation": params["operation"], "task_id": task[:8]}
+        operation = "get" if row["action"] == "file.get" else params["operation"]
+        evidence = {"type": "project", "state": state, "operation": operation, "task_id": task[:8]}
         if state in {"waiting_approval", "waiting_input"}:
             request = pending_request(row)
             if request is None:
@@ -915,12 +938,12 @@ class PlatformGateway:
         if state not in TERMINAL | {"rejected", "outcome_unknown"}:
             return None
         if state != "succeeded":
-            evidence["reason"] = failure_text("project.lookup", state, row["code"])
+            evidence["reason"] = failure_text(row["action"], state, row["code"])
             return evidence
         result = json.loads(row["result"] or "null")
         if not isinstance(result, dict):
             return evidence
-        if params["operation"] == "remember":
+        if operation == "remember":
             if alias := evidence_text(params.get("query"), limit=80):
                 evidence["project_alias"] = alias
             return evidence
@@ -937,14 +960,13 @@ class PlatformGateway:
                     or not path.is_file() or path.stat().st_size != stored["size"]):
                 return None
             evidence["filename"] = filename
-            evidence["file_delivery"] = PlatformGateway._work_project_delivery_state(runtime, message, row)
+            from fat_fish.work.file_observation import delivery_state
+            evidence["file_delivery"] = delivery_state(runtime, message.conversation, row)
             if stored["size"] <= 8 * 1024 * 1024:
                 with path.open("rb") as stream:
                     if hashlib.file_digest(stream, "sha256").hexdigest() != stored["sha256"]:
                         return None
-                excerpt = evidence_text(artifact_excerpt(result, stored), limit=400)
-                if excerpt:
-                    evidence["file_excerpt"] = excerpt
+                evidence.update(artifact_evidence(result, stored))
         elif isinstance(result.get("items"), list):
             evidence["matches"] = [name for item in result["items"][:8]
                                    if isinstance(item, dict) and (name := relative_name(item.get("path")))]
@@ -1050,6 +1072,7 @@ class PlatformGateway:
         if manager is None or not event.get_extra("_ffa_platform_authorize")():
             return "当前无法开启新对话。"
         await manager.new_conversation(event.unified_msg_origin)
+        self._sent_work_files.pop((admission.principal_id, message.conversation.storage_key), None)
         return "已开启新对话。"
 
     async def _history_command(self, runtime, message, admission, words, event):
@@ -1362,9 +1385,11 @@ class PlatformGateway:
                     event.set_extra("_ffa_work_requested_excerpt", True)
                 event.set_extra("_ffa_persona_changed", command_event.get_extra("_ffa_persona_changed", False))
                 if isinstance(reply, DeferredWorkReceipt):
-                    if reply.result_hint in {"screen_description", "project_result"}:
-                        evidence = await self._work_chat_observation(runtime, reply.task_id, message, allowed,
-                                                                     project=reply.result_hint == "project_result")
+                    direct_file = reply.action == "file.get" and hasattr(self._work_service, "store")
+                    if direct_file or reply.result_hint in {"screen_description", "project_result"}:
+                        evidence = await self._work_chat_observation(
+                            runtime, reply.task_id, message, allowed, event=event, direct_file=direct_file,
+                            project=direct_file or reply.result_hint == "project_result")
                         event.set_extra("_ffa_work_chat_evidence", evidence)
                     return reply
                 if isinstance(reply, WorkClarification) and not command_event.replies:
@@ -1395,22 +1420,22 @@ class PlatformGateway:
                     if evidence["state"] in {"waiting_approval", "waiting_input"}:
                         fallback = ("已经找到需要确认的项目或文件，按刚才那条提示回复就好。"
                                     if evidence["prompt_submitted"] else "已经找到候选，接下来会发确认提示。")
-                    elif filename := evidence.get("filename"):
-                        fallback = {
-                            "submitted": f"「{filename}」已提交发送。",
-                            "rejected": f"已经找到「{filename}」，但平台拒绝了这次文件发送。",
-                            "pending": f"已经找到「{filename}」，文件的发送状态稍后确认。",
-                        }[evidence["file_delivery"]]
+                    elif evidence.get("file_delivery"):
+                        from fat_fish.work.file_observation import status_text
+                        fallback = status_text(evidence)
                         if event.get_extra("_ffa_work_requested_excerpt"):
                             excerpt = evidence.get("file_excerpt")
-                            fallback += (" 文件片段：" + excerpt) if excerpt else " 目前没有可核对的文件正文。"
+                            if excerpt:
+                                fallback += " " + evidence["file_scope"] + "。\n" + excerpt
+                            else:
+                                fallback += " 目前没有可核对的文件正文。"
                     elif evidence["state"] == "succeeded" and evidence["operation"] == "remember":
                         alias = evidence.get("project_alias")
                         fallback = f"已记住项目「{alias}」。" if alias else "已记住这个项目。"
                     elif evidence["state"] == "succeeded":
                         fallback = "项目查询已完成，结果见系统回执。"
                     else:
-                        fallback = "这次项目任务没有完成，原因见系统回执。"
+                        fallback = "这次电脑任务没有完成。" + evidence.get("reason", "")
                 elif evidence is not None:
                     if evidence["state"] != "succeeded":
                         fallback = "这次没有拿到截图内容。"
@@ -2863,7 +2888,8 @@ class PlatformGateway:
             nonlocal sequence, final_attempted
             if event.get_extra("_ffa_unverified_native_reply"):
                 return None
-            progress = getattr(result, "type", None) == WEB_PROGRESS_TYPE
+            progress = (getattr(result, "type", None) == WEB_PROGRESS_TYPE
+                        or result is event.get_extra("_ffa_file_progress") and result is not None)
             receipt = result is event.get_extra("_ffa_management_receipt_result")
             persona = persona_result is not None and result is persona_result
             if ((event.get_extra("_ffa_persona_denied") and not (receipt or persona))
@@ -3271,6 +3297,12 @@ class PlatformGateway:
                 event.set_extra("_ffa_enqueue_bili_chat_media", lambda evidence, mode, verify, **options:
                     self._enqueue_bili_chat_media(runtime, message, admission.principal_id, evidence, mode, verify, **options))
             try:
+                if private and admission.role == Role.OWNER:
+                    from fat_fish.work.file_followup import prepare as prepare_file_followup
+
+                    await prepare_file_followup(self, runtime, event, message, admission, allowed)
+                    if notice := event.get_extra("_ffa_work_read_notice"):
+                        raise UnsupportedMedia(notice)
                 await upload_attachments(event, self.context, allowed)
             except UnsupportedMedia as exc:
                 event.stop_event()
@@ -3341,8 +3373,11 @@ class PlatformGateway:
                         question=event.get_extra("_ffa_management_early_question"),
                     )
                 observation = event.get_extra("_ffa_work_chat_evidence")
+                if observation and (observation.get("file_delivery") in {"pending", "rejected", "unknown", "failed", "missing"}
+                                    or observation.get("operation") == "get" and observation.get("reason")):
+                    persona_text = None
                 if (observation and observation.get("type") == "project" and isinstance(persona_text, str)
-                        and re.search(r"\b(?:file_submitted|file_delivery|file_excerpt|prompt_submitted)\b", persona_text)):
+                        and re.search(r"\b(?:file_submitted|file_delivery|file_excerpt|file_complete|file_scope|file_chars|file_lines|file_bytes|prompt_submitted)\b", persona_text)):
                     persona_text = None
                 if preview:
                     persona_text = None
@@ -3355,7 +3390,8 @@ class PlatformGateway:
                     persona_text, notes=notes, previous_notes=event.get_extra("_ffa_persona_notes", ""),
                     fallback=work_fallback,
                 )
-                if preview or event.get_extra("_ffa_management_early_question"):
+                if (preview or event.get_extra("_ffa_management_early_question")
+                        or observation and observation.get("file_delivery") and not persona_text):
                     segments = [reply]
                 else:
                     segments = daily_reply_segments(reply) if daily_natural else reply_segments(reply)

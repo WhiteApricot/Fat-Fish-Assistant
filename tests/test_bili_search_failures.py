@@ -113,9 +113,13 @@ export async function apiGet(url, headers, options) {
                 "FFA_BILI_BOT_UID": "42",
             }):
                 current.write_text(json.dumps({"nav": auth, "search": results}), encoding="utf-8")
+                # Each synthetic case represents a separate account/session.
+                (root / ".bili-ai/credentials.json").write_text(expected or "ok")
                 calls.write_text("", encoding="utf-8")
-                response = await search_videos("fixture", 2)
+                with patch("fat_fish.external_platform.bili_read_access._cached", None):
+                    response = await search_videos("fixture", 2)
                 self.assertEqual(response.get("error"), expected)
                 self.assertEqual(response["status"], "unavailable" if expected else "empty_page")
                 self.assertNotIn("private", repr(response))
-                self.assertEqual(calls.read_text(encoding="utf-8").split(), ["nav", "search"] if searched else ["nav"])
+                routes = ["nav", "nav", "search"] if searched else ["nav", "nav"] if expected == "bot_auth" else ["nav"]
+                self.assertEqual(calls.read_text(encoding="utf-8").split(), routes)

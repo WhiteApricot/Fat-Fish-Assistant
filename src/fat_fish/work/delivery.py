@@ -15,7 +15,7 @@ from fat_fish.persona.persona_reply import daily_reply_segments, reply_segments
 
 from .artifacts import ARTIFACT_RETENTION_SECONDS
 from .commands import describe, system_text
-from .context import WorkFileReply, WorkGroupPopup, WorkGroupScreenshot, public_agent_artifact, task_reply, artifact_excerpt, inline_agent_report
+from .context import WorkFileReply, WorkGroupPopup, WorkGroupScreenshot, public_agent_artifact, task_reply, artifact_evidence, artifact_excerpt, inline_agent_report
 from .effects import interactive_popup, popup_selection
 from .presentation import agent_receipt_text, edit_summary_text, evidence_text, failure_text
 from .security import TRUSTED_GROUP, Requester, authorize, authorize_artifact_retry, verify_group_member
@@ -150,6 +150,7 @@ async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_
     primary = result.get("artifact") if isinstance(result, dict) else None
     artifact = public_agent_artifact(result) if agent and not retry else primary
     media = ()
+    file_scope = ""
     excerpt = ""
     artifact_id = artifact.get("artifact_id") if isinstance(artifact, dict) else None
     stored = None
@@ -192,7 +193,9 @@ async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_
             return
         media = (Media(kind, stored["path"], stored["content_type"], stored["filename"]),)
         if kind == "file":
-            excerpt = await asyncio.to_thread(artifact_excerpt, result, stored)
+            info = await asyncio.to_thread(artifact_evidence, result, stored)
+            excerpt = info["file_excerpt"] if info else await asyncio.to_thread(artifact_excerpt, result, stored)
+            file_scope = info.get("file_scope", "")
     if retry and not media:
         return "这项任务没有可重新发送的产物。"
 
@@ -250,7 +253,7 @@ async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_
     if retry:
         reply = (Outgoing("", media) if screenshot else
                  WorkFileReply("" if agent or script_failure else system_text(describe(row, details=True)),
-                               media, excerpt=excerpt))
+                               media, excerpt=excerpt, file_scope=file_scope))
         await send(reply, f"work-fetch:{task_id}:{request_id}")
         return True
 
@@ -263,7 +266,7 @@ async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_
         # Private file uploads omit the caption. Keep both existing delivery keys across upgrades.
         await send(Outgoing(text), f"work:{receipt_id}:False", check=scope_live)
         if media:
-            await send(WorkFileReply("", media, excerpt=excerpt), previous_key)
+            await send(WorkFileReply("", media, excerpt=excerpt, file_scope=file_scope), previous_key)
         return
     if screenshot and media:
         if await asyncio.to_thread(outbound_state, previous_key) in PREVIOUS_DELIVERY:
@@ -336,7 +339,7 @@ async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_
         if media:
             inline = await asyncio.to_thread(inline_agent_report, artifact, stored)
             report = (replace(task_reply(row, actor, room, system_text(inline)), reply_to=None)
-                      if inline else WorkFileReply("", media, excerpt=excerpt))
+                      if inline else WorkFileReply("", media, excerpt=excerpt, file_scope=file_scope))
             await send(report, f"work-agent-report:{receipt_id}")
         return
     if (row["action"] == "project.lookup" and row["state"] == "succeeded" and not media
@@ -344,7 +347,7 @@ async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_
         # Keep the native message ID so a later request can refer to this exact list.
         await send(replace(task_reply(row, actor, room, text), reply_to=None), previous_key)
         return
-    await send(WorkFileReply(text, media, excerpt=excerpt), previous_key)
+    await send(WorkFileReply(text, media, excerpt=excerpt, file_scope=file_scope), previous_key)
 
 
 async def _agent_summary(row, result, edit_params, render_agent, room, requested_segments, scope_live, *, persona_only=False):

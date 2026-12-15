@@ -536,7 +536,7 @@ globalThis.fetch = async (address, options) => {
             cli.touch()
             secret = bot / ".bili-ai" / "credentials.json"
             secret.parent.mkdir(parents=True)
-            secret.write_text("fixture")
+            self.assertFalse(secret.exists())  # No credential file: anonymous access is permitted.
             settings = {"FFA_BILI_WHALE_CLI": str(cli), "FFA_BILI_WHALE_PROFILE_DIR": str(bot),
                         "FFA_BILI_PUBLIC_PROFILE_DIR": str(anonymous), "DEEPSEEK_API_KEY": "fixture"}
             result = SimpleNamespace(returncode=0, stdout=json.dumps({"code": 0, "data": video}))
@@ -913,11 +913,8 @@ globalThis.fetch = async (address, options) => {
         self.assertEqual(empty["observed_sample"], {"start_seconds": None, "end_seconds": None, "count": 0})
 
     def test_native_bilibili_search_is_explicit_and_candidate_links_remain_complete(self):
-        from fat_fish.external_platform.bili_search import format_search_result, natural_search_query
+        from fat_fish.external_platform.bili_search import format_search_result
 
-        self.assertEqual(natural_search_query("帮我在 B 站搜一下 DeepSeek Harness"), "DeepSeek Harness")
-        self.assertIsNone(natural_search_query("你觉得 B 站搜索好不好用？"))
-        self.assertIsNone(natural_search_query("帮我读这个 B 站视频"))
         target = "https://www.bilibili.com/video/BV1i24P6rEmt"
         report = format_search_result({"status": "candidates", "page": 2, "items": [
             {"title": "第一条\n说明 https://untrusted.example/test", "url": target + "/", "duration": "2:10"},

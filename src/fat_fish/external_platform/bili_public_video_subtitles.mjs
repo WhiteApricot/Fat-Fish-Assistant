@@ -1,5 +1,6 @@
-// Read one track an anonymous viewer can obtain from the fixed BiliWhale client.
+// Read one track a public viewer can obtain from the fixed BiliWhale client.
 import path from 'node:path'
+import { videoAccess, checkedView, verifyPublicPart } from './bili_video_access.mjs'
 import { pathToFileURL } from 'node:url'
 
 const [, , tools, bvid, cid, mode, durationValue] = process.argv
@@ -17,15 +18,18 @@ const blockedCode = code => [-412, -352, -799, -509, -10403, -403, -105, 12015].
 const base = 'https://api.bilibili.com'
 const navUrl = base + '/x/web-interface/nav'
 let playerUrl, trackUrl, restricted = false
+let access
+try { access = await videoAccess(tools) } catch { process.exit(4) }
 const fetch = globalThis.fetch
 globalThis.fetch = async (address, options = {}) => {
   const url = new URL(address)
   const headers = new Headers(options.headers)
-  if (![navUrl, playerUrl, trackUrl].includes(url.href) ||
+  if ((![navUrl, playerUrl, trackUrl].includes(url.href) && !(access && checkedView(url, bvid))) ||
       (options.method ?? 'GET').toUpperCase() !== 'GET' ||
       headers.has('cookie') || headers.has('authorization') || headers.has('proxy-authorization')) {
     throw new Error('Anonymous subtitle scope changed')
   }
+  if (access) options = access.request(url, options)
   const response = await fetch(url.href, { ...options, redirect: 'error', credentials: 'omit' })
   if ([401, 403, 412, 429].includes(response.status)) restricted = true
   return response
@@ -35,10 +39,17 @@ try {
   const lib = name => pathToFileURL(path.join(tools, 'lib', name)).href
   const { apiGet, signWbi } = await import(lib('bili-api.mjs'))
   const { guardedFetch } = await import(lib('traffic.mjs'))
-  const nav = await apiGet(navUrl, {}, { noCache: true })
-  if (restricted || blockedCode(nav?.code) || nav?.data?.isLogin === true) process.exit(4)
-  if (![0, -101].includes(nav.code) || nav.data?.isLogin !== false || !nav.data.wbi_img) process.exit(3)
-  playerUrl = base + '/x/player/wbi/v2?' + signWbi({ bvid, cid }, nav.data.wbi_img)
+  let keys = access?.wbi
+  if (access) {
+    await verifyPublicPart(apiGet, bvid, cid)
+  } else {
+    const nav = await apiGet(navUrl, {}, { noCache: true })
+    if (restricted || blockedCode(nav?.code) || nav?.data?.isLogin === true) process.exit(4)
+    if (![0, -101].includes(nav.code) || nav.data?.isLogin !== false) process.exit(3)
+    keys = nav.data.wbi_img
+  }
+  if (!keys) process.exit(3)
+  playerUrl = base + '/x/player/wbi/v2?' + signWbi({ bvid, cid }, keys)
   const player = await apiGet(playerUrl, {}, { noCache: true })
   const tracks = player.data?.subtitle?.subtitles
   if (restricted || blockedCode(player?.code) || player?.code === -101) process.exit(4)
@@ -84,7 +95,7 @@ async function readTrack(tracks, guardedFetch) {
     if (!extended || (span >= duration * .7 && body[0].from <= duration * .2)) break
   }
   if (!best) process.exit(extended ? (overBudget ? 7 : 6) : 3)
-  process.stdout.write(JSON.stringify({ bvid, cid, language: best.language,
+  process.stdout.write(JSON.stringify({ ...access?.proof, bvid, cid, language: best.language,
     body: best.body.map(row => ({ from: row.from, to: row.to, content: row.content })) }))
 }
 

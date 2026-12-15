@@ -651,7 +651,7 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
             room = Conversation(address, "123", ChatKind.PRIVATE, actor.subject, "fixture")
             admission = Admission("owner", Role.OWNER, "all")
             current = admission
-            native = AsyncMock(return_value={"file_id": "fixture-acceptance"})
+            native = AsyncMock(return_value={"message_id": -57})
             context = SimpleNamespace(private_dir=None, platform_instance=lambda: SimpleNamespace(
                 get_client=lambda: SimpleNamespace(call_action=native)
             ))
@@ -699,9 +699,12 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsInstance(await fetch("fetch-1"), DeferredWorkReceipt)
                 self.assertIsInstance(await fetch("fetch-2"), DeferredWorkReceipt)
                 self.assertEqual(native.await_count, 3)
+                operation = hashlib.sha256(f"work:{task}:1:True".encode()).hexdigest()
+                self.assertEqual(runtime.outbound_receipt_id(room, operation), "-57")
                 for call in native.await_args_list:
-                    self.assertEqual(call.args, ("upload_private_file",))
-                    self.assertEqual(call.kwargs, {"user_id": 456, "file": path.as_uri(), "name": "report.txt"})
+                    self.assertEqual(call.args, ("send_private_msg",))
+                    self.assertEqual(call.kwargs, {"user_id": 456, "message": [
+                        {"type": "file", "data": {"file": path.as_uri(), "name": "report.txt"}}]})
                 with self.assertRaises(PermissionError):
                     await fetch("other-thread", task, conversation=Conversation(address, room.bot, room.kind,
                                                                           room.peer, "other"))

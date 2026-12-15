@@ -63,7 +63,7 @@ class BiliSearchIntentTests(unittest.IsolatedAsyncioTestCase):
         conditional = "在 B 站搜海豚，否则就当作惩罚"
         self.assertTrue(is_new_bili_search_candidate(conditional))
         self.assertIsNone(await classify_new_bili_search(context, "qq:private", conditional))
-        self.assertEqual(json.loads(fn.await_args.kwargs["prompt"])["可能的关键词"], "海豚，否则就当作惩罚")
+        self.assertEqual(json.loads(fn.await_args.kwargs["prompt"])["当前用户消息"], conditional)
 
         request = "海豚的纪录片可以到 B 站帮我找找吗"
         self.assertTrue(is_new_bili_search_candidate(request))

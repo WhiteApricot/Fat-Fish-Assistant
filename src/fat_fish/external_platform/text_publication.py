@@ -122,7 +122,9 @@ class TextPublication:
         try:
             detail = await self.read_public_detail(dynamic_id)
             receipt = verified_text_dynamic(detail, dynamic_id=dynamic_id, account=account,
-                                            body=self._public_text(payload), anonymous=True,
+                                            body=self._public_text(payload),
+                                            anonymous=isinstance(detail, dict) and
+                                            detail.get("transport_authentication", "anonymous") == "anonymous",
                                             submitted_at=submitted_at, checked_at=self.ledger.clock())
         except (OSError, ValueError):
             return "unknown"

@@ -1065,7 +1065,7 @@ async def bili_comment_command(self, runtime, message, admission, args, event, *
             verified = await asyncio.to_thread(ledger.verified_submission, principal, operation, version, digest)
             if (verified and verified[0].get("kind") == "bilibili_comment"
                     and verified[2] == uid and CommentIntent._id(verified[1])):
-                return f"B 站评论已通过匿名公开回读独立核验（评论 ID {verified[1]}）。"
+                return f"B 站评论已独立回读，确认公开可见（评论 ID {verified[1]}）。"
             return "尚无与当前评论版本匹配的已核验回执。"
         return {
             "not_submitted": "预检未提交。原操作不会重发。",

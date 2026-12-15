@@ -518,6 +518,22 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
         event.bot.call_action = AsyncMock(side_effect=[dict(raw, target_id=99), {"messages": []}])
         self.assertIsNone(await provider.verify_private_bot_quote(event, message))
 
+    async def test_file_quote_requires_a_native_private_bot_file(self):
+        from fat_fish.adapters.onebot_communication import OneBotCommunication
+
+        event = NativeEvent(platform="aiocqhttp", sender="32", parts=[Reply(id="-42", sender_id="900")])
+        message = convert(event)
+        provider = OneBotCommunication(message.conversation.provider, message.conversation.bot, None)
+        raw = {"message_id": -42, "message_type": "private", "target_id": 32,
+               "sender": {"user_id": 900}, "message": [{"type": "file", "data": {"name": "demo.txt"}}]}
+        event.bot.call_action = AsyncMock(return_value=raw)
+        self.assertTrue(await provider.verify_private_file_quote(event, message))
+        event.bot.call_action.assert_awaited_once_with("get_msg", message_id=-42)
+        for override in (dict(message_id=42), dict(sender={"user_id": 32}), dict(target_id=99),
+                         dict(message=[{"type": "text", "data": {"text": "demo.txt"}}])):
+            event.bot.call_action = AsyncMock(side_effect=[dict(raw, **override), {"messages": []}])
+            self.assertFalse(await provider.verify_private_file_quote(event, message))
+
     async def test_sent_file_is_in_the_serialized_followup(self):
         from astrbot.core.provider.entities import ProviderRequest
         from plugins.fat_fish_core.main import FatFishGuard

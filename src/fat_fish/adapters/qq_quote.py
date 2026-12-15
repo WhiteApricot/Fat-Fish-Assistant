@@ -102,6 +102,10 @@ async def resolve_quote_thread(event, reply, formatter=None, *, author_allowed=N
             if sensitive_information(raw_text):
                 return False
             if direct_only:
+                if (event.is_private_chat() and sender == str(event.get_self_id()) and len(chain) == 1
+                        and isinstance(chain[0], dict) and chain[0].get("type") == "file"
+                        and isinstance(chain[0].get("data"), dict)):
+                    event.set_extra("_ffa_verified_bot_file_id", ident)
                 if event.is_private_chat() and sender == str(event.get_self_id()) and raw_text and not images:
                     event.set_extra("_ffa_verified_bot_quote", (ident, quote_text_digest(raw_text)))
                 return False  # This probe does not publish quote context or fetch neighboring messages.

@@ -1,4 +1,4 @@
-"""Version-bound image dynamics with independent anonymous read-back."""
+"""Version-bound image dynamics with verified public read-back."""
 
 import asyncio
 import hashlib

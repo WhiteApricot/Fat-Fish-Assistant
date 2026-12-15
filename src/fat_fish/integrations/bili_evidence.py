@@ -32,6 +32,8 @@ class BiliEvidence(TypedDict, total=False):
     source: EvidenceSource
     status: str
     authentication: Literal["anonymous", "verified_bot"]
+    transport_authentication: Literal["anonymous", "verified_bot"]
+    visibility: Literal["public"]
     reading_mode: str
     coverage: str
     subtitle_read: str

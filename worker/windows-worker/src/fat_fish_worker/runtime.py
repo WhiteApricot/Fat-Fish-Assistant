@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from .artifacts import Artifacts, MAX_FILE, valid_id
 from . import device, effects, files, scripts
-from .document_text import delivery_excerpt
+from .document_text import delivery_evidence
 from .local_status import set_control_session
 from .policy import WorkError, authorize, positive_int, reparse
 from .store import Store, TERMINAL
@@ -314,7 +314,7 @@ class Runtime:
                 result = await self._run(ctx, output)
                 if action == "file.get" or action == "project.lookup" and ctx.params.get("operation") == "get":
                     if artifact := result.get("artifact"):
-                        result["file_excerpt"] = await self._thread(delivery_excerpt, self.artifacts, artifact)
+                        result.update(await self._thread(delivery_evidence, self.artifacts, artifact))
                 if not ctx.authorized():
                     if action in {"file.put", "workspace.apply"}:
                         raise WorkError("outcome_unknown")

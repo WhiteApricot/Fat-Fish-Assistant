@@ -1,6 +1,7 @@
-// Acquire only an anonymously playable, bounded progressive video for bounded media extraction.
+// Acquire only a publicly playable, bounded progressive video for bounded media extraction.
 import { createWriteStream } from 'node:fs'
 import path from 'node:path'
+import { videoAccess, publicVideo } from './bili_video_access.mjs'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { pathToFileURL } from 'node:url'
@@ -61,6 +62,8 @@ function redirectDiagnostic(response, requestedURL, location, backup, officialBa
   }
 }
 
+let access
+try { access = await videoAccess(tools) } catch { process.exit(4) }
 let phase = 'tool_unavailable'
 const redirects = []
 
@@ -75,6 +78,11 @@ try {
     if (url.origin !== 'https://api.bilibili.com' ||
         (options.method ?? 'GET').toUpperCase() !== 'GET' || headers.has('cookie') || headers.has('authorization'))
       stop('unsafe_source')
+    if (access) {
+      if (!['/x/web-interface/nav', '/x/web-interface/wbi/view', '/x/player/playurl', '/x/player/wbi/playurl'].includes(url.pathname))
+        stop('unsafe_source')
+      options = access.request(url, options)
+    }
     const response = await fetch(address, { ...options, redirect: 'error' })
     if (restricted(response.status)) platformBlocked = true
     return response
@@ -86,6 +94,7 @@ try {
   if (platformBlocked || restricted(view.code)) stop('platform_restricted')
   if (view.code !== 0) stop(phase)
   const source = view.data
+  if (access && !publicVideo(source)) stop('platform_restricted')
   if (source?.bvid !== bvid || String(source.cid) !== cid ||
       source.duration !== duration || !Array.isArray(source.pages) || source.pages.length !== 1 ||
       String(source.pages[0]?.cid) !== cid) stop('source_changed')
