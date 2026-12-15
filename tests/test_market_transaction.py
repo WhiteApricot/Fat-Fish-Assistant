@@ -17,9 +17,27 @@ class Manager:
         self.plugin_store_path = instance / "data/plugins"
         self.config = instance / "data/config/demo_config.json"
         self.context = SimpleNamespace(get_registered_star=lambda name: self.plugin)
+        self.plugin_config_path = self.config.parent
+        self.values = {"author/demo": {"key": "saved"}, "author/other": {"key": "other"}}
         self.plugin = None
         self.failed_plugin_dict = {}
         self.fail = False
+
+    async def range_get_async(self, scope, plugin_id):
+        return [SimpleNamespace(key=k, value={"val": v}) for k, v in self.values[plugin_id].items()]
+
+    async def put_async(self, scope, plugin_id, key, value):
+        self.values[plugin_id][key] = value
+
+    async def _cleanup_plugin_optional_artifacts(self, **kwargs):
+        if kwargs["delete_config"]:
+            self.config.unlink(missing_ok=True)
+        if kwargs["delete_data"]:
+            for folder in ("plugin_data", "plugins_data"):
+                target = self.plugin_store_path.parent / folder / kwargs["root_dir_name"]
+                if target.exists():
+                    shutil.rmtree(target)
+            self.values[kwargs["plugin_id"]].clear()
 
     def _cleanup_plugin_state(self, name):
         self.plugin = None
@@ -51,7 +69,11 @@ async def simulate_native(manager, **options):
         manager._cleanup_plugin_state("demo")
         if target.exists():
             shutil.rmtree(target)
-        if staged:
+        if options.get("remove"):
+            await staged.cleanup(manager, root_dir_name="demo", plugin_label="demo", plugin_id="author/demo",
+                                 delete_config=options.get("delete_config", False),
+                                 delete_data=options.get("delete_data", False))
+        elif staged:
             shutil.move(str(staged), target)
             ok, reason = await manager.load("demo")
             if not ok:
@@ -90,13 +112,89 @@ class Market(unittest.IsolatedAsyncioTestCase):
         new.mkdir()
         copy_plugin_resources(self.manager.plugin_store_path, new, self.release, self.root)
         self.assertEqual((new / "demo/main.py").read_text(), "version = 2")
-        with self.assertRaises(ValueError):
-            await simulate_native(self.manager, expected="demo", remove=True, purge=True)
         await simulate_native(self.manager, expected="demo", remove=True)
         self.assertEqual(market.inventory(self.root), {})
         self.assertFalse((self.manager.plugin_store_path / "demo").exists())
         await self.install()
         self.assertEqual(self.manager.config.read_text(), "user")
+
+    async def test_selective_uninstall_and_reinstall(self):
+        for config, data in ((True, False), (False, True), (True, True)):
+            with self.subTest(config=config, data=data):
+                await self.install()
+                self.manager.config.write_text("user")
+                self.manager.values["author/demo"]["key"] = "saved"
+                for folder in ("plugin_data", "plugins_data"):
+                    for plugin in ("demo", "other"):
+                        path = self.root / "data" / folder / plugin
+                        path.mkdir(parents=True, exist_ok=True)
+                        (path / "file").write_text("saved")
+                await simulate_native(self.manager, expected="demo", remove=True, delete_config=config, delete_data=data)
+                await self.install()
+                self.assertEqual(self.manager.config.exists(), not config)
+                self.assertEqual(bool(self.manager.values["author/demo"]), not data)
+                self.assertTrue(self.manager.values["author/other"])
+                for folder in ("plugin_data", "plugins_data"):
+                    self.assertEqual((self.root / "data" / folder / "demo/file").exists(), not data)
+                    self.assertTrue((self.root / "data" / folder / "other/file").exists())
+
+    async def test_only_config_and_no_data(self):
+        await self.install()
+        self.manager.config.write_text("user")
+        self.manager.values["author/demo"].clear()
+        await simulate_native(self.manager, expected="demo", remove=True, delete_config=True, delete_data=True)
+        await self.install()
+        self.assertFalse(self.manager.config.exists())
+
+    async def test_uninstall_rejects_links_or_non_boolean_before_termination(self):
+        await self.install()
+        for flag in ("false", 1, None):
+            with self.assertRaises(ValueError):
+                await simulate_native(self.manager, expected="demo", remove=True, delete_data=flag)
+        other = self.root / "data/config/other_config.json"
+        other.write_text("private")
+        self.manager.config.hardlink_to(other)
+        with self.assertRaises(ValueError):
+            await simulate_native(self.manager, expected="demo", remove=True, delete_config=True)
+        self.assertIsNotNone(self.manager.plugin)
+        self.assertEqual(other.read_text(), "private")
+
+    async def test_offline_recovery_restores_plugin_preferences_after_interruption(self):
+        import sqlite3
+        from contextlib import closing
+        from fat_fish_management.plugin_removal import Removal
+        await self.install()
+        change = market.prepare(self.root, "demo", None, native=True, delete_data=True)
+        removal = Removal(self.root, self.manager, "demo", False, True)
+        removal.backup = self.root / (".plugin-history-" + change["token"])
+        await removal.cleanup(self.manager, root_dir_name="demo", plugin_label="demo",
+                              plugin_id="author/demo", delete_config=False, delete_data=True)
+        with closing(sqlite3.connect(self.root / "data/data_v4.db")) as db:
+            db.execute("CREATE TABLE preferences (scope,scope_id,key,value,created_at,updated_at,"
+                       "UNIQUE(scope,scope_id,key))")
+            market.recover(self.root)
+            self.assertEqual(db.execute("SELECT scope,scope_id,key,value FROM preferences").fetchall(),
+                             [("plugin", "author/demo", "key", json.dumps({"val": "saved"}))])
+            self.assertFalse((removal.backup / "preferences.json").exists())
+
+    async def test_partial_native_cleanup_failure_restores_data_and_preferences(self):
+        await self.install()
+        target = self.root / "data/plugin_data/demo"
+        target.mkdir(parents=True)
+        (target / "file").write_text("original")
+        self.manager.config.write_text("user")
+        original = self.manager._cleanup_plugin_optional_artifacts
+
+        async def partial(**options):
+            await original(**options)
+            self.manager.config.write_text("not deleted")
+
+        with patch.object(self.manager, "_cleanup_plugin_optional_artifacts", partial), self.assertRaises(ValueError):
+            await simulate_native(self.manager, expected="demo", remove=True, delete_data=True, delete_config=True)
+        self.assertEqual(self.manager.config.read_text(), "user")
+        self.assertEqual((target / "file").read_text(), "original")
+        self.assertEqual(self.manager.values["author/demo"], {"key": "saved"})
+        self.assertIsNotNone(self.manager.plugin)
 
     async def test_failure_restores_config_and_code(self):
         await self.install()
@@ -217,9 +315,16 @@ class Market(unittest.IsolatedAsyncioTestCase):
 
     async def test_alias_proposal_has_closed_schema(self):
         self.code.write_text("@filter.command('hello')\ndef f(): pass")
-        row = market.inspect_package(self.package, installed={"another": {"routes": [], "commands": ["hello"]}})
+        row = market.inspect_package(self.package, reserved=market.CommandSnapshot({"hello"}))
         overlay = market.plugin_overlay
         proposal = overlay.draft(self.root, row)
+        from fat_fish_management import plugin_review
+        plugin_review.remember(self.root, row)
+        with self.assertRaises(overlay.UnavailablePlan):
+            overlay.approve(self.root, row, row["sha256"])
+        market.atomic_json(plugin_review._path(self.root, row["name"]), {
+            "proposal": proposal, "analysis": "",
+            "adapter_plan": {"decision": "adapt", "patches": ["command_alias"]}})
         evidence = dict(proposal=proposal, reproduced=True, native_settings_insufficient=True,
                         isolated_pass=True, combined_pass=True, permissions_unchanged=True)
         with self.assertRaises(ValueError):

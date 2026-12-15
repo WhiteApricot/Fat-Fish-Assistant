@@ -50,7 +50,18 @@ class Compatibility(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "main.py:1"):
                 inspect_package(self.plugin)
         self.main.write_text("@filter.command('ping')\ndef f(): pass")
-        row = inspect_package(self.plugin, installed={"other": {"routes": [], "commands": ["ping"]}})
+        from fat_fish_management.plugin_compatibility import CommandSnapshot, NativeConflict
+        peer = {"other": {"routes": [], "commands": ["ping"]}}
+        state = CommandSnapshot()
+        state.record("other", "ping", ["ping"])
+        with self.assertRaises(NativeConflict):
+            inspect_package(self.plugin, installed=peer, reserved=state)
+        state = CommandSnapshot()
+        state.record("other", "ping", ["pong"])
+        resolved = inspect_package(self.plugin, installed=peer, reserved=state)
+        self.assertEqual(resolved["adjustment"], "stale_receipt")
+        self.assertFalse(resolved["aliases"])
+        row = inspect_package(self.plugin, reserved=CommandSnapshot({"ping"}))
         self.assertEqual(row["aliases"], {"ping": "ping1"})
 
     def test_process_control_has_priority_over_thread_setup(self):
@@ -61,12 +72,15 @@ class Compatibility(unittest.TestCase):
     def test_short_alias_skips_registered_and_declared_names(self):
         self.main.write_text("@filter.command('ping', alias={'ping2'})\ndef f(): pass\n"
                              "@filter.command('ping4')\ndef g(): pass")
-        other = {"other": {"routes": [], "commands": ["ping", "ping1"]}}
-        row = inspect_package(self.plugin, installed=other, reserved={"PING3"})
+        from fat_fish_management.plugin_compatibility import CommandSnapshot
+        state = CommandSnapshot({"ping"})
+        state.record("other", "PING3", {"PING3"})
+        other = {"other": {"routes": [], "commands": ["ping1"]}}
+        row = inspect_package(self.plugin, installed=other, reserved=state)
         self.assertEqual(row["aliases"], {"ping": "ping5"})
         self.assertEqual(row["commands"], ["ping4", "ping5"])
-        updated = inspect_package(self.plugin, installed=other,
-                                  reserved={"fixture_plugin": {"ping5"}, "other": {"ping3"}})
+        state.record("fixture_plugin", "ping", {"ping5"})
+        updated = inspect_package(self.plugin, installed=other, reserved=state)
         self.assertEqual(updated["aliases"], row["aliases"])
 
     def test_local_wheel_install(self):

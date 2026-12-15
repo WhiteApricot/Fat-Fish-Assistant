@@ -221,6 +221,52 @@ def verify_dependencies(row):
             raise ValueError(f"{key} 依赖版本已变更，请重新安装")
 
 
+class NativeConflict(ValueError):
+    public_message = ("肥鱼助手已阻止安装：这条指令已被其他 AstrBot 插件使用。"
+                      "请先在 AstrBot 指令管理中为已有指令改名并移除重名别名，再重新安装。"
+                      "此冲突不能通过 DeepSeek Harness 批准。")
+
+    def __init__(self):
+        super().__init__(self.public_message)
+
+
+class CommandSnapshot(dict):
+    """Native filters are captured on the event loop, before preflight runs off-thread."""
+    def __init__(self, managed=()):
+        super().__init__()
+        self.managed = set(managed)
+        self.renamed = set()
+
+    def record(self, owner, original, current):
+        self.setdefault(owner, set()).update(current)
+        if original and current and original not in current:
+            self.renamed.add((owner, original))
+
+
+def _command_plan(name, commands, installed, snapshot, occupied):
+    # An unverified absence (e.g. a disabled plugin) cannot prove a native rename.
+    native = set()
+    stale = set()
+    live = isinstance(snapshot, CommandSnapshot)
+    if live:
+        for owner, names in snapshot.items():
+            if owner != name:
+                native.update(names)
+    for other, row in installed.items():
+        if other == name:
+            continue
+        for cmd in commands.intersection(row["commands"]):
+            if live and (other, cmd) in snapshot.renamed:
+                stale.add(cmd)
+            else:
+                native.add(cmd)
+    if commands.intersection(native):
+        raise NativeConflict()
+    conflicts = commands.intersection(snapshot.managed) if live else set()
+    aliases = _numbered_aliases(commands, conflicts, occupied | native)
+    return aliases, ("command_conflict" if aliases else "stale_receipt" if stale else "")
+
+
 def _numbered_aliases(commands, collisions, occupied):
     used = {value.casefold() for value in (*commands, *occupied)}
     mapping = {}
@@ -269,7 +315,8 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
     # Updating a plugin must not force its own alias to move to the next number.
     occupied = ({cmd for owner, names in reserved.items() if owner != name for cmd in names}
                 if isinstance(reserved, dict) else set(reserved))
-    collisions = set()
+    standalone = set()
+    declared_aliases = set()
     for file in sorted(files):
         if Path(file).suffix != ".py" or "tests" in Path(file).parts or Path(file).name.startswith("test_"):
             continue
@@ -330,12 +377,17 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
                 if key == "command":
                     for option in node.keywords:
                         if option.arg == "alias":
-                            occupied.update(x.value for x in ast.walk(option.value)
-                                            if isinstance(x, ast.Constant) and isinstance(x.value, str))
+                            values = {x.value for x in ast.walk(option.value)
+                                      if isinstance(x, ast.Constant) and isinstance(x.value, str)}
+                            occupied.update(values)
+                            if symbol == "command" or symbol.endswith("filter.command"):
+                                declared_aliases.update(values)
                 if key in {"command", "register_web_api", "register_plugin_page_api"} and node.args:
                     arg = node.args[0]
                     if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
                         (commands if key == "command" else routes).add(arg.value)
+                        if key == "command" and (symbol == "command" or symbol.endswith("filter.command")):
+                            standalone.add(arg.value)
             elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
                 if node in fallbacks:
                     continue
@@ -352,10 +404,24 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
             raise ValueError(f"与 {other} 的独立模块重名")
         if other.casefold() == name.casefold() or routes.intersection(row["routes"]):
             raise ValueError(f"与 {other} 的标识或路由冲突，请保留一个版本")
-        collisions.update(commands.intersection(row["commands"]))
         occupied.update(row["commands"])
-    aliases = _numbered_aliases(commands, collisions, occupied)
+    if isinstance(reserved, CommandSnapshot):
+        for owner, names in reserved.items():
+            if owner != name and declared_aliases.intersection(names):
+                raise NativeConflict()
+    aliases, adjustment = _command_plan(name, standalone, installed or {}, reserved, occupied | commands)
+    if adjustment == "stale_receipt":
+        review.append({"file": "", "line": 0, "capability": "respect_native_name"})
     commands = {aliases.get(command, command) for command in commands}
-    return {"tools": sorted(tools), "review": review, "aliases": aliases, "name": name, "version": str(meta["version"]), "host": HOST, "source": source_key(source),
+    from fat_fish_management.plugin_storage_adapter import detect
+    outputs = detect(directory, files)
+    if outputs:
+        if adjustment:
+            raise ValueError("需要同时调整多项行为，请先在独立环境验证")
+        adjustment = "managed_storage"
+        review.append({"file": "", "line": 0, "capability": "data_directory"})
+    return {**({"adjustment": adjustment} if adjustment else {}),
+            **({"managed_storage": outputs, "adapter": "data_directory"} if outputs else {}),
+            "tools": sorted(tools), "review": review, "aliases": aliases, "name": name, "version": str(meta["version"]), "host": HOST, "source": source_key(source),
             "files": files, "sha256": checksum(files), "dependencies": lock, "commands": sorted(commands),
             "wheels": wheels, "modules": modules, "routes": sorted(routes), "trial": "not_run"}

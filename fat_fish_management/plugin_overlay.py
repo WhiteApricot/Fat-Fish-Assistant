@@ -12,7 +12,8 @@ from fat_fish_management.plugin_inventory import atomic_json, identifier, invent
 def draft(instance, row):
     release = Path(json.loads((instance / "instance.json").read_bytes())["release"])
     release_hash = hashlib.sha256((release / "payload-manifest.json").read_bytes()).hexdigest()
-    return {"schema": 1, "plugin": identifier(row["name"]), "sha256": row["sha256"],
+    return {**({"adjustment": row["adjustment"]} if row.get("adjustment") else {}),
+            "schema": 1, "plugin": identifier(row["name"]), "sha256": row["sha256"],
             "astrbot": row["host"], "release": release_hash, "version": row["version"],
             "review": row["review"], "aliases": row["aliases"]}
 
@@ -36,6 +37,11 @@ def approve(instance, row, expected, evidence=None):
     if row["sha256"] != expected or not (row["review"] or row["aliases"]):
         raise ValueError("包摘要不符或无需审核")
     proposal = draft(instance, row)
+    if proposal.get("adjustment"):
+        from fat_fish_management.plugin_review import _request, verified_plan
+        data = _request(instance, row["name"], expected)
+        if data["proposal"] != proposal or not verified_plan(data):
+            raise UnavailablePlan()
     if row["aliases"]:
         # Only the exact namespace substitution produced by the scanner can be authorized.
         if not evidence or evidence != {
@@ -45,6 +51,14 @@ def approve(instance, row, expected, evidence=None):
             raise ValueError("命令别名需要与当前提案一致的隔离复现、原生设置、组合测试和权限核验记录")
     atomic_json(approval_path(instance, row), proposal)
     return proposal
+
+
+class UnavailablePlan(ValueError):
+    public_message = ("肥鱼助手已阻止安装：DeepSeek Harness 未能确认兼容方案。"
+                      "请检查服务状态后重试，不能直接批准。")
+
+    def __init__(self):
+        super().__init__(self.public_message)
 
 
 class PendingReview(ValueError):
@@ -111,7 +125,7 @@ def require_review(instance, row):
         raise ValueError("请在 DeepSeek Harness 的肥鱼助手设置中复核后重新安装，或使用 plugin-inspect 和 plugin-approve")
 
 
-def aliases(instance, name):
+def aliases(instance, name, module=None):
     # During first load the installation receipt is still pending.
     journal = instance / "private/plugin-journal.json"
     row = None
@@ -121,6 +135,10 @@ def aliases(instance, name):
             row = pending["candidate"]
     if row is None:
         row = inventory(instance).get(name)
+    if row and row.get("adapter") == "data_directory":
+        from fat_fish_management.plugin_storage_adapter import apply
+        require_review(instance, row)
+        apply(instance, instance / "data/plugins" / name, row, module)
     if row and row.get("aliases"):
         require_review(instance, row)
         return row["aliases"]

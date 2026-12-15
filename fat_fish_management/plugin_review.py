@@ -9,7 +9,20 @@ from fat_fish_management import plugin_overlay as overlay
 from fat_fish_management.lifecycle_lock import exclusive
 from fat_fish_management.plugin_inventory import atomic_json, inventory, identifier
 
+ADJUSTMENTS = {"command_conflict": "command_alias", "stale_receipt": "respect_native_name",
+               "managed_storage": "data_directory"}
+
+
+def verified_plan(data):
+    reason = data["proposal"].get("adjustment")
+    plan = data.get("adapter_plan") or {}
+    return not reason or (reason in ADJUSTMENTS and plan.get("decision") == "adapt"
+                          and plan.get("patches") == [ADJUSTMENTS[reason]])
+
+
 CHECKS = {
+    "data_directory": "插件会在安装目录生成临时图片",
+    "respect_native_name": "沿用已在 AstrBot 中设置的指令名称",
     "create_task": "异步任务，核对停用时能否清理",
     "add_job": "定时任务，核对触发时间和卸载行为",
     "send_message": "消息发送，核对目标与授权",
@@ -59,9 +72,13 @@ def _record(p, status, analysis=""):
     checks = Counter(item["capability"] for item in p["review"])
     issues = [f"{CHECKS.get(k, '依赖包敏感调用' if k.startswith('dependency_') else '额外调用')} ({k} × {n})" for k, n in sorted(checks.items())]
     changes = [f"{a} → {b}" for a, b in sorted(p["aliases"].items())]
+    if p.get("adjustment") == "managed_storage":
+        changes.append("生成的临时图片将保存在这个插件自己的数据目录中。指令和图片内容不变。")
+    elif p.get("adjustment") == "stale_receipt":
+        changes.append("沿用你在 AstrBot 中改好的指令名称。新插件可以使用原先空出的指令。")
     return dict(plugin=p["plugin"], sha256=p["sha256"], status=status, issues=issues,
                 analysis=analysis, permissions=["复核不增加会话、管理员、工具或外发授权"],
-                adaptations=changes, requires_alias_verification=bool(changes),
+                adaptations=changes, requires_alias_verification=bool(p["aliases"]),
                 can_analyze=status != "installed", can_approve=status == "pending",
                 can_revoke=status in ("approved", "installed"))
 
@@ -109,7 +126,10 @@ def reviews(instance):
                 status = "approved"
             except ValueError:
                 status = "pending"
-            result.append(_record(p, status, data["analysis"]))
+            item = _record(p, status, data["analysis"])
+            if not verified_plan(data):
+                item.update(can_approve=False, analysis="尚未取得兼容方案，请在市场重新发起安装。")
+            result.append(item)
         except (OSError, TypeError, KeyError, ValueError):
             continue
     for name, row in records.items():
@@ -158,12 +178,16 @@ async def analyze_decision(instance, p):
         raise ValueError("未启用 DeepSeek Harness")
     counts = Counter(i["capability"] if i["capability"] in CHECKS else "other" for i in p["review"])
     facts = {"调用计数": counts, "命令冲突数": len(p["aliases"])}
+    if p.get("adjustment") == "managed_storage":
+        facts["已验证的适配范围"] = "只将生成的临时图片放进插件自己的数据目录，未新增其他读写或外发权限"
+    elif p.get("adjustment") == "stale_receipt":
+        facts["已验证的适配范围"] = "已有指令已由用户改名，沿用当前名称，不再占用旧名称"
     prompt = (
-        "你负责评估 AstrBot 插件的安装风险。只根据末尾的静态调用计数判断，计数不代表实际发生次数。"
+        "你负责评估 AstrBot 插件的安装风险。只根据末尾的静态检查判断，调用点数量不代表实际发生次数。不要把可能性说成事实。"
         "只返回一个 JSON 对象，恰好两个键。decision 取 allow、manual 或 deny，summary 是一句或两句"
         "面向普通用户的中文纯文本，合计不超过120字，说明插件可能做什么、有什么影响、需要留意什么。"
         "不要使用技术术语、代码、网址、换行或 Markdown。不要执行操作、调用工具或声称测试过、已安装或绝对安全。"
-        "allow 表示已有信息显示风险低，可在现有权限内继续安装，例如只创建后台任务。"
+        "allow 表示已有信息显示风险低，可在现有权限内继续安装，例如仅创建后台任务、仅在插件数据目录生成临时图片。"
         "manual 表示风险需要用户判断，例如可能读取私聊、主动发消息且范围不清、存在未知调用或信息不足。"
         "deny 仅用于明确存在严重风险的情形。不要把能力本身当作恶意证据。"
         "是否需要改指令名称与安全判断分开，命令冲突要人工确认，不要将没有冲突当作安全依据。"
@@ -231,6 +255,8 @@ def action(instance, command, name, digest, alias_verified=False):
             return {"ok": True, "message": "分析完成，未更改任何插件或权限。"}
         if command != "plugin-approve":
             raise ValueError("操作无效")
+        if not verified_plan(data):
+            raise ValueError("请在市场重新发起安装，先完成适配方案检查")
         evidence = None
         if p["aliases"]:
             if alias_verified is not True:

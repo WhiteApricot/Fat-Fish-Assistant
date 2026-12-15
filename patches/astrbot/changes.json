@@ -476,7 +476,7 @@
   {
     "path": "astrbot/core/star/star_manager.py",
     "before": "6146ef6162716a6aa64cae5bf13bd93bcdd6c681a45e35ffd017f690715255fd",
-    "after": "826b94fb53ffcde69ef5ffcfd8996c3bc025ce041e57c8cdc0e709c08c5cb0e6",
+    "after": "8694220bc13497766dca21102b531a50970f8bd399be01d68447cba542f45b05",
     "edits": [
       {
         "start": 2,
@@ -520,7 +520,7 @@
         "new": [
           "                aliases = {}\n",
           "                if not reserved and root_dir_name not in market.PROTECTED:\n",
-          "                    aliases = market.plugin_overlay.aliases(market.live_root(self), root_dir_name)\n"
+          "                    aliases = market.plugin_overlay.aliases(market.live_root(self), root_dir_name, module)\n"
         ]
       },
       {
@@ -549,8 +549,19 @@
         ],
         "new": [
           "        async with self._pm_lock, market.transaction(\n",
-          "            self, expected=plugin_name, remove=True, purge=delete_config or delete_data\n",
-          "        ):\n"
+          "            self, expected=plugin_name, remove=True, delete_config=delete_config, delete_data=delete_data\n",
+          "        ) as removal:\n"
+        ]
+      },
+      {
+        "start": 1729,
+        "end": 1730,
+        "old": [
+          "            await self._cleanup_plugin_optional_artifacts(\n"
+        ],
+        "new": [
+          "            await removal.cleanup(\n",
+          "                sp,\n"
         ]
       },
       {
@@ -561,8 +572,19 @@
         ],
         "new": [
           "        async with self._pm_lock, market.transaction(\n",
-          "            self, expected=dir_name, remove=True, purge=delete_config or delete_data\n",
-          "        ):\n"
+          "            self, expected=dir_name, remove=True, delete_config=delete_config, delete_data=delete_data\n",
+          "        ) as removal:\n"
+        ]
+      },
+      {
+        "start": 1787,
+        "end": 1788,
+        "old": [
+          "            await self._cleanup_plugin_optional_artifacts(\n"
+        ],
+        "new": [
+          "            await removal.cleanup(\n",
+          "                sp,\n"
         ]
       },
       {

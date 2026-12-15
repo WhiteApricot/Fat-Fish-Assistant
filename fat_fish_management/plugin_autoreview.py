@@ -36,6 +36,18 @@ def cache(instance, package, proposal, source, expected):
         folder.rename(target)
 
 
+async def _select_patch(instance, proposal):
+    from fat_fish_management.plugin_adapter_plan import plan_adaptation
+    reason = proposal["adjustment"]
+    patch = review.ADJUSTMENTS[reason]
+    evidence = {k: proposal[k] for k in ("plugin", "sha256", "release", "astrbot", "aliases")}
+    evidence.update(native="pass", managed=reason, native_settings="insufficient")
+    plan = await asyncio.wait_for(
+        plan_adaptation(instance, proposal, evidence, allowed=(patch,)), timeout=80)
+    if plan["decision"] == "adapt" and plan["patches"] == [patch]:
+        return plan
+
+
 async def review_install(instance, manager, row, package, source, expected):
     try:
         overlay.request_review(instance, row)
@@ -45,6 +57,14 @@ async def review_install(instance, manager, row, package, source, expected):
             raise
         pending = notice
     proposal = overlay.draft(instance, row)
+    plan = None
+    if proposal.get("adjustment"):
+        try:
+            plan = await _select_patch(instance, proposal)
+        except (TimeoutError, ValueError, RuntimeError, OSError):
+            log.warning("No verified compatibility plan")
+        if plan is None:
+            raise overlay.UnavailablePlan()
     try:
         result = await asyncio.wait_for(review.analyze_decision(instance, proposal), timeout=80)
     except Exception as exc:
@@ -59,7 +79,8 @@ async def review_install(instance, manager, row, package, source, expected):
     )
     label = "自动审核通过" if allowed else ("建议暂缓安装" if decision == "deny" else "需要确认")
     atomic_json(review._path(instance, row["name"]), {
-        **record, "analysis": f"{label}。{result['summary']}",
+        **record, **({"adapter_plan": plan} if plan else {}),
+        "analysis": f"{label}。{result['summary']}" + (plan["summary"] if plan else ""),
     })
     if allowed:
         overlay.approve(instance, row, proposal["sha256"])

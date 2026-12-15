@@ -11,9 +11,10 @@ import shutil
 import sys
 
 from fat_fish_management.lifecycle_lock import exclusive
+from fat_fish_management.plugin_removal import Removal, restore_data
 from fat_fish_management.plugin_normalize import normalized_package
 from fat_fish_management import plugin_wheels, plugin_overlay
-from fat_fish_management.plugin_compatibility import BlockedOperation, InvalidMetadata, inspect_package, verify_dependencies, source_key
+from fat_fish_management.plugin_compatibility import BlockedOperation, InvalidMetadata, NativeConflict, CommandSnapshot, inspect_package, verify_dependencies, source_key
 from fat_fish_management.plugin_inventory import (
     PROTECTED, atomic_json, fingerprint, identifier, inventory, save,
 )
@@ -63,7 +64,7 @@ def check_import(name, directory, *, activate=True):
     return True
 
 
-def prepare(instance, name, candidate, *, native=False):
+def prepare(instance, name, candidate, *, native=False, delete_data=False):
     identifier(name)
     journal = instance / "private/plugin-journal.json"
     if journal.exists():
@@ -87,6 +88,8 @@ def prepare(instance, name, candidate, *, native=False):
     if candidate:
         candidate = {**candidate, "previous": token if previous else None}
     change = {"name": name, "token": token, "previous": previous, "candidate": candidate}
+    if delete_data:
+        change["delete_data"] = True
     atomic_json(backup / "receipt.json", change)
     if previous and native:
         shutil.copytree(target, backup / "plugin", ignore=shutil.ignore_patterns("__pycache__"))
@@ -135,6 +138,8 @@ def recover(instance):
         target.rename(backup / ("failed-" + secrets.token_hex(6)))
     if previous:
         shutil.copytree(backup / "plugin", target, ignore=shutil.ignore_patterns("__pycache__"))
+    if change.get("delete_data"):
+        restore_data(instance, name, backup)
     if config.exists():
         config.rename(backup / ("failed-config-" + secrets.token_hex(6)))
     if (backup / "config.json").exists():
@@ -177,12 +182,13 @@ def _reserved_names(manager):
     from astrbot.core.star.star_handler import star_handlers_registry
     from astrbot.core.star.star import star_map
     from fat_fish.commands.registry import ALIASES, ROUTES
-    names = {"": set(ROUTES) | set(ALIASES)}
+    names = CommandSnapshot(set(ROUTES) | set(ALIASES))
     for handler in tuple(star_handlers_registry):
         for rule in handler.event_filters:
             if isinstance(rule, CommandFilter):
                 owner = getattr(star_map.get(handler.handler_module_path), "name", "")
-                names.setdefault(owner, set()).update(rule.get_complete_command_names())
+                if not any(rule.parent_command_names):
+                    names.record(owner, rule._original_command_name, rule.get_complete_command_names())
     return names
 
 
@@ -200,7 +206,7 @@ def installation(native):
             ) as directory:
                 preflight = False
                 return await native(manager, str(directory), ignore_version_check=ignore_version_check)
-        except (BlockedOperation, InvalidMetadata, plugin_overlay.PendingReview) as exc:
+        except (BlockedOperation, InvalidMetadata, NativeConflict, plugin_overlay.PendingReview, plugin_overlay.UnavailablePlan) as exc:
             # The dashboard intentionally hides generic exceptions. Keep non-dashboard
             # installations independent of its optional imports and return only typed notices.
             service = sys.modules.get("astrbot.dashboard.services.plugin_service")
@@ -211,17 +217,22 @@ def installation(native):
 
 
 @asynccontextmanager
-async def transaction(manager, *, staged=None, source="", expected=None, remove=False, purge=False):
+async def transaction(manager, *, staged=None, source="", expected=None, remove=False,
+                      delete_config=False, delete_data=False):
     instance = live_root(manager)
     with exclusive(instance, ".plugin-lock"), ExitStack() as staging:
         records = inventory(instance)
         if (instance / "private/plugin-journal.json").exists():
             raise ValueError("请先恢复中断的插件事务")
-        if purge:
-            raise ValueError("卸载会保留配置与数据，永久清除请另行处理")
+        removal = None
         candidate = None
         if remove:
             name = identifier(expected)
+            if name not in records or records[name].get("name") != name:
+                raise ValueError("只能卸载本机已登记的市场插件")
+            removal = Removal(instance, manager, name, delete_config, delete_data)
+        elif delete_config or delete_data:
+            raise ValueError("只有卸载操作可删除插件数据")
         else:
             reserved = _reserved_names(manager)
 
@@ -255,9 +266,13 @@ async def transaction(manager, *, staged=None, source="", expected=None, remove=
         if candidate:
             from fat_fish_management.plugin_autoreview import review_install
             await review_install(instance, manager, candidate, Path(staged), source, expected)
-        change = prepare(instance, name, candidate, native=True)
+        change = prepare(instance, name, candidate, native=True, delete_data=delete_data)
+        if removal:
+            removal.backup = instance / (".plugin-history-" + change["token"])
         try:
-            yield directory if candidate else None
+            yield directory if candidate else removal
+            if removal and any(removal.flags) and not removal.cleaned:
+                raise ValueError("未完成原生卸载清理")
             if candidate:
                 loaded = manager.context.get_registered_star(name)
                 if (not loaded or loaded.root_dir_name != name or loaded.name != name
@@ -266,10 +281,9 @@ async def transaction(manager, *, staged=None, source="", expected=None, remove=
             elif (instance / "data/plugins" / name).exists():
                 raise ValueError("原生卸载未移除插件目录")
             complete(instance, change)
-            if remove:
-                plugin_wheels.deactivate(instance / "data/plugins" / name)
-                plugin_overlay.forget(instance, name)
         except BaseException:
+            if removal:
+                await removal.restore_preferences()
             loaded = manager.context.get_registered_star(name)
             if loaded:
                 await manager._terminate_plugin(loaded)
@@ -282,6 +296,10 @@ async def transaction(manager, *, staged=None, source="", expected=None, remove=
                 if not restored:
                     raise RuntimeError(error or "旧插件恢复加载失败")
             raise
+        if removal:
+            plugin_wheels.deactivate(instance / "data/plugins" / name)
+            plugin_overlay.forget(instance, name)
+            removal.discard()
 
 
 def quarantine(instance, name):

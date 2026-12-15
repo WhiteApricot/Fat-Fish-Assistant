@@ -18,9 +18,13 @@ class DesktopReview(unittest.TestCase):
     def request(self, command=False):
         self.code.write_text("@filter.command('same')\ndef f(): pass" if command else
                              "asyncio.create_task(work())\nraise AssertionError('must never run')")
-        row = market.inspect_package(self.package, installed={"other": {"routes": [], "commands": ["same"]}})
+        row = market.inspect_package(self.package, reserved=market.CommandSnapshot({"same"}))
         with self.assertRaises(ValueError):
             market.plugin_overlay.request_review(self.root, row)
+        if command:
+            path = review._path(self.root, row["name"])
+            review.atomic_json(path, {**review._request(self.root, row["name"], row["sha256"]),
+                                      "adapter_plan": {"decision": "adapt", "patches": ["command_alias"]}})
         return row
 
     def test_analysis_is_advisory_and_redacted(self):
