@@ -11,6 +11,17 @@ CLASSIFIER = "fat_fish.commands.contextual_intent.classify_scoped_intent"
 
 
 class SessionAndProjectRoutingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_desktop_actions_cannot_create_agent_sessions(self):
+        for action, label in (("capture", "截图无需"), ("desktop", "登记窗口")):
+            params = agent_parameters(["dsh", "editor", "执行"])
+            with self.assertRaisesRegex(ValueError, label):
+                await _route_agent(None, None, None, params, original_text="执行", intent={"action": action})
+
+    async def test_placeholder_cannot_launch_natural_agent_task(self):
+        params = agent_parameters(["dsh", "-", "执行"], natural=True)
+        with self.assertRaisesRegex(ValueError, "工作区别名"):
+            await _route_agent(None, None, None, params, original_text="执行", intent={"action": "new"})
+
     async def test_unavailable_and_invalid_model_decisions_cannot_resume(self):
         from fat_fish.work.session_router import session_intent
         text = "请让刚才的应用查一下最新进度"

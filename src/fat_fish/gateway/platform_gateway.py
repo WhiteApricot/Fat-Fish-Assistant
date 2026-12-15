@@ -2884,12 +2884,14 @@ class PlatformGateway:
 
         event.set_extra("_ffa_wait_reply", before_stream_reply)
 
+        from fat_fish.integrations.web_chat import finish_web_progress
+
         async def checked_send(result):
             nonlocal sequence, final_attempted
             if event.get_extra("_ffa_unverified_native_reply"):
                 return None
-            progress = (getattr(result, "type", None) == WEB_PROGRESS_TYPE
-                        or result is event.get_extra("_ffa_file_progress") and result is not None)
+            web_progress = getattr(result, "type", None) == WEB_PROGRESS_TYPE
+            progress = web_progress or result is event.get_extra("_ffa_file_progress") and result is not None
             receipt = result is event.get_extra("_ffa_management_receipt_result")
             persona = persona_result is not None and result is persona_result
             if ((event.get_extra("_ffa_persona_denied") and not (receipt or persona))
@@ -2915,6 +2917,8 @@ class PlatformGateway:
                 if clean_message(result) and not result.chain:
                     return None
 
+            if not web_progress:
+                await finish_web_progress(event)
             paced = not (progress or receipt or persona)
 
             async def ready_for_reply():
@@ -2931,6 +2935,8 @@ class PlatformGateway:
                     logger.info("FFA reply blocked before native send: source changed (event=%s)", source_message.event_id)
                     raise Superseded("FFA reply source or memory authorization changed")
                 if not await self.memory_bridge.reply_valid(event):
+                    if web_progress:
+                        return False
                     logger.info("FFA reply blocked before native send: memory evidence unavailable (event=%s)",
                                 source_message.event_id)
                     result = event.plain_result(await regenerate_without_memory())
@@ -2967,7 +2973,7 @@ class PlatformGateway:
                     logger.warning("FFA native reply failed (event=%s, error=%s)",
                                    source_message.event_id, type(exc).__name__)
                     raise
-                if response is not False:
+                if response is not False and not web_progress:
                     event.set_extra("_ffa_native_reply_complete", time.monotonic())
                 return response
 
@@ -2979,7 +2985,7 @@ class PlatformGateway:
 
             async def after_submit(response):
                 delivered = response is not False if fenced_send is None else bool(getattr(response, "verified", False))
-                if fenced_send is not None and not delivered:
+                if fenced_send is not None and not delivered and not web_progress:
                     event.set_extra("_ffa_unverified_native_reply", True)
                 if delivered and persona and (results := event.get_extra("_ffa_daily_results")):
                     self.pending.delivered(event)
@@ -2999,7 +3005,7 @@ class PlatformGateway:
                             event.set_extra("_ffa_bili_replayed_page", None)
                             self._remember_bili_page(message, admission.principal_id, page["id"], page)
                         self._record_command(receipt_key, words, text.removeprefix("【系统】"))
-                elif delivered and not receipt:
+                elif delivered and not (receipt or web_progress):
                     self._record_native_output(receipt_key, result, text)
                 if delivered and not (receipt or progress):
                     if not persona:
@@ -3022,7 +3028,8 @@ class PlatformGateway:
                     raise
                 # The transport ledger already records the failure. Keep private text
                 # out of the upstream response stage's error log.
-                event.set_extra("_ffa_unverified_native_reply", True)
+                if not web_progress:
+                    event.set_extra("_ffa_unverified_native_reply", True)
                 return False
 
         async def checked_stream(generator, *args, **kwargs):
@@ -3051,6 +3058,8 @@ class PlatformGateway:
                                 or event.get_extra("_ffa_unoffered_management")
                                 or event.get_extra("_ffa_management_done") and not event.get_extra("_ffa_web_material")):
                             continue
+                        if not streamed:
+                            await finish_web_progress(event)
                         if not guard and not streamed:
                             await before_stream_reply()
                         if not await self.memory_bridge.reply_valid(event):
@@ -3425,6 +3434,7 @@ class PlatformGateway:
                 return None
             raise
         finally:
+            await finish_web_progress(event)
             await release_attachments(event)
             if turn is not None:
                 self.chat_turns.finish(turn)

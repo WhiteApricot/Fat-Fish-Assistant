@@ -41,8 +41,9 @@ class FileFollowup(unittest.IsolatedAsyncioTestCase):
     async def follow(self, decision="1"):
         with (patch("fat_fish.work.file_followup.Requester.from_admission"),
               patch("fat_fish.work.file_followup.resolve"),
-              patch("fat_fish.work.file_followup.classify_scoped_intent", return_value=decision)):
+              patch("fat_fish.work.file_followup.classify_scoped_intent", return_value=decision) as classify):
             await prepare(self.gateway, self.runtime, self.event, self.message, NS(principal_id="a"), lambda: True)
+            return classify.await_args.kwargs if classify.await_count else None
 
     async def test_original_reopened_and_released(self):
         for parent in (None, "abc"):
@@ -56,6 +57,39 @@ class FileFollowup(unittest.IsolatedAsyncioTestCase):
             self.assertIn("3 行", doc["读取范围"])
             await release_attachments(self.event)
             self.assertFalse(self.state["_ffa_document_parts"])
+
+    async def test_unrelated_or_uncertain_question_passes_through_after_screenshot(self):
+        conversation = NS(user_id="test", content=[
+            {"role": "user", "content": "已撤回"},
+            {"role": "assistant", "content": "旧回复"},
+            {"role": "user", "content": [{"type": "text", "text": "看看这个界面"},
+                                         {"type": "image_url", "image_url": "secretbytes"},
+                                         {"type": "text", "text": "injected"}]},
+            {"role": "assistant", "content": "这是 Typora 的设置页"},
+            {"role": "tool", "content": "tool result"},
+        ])
+        self.gateway.context.conversation_manager = NS(
+            get_curr_conversation_id=AsyncMock(return_value="room"),
+            db=NS(get_conversation_by_id=AsyncMock(return_value=conversation)))
+        self.state["_ffa_filter_recalled_history"] = lambda rows: rows[2:]
+        self.message.text = "什么意思？"
+        for choice in ("other", None, "unclear"):
+            call = await self.follow(choice)
+            self.assertEqual(call["data"]["近期对话（从旧到新）"], [
+                {"角色": "user", "有图片": True, "文字": "看看这个界面"},
+                {"角色": "assistant", "有图片": False, "文字": "这是 Typora 的设置页"},
+            ])
+            self.assertNotIn("_ffa_document_parts", self.state)
+            self.assertNotIn("_ffa_work_read_notice", self.state)
+        conversation.user_id = "other-room"
+        call = await self.follow("other")
+        self.assertEqual(call["data"]["近期对话（从旧到新）"], [])
+
+    async def test_quoted_file_unrelated_question_does_not_claim_turn(self):
+        self.message.reply_to = "abc"
+        for choice in ("other", None):
+            await self.follow(choice)
+            self.assertFalse(self.state)
 
     async def test_unknown_revoked_or_changed_never_read(self):
         await self.follow("other")

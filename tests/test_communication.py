@@ -3594,6 +3594,36 @@ class CommunicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(event.stopped for event in (unmentioned, unrelated, replay)))
         self.assertNotEqual(convert(group).event_id, convert(unrelated).event_id)
 
+    async def test_web_progress_uses_checked_send_before_final_answer(self):
+        from fat_fish.gateway.reply_schedule import WEB_PROGRESS_TYPE
+        from fat_fish.integrations import web_chat
+
+        class Chain(SimpleNamespace):
+            def message(self, text):
+                self.text = text
+                return self
+
+        self.provision(Account(self.lark, "32"), Role.MEMBER)
+        event = NativeEvent(text="读一下这个网页 https://example.org")
+        event.is_stopped = lambda: event.stopped
+        event.set_extra("_ffa_ingress_monotonic", asyncio.get_running_loop().time() - 6)
+
+        async def downstream():
+            event.set_extra("_ffa_webresearch", lambda: True)
+            event.set_extra("_ffa_agent_running", True)
+            web_chat.start_web_progress(event)
+            await asyncio.wait_for(event.get_extra("_ffa_web_progress_task"), 2)
+            self.assertEqual([m.type for m in event.sent], [WEB_PROGRESS_TYPE])
+            self.assertIsNone(event.get_extra("_ffa_native_reply_complete"))
+            web_chat.start_web_progress(event, "重复提示")
+            event.set_extra("_ffa_agent_finished", True)
+            await event.send("最终回答")
+
+        with patch.dict(sys.modules, {"astrbot.api.event": SimpleNamespace(MessageChain=Chain)}):
+            await self.gateway.run(event, downstream)
+        self.assertEqual(event.sent[1:], ["最终回答"])
+        self.assertIsNotNone(event.get_extra("_ffa_native_reply_complete"))
+
     async def test_concurrent_events_and_fault_isolation(self):
         for address in self.providers:
             self.provision(Account(address, "32"), Role.MEMBER)
