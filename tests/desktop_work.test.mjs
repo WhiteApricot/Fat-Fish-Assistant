@@ -243,3 +243,28 @@ for (const [index, folder] of reviewSources.entries()) {
     assert.equal(draw().button("撤销并隔离插件"),undefined);
   });
 }
+
+test("global commands, private opt-out and mode transitions reflect distinct saved values", () => {
+  const card = runInNewContext(
+    source.slice(toggleStart, source.indexOf("\n    }", toggleStart) + 6)
+    + source.slice(source.indexOf("function CommandsCard("), source.indexOf("function ChatPanel("))
+    + ";CommandsCard", {h, Card: "card"}
+  );
+  const actions = [];
+  const show = (usageMode, global, owner) => card({
+    usageMode, state: {features: {naturalcommand: true}, commands: {global, owner}},
+    submit: (...args) => actions.push(args)
+  });
+  const daily = show("daily", false, false);
+  assert.equal(daily.props.action.props["aria-checked"], true);
+  assert.equal(daily.props.action.props.disabled, true);
+  const developer = show("developer", false, false);
+  assert.equal(developer.props.action.props["aria-checked"], false);
+  developer.props.action.props.onClick();
+  const globalOnly = show("developer", true, false);
+  assert.equal(globalOnly.props.action.props["aria-checked"], true);
+  assert.match(globalOnly.children[0].children[0].children[0], /主人私聊已单独关闭/);
+  globalOnly.children[0].children[1].props.onClick();
+  assert.deepEqual(actions, [["chat", "commands-on"], ["chat", "owner-commands-on"]]);
+  assert.match(show("developer", true, true).children[0].children[0], /主人私聊已开启/);
+});

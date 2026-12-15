@@ -484,12 +484,30 @@ window.__ModuleLoader__.load({
         }));
     }
 
+    function CommandsCard({state,usageMode,busy,submit}) {
+      const daily=usageMode==="daily";
+      const saved=state?.commands;
+      const enabled=daily || (saved?.global ?? state?.features?.naturalcommand)===true;
+      const ownerOff=!daily && saved?.owner===false;
+      return h(Card,{title:"自然语言指令（全局）",
+        hint:daily?"日常模式下始终开启。":"全局开关不改变各私聊和群聊单独保存的设置。",
+        action:toggle("全局自然语言指令",enabled,busy||!state||usageMode!=="developer",
+          flag=>submit("chat",flag?"commands-on":"commands-off"))},
+        ownerOff ? h("div",{className:"fb-note",role:"status"},
+          h("strong",null,"主人私聊已单独关闭。"),
+          enabled ? h("button",{type:"button",className:"fb-btn",disabled:busy||usageMode!=="developer",
+            onClick:()=>submit("chat","owner-commands-on")},"开启主人私聊自然语言指令")
+            : "请先开启全局，再单独开启主人私聊。")
+        : h("p",{className:"fb-muted"},!state?"正在读取设置…"
+          : !enabled?"全局已关闭，主人私聊暂不可用。"
+          : daily||saved?.owner===true?"主人私聊已开启。":"主人私聊状态请用 /naturalcommand 核对。"));
+    }
+
     function ChatPanel({values,busy,submit,host,lifecycle,usageMode,pluginReview,ownerReady,qqReady,snowOffline,snowReady,platforms}) {
       const [selected,setSelected]=useState(null);
       const configured=platforms?.configured || [];
       const selection=selected ?? platforms?.enabled ?? [];
       const operating=lifecycle?.state==="running";
-      const daily=usageMode==="daily";
       const [persona,setPersona] = useState(null);
       const state=values?.chat;
       const value=persona ?? state?.persona ?? "";
@@ -530,9 +548,7 @@ window.__ModuleLoader__.load({
         h(Card,{title:"聊天时查阅网页",hint:"设置普通聊天能否按需查阅网页。",
           action:toggle("聊天时查阅网页",state?.features?.webresearch===true,busy||!state,flag=>submit("chat",flag?"web-on":"web-off"))}),
         h("div",{style:{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(min(100%,290px),1fr))",gap:"12px"}},
-          h(Card,{title:"自然语言指令",hint:daily?"日常模式下始终开启。":"允许直接用一句话提出操作请求。",
-            action:toggle("自然语言指令",daily||state?.features?.naturalcommand===true,busy||!state||usageMode!=="developer",
-              flag=>usageMode==="developer"&&submit("chat",flag?"commands-on":"commands-off"))}),
+          h(CommandsCard,{state,usageMode,busy,submit}),
           h(Card,{title:"开发者模式",hint:"关闭后使用日常模式，精简帮助并始终开启自然语言指令。",
             action:toggle("开发者模式",usageMode==="developer",busy||operating||!usageMode,
               flag=>host(flag?"mode-developer":"mode-daily"))})),
@@ -583,8 +599,7 @@ window.__ModuleLoader__.load({
       const {section, action, values:[value, kind, id]} = change;
       const current = settings[section];
       if (section==="chat" && current) {
-        const toggles = {"web-on":["webresearch",true],"web-off":["webresearch",false],
-          "commands-on":["naturalcommand",true],"commands-off":["naturalcommand",false]};
+        const toggles = {"web-on":["webresearch",true],"web-off":["webresearch",false]};
         if (Object.hasOwn(toggles,action)) {
           const [key, enabled] = toggles[action];
           return {...settings,chat:{...current,features:{...current.features,[key]:enabled}}};

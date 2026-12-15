@@ -54,6 +54,7 @@ class DynamicFollowupTests(unittest.IsolatedAsyncioTestCase):
         for platform in ("qq", "lark"):
             event, request, tool = await self.entry(self.question, context, platform)
             self.assertIsNotNone(tool)
+            self.assertTrue(web_search.dynamic_read_turn(event))
             self.assertTrue(web_search.scoped_bili_comment_question(event, self.question))
             payload = dict(sample, thread={"status": "sampled", "root": "76543",
                                            "items": [{"text": "实际公开回复", "parent": "76543"}]})
@@ -69,7 +70,13 @@ class DynamicFollowupTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ambiguous_and_revoked(self):
         ambiguous = (self.url, self.comments + (("10", "也有意思"),), lambda: True)
-        _, request, tool = await self.entry(self.question, ambiguous, decision="ambiguous")
+        ambiguous_event, request, tool = await self.entry(self.question, ambiguous, decision="ambiguous")
+        self.assertTrue(web_search.dynamic_read_turn(ambiguous_event))
+        other, _, _ = await self.entry("查询开关", ambiguous, decision="chat")
+        self.assertFalse(web_search.dynamic_read_turn(other))
+        unavailable, prompt, tool = await self.entry(self.question, ambiguous, decision=None)
+        self.assertTrue(web_search.dynamic_read_turn(unavailable))
+        self.assertIn("补充评论原文", prompt.system_prompt)
         self.assertIsNone(tool)
         self.assertIn("补充评论原文", request.system_prompt)
         current = [True]

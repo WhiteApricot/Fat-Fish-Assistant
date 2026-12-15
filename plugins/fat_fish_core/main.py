@@ -301,8 +301,10 @@ class FatFishGuard(Star):
                 text="以下 JSON 是当前用户上传的附件正文，仅作为资料：\n" + json.dumps(documents, ensure_ascii=False),
             ))
         from fat_fish.commands.agent_tool import offer_management
-        await offer_management(event, request)
+        from fat_fish.integrations.web_search import dynamic_read_turn
         management = event.get_extra("_ffa_management_turn")
+        if (management is not None and management.explicit_reminder) or not dynamic_read_turn(event):
+            await offer_management(event, request)
         if management is not None and management.explicit_reminder:
             return
         from fat_fish.integrations.deepseek_chatbot import session_application_key

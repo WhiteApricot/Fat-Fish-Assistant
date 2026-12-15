@@ -24,7 +24,20 @@ async def quoted_work_turn(self, runtime, event, message, admission, turn, allow
         await self._send_command_receipt(event, None, reply)
         return True
     from fat_fish.work.commands import DeferredWorkReceipt, WorkClarification
+    from fat_fish.communication.model import ChatKind
+    from fat_fish.core.identity import Role
+    from fat_fish.work.project_intent import quoted_project_list
     from fat_fish.work.retry import route_quoted
+    from fat_fish.work.security import Requester
+
+    # Route verified lists before interpreting any numbers as App task references.
+    if (message.conversation.kind is ChatKind.PRIVATE and message.reply_to and not message.media
+            and admission.role == Role.OWNER
+            and getattr(getattr(self._work_service, "store", None), "list_for", None)):
+        requester = Requester.from_admission(admission, message)
+        if await asyncio.to_thread(quoted_project_list, self._work_service, runtime, requester, message):
+            event.set_extra("_ffa_quoted_file_list", True)
+            return False
 
     async def before_submit():
         if turn is not None:

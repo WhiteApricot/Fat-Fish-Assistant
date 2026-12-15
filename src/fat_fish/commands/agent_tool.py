@@ -413,6 +413,10 @@ async def offer_management(event, request):
             '链接、关键词和编号须来自当前消息。入队仅表示等待处理，结果尚未核实。'
             '单条推荐和探索推送需显式 /bili recommend 或 /bili explore push。不要用管理工具提交 B 站写操作。'
         )
+    if work_owner and "work" in routes and event.get_extra("_ffa_quoted_file_list"):
+        request.system_prompt += ("\n当前直接引用的是经平台核验的文件列表。列表里的编号、版本或名称只标识文件。"
+                                  "要取原件或同时阅读时，请调用 work project get - 文件线索，"
+                                  "由程序根据本轮原话在原列表中选取。无需任务编号。")
     if work_owner and "work" in routes and event.get_extra("_ffa_work_file_choice"):
         request.system_prompt += ("\n主人刚才要求从已核验列表取件，当前若只补充目标文件名，"
                                   "请调用 work project get - 文件名，系统会重新核对原列表和项目。")

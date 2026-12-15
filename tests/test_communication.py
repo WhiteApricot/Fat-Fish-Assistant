@@ -774,6 +774,8 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(service.transport.link, "worker_id", "other-pc"):
                 wrong_worker = await quote("881", "852", wording, proposed)
             self.assertEqual(wrong_worker.tool_result["status"], "clarify")
+            self.assertFalse(wrong_worker.get_extra("_ffa_quoted_file_list"))
+            self.assertFalse(stale.get_extra("_ffa_quoted_file_list"))
             verify.assert_not_awaited()
         with patch(classify, AsyncMock(return_value="deny")) as verify:
             denied = await quote("856", "852", "这条是什么意思？", ("naturalcommand", "off"))
@@ -791,18 +793,24 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
                 "extensions": [".log"], "search_text": text,
             })
 
+        # App history must not let the session classifier interpret an epoch as a task number.
+        agent, _ = service.store.create("agent", requester, "pc", "agent.run", {
+            "mode": "app", "engine": "codex", "workspace_id": "lab", "goal": "训练记录",
+        }, vars(origin))
+        service.store.event(agent["id"], "pc", 1, "succeeded", {"result": {"can_continue": True}})
         for ident, text, decision, filename in (
             ("857", wording, "1+read", "epoch200.log"),
             ("859", "把epoch20的日志给我，并告诉里边写了什么", "2+read", "epoch20.log"),
             ("863", "再把epoch200的日志也发给我，并告诉我里面写了什么", "1+read", "epoch200.log"),
             ("864", "再把20轮的日志发我一下，看看里边有没有更新内容", "2+read", "epoch20.log"),
             ("865", "请把第 20 轮的日志给我", "2", "epoch20.log"),
-            ("866", "200轮的日志也发给我", "1", "epoch200.log"),
+            ("866", "把第200轮的日志发我，让我帮我读一下", "1+read", "epoch200.log"),
             ("867", "我需要对照组那份，请传过来", "3", "baseline.log"),
         ):
             with self.subTest(text=text), patch(classify, AsyncMock(return_value=decision)) as verify:
                 count = service.submit.await_count
                 sent = await quote(ident, "852", text, proposal if ident == "857" else proposed)
+                self.assertIs(sent.get_extra("_ffa_quoted_file_list"), True)
                 verify.assert_awaited_once()
                 self.assertEqual(verify.await_args.kwargs["data"], {
                     "本轮原话": text, "上一轮待澄清的取件要求": "", "文件候选": candidates,

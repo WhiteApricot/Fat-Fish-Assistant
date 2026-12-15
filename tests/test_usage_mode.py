@@ -210,6 +210,40 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
         set_mode(self.gateway.path.parent, "developer")
         self.assertFalse(status()["naturalcommand"])
 
+    async def test_desktop_global_and_owner_switches_preserve_private_opt_out(self):
+        owner = Account(fixture.QQ, "31")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        principal = self.ids.principal_id(owner)
+        settings = self.gateway.chat_settings
+        document = settings.read()
+        document.update(global_features={"naturalcommand": False}, naturalcommand={principal: False, "other": False})
+        settings.save(document)
+
+        async def change(action):
+            request = SettingsRequest.parse({"id": "1" * 32, "section": "chat", "action": action,
+                                             "created_at": time.time(), "values": []})
+            return await self.gateway._desktop_local_setting(self.runtime, request, owner, principal, None)
+
+        def snapshot():
+            return self.gateway._desktop_bili_values(principal, None)["chat"]
+
+        set_mode(self.gateway.path.parent, "daily")
+        self.assertTrue(snapshot()["features"]["naturalcommand"])
+        self.assertEqual(snapshot()["commands"], {"global": False, "owner": False})
+        self.assertIsInstance(await change("owner-commands-on"), LockedSetting)
+        set_mode(self.gateway.path.parent, "developer")
+        with self.assertRaises(ValueError):
+            await change("owner-commands-on")
+        await change("commands-on")
+        self.assertEqual(snapshot()["commands"], {"global": True, "owner": False})
+        self.assertFalse(feature_enabled(settings.read(), "naturalcommand", principal))
+        await change("owner-commands-on")
+        self.assertEqual(snapshot()["commands"], {"global": True, "owner": True})
+        self.assertTrue(feature_enabled(settings.read(), "naturalcommand", principal))
+        self.assertFalse(feature_enabled(settings.read(), "naturalcommand", "other"))
+        await change("commands-off")
+        self.assertEqual(snapshot()["commands"], {"global": False, "owner": True})
+
     def test_explicit_preferences(self):
         path = self.gateway.chat_settings.path
         set_mode(path.parent, "daily")

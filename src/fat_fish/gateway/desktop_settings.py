@@ -9,7 +9,7 @@ from fat_fish.communication.model import Account, ChatKind, Conversation, Messag
 from fat_fish.core.identity import Role
 from fat_fish.gateway.management_event import DesktopSettingEvent
 from fat_fish.permissions.service import Admission as ChatAdmission
-from fat_fish.persona.chat_settings import LockedSetting
+from fat_fish.persona.chat_settings import LockedSetting, feature_enabled
 
 
 logger = logging.getLogger(__name__)
@@ -100,6 +100,12 @@ def desktop_bili_values(self, principal, store):
     values["chat"] = {"platforms": platforms, "features": {name: effective.get(name) is True for name in FEATURES},
                       "persona": settings.get("global_persona_notes", "")}
     from . import desktop_work
+    # The host mode may change between two mailbox snapshots. Keep the saved developer
+    # preferences separate from daily mode's effective value, and never expose account IDs.
+    values["chat"]["commands"] = {
+        "global": settings.get("global_features", {}).get("naturalcommand") is True,
+        "owner": settings.get("naturalcommand", {}).get(principal, True) is True,
+    }
     values["chat"]["work"] = desktop_work.snapshot(self)
     return values
 
@@ -174,10 +180,23 @@ async def desktop_local_setting(self, runtime, request, account, principal, sour
     if request.section == "chat":
         room = Conversation(account.provider, account.subject, ChatKind.PRIVATE, account.subject, account.subject)
         message = MessageEvent(room, account, request.request_id, 0, "/" + " ".join(command))
-        return await asyncio.to_thread(
+        result = await asyncio.to_thread(
             self.chat_settings.command, SimpleNamespace(set_extra=lambda *_: None), message,
             ChatAdmission(principal, Role.OWNER, "private"), runtime.permissions, still_owner,
         )
+        if command[0] == "naturalcommand":
+            settings = await asyncio.to_thread(self.chat_settings.read)
+            if settings.daily:
+                return LockedSetting("日常模式下自然语言指令始终开启，开发者模式的设置未更改。")
+            if not await asyncio.to_thread(still_owner):
+                raise PermissionError("Desktop owner changed")
+            if command[1] == "global":
+                applied = settings.features().get("naturalcommand") is True
+            else:
+                applied = feature_enabled(settings, "naturalcommand", principal)
+            if applied != (command[-1] == "on"):
+                raise ValueError("Natural command preference not applied")
+        return result
     if request.section in {"bot", "mine"}:
         kind = "bot" if request.section == "bot" else "user"
         subject = (os.getenv("FFA_BILI_BOT_UID") or SHARED_ASSISTANT) if kind == "bot" else principal

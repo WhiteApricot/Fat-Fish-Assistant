@@ -1301,7 +1301,9 @@ class PlatformGateway:
 
             if (self._work_service and private and admission.role == Role.OWNER and command.name == "work"
                     and (command.args[:2] in {("project", "find"), ("project", "get")}
-                         or command.args[:1] in {("get",), ("find",)})):
+                         or command.args[:1] in {("get",), ("find",)}
+                         or (choice or event.get_extra("_ffa_quoted_file_list"))
+                         and command.args[:1] in {("fetch",), ("agent",)})):
                 selection = message
                 if choice:
                     if not choice[2]():
