@@ -1,6 +1,5 @@
 """Desktop approval handoff to the running native install transaction."""
 import asyncio
-import json
 import shutil
 import unittest
 
