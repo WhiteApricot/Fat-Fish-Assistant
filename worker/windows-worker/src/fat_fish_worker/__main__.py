@@ -55,7 +55,7 @@ def main():
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--status", action="store_true", help="查看最近任务列表")
     action.add_argument("--show", metavar="8位短号或完整编号", help="查看本机任务详情")
-    action.add_argument("--open", metavar="8位短号或完整编号", help="打开 Codex 线程或显示 DSH 会话编号")
+    action.add_argument("--open", metavar="8位短号或完整编号", help="打开 Codex 线程或显示 DeepSeek Harness 会话编号")
     action.add_argument("--pause", action="store_true", help="暂停接单")
     action.add_argument("--resume", action="store_true", help="继续接单")
     action.add_argument("--stop", metavar="8位短号或完整编号", help="请求取消本机任务")
@@ -144,7 +144,7 @@ def main():
                 parser.exit(1, "Windows 无法打开此 Codex 会话。请检查 Codex 应用是否已安装并能正常启动。\n")
             print("已请求 Windows 打开原 Codex 会话。")
         elif engine == "dsh":
-            print(f"DSH 原生会话编号：{session}\n请在 DeepSeek Harness 应用的已登记工作区中打开该会话。")
+            print(f"DeepSeek Harness 原生会话编号：{session}\n请在应用的已登记工作区中打开该会话。")
         else:
             parser.exit(1, "此任务没有可接续的原生会话。\n")
         return

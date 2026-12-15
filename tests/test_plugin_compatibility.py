@@ -51,7 +51,23 @@ class Compatibility(unittest.TestCase):
                 inspect_package(self.plugin)
         self.main.write_text("@filter.command('ping')\ndef f(): pass")
         row = inspect_package(self.plugin, installed={"other": {"routes": [], "commands": ["ping"]}})
-        self.assertEqual(row["aliases"], {"ping": "fixture_plugin_ping"})
+        self.assertEqual(row["aliases"], {"ping": "ping1"})
+
+    def test_process_control_has_priority_over_thread_setup(self):
+        self.main.write_text("asyncio.set_event_loop(loop)\nasyncio.create_subprocess_exec('taskkill', *args)")
+        with self.assertRaisesRegex(ValueError, "结束系统进程"):
+            inspect_package(self.plugin)
+
+    def test_short_alias_skips_registered_and_declared_names(self):
+        self.main.write_text("@filter.command('ping', alias={'ping2'})\ndef f(): pass\n"
+                             "@filter.command('ping4')\ndef g(): pass")
+        other = {"other": {"routes": [], "commands": ["ping", "ping1"]}}
+        row = inspect_package(self.plugin, installed=other, reserved={"PING3"})
+        self.assertEqual(row["aliases"], {"ping": "ping5"})
+        self.assertEqual(row["commands"], ["ping4", "ping5"])
+        updated = inspect_package(self.plugin, installed=other,
+                                  reserved={"fixture_plugin": {"ping5"}, "other": {"ping3"}})
+        self.assertEqual(updated["aliases"], row["aliases"])
 
     def test_local_wheel_install(self):
         self.req.write_text("ffa-test-isolated-lib==1.0")

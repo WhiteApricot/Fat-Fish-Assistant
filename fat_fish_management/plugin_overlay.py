@@ -59,7 +59,7 @@ class PendingReview(ValueError):
             if label not in labels:
                 labels.append(label)
         reason = "、".join(labels[:3]) + ("等" if len(labels) > 3 else "")
-        self.public_message = (f"FFA 暂停安装：{reason}。请在 DSH → 肥鱼助手设置 → 聊天 → 市场插件审核中"
+        self.public_message = (f"肥鱼助手暂停安装：{reason}。请在 DeepSeek Harness → 肥鱼助手设置 → 聊天 → 市场插件审核中"
                                f"刷新列表，核对包摘要 {row['sha256'][:12]}，批准后会自动继续安装。")
         super().__init__(self.public_message + " 也可使用 plugin-inspect 和 plugin-approve。")
 
@@ -108,7 +108,7 @@ def require_review(instance, row):
         return
     path = approval_path(instance, row)
     if not path.exists() or json.loads(path.read_bytes()) != draft(instance, row):
-        raise ValueError("请在 DSH 的肥鱼助手设置中复核后重新安装，或使用 plugin-inspect 和 plugin-approve")
+        raise ValueError("请在 DeepSeek Harness 的肥鱼助手设置中复核后重新安装，或使用 plugin-inspect 和 plugin-approve")
 
 
 def aliases(instance, name):

@@ -170,6 +170,22 @@ async def update(manager, plugin, proxy, download_url, repo_url):
         _expected.reset(token)
 
 
+def _reserved_names(manager):
+    if not hasattr(manager, "_load_plugin_metadata"):
+        return set()
+    from astrbot.core.star.filter.command import CommandFilter
+    from astrbot.core.star.star_handler import star_handlers_registry
+    from astrbot.core.star.star import star_map
+    from fat_fish.commands.registry import ALIASES, ROUTES
+    names = {"": set(ROUTES) | set(ALIASES)}
+    for handler in tuple(star_handlers_registry):
+        for rule in handler.event_filters:
+            if isinstance(rule, CommandFilter):
+                owner = getattr(star_map.get(handler.handler_module_path), "name", "")
+                names.setdefault(owner, set()).update(rule.get_complete_command_names())
+    return names
+
+
 def installation(native):
     @wraps(native)
     async def wrapped(manager, plugin_path, ignore_version_check=False):
@@ -207,10 +223,12 @@ async def transaction(manager, *, staged=None, source="", expected=None, remove=
         if remove:
             name = identifier(expected)
         else:
+            reserved = _reserved_names(manager)
+
             def preflight():
                 directory = staging.enter_context(normalized_package(Path(staged), instance / "private"))
                 return directory, inspect_package(
-                    directory, source, records, wheelhouse=instance / "private/plugin-wheels", download=True,
+                    directory, source, records, reserved=reserved, wheelhouse=instance / "private/plugin-wheels", download=True,
                 )
 
             worker = asyncio.create_task(asyncio.to_thread(preflight))

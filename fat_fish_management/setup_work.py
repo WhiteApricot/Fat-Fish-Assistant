@@ -77,7 +77,7 @@ def _pairing_lock(directory):
 def issue_invitation(instance, destination, worker_id, port, *, rotate=False, protect=_crypt):
     private = instance.resolve() / "private"
     if not private.is_dir():
-        raise ValueError("FFA instance private directory does not exist")
+        raise ValueError("肥鱼助手实例的私有目录不存在")
     invitation = destination.resolve()
     if not invitation.parent.is_dir() or destination.is_symlink() or invitation.exists():
         raise ValueError("Use a new invitation filename in an existing directory")
@@ -137,11 +137,11 @@ def provision(instance, worker, worker_id, port, *, protect=_crypt):
         raise ValueError("Invalid Worker ID or listen port")
     instance, worker = instance.resolve(), worker.resolve()
     if instance == worker or worker.is_relative_to(instance) or instance.is_relative_to(worker):
-        raise ValueError("Use independent FFA and Worker directories")
+        raise ValueError("请为肥鱼助手与 Worker 使用不同的目录")
     private = instance / "private"
     host_work = private / "work"
     if not private.is_dir():
-        raise ValueError("FFA instance private directory does not exist")
+        raise ValueError("肥鱼助手实例的私有目录不存在")
     cert, key = loopback_certificate()
     token = secrets.token_urlsafe(32).encode("ascii")
     encrypted = protect(token)

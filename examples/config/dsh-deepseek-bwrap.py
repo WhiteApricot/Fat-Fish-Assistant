@@ -155,7 +155,7 @@ def launch(scratch, patch):
             or scratch.is_relative_to("/tmp") or scratch.is_relative_to("/var/tmp")
             or not scratch.name.startswith("ffa-dsh-") or not patch.is_absolute()
             or not (scratch / "work").is_dir() or not (scratch / "home").is_dir() or not patch.is_file()):
-        raise ValueError("Expected a private DSH workspace")
+        raise ValueError("Expected a private DeepSeek Harness workspace")
     command = [
         BWRAP, "--unshare-all", "--die-with-parent", "--new-session",
         "--ro-bind", "/usr", "/usr", "--ro-bind-try", "/bin", "/bin",
@@ -192,5 +192,5 @@ if __name__ == "__main__":
     try:
         raise SystemExit(launch(Path(sys.argv[1]), Path(sys.argv[2])))
     except (OSError, ValueError) as error:
-        print(f"DSH isolated model launcher stopped ({type(error).__name__})", file=sys.stderr)
+        print(f"DeepSeek Harness isolated model launcher stopped ({type(error).__name__})", file=sys.stderr)
         raise SystemExit(3)

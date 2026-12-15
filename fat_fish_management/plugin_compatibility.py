@@ -15,8 +15,8 @@ REGISTRIES = {"star_registry", "star_map", "star_handlers_registry", "sys.module
 
 
 class InvalidMetadata(ValueError):
-    public_message = ("FFA 已阻止安装：插件元数据中的名称无效或与受保护组件重名。"
-                      "请联系作者修正 metadata.yaml 的 name 后重试，无需前往 DSH 审核。")
+    public_message = ("肥鱼助手已阻止安装：插件元数据中的名称无效或与受保护组件重名。"
+                      "请联系作者修正 metadata.yaml 的 name 后重试，无需前往 DeepSeek Harness 审核。")
 
     def __init__(self):
         super().__init__(self.public_message)
@@ -30,8 +30,10 @@ class BlockedOperation(ValueError):
             reason = "写入宿主注册表"
         elif operation is None:
             reason = "访问宿主控制台并含写入操作，不能修改随包界面"
+        elif operation == "process_control":
+            reason = "检测到结束系统进程的调用，可能导致其他应用退出"
         elif operation == "set_event_loop":
-            reason = "set_event_loop 可能改变宿主事件循环"
+            reason = "调用了 set_event_loop，需要核对它运行的线程及对事件循环的影响"
         elif operation in RISK:
             reason = f"{operation} 涉及后台、外发或宿主状态"
         else:
@@ -41,7 +43,7 @@ class BlockedOperation(ValueError):
         if (len(file) <= 120 and all(re.fullmatch(r"[A-Za-z0-9_\-\u4e00-\u9fff][A-Za-z0-9_.\-\u4e00-\u9fff]*", part)
                                     for part in file.split("/"))):
             location = file
-        self.public_message = f"FFA 已阻止安装：{location}:{line} {reason}。不能通过 DSH 批准，请在隔离环境复核。"
+        self.public_message = f"肥鱼助手已阻止安装：{location}:{line} {reason}。不能通过 DeepSeek Harness 批准，请在隔离环境复核。"
         super().__init__(self.public_message)
 
 
@@ -219,7 +221,22 @@ def verify_dependencies(row):
             raise ValueError(f"{key} 依赖版本已变更，请重新安装")
 
 
-def inspect_package(directory, source="", installed=None, *, wheelhouse=None, download=False):
+def _numbered_aliases(commands, collisions, occupied):
+    used = {value.casefold() for value in (*commands, *occupied)}
+    mapping = {}
+    for command in sorted(collisions):
+        if not command.isidentifier():
+            raise ValueError("多段指令重名，请在原生设置中调整别名")
+        index = 1
+        while (command + str(index)).casefold() in used:
+            index += 1
+        mapping[command] = command + str(index)
+        used.add(mapping[command].casefold())
+    return mapping
+
+
+def inspect_package(directory, source="", installed=None, *, wheelhouse=None, download=False,
+                    reserved=()):
     import yaml
     from packaging.specifiers import SpecifierSet
     files = fingerprint(directory, staged=True)
@@ -249,13 +266,29 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
     native = next((file for file in sorted(files) if Path(file).suffix.lower() in NATIVE_SUFFIXES), None)
     if native:
         review.append({"file": native, "line": 0, "capability": "native_dependency"})
-    aliases = {}
+    # Updating a plugin must not force its own alias to move to the next number.
+    occupied = ({cmd for owner, names in reserved.items() if owner != name for cmd in names}
+                if isinstance(reserved, dict) else set(reserved))
+    collisions = set()
     for file in sorted(files):
         if Path(file).suffix != ".py" or "tests" in Path(file).parts or Path(file).name.startswith("test_"):
             continue
         tree = ast.parse((directory / file).read_bytes(), filename=file)
         fallbacks = set(_registry_fallbacks(tree)) | set(_local_tool_lists(tree))
         _check_dashboard_writes(tree, file)
+        # Prefer the actionable process-control finding over incidental event loop setup.
+        for call in ast.walk(tree):
+            if not isinstance(call, ast.Call) or not call.args:
+                continue
+            if ast.unparse(call.func).rsplit(".", 1)[-1] not in {
+                    "create_subprocess_exec", "Popen", "run", "call", "check_call", "check_output"}:
+                continue
+            program = call.args[0]
+            if isinstance(program, (ast.List, ast.Tuple)) and program.elts:
+                program = program.elts[0]
+            if (isinstance(program, ast.Constant) and isinstance(program.value, str)
+                    and re.split(r"[\\/]", program.value)[-1].lower() in {"taskkill", "taskkill.exe", "kill", "pkill"}):
+                raise BlockedOperation(file, call.lineno, operation="process_control")
         joined = set(_joined_tasks(tree))
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):
@@ -294,6 +327,11 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
                             and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", arg.value)
                             and not arg.value.startswith("ffa_")):
                         tools.add(arg.value)
+                if key == "command":
+                    for option in node.keywords:
+                        if option.arg == "alias":
+                            occupied.update(x.value for x in ast.walk(option.value)
+                                            if isinstance(x, ast.Constant) and isinstance(x.value, str))
                 if key in {"command", "register_web_api", "register_plugin_page_api"} and node.args:
                     arg = node.args[0]
                     if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
@@ -314,12 +352,9 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
             raise ValueError(f"与 {other} 的独立模块重名")
         if other.casefold() == name.casefold() or routes.intersection(row["routes"]):
             raise ValueError(f"与 {other} 的标识或路由冲突，请保留一个版本")
-        for command in sorted(commands.intersection(row["commands"])):
-            replacement = name + "_" + command
-            if (not command.isidentifier() or replacement in commands
-                    or any(replacement in item["commands"] for item in installed.values())):
-                raise ValueError(f"与 {other} 的命令冲突，请在原生设置中调整别名")
-            aliases[command] = replacement
+        collisions.update(commands.intersection(row["commands"]))
+        occupied.update(row["commands"])
+    aliases = _numbered_aliases(commands, collisions, occupied)
     commands = {aliases.get(command, command) for command in commands}
     return {"tools": sorted(tools), "review": review, "aliases": aliases, "name": name, "version": str(meta["version"]), "host": HOST, "source": source_key(source),
             "files": files, "sha256": checksum(files), "dependencies": lock, "commands": sorted(commands),

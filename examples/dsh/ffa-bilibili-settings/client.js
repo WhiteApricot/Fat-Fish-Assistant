@@ -87,7 +87,8 @@ window.__ModuleLoader__.load({
       bilibili_mention:"视频评论 @ 我"};
     const explorationQuotaLimit = 12;
     const videosPerRunLimit = 6;
-    const display = text => typeof text === "string" ? text.replace(/\bFFA\b/g, "肥鱼助手")
+    const display = text => typeof text === "string" ? text
+      .replace(/(?<![\w./\\:-])(FFA|DSH)(?![\w/\\-]|\.\w)/g, name=>name==="FFA"?"肥鱼助手":"DeepSeek Harness")
       .replace(/[（(]修订\s*\d+[）)]|修订\s*\d+[，、：]?/g, "")
       .replace(/本轮任务\s+[a-f0-9]{32}[^\n]*/g, "").trim() : "";
     const timeParts = (stamp, zone) => {
@@ -405,7 +406,7 @@ window.__ModuleLoader__.load({
         const values=item ? [item.plugin,item.sha256] : [];
         if (action==="plugin-tools-on" && !toolConsent[item.plugin+item.sha256]) return;
         if (action==="plugin-approve" && item.requires_alias_verification) {
-          if (!verified[item.plugin+item.sha256]) return;
+          if (!commandChanges(item) || !verified[item.plugin+item.sha256]) return;
           values.push("alias-verified");
         }
         lock.current=true;
@@ -413,7 +414,7 @@ window.__ModuleLoader__.load({
         try {
           if (item) {
             const result=await api(endpoint,{section:"host",action,values},action==="plugin-analyze"?115000:35000);
-            setReceipt(result.message);
+            setReceipt(display(result.message));
           }
           const data=await api(endpoint,{section:"host",action:"plugin-reviews",values:[]},35000);
           if (!Array.isArray(data.reviews)) throw new Error("审核列表不可用，请更新本机设置插件。");
@@ -432,16 +433,35 @@ window.__ModuleLoader__.load({
           items.length?h("ul",{className:"fb-list"},...items.map((line,index)=>h("li",{key:index},line))):
             h("p",{className:"fb-muted"},empty));
       }
+      function commandChanges(item) {
+        if (!item.requires_alias_verification) return [];
+        const pairs=item.adaptations.map(line=>line.split(" → "));
+        return pairs.length&&pairs.every(pair=>pair.length===2&&pair.every(name=>name&&!/[\s/]/.test(name)))?pairs:null;
+      }
+      function plan(item,pairs) {
+        if (!pairs) return h("p",{className:"fb-note",role:"alert"},"无法核对指令改名方案，请刷新审核列表后再决定。");
+        if (!pairs.length) return lines("适配方案",item.adaptations,"无需额外适配。是否允许安装请另看审核说明。");
+        return h("div",{className:"fb-review-block"},
+          h("strong",null,"适配方案 · 只给新插件的重名指令改名"),
+          h("p",null,"现有插件继续用原来的指令。改名不会增加权限，也不用手动修改源码。"),
+          h("strong",null,"安装后的用法"),
+          h("ul",{className:"fb-list"},...pairs.map(([oldName,newName])=>
+            h("li",{key:oldName},"原插件继续发送 ",h("code",null,"/"+oldName),
+              "，要用新插件就发送 ",h("code",null,"/"+newName),"。"))),
+          h("p",{className:"fb-muted"},"如果指令需要参数，仍按插件说明把参数写在新指令后面。"),
+          item.can_approve?h("p",null,"不批准时，这个版本不会安装，原插件照常使用。"):null);
+      }
       const states={pending:"待审核",approved:"已批准，请刷新查看安装结果",installed:"已安装"};
       return h(Card,{title:"市场插件审核",hint:"批准仅适用于列出的插件包。普通命令限全局管理员使用，审核不会扩大其他权限。",
         action:h("button",{type:"button",className:"fb-btn",disabled:busy,onClick:()=>run()},"刷新审核列表")},
         busy?h("p",{className:"fb-note",role:"status"},active==="plugin-analyze"?
-          "DSH 正在分析，请等待约 90 秒。":active==="plugin-reviews"?"正在读取审核列表…":"正在提交并核对审核结果…"):null,
+          "DeepSeek Harness 正在分析，请等待约 90 秒。":active==="plugin-reviews"?"正在读取审核列表…":"正在提交并核对审核结果…"):null,
         receipt?h("p",{className:"fb-note",role:"status"},receipt):null,
-        error?h("p",{className:"fb-note",role:"alert"},error):null,
+        error?h("p",{className:"fb-note",role:"alert"},display(error)):null,
         reviews?.length===0?h("p",{className:"fb-muted"},"暂无需要审核的插件。"):null,
         ...(reviews||[]).map(item=>{
           const {plugin,sha256,status,can_approve,can_revoke,requires_alias_verification:aliases}=item;
+          const pairs=commandChanges(item);
           const allow=!busy&&!operating;
           const tools=status==="installed"&&Array.isArray(item.tools)?item.tools:[];
           const enabled=item.owner_tools===true;
@@ -451,11 +471,11 @@ window.__ModuleLoader__.load({
             h("p",{className:"fb-muted"},"SHA-256 ",h("code",null,sha256)),
             lines("发现的问题",item.issues,"未报告问题。"),
             h("div",{className:"fb-review-block"},h("strong",null,"审核说明"),
-              h("p",null,item.analysis||"暂无分析结论。")),
+              h("p",null,display(item.analysis)||"暂无分析结论。")),
             lines("权限范围",item.permissions,"未列出额外权限。"),
-            lines("适配方案",item.adaptations,"无需额外适配。"),
+            plan(item,pairs),
             item.can_analyze?h("p",{className:"fb-muted"},
-              "审核时，DSH 仅接收能力名、数量、别名冲突数量和规则检查项。不会发送插件名、源码、配置或用户消息。"):null,
+              "审核时，DeepSeek Harness 仅接收能力名、数量、别名冲突数量和规则检查项。不会发送插件名、源码、配置或用户消息。"):null,
             tools.length?h("div",{className:"fb-review-block"},
               lines("插件声明的工具",tools,""),
               h("p",{className:"fb-muted"},enabled?"已启用，仅主人私聊可用。撤回无需停机。":"工具权限已关闭。启用无需停机。"),
@@ -469,16 +489,16 @@ window.__ModuleLoader__.load({
             status==="installed"&&can_revoke?h("p",{className:"fb-note"},
               "先在上方关闭核心。撤销会隔离已安装的插件并保留插件数据，完成后可重新启动核心。"):null,
             status!=="installed"?h("p",{className:"fb-muted"},
-              "批准后会自动继续安装。若未收到结果，请刷新已安装插件列表。"):null,
-            aliases&&can_approve?h("label",{className:"fb-review-check"},
+              "批准后系统会自动继续安装，无需回到市场再次安装。若未收到结果，请刷新已安装插件列表。"):null,
+            aliases&&pairs&&can_approve?h("label",{className:"fb-review-check"},
               h("input",{type:"checkbox",disabled:!allow,checked:!!verified[plugin+sha256],
                 onChange:e=>setVerified({...verified,[plugin+sha256]:e.target.checked})}),
-              "已复现命令冲突且原生设置无解，隔离和组合验证通过，权限未扩大"):null,
+              "我已确认指令确实重名，调整插件自带设置仍无法解决。我已在测试环境中分别和同时运行两个插件，确认指令可用且权限没有扩大。没做过这些检查请勿勾选。"):null,
             h("div",{className:"fb-actions"},
               item.can_analyze?h("button",{type:"button",className:"fb-btn",disabled:!allow,
-                onClick:()=>run("plugin-analyze",item)},"用 DSH 分析"):null,
+                onClick:()=>run("plugin-analyze",item)},"用 DeepSeek Harness 分析"):null,
               can_approve?h("button",{type:"button",className:"fb-btn fb-primary",
-                disabled:!allow||(aliases&&!verified[plugin+sha256]),onClick:()=>run("plugin-approve",item)},"批准此插件包"):null,
+                disabled:!allow||!pairs||(aliases&&!verified[plugin+sha256]),onClick:()=>run("plugin-approve",item)},"批准此插件包"):null,
               can_revoke?h("button",{type:"button",className:"fb-btn",disabled:!allow,
                 onClick:()=>run("plugin-revoke",item)},status==="installed"?"撤销并隔离插件":"撤销批准"):null));
         }));
@@ -779,7 +799,7 @@ window.__ModuleLoader__.load({
               if (request.current) await request.current.catch(()=>null);
               setData(previous=>({...previous,usageMode:mode}));
             }
-            setReceipt(result.message); return true;
+            setReceipt(display(result.message)); return true;
           }
           catch(err) { setError(err.message); return false; }
           finally {

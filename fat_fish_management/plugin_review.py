@@ -126,7 +126,7 @@ def _parse_decision(text):
             raise ValueError("重复字段")
         return result
 
-    invalid = "DSH 未返回有效的审核结论，请人工核对"
+    invalid = "DeepSeek Harness 未返回有效的审核结论，请人工核对"
     if not isinstance(text, str) or len(text) > 2048:
         raise ValueError(invalid)
     try:
@@ -155,7 +155,7 @@ async def analyze_decision(instance, p):
         raise ValueError("审核内容已变化，请重新检查")
     worker = configured_dsh(scratch_root=instance / "private")
     if worker is None:
-        raise ValueError("未启用 DSH")
+        raise ValueError("未启用 DeepSeek Harness")
     counts = Counter(i["capability"] if i["capability"] in CHECKS else "other" for i in p["review"])
     facts = {"调用计数": counts, "命令冲突数": len(p["aliases"])}
     prompt = (

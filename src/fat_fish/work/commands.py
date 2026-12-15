@@ -35,7 +35,7 @@ WORK_MENU = (
     ("models [dsh|codex]", "查看模型和思考强度"),
     ("edit [dsh|codex] 工作区 要求", "修改隔离副本"),
     ("apply 任务编号", "预览并确认应用补丁"),
-    ("computer --native 操作要求", "委托 DSH 操作桌面应用"),
+    ("computer --native 操作要求", "委托 DeepSeek Harness 操作桌面应用"),
     ("effect 类型 [对象]", "播放彩蛋"),
     ("effects [开关名] on|off|status", "管理彩蛋开关"),
     ("tasks", "列出任务"),
@@ -120,7 +120,7 @@ def task_type_text(row):
         elif action == "file.put":
             if params.get("overwrite") is True:
                 label = "覆盖同名文件"
-        elif (engine := {"dsh": "DSH", "codex": "Codex"}.get(params.get("engine"))) is not None:
+        elif (engine := {"dsh": "DeepSeek Harness", "codex": "Codex"}.get(params.get("engine"))) is not None:
             if params.get("computer_use") is True:
                 label = f"{engine} 操作本机应用"
             elif params.get("edit_workspace") is True:
@@ -496,7 +496,7 @@ def work_help(role, path):
     if sub == "screenshot" and role == "owner":
         return "/work screenshot [primary|shared|显示器编号|窗口别名|window:应用名] [describe] — 截图。主屏或指定窗口可加 describe 解读，例如 /work screenshot window:Typora describe。"
     if sub == "computer":
-        return "/work computer --native 操作要求 — QQ 主人私聊中委托 DSH 操作桌面应用，核对预览后发送 /confirm。"
+        return "/work computer --native 操作要求 — QQ 主人私聊中委托 DeepSeek Harness 操作桌面应用，核对预览后发送 /confirm。"
     if sub == "project":
         rows = [row for row in PROJECT_MENU if not tail or row[0].split()[1] == tail[0]]
         body = render_help("work", rows or PROJECT_MENU)

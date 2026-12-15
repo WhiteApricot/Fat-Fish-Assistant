@@ -59,3 +59,9 @@ Windows 用户从源码根目录的 CMD 入口管理肥鱼助手。向导会识�
 Windows 安装使用本机媒体工具。自动探索使用受支持的官方 Windows 版 DeepSeek Harness，安装并完成任务环境登记后，肥鱼助手会在启动时检查可用性。Linux 服务端使用 Linux 版的任务环境和媒体工具。 [任务环境配置](developer/BACKGROUND_RUNTIME.md)
 
 Linux 上如需接入 QQ，可运行官方 Linux 版 SnowLuma，把 OneBot 反向连接地址和访问令牌配置为当前肥鱼助手实例的值。SnowLuma 管理、登录和 QQ 接入在 Linux 版 WebUI 里完成。 [SnowLuma 官方发行](https://github.com/SnowLuma/SnowLuma/releases)
+
+## 安装市场插件
+
+在 AstrBot 市场点一次安装。需要检查的插件会自动交给 DeepSeek Harness。通过后会继续安装，不需要再点一次。若市场弹窗提示等待审核，请到 DeepSeek Harness 的「肥鱼助手设置 → 聊天 → 市场插件审核」刷新列表。
+
+当两个插件使用同一条指令时，先装的插件保留原用法。例如原来的插件继续使用 `/jrrp`，新插件使用 `/jrrp1`。若该名称已被占用，会依次尝试 `/jrrp2` 等名称。请以审核页显示的实际指令为准。确认适配方案并批准后，请保持核心运行，等待自动安装。若明确提示已阻止安装，请按提示核对插件来源和兼容性。

@@ -422,7 +422,7 @@ class WorkApprovalTests(unittest.IsolatedAsyncioTestCase):
                 ("file.get", {}, "发送文件"),
                 ("file.put", {"overwrite": True}, "覆盖同名文件"),
                 ("effect.play", {"effect": "hearts"}, "播放爱心动画"),
-                ("agent.run", {"engine": "dsh", "computer_use": True}, "DSH 操作本机应用"),
+                ("agent.run", {"engine": "dsh", "computer_use": True}, "DeepSeek Harness 操作本机应用"),
                 ("agent.run", {"engine": "codex", "edit_workspace": True}, "Codex 准备代码补丁"),
             )
             expected = []

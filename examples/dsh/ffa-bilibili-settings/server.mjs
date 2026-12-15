@@ -11,11 +11,11 @@ async function localDirectory() {
     ?? JSON.parse(await fs.promises.readFile(instanceFile, 'utf8')).directory;
   if (typeof value !== 'string' || !path.isAbsolute(value)
       || path.basename(value) !== 'ffa-dsh-bili-settings' || path.basename(path.dirname(value)) !== 'private') {
-    throw new Error('Unconfigured FFA settings directory');
+    throw new Error('尚未配置肥鱼助手的设置目录。');
   }
   const stat = await fs.promises.lstat(value);
   if (!stat.isDirectory() || stat.isSymbolicLink() || await fs.promises.realpath(value) !== path.normalize(value)) {
-    throw new Error('FFA settings directory is not a local directory');
+    throw new Error('请为肥鱼助手选择本机上的设置目录。');
   }
   return value;
 }

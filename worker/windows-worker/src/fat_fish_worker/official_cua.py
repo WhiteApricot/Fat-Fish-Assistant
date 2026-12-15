@@ -92,7 +92,7 @@ class OfficialCUA(ProjectTools):
             return {"action": "decline"}
         message, display = _consent_display(params["message"], labels)
         options = "\n".join(f"{i}. {label}" for i, label in enumerate(display, 1))
-        prompt = f"DSH 电脑操作授权请求\n{message}\n{options}\n请按序号选择。"
+        prompt = f"DeepSeek Harness 电脑操作授权请求\n{message}\n{options}\n请按序号选择。"
         answer = await self.context.request("waiting_input", {"prompt": prompt})
         if answer.strip() not in {str(i) for i in range(1, len(labels) + 1)}:
             return {"action": "decline"}

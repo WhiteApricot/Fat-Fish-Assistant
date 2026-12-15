@@ -166,7 +166,7 @@ class Market(unittest.IsolatedAsyncioTestCase):
                 await install(self.manager, self.package, ignore_version_check=True)
             notice = error.exception.public_message
             self.assertIn("webui/server.py:60 set_event_loop", notice)
-            self.assertIn("不能通过 DSH 批准", notice)
+            self.assertIn("不能通过 DeepSeek Harness 批准", notice)
             self.assertNotIn("secret_token", notice)
             self.assertNotIn(str(self.root), notice)
             self.assertEqual(reviews(self.root), [])
@@ -226,7 +226,7 @@ class Market(unittest.IsolatedAsyncioTestCase):
         overlay.approve(self.root, row, row["sha256"], evidence)
         command = SimpleNamespace(command_name="hello", alias={"hello"}, _cmpl_cmd_names=["hello"])
         overlay.apply_aliases(SimpleNamespace(event_filters=[command]), row["aliases"], SimpleNamespace)
-        self.assertEqual(command.command_name, "demo_hello")
+        self.assertEqual(command.command_name, "hello1")
         self.assertFalse(command.alias)
         (self.release / "payload-manifest.json").write_text("[ ]")
         with self.assertRaises(ValueError):

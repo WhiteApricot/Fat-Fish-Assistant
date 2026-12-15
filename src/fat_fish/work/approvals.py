@@ -49,7 +49,7 @@ async def preview_computer(runtime, pending_actions, message, admission, goal, *
 
     computer_parameters(goal)
     args = message.event_id, goal, Origin.quote_message_id(message), natural is True
-    body = ("DSH 原生 Computer Use 将按以下要求操作桌面应用，可能读取窗口内容并交给模型处理。"
+    body = ("DeepSeek Harness 原生 Computer Use 将按以下要求操作桌面应用，可能读取窗口内容并交给模型处理。"
             f"\n任务：{goal}\n请发送 /confirm 开始，或发送 /cancel 取消。应用授权会另行询问。")
     return await send_preview(runtime, pending_actions, message, admission, "work-computer", args, body)
 
@@ -122,7 +122,7 @@ async def decide_computer(service, runtime, message, admission, pending, *, appr
     try:
         row = await service.submit(requester, source, "agent.run", parameters, origin, policy_revision=revision)
     except (ConnectionError, NotImplementedError):
-        return "电脑当前未连接或未开放 DSH 任务能力。"
+        return "电脑当前未连接或未开放 DeepSeek Harness 任务能力。"
     return submission_receipt(service, row)
 
 

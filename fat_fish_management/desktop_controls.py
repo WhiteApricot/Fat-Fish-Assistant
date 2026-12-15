@@ -196,7 +196,7 @@ def main():
             payload = action(instance, args.action, args.plugin, args.sha256, args.alias_verified)
         except Exception:
             payload = {"ok": False, "message": "复核未完成，请检查运行状态、版本摘要和核验记录。"
-                       if args.action != "plugin-analyze" else "DSH 分析未完成，请检查模型服务和当前提案。"}
+                       if args.action != "plugin-analyze" else "DeepSeek Harness 分析未完成，请检查模型服务和当前提案。"}
         print(json.dumps(payload))
         return
     if args.action in {"mode-daily", "mode-developer"}:

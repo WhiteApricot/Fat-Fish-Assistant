@@ -144,7 +144,7 @@ class DshSession:
                       if isinstance(item, dict)]
             if len(labels) != len(options) or any(not label or len(raw) > 256 for raw, label in labels):
                 return {"cancelled": True}
-            body = "DSH 需要补充信息。\n" + question
+            body = "DeepSeek Harness 需要补充信息。\n" + question
             if labels:
                 body += "\n" + "\n".join(f"{i}. {label}" for i, (_, label) in enumerate(labels, start=1))
                 body += "\n可回复选项编号或自己的答案。"

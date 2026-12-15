@@ -84,7 +84,7 @@ const """ + code + "," + handler + """;
  await Ql(block);
  assert.equal(N.show,true);
  assert.equal(N.statusCode,2);
- assert.match(N.result,/不能通过 DSH 批准/);
+ assert.match(N.result,/不能通过 DeepSeek Harness 批准/);
  assert.equal(timers.length,0);
  Yt();
  await Ql(other);

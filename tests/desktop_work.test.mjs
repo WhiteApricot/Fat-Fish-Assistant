@@ -87,9 +87,15 @@ if (process.env.FFA_TEST_DSH_PLUGIN_URL) reviewSources.push(new URL(process.env.
 for (const [index, folder] of reviewSources.entries()) {
   const client = readFileSync(new URL("client.js", folder), "utf8");
   const server = readFileSync(new URL("server.mjs", folder), "utf8");
+  const display = runInNewContext(client.slice(client.indexOf("const display ="),client.indexOf("const timeParts ="))+";display");
+  test("settings expand product names in prose and preserve technical identifiers " + index, () => {
+    assert.equal(display("FFA 正在等 DSH 启动"), "肥鱼助手 正在等 DeepSeek Harness 启动");
+    const ids = "FFA_DSH_KEY X-FFA-Refresh-Health /DSH C:\\FFA\\bin DSH.json";
+    assert.equal(display(ids), ids);
+  });
   const digest = "8".repeat(64);
   const item = {plugin:"demo_插件",sha256:digest,status:"pending",analysis:"需核对数据范围",
-    issues:["命令冲突"], permissions:["全局管理员"], adaptations:["hello → demo_hello"],
+    issues:["命令冲突"], permissions:["全局管理员"], adaptations:["hello → demo_hello","查询 → demo_查询"],
     can_approve:true, can_analyze:true, can_revoke:false, requires_alias_verification:true};
   function handler(execFile) {
     return runInNewContext(server.slice(server.indexOf("const pluginActions ="),server.indexOf("async function hostAction("))
@@ -150,7 +156,7 @@ for (const [index, folder] of reviewSources.entries()) {
       can_revoke:true,requires_alias_verification:false,analysis:"旧包分析",issues:[],adaptations:[]};
     const renderPanel = runInNewContext(client.slice(client.indexOf("function PluginReviews("),client.indexOf("function ChatPanel("))
       + ";PluginReviews", {
-      h, Card:"card", endpoint:"settings", useEffect(){}, useRef:()=>({current:false}),
+      h, Card:"card", display, endpoint:"settings", useEffect(){}, useRef:()=>({current:false}),
       useState(initial) {
         const i=cursor++;
         if (!(i in state)) state[i]=initial;
@@ -180,8 +186,14 @@ for (const [index, folder] of reviewSources.entries()) {
     const refresh=()=>draw().tree.props.action.props.onClick();
     await refresh();
     assert.deepEqual(calls,[{section:"host",action:"plugin-reviews",values:[]}]);
-    for (const detail of [item.analysis,item.issues[0],item.permissions[0],item.adaptations[0],digest])
+    for (const detail of [item.analysis,item.issues[0],item.permissions[0],digest])
       assert.ok(draw().nodes.some(n=>n.children.includes(detail)));
+    const text=n=>typeof n==="string"?n:(n?.children||[]).map(text).join("");
+    const copy=()=>text(draw().tree);
+    for (const phrase of ["只给新插件的重名指令改名","原插件继续发送 /hello，要用新插件就发送 /demo_hello",
+                          "原插件继续发送 /查询，要用新插件就发送 /demo_查询","不会增加权限","不用手动修改源码",
+                          "无需回到市场再次安装","不批准时，这个版本不会安装","没做过这些检查请勿勾选"])
+      assert.ok(copy().includes(phrase),phrase);
     const cards=draw().nodes.filter(n=>n.tag==="details");
     assert.deepEqual(cards.map(n=>n.props.key),[item.plugin+digest,item.plugin+older.sha256]);
     assert.deepEqual(cards.map(n=>n.props.open),[true,false]);
@@ -189,7 +201,7 @@ for (const [index, folder] of reviewSources.entries()) {
     assert.ok(draw().nodes.some(n=>n.children.includes(older.analysis)));
     assert.equal(draw().button("批准此插件包").disabled,true);
     assert.equal(draw().button("撤销批准"),undefined);
-    await draw().button("用 DSH 分析").onClick();
+    await draw().button("用 DeepSeek Harness 分析").onClick();
     assert.deepEqual(calls.at(-2),{section:"host",action:"plugin-analyze",values:[item.plugin,digest]});
     await draw().button("撤销并隔离插件").onClick();
     assert.deepEqual(calls.at(-2),{section:"host",action:"plugin-revoke",values:[item.plugin,older.sha256]});
@@ -202,13 +214,20 @@ for (const [index, folder] of reviewSources.entries()) {
     assert.ok(draw().button("撤销并隔离插件"));
     await draw().button("撤销批准").onClick();
     assert.deepEqual(calls.at(-2).values,[item.plugin,digest]);
+    row={...item,adaptations:["hello → demo_hello","未提供新指令"]};
+    await refresh();
+    assert.match(copy(),/无法核对指令改名方案/);
+    assert.equal(draw().button("批准此插件包").disabled,true);
+    assert.equal(draw().nodes.filter(n=>n.tag==="input").length,0);
     row={...item,requires_alias_verification:false,adaptations:[]};
     await refresh();
+    assert.match(copy(),/无需额外适配。是否允许安装请另看审核说明/);
+    assert.doesNotMatch(copy(),/原插件继续发送|指令确实重名/);
     await draw().button("批准此插件包").onClick();
     assert.deepEqual(calls.at(-2).values,[item.plugin,digest]);
     row={...row,status:"installed",can_analyze:false,can_approve:false,can_revoke:true};
     await refresh();
-    assert.equal(draw().button("用 DSH 分析"),undefined);
+    assert.equal(draw().button("用 DeepSeek Harness 分析"),undefined);
     const enable="仅主人私聊启用这些工具", revoke="撤回工具权限";
     assert.equal(draw().button(enable),undefined);
     row={...row,tools:["weather","calendar"],owner_tools:false,status:"pending"};

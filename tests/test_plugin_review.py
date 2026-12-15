@@ -81,7 +81,7 @@ class DesktopReview(unittest.TestCase):
         row = self.request(True)
         digest = row["sha256"]
         item, = review.reviews(self.root)
-        self.assertEqual(item["adaptations"], ["same → demo_same"])
+        self.assertEqual(item["adaptations"], ["same → same1"])
         with self.assertRaises(ValueError):
             review.action(self.root, "plugin-approve", "demo", digest)
         review.action(self.root, "plugin-approve", "demo", digest, True)

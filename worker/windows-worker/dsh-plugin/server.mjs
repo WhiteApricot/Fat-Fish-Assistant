@@ -307,11 +307,11 @@ export function makeBridge(controller, policy) {
     const rows = kind === "question" ? questions(request) : null;
     if (kind === "question" && !rows) return next();
     if (kind === "approval" && request.toolName !== "ffa_work_write_file") return "rejected";
-    const prompt = rows ? ("DSH 需要补充信息。\n" + rows.map((row, idx) => {
+    const prompt = rows ? ("DeepSeek Harness 需要补充信息。\n" + rows.map((row, idx) => {
       const choices = row.options.map(([, label], option) => `${option + 1}.${label}`).join(" ");
       return `${idx + 1}. ${row.title}${choices ? "\n" + choices : ""}`;
     }).join("\n") + (rows.length > 1 ? "\n请逐行回答。" : "")).slice(0, 1200) :
-      ("允许 DSH 更改本次隔离副本中的文件吗？ " + visible(request.displayReason ?? request.reason, 360)).trim();
+      ("允许 DeepSeek Harness 更改本次隔离副本中的文件吗？ " + visible(request.displayReason ?? request.reason, 360)).trim();
     const { promise, resolve } = Promise.withResolvers();
     let pending;
     const settle = (value) => {

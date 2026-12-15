@@ -280,9 +280,9 @@ def patch_market_notice(dashboard):
     source = asset.read_bytes()
     original = 'g=(e,t)=>{bt.value=e,Je.value=!0,Sa.value=t}'
     updated = (
-        'g=(e,t)=>{if(typeof e==="string"&&/^FFA (?:暂停安装|已阻止安装)：/.test(e)){'
-        'const review=e.startsWith("FFA 暂停安装：");'
-        'Je.value=!1;N.title=review?"等待 DSH 审核":"插件安装已阻止";'
+        'g=(e,t)=>{if(typeof e==="string"&&/^肥鱼助手(?:暂停安装|已阻止安装)：/.test(e)){'
+        'const review=e.startsWith("肥鱼助手暂停安装：");'
+        'Je.value=!1;N.title=review?"等待 DeepSeek Harness 审核":"插件安装已阻止";'
         'N.show=!0;Se(review?3:2,e,-1);return}bt.value=e,Je.value=!0,Sa.value=t}'
     )
     # A pending timer from another completed operation must not dismiss a review.
@@ -291,7 +291,9 @@ def patch_market_notice(dashboard):
     for prop, value in [("color", "warning"), ("icon", "mdi-shield-alert-outline")]:
         prefix = prop + ":a(ue).statusCode===1?"
         edits.append((prefix, prop + ':a(ue).statusCode===3?"' + value + '":a(ue).statusCode===1?'))
-    raw = source
+    # The previous sealed release may be reused as the dashboard source.
+    previous = updated.replace("肥鱼助手", "FFA ").replace("DeepSeek Harness", "DSH")
+    raw = source.replace(previous.encode(), updated.encode())
     for old, new in reversed(edits):
         raw = raw.replace(new.encode(), old.encode())
     if hashlib.sha256(raw).hexdigest() != "8638b7064938f92fe21f8b1d55166c79ec82a6dae9e26e4ce2c2208816cdb2ef":
@@ -303,7 +305,7 @@ def patch_market_notice(dashboard):
         result = result.replace(old.encode(), new.encode())
     if source == result:
         return
-    if source != raw:
+    if source != raw and source != result.replace(updated.encode(), previous.encode()):
         raise ValueError("Incomplete dashboard notice patch")
     asset.write_bytes(result)
 
