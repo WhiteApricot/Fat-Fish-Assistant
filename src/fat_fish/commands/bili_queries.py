@@ -2,9 +2,20 @@
 import re
 
 
+def login_query(text):
+    """Disambiguate a standalone account check from search and task progress."""
+    return bool(re.fullmatch(
+        r"(?:请|麻烦)?(?:帮我|替我|给我)?(?:查一下|查查|查询|查看|看看|确认|核实|检查)(?:一下)?"
+        r"(?:现在|当前)?(?:肥鱼助手|机器人|你的?)?(?:的)?(?:B站|哔哩哔哩|bilibili)"
+        r"(?:账号)?(?:的)?(?:登录状态|是否已?登录|登录是否有效)"
+        r"(?:[，,。]?(?:不要|不用|无需|别)(?:更改|修改|改动|改)(?:任何)?设置)?[。！？?!]*",
+        re.sub(r"\s+", "", text), re.IGNORECASE,
+    ))
+
+
 _STATUS = (
     (), ("help",), ("interact",), ("policy",), ("schedule",), ("schedule", "owner"),
-    ("daily-recommendation",), ("recommend", "status"), ("results",), ("status",),
+    ("daily-recommendation",), ("recommend", "status"), ("results",), ("status",), ("login-status",),
     ("interest", "mine"), ("interest", "bot"), ("reply-policy",),
 )
 _READS = {

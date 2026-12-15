@@ -76,6 +76,48 @@ class BiliNaturalQueries(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(is_lookup(Command("bili", ("schedule", "owner"))))
         self.assertFalse(is_lookup(Command("bili", ("daily-recommendation", "on"))))
 
+    async def test_login_status_is_distinct_from_task_progress_and_search(self):
+        from fat_fish.commands.bili_queries import login_query
+        from fat_fish.gateway.bili_search_intent import is_new_bili_search_candidate
+
+        class Tools(list):
+            add_tool = list.append
+
+        text = "帮我查一下现在 B 站的登录状态，不要更改设置"
+        turn = self.turn(text)
+        request = SimpleNamespace(system_prompt="", func_tool=None)
+        turn.event.set_extra("_ffa_work_enabled", True)
+        module = SimpleNamespace(FunctionTool=SimpleNamespace, ToolSet=Tools)
+        with patch.dict(sys.modules, {"astrbot.core.agent.tool": module}):
+            await offer_management(turn.event, request)
+        tool, = request.func_tool
+        self.assertEqual(tool.parameters["properties"]["command"]["enum"], ["bili"])
+        self.assertIn('args=["login-status"]', request.system_prompt)
+        self.assertTrue(is_lookup(Command("bili", ("login-status",))))
+        self.assertFalse(is_new_bili_search_candidate("查询B站登录状态"))
+        for other in ("请不要查询B站登录状态", "查看B站探索进度", "搜索B站登录状态教程", "查询B站登录状态后发布动态"):
+            self.assertFalse(login_query(other))
+        self.assertEqual((await turn.call("memory", ["reset"]))["status"], "denied")
+        self.assertIsNone(turn.command)
+        with patch("fat_fish.external_platform.bili_search.login_status", return_value="实时结果") as check:
+            for args in (["login-status"], ["status"]):
+                response = await turn.call("bili", args)
+                self.assertEqual(response["receipt"], "实时结果")
+            check.assert_awaited_once()
+        self.start.assert_not_called()
+        self.tasks.status = Mock(return_value={"state": "leased", "purpose": "exploration", "result": None})
+        result = await self.turn("查看B站探索进度").call("bili", ["status"])
+        self.assertIn("探索正在处理", result["receipt"])
+
+    async def test_login_status_is_owner_private_only(self):
+        member = SimpleNamespace(role=Role.MEMBER, principal_id="member")
+        group = replace(self.source, conversation=replace(self.source.conversation, kind=ChatKind.GROUP))
+        with patch("fat_fish.external_platform.bili_search.login_status") as check:
+            for message, actor in ((group, self.owner), (self.source, member)):
+                response = await self.gateway._bili_command(self.runtime, message, actor, ["/bili", "login-status"], None)
+                self.assertIn("主人", response)
+            check.assert_not_awaited()
+
     async def test_async_search_returns_real_receipt_and_retry_is_bound_to_previous_task(self):
         turn = self.turn("帮我搜一下 B 站海洋摄影")
         result = await turn.call("bili", ["search", "海洋摄影"])

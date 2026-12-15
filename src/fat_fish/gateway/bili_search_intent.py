@@ -3,6 +3,7 @@
 import re
 
 from fat_fish.commands.contextual_intent import classify_scoped_intent
+from fat_fish.commands.bili_queries import login_query
 from fat_fish.external_platform.bili_search import natural_search_query
 from fat_fish.memory.experience import sensitive_information
 
@@ -78,7 +79,8 @@ async def wants_next_bili_page(context, origin, text, *, result, chat=(), receip
 
 def is_new_bili_search_candidate(text):
     return (1 <= len(text) <= 200 and not text.startswith("/") and not _LINK.search(text)
-            and bool(_BILI.search(text) and _SEARCH.search(text)) and not sensitive_information(text))
+            and bool(_BILI.search(text) and _SEARCH.search(text)) and not login_query(text)
+            and not sensitive_information(text))
 
 
 async def classify_new_bili_search(context, origin, text, *, chat=()):

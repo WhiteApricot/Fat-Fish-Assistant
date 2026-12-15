@@ -7,6 +7,7 @@ from pathlib import Path
 import time
 
 from .task_numbers import short_id
+from fat_fish.commands.usage_mode import read_mode
 from fat_fish.communication.model import DeliveryRejected, NotSubmitted
 from fat_fish.communication.model import Account, ChatKind, Conversation, Media, Outgoing, ProviderId, identifier
 from fat_fish.persona.persona_reply import reply_segments
@@ -71,6 +72,11 @@ async def deliver(service, runtime, task_id, *, retry=False, request_id=None, re
             return "暂时无法确认附件已送达，请稍后查看任务状态。" if retry else exc.issue
 
 
+async def _daily_agent(runtime, row):
+    return (row["action"] == "agent.run" and json.loads(row["origin"]).get("natural") is True
+            and await asyncio.to_thread(read_mode, getattr(runtime, "mode_directory", None)) == "daily")
+
+
 async def deliver_progress(service, runtime, task_id, *, cancelling=False):
     states = CANCEL_IN_PROGRESS if cancelling else IN_PROGRESS
 
@@ -82,7 +88,7 @@ async def deliver_progress(service, runtime, task_id, *, cancelling=False):
 
     async with service.task_lock(task_id):
         row = await asyncio.to_thread(service.store.get, task_id)
-        if not pending(row):
+        if not pending(row) or (not cancelling and await _daily_agent(runtime, row)):
             return
         actor, room = await asyncio.to_thread(resolve, runtime, row)
         if row["role"] == TRUSTED_GROUP:
@@ -277,17 +283,39 @@ async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_
         status = text if row["state"] != "succeeded" else system_text(describe(row))
         if notice := _edit_patch_notice(task_id, result, edit_params, has_patch):
             status = system_text(f"{status}\n{notice}")
-        sent = await send(task_reply(row, actor, room, status), text_key, check=scope_live)
-        if not sent and await asyncio.to_thread(outbound_state, text_key) not in ACCEPTED_DELIVERY:
-            return
         summary_key = f"work-agent-persona:{receipt_id}"
         origin = json.loads(row["origin"])
         natural = origin.get("natural")
         requested_segments = origin.get("summary_segments")
         if not natural or type(requested_segments) is not int or not 1 <= requested_segments <= 5:
             requested_segments = None
-        if natural is not False and await asyncio.to_thread(outbound_state, summary_key) not in PREVIOUS_DELIVERY:
-            parts = await asyncio.to_thread(service.store.persona_parts, task_id, row["seq"]) if natural else None
+        # Freeze which reply carries the quote before sending. A later attachment or
+        # mode change must not add a second status or regenerate an earlier reply.
+        parts = await asyncio.to_thread(service.store.persona_parts, task_id, row["seq"]) if natural else None
+        if parts is None and natural and await _daily_agent(runtime, row):
+            primary_parts = []
+            if (row["state"] in {"succeeded", "failed"} and not edit_task and not edit_params.get("computer_use")
+                    and await asyncio.to_thread(outbound_state, text_key) not in PREVIOUS_DELIVERY):
+                summary = await _agent_summary(row, result, edit_params, render_agent, room,
+                                               requested_segments, scope_live, persona_only=True)
+                if summary:
+                    primary_parts = reply_segments(summary) if requested_segments else [summary]
+            parts = await asyncio.to_thread(service.store.persona_parts, task_id, row["seq"],
+                                            {"primary": primary_parts})
+        if isinstance(parts, dict):
+            primary_parts = parts["primary"]
+            first = primary_parts[0] if primary_parts else text
+            if notice:
+                first = system_text(f"{first}\n{notice}")
+        else:
+            first = status
+        sent = await send(task_reply(row, actor, room, first), text_key, check=scope_live)
+        if not sent and await asyncio.to_thread(outbound_state, text_key) not in ACCEPTED_DELIVERY:
+            return
+        if isinstance(parts, dict):
+            for index, part in enumerate(primary_parts[1:], start=2):
+                await send(Outgoing(part), f"{summary_key}:{index}", check=scope_live)
+        elif natural is not False and await asyncio.to_thread(outbound_state, summary_key) not in PREVIOUS_DELIVERY:
             if parts is None:
                 summary = await _agent_summary(row, result, edit_params, render_agent,
                                                room, requested_segments, scope_live)
@@ -305,12 +333,14 @@ async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_
     await send(WorkFileReply(text, media, excerpt=excerpt), previous_key)
 
 
-async def _agent_summary(row, result, edit_params, render_agent, room, requested_segments, scope_live):
+async def _agent_summary(row, result, edit_params, render_agent, room, requested_segments, scope_live, *, persona_only=False):
     edit_task = edit_params.get("edit_workspace") is True
     if row["state"] == "succeeded" and isinstance(result, dict):
         details = (edit_summary_text(result, limit=1500) if edit_task
                    else evidence_text(result.get("summary") or result.get("text"), limit=1500))
         details = agent_receipt_text(details, result)
+        if persona_only and not details:
+            return None
         summary = "结果摘要：" + details if details else "这项任务没有返回可供概括的结果。"
     else:
         summary = (describe(row, details=True).partition("\n")[2]
@@ -330,6 +360,8 @@ async def _agent_summary(row, result, edit_params, render_agent, room, requested
                     return safe
         except Exception as exc:
             logger.info("Work persona summary unavailable (%s)", type(exc).__name__)
+    if persona_only:
+        return None
     if row["state"] == "succeeded":
         return summary
     if row["state"] == "cancelled":

@@ -31,6 +31,17 @@ async def bili_command(self, runtime, message, admission, words, event):
     if args == ("help",) or len(args) == 2 and args[1] == "help":
         return bili_help(message.conversation.kind is ChatKind.PRIVATE, admission.role == Role.OWNER,
                          args[0] if len(args) == 2 else None)
+    if args == ("login-status",):
+        from fat_fish.external_platform.bili_search import login_status
+
+        if message.conversation.kind is not ChatKind.PRIVATE or admission.role != Role.OWNER:
+            return "只有主人可以在已认证的私聊核实 B 站登录状态。"
+
+        def authorize():
+            current = runtime.authorize(message)
+            return current is not None and current.role == Role.OWNER and current.principal_id == admission.principal_id
+
+        return await login_status(authorize)
     if os.getenv("FFA_BILI_RUNTIME_DISABLED") == "1":
         return settings_reply(event, "Bilibili 未启动。可在 DeepSeek Harness 的「聊天」设置启动。",
                                code="platform_offline")

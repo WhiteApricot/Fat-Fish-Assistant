@@ -31,6 +31,53 @@ _SEARCH_FAILURES = {
 }
 
 
+async def login_status(authorize):
+    """Return only a fixed status. The profile and platform response stay inside BiliWhale."""
+    unknown = "这次无法核实肥鱼助手的 B 站登录状态。"
+    limited = "B 站读取暂时受限，未能核实登录状态。"
+
+    def settings():
+        return tuple(os.getenv(k, "") for k in ("FFA_BILI_WHALE_CLI", "FFA_BILI_WHALE_PROFILE_DIR",
+                                                "FFA_BILI_BOT_UID", "FFA_BILI_RUNTIME_DISABLED"))
+
+    def check():
+        if not authorize():
+            raise PermissionError
+        before = settings()
+        executable, home, account, disabled = before
+        cli, profile = Path(executable), Path(home)
+        if disabled == "1":
+            return "Bilibili 未启动，未核实登录状态。"
+        if (not re.fullmatch(r"[1-9][0-9]{0,23}", account) or not profile.is_absolute()
+                or not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file()):
+            return "肥鱼助手的 B 站账号或读取工具尚未配置完整，无法核实登录状态。"
+        if not (profile / ".bili-ai" / "credentials.json").is_file():
+            return "肥鱼助手当前没有可用的 B 站登录凭据。"
+        try:
+            run = _run_read_process(["node", str(Path(__file__).with_suffix(".mjs")), str(cli.parent),
+                                     account, "login-status"], cwd=cli.parent,
+                                    env=whale_tool_environment(profile), timeout=10)
+        except BiliTrafficPaused:
+            return limited
+        except subprocess.TimeoutExpired:
+            return "B 站登录核验超时，暂时无法确认登录状态。"
+        except (OSError, ValueError):
+            return unknown
+        if not authorize():
+            raise PermissionError
+        if before != settings() or run.returncode:
+            return unknown
+        return {
+            b"verified": "已实时核实，肥鱼助手的 B 站账号已登录，且与配置的账号一致。",
+            b"bot_auth": "肥鱼助手的 B 站登录凭据不可用或登录已失效。",
+            b"bot_mismatch": "当前登录的 B 站账号与肥鱼助手配置的账号不一致。",
+            b"rate_limited": limited,
+            b"action_required": "B 站要求重新登录或验证账号，暂时无法核实登录状态。",
+        }.get(run.stdout, unknown)
+
+    return await _finish_blocking_read(check)
+
+
 def search_failure_message(error):
     default = "暂时没有可展示的 B 站搜索结果。"
     return _SEARCH_FAILURES.get(error, default) if isinstance(error, str) else default

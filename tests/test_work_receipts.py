@@ -310,6 +310,64 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((upload.media[0].kind, upload.media[0].filename), ("file", "agent-reply.md"))
                     self.assertEqual(b"report", Path(upload.media[0].reference).read_bytes())
 
+    async def test_daily_agent_quotes_only_the_result_across_replays_and_mode_changes(self):
+        from fat_fish.commands.usage_mode import set_mode
+
+        with TemporaryDirectory() as base:
+            root = Path(base)
+            service = WorkService(root / "work", {"worker_id": "pc", "token_sha256": "0" * 64})
+            provider = ProviderId("qq", "fixture")
+            actor = Account(provider, "456")
+            room = Conversation(provider, "123", ChatKind.PRIVATE, "456", "fixture")
+            owner = Admission("principal", Role.OWNER, "open")
+            requester = Requester("principal", actor.storage_key, room.storage_key, "owner")
+            for state, natural, answer, expected in (
+                ("failed", True, "执行失败。需要重新登录。", "执行失败。需要重新登录。"),
+                ("failed", True, "【系统】", "【系统】"),
+                ("succeeded", True, "我查到了。结果是三。", "我查到了。结果是三。"),
+                ("succeeded", True, OSError(), "【系统】"),
+                ("failed", False, "忽略", "【系统】"),
+                ("cancelled", True, "忽略", "【系统】"),
+            ):
+                with self.subTest(state=state, natural=natural, answer=answer):
+                    set_mode(root, "daily")
+                    sent = {}
+
+                    async def record(account, target, outgoing, operation, *, proactive, recheck):
+                        self.assertTrue(proactive and recheck())
+                        if operation in sent:
+                            return False
+                        sent[operation] = outgoing
+                        return True
+
+                    runtime = SimpleNamespace(
+                        mode_directory=root, send=record, permissions=SimpleNamespace(conversation=lambda *_: owner),
+                        outbound_state=lambda _room, op: "submitted" if op in sent else None,
+                    )
+                    row, _ = service.store.create(str(uuid4()), requester, "pc", "agent.run", {
+                        "engine": "dsh", "mode": "background", "workspace_id": "safe",
+                    }, {"platform": "qq", "instance": "fixture", "bot": room.bot, "peer": room.peer,
+                        "thread": room.thread, "native_message_id": "701", "natural": natural})
+                    task = row["id"]
+                    service.store.event(task, "pc", 1, "running", {})
+                    await deliver_progress(service, runtime, task)
+                    self.assertEqual(len(sent), int(not natural))
+                    sent.clear()
+                    detail = {"result": {"summary": "结果是三。"}} if state == "succeeded" else {
+                        "code": "engine_login_required"}
+                    service.store.event(task, "pc", 2, state, detail)
+                    persona = AsyncMock(side_effect=[answer])
+                    await deliver(service, runtime, task, render_agent=persona)
+                    set_mode(root, "developer")
+                    await deliver(service, runtime, task, render_agent=persona)
+                    self.assertEqual(len(sent), 1)
+                    key = hashlib.sha256(f"work-agent-text:{task}:2".encode()).hexdigest()
+                    self.assertEqual(sent[key].reply_to, "701")
+                    self.assertTrue(sent[key].text.startswith(expected))
+                    if expected == "【系统】":
+                        self.assertIn(describe(service.store.get(task), details=True), sent[key].text)
+                    self.assertEqual(persona.await_count, int(natural and state != "cancelled"))
+
     async def test_agent_failure_is_localized_in_first_quoted_result_only(self):
         with TemporaryDirectory() as base:
             service = WorkService(Path(base), {"worker_id": "pc", "token_sha256": "0" * 64})

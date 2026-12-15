@@ -147,6 +147,12 @@ class ManagementTurn:
         return result
 
     async def call(self, name, args, *, lookup=False):
+        if not self.explicit_reminder and (name == "bili" or self.event.get_extra("_ffa_bili_login_query")):
+            from fat_fish.commands.bili_queries import login_query
+            if login_query(self.message.text):
+                if name != "bili":
+                    return self.feedback_result("denied", "本轮仅允许核实 B 站登录状态，请使用 bili login-status。")
+                args = ["login-status"]
         command = self.registry.proposal(name, args)
         if (not lookup and command is not None and command.name == "work"
                 and command.args[:1] == ("screenshot",)
@@ -293,9 +299,13 @@ async def offer_management(event, request):
     if "reminder" in routes:
         routes["reminder"] = {name: counts for name, counts in routes["reminder"].items() if name not in {"add", "addto"}}
     if "bili" in routes:
-        from fat_fish.commands.bili_queries import natural_bili_routes
+        from fat_fish.commands.bili_queries import login_query, natural_bili_routes
         if room.kind is ChatKind.PRIVATE and getattr(admission, "role", None) == Role.OWNER:
-            routes["bili"] = natural_bili_routes()
+            if login_query(turn.message.text):
+                event.set_extra("_ffa_bili_login_query", True)
+                routes = {"bili": {"login-status": {1}}}
+            else:
+                routes["bili"] = natural_bili_routes()
         else:
             routes.pop("bili")
     if turn.explicit_reminder:
@@ -375,9 +385,16 @@ async def offer_management(event, request):
         f"会话 {room.peer}，当前发言账号 {turn.message.sender.subject}，本轮明确提及的成员 {targets}。"
         f"本轮入站时是否存在待确认事项：{'有' if turn.confirmation_pending else '无'}。"
     )
-    if "bili" in routes:
+    if "bili" in routes and set(routes["bili"]) == {"login-status"}:
         request.system_prompt += (
-            '\n主人明确查询 B 站时用 bili，查看互动模式 ["interact"]、日总结 ["policy"]、'
+            '\n本轮只核实肥鱼助手的 B 站登录状态。调用 ffa_manage，command="bili"，args=["login-status"]。'
+            '仅转述实际核验结果，不改变任何设置。'
+        )
+    elif "bili" in routes:
+        request.system_prompt += (
+            '\n主人明确查询 B 站时用 bili。问 B 站登录状态、是否已登录或登录是否失效时，用 ["login-status"] 实时核实。'
+            '“不要更改设置”允许此只读核验，不用 work、搜索或任务进度查询。只按结果回答，无法核实就明确说明。'
+            '查看互动模式 ["interact"]、日总结 ["policy"]、'
             '每日推荐 ["daily-recommendation"]、定时推荐 ["recommend","status"]、'
             '兴趣 ["interest","mine"] 或 ["interest","bot"]、探索日程 ["schedule"] 或 ["schedule","owner"]、'
             '最近探索进度 ["status"]、指定任务 ["status","任务号"]。查最近候选 ["results"]，翻页加 next，重试加 retry。'
