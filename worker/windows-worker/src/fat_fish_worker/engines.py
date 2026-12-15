@@ -213,13 +213,15 @@ class Engines:
             raise EngineError("invalid_agent_request")
         from .projects import read_scope, remembered_directory
 
-        official = params.get("computer_use") is True and alias == "@official-cua"
-        if official:
-            if (engine != "dsh" or mode != "app" or context.role != "owner"
-                    or params.get("window_alias") != "@native" or set(params) - {
-                        "engine", "mode", "workspace_id", "window_alias", "goal", "computer_use"}):
+        if "computer_use" in params or alias == "@official-cua":
+            if (context.role != "owner" or params.get("computer_use") is not True
+                    or len(goal) > 1200 or "\x00" in goal or params != {
+                        "engine": "dsh", "mode": "app", "workspace_id": "@official-cua",
+                        "goal": goal, "computer_use": True}):
                 raise EngineError("permission_denied")
             options = {**options, "workspaces": {alias: str(self.state / "Computer Use")}}
+        elif "window_alias" in params or "approval_mode" in params:
+            raise EngineError("invalid_agent_request")
         legacy = alias in options.get("workspaces", {})
         if legacy:
             cwd = registered_path(options["workspaces"][alias], directory=True)
@@ -254,30 +256,19 @@ class Engines:
             model, effort = model or resume["model"], effort or resume["effort"]
         options = {**options, "_model": model, "_effort": effort, "_workspace_id": alias,
                    "_resume": resume["session_id"] if resume else None, "_copy_source": source if resume else None}
-        desktop = params.get("computer_use") is True
-        desktop_approval = params.get("approval_mode", "review")
-        if desktop_approval not in ("review", "full") or ("approval_mode" in params and not desktop):
-            raise EngineError("invalid_agent_request")
         edit = params.get("edit_workspace", False)
-        if type(edit) is not bool or (edit and desktop):
+        if type(edit) is not bool:
             raise EngineError("invalid_agent_request")
         workspace_tools = options.get("workspace_tools", {}).get(alias, {})
         if not legacy:
-            # An alias alone cannot activate dormant edit, test or desktop grants.
-            if desktop or edit:
+            # An alias alone cannot activate dormant edit or test grants.
+            if edit:
                 raise EngineError("permission_denied")
             workspace_tools = {}
             if engine == "dsh" and mode == "background":
                 workspace_tools = await asyncio.to_thread(read_scope, cwd)
                 if not context.authorized():
                     raise EngineError("permission_denied")
-        window = params.get("window_alias")
-        if desktop and not official and (engine != "dsh" or mode != "background" or not isinstance(window, str)
-                        or window != workspace_tools.get("computer_window")
-                        or not isinstance(self.worker_config.get("computer_windows", {}).get(window), dict)):
-            raise EngineError("computer_use_unavailable")
-        if not desktop and ("window_alias" in params or params.get("computer_use", False) is not False):
-            raise EngineError("invalid_agent_request")
         patch = b""
         full_edit = edit and edit_approval_mode(self.worker_config, alias) == "full"
         if full_edit and context.role != "owner":
@@ -299,7 +290,7 @@ class Engines:
                 runner = run_scoped_dsh
             result, base, patch = await run_isolated_edit(self.worker_config, options, cwd, alias, goal, context,
                                                           self.state, runner=runner, mode=mode)
-        elif official:
+        elif alias == "@official-cua":
             from .official_cua import OfficialCUA
             async with OfficialCUA(context, self.state).connect() as tools:
                 brief = ("通过官方 Computer Use 完成以下用户要求。先调用 cua_get_api_reference，"
@@ -310,8 +301,7 @@ class Engines:
                                       app_workspace=cwd)
         elif engine == "dsh" and mode == "background" and workspace_tools:
             from .project_tools import ProjectTools
-            tools = ProjectTools(self.worker_config, workspace_tools, cwd, context, desktop=desktop,
-                                 desktop_approval=desktop_approval)
+            tools = ProjectTools(self.worker_config, workspace_tools, cwd, context)
             result = await runner(options, cwd, goal, mode, context, self.state, tools=tools)
         else:
             result = await runner(options, cwd, goal, mode, context, self.state)

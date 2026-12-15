@@ -113,7 +113,7 @@ Windows 后台任务使用 Codex 的非提权沙箱，无需在电脑前批准�
 
 `/work edit dsh project 修正说明文件标题` 默认在应用会话里处理。用 `--background` 选择独立后台任务，`--app` 明确使用应用。两种模式都从已提交的代码创建单独副本。默认审核模式下，DSH 修改副本可能需要批准，向原项目应用改动还要单独确认。补丁（.patch）只记录文件修改前后的差异，收到补丁不会自动改动原件。用 `/work fetch 任务号` 领取补丁，`/work apply 任务号` 查看预览。完整模式会自动应用通过核对的修改，原项目需要保持同一提交、没有未提交改动。
 
-操作登记窗口用 `/work computer project editor 填写测试表单`。默认逐步确认。主人可在本机对指定窗口配置完全模式，再用 `/work computer --full project editor 填写测试表单` 直接执行。当前桌面必须解锁。后台或最小化的窗口只要仍提供可操作的控件就能处理。若应用隐藏了控件，先恢复窗口。应用自己打开的对话框可能改变焦点。
+主人在 QQ 私聊发送 `/work computer --native 操作要求`。核对预览后发送 `/confirm`，按官方组件提示授权目标应用。请保持桌面解锁。
 
 需要配置引擎、程序校验、编辑权限或代理时，参阅 [Worker 配置](../worker/windows-worker/README.md)和 [DSH 桌面桥](../worker/windows-worker/dsh-plugin/README.md)。
 
@@ -156,4 +156,4 @@ Windows 后台任务使用 Codex 的非提权沙箱，无需在电脑前批准�
 
 本版本验证了官方 `@deepseek-ai/dsh@0.3.0-rc.2` 和 `node-win-x64@24.22.3` 的独立安装。将这两个包安装到受保护的独立目录，保留 peer dependencies。核对供应方发布摘要和 Windows helper 签名。Worker 状态目录下的 `official-cua.json` 需包含 `root`（独立目录绝对路径）、`node`（node_modules/node-win-x64/bin/node.exe 的 SHA-256）和 `cli`（node_modules/@deepseek-ai/dsh/lib/bin.js 的 SHA-256）。不接受聊天传来的可执行路径。升级后重新核对摘要。
 
-每个任务启动独立的 `--profile cua-mcp`，使用 `elicit` 逐项转交应用授权，保留官方的应用选择、窗口对象和程序上下文。Work 通过 DSH 桌面桥在专用 Computer Use 工作区创建原生会话。由 DSH 管理模型循环、上下文和重试。桌面桥不可用时不会自动改走后台。原有登记窗口指令使用项目自带的 Windows UI Automation 代码，仅在明确指定登记工作区和窗口时启用。Windows 文件沙箱为部分隔离，不能保证阻止读取本机其他文件。应只向可信主人开放，避免在敏感应用上测试。
+每个任务启动独立的 `--profile cua-mcp`，使用 `elicit` 逐项转交应用授权，保留官方的应用选择、窗口对象和程序上下文。Work 通过 DSH 桌面桥在专用 Computer Use 工作区创建原生会话。由 DSH 管理模型循环、上下文和重试。桌面桥不可用时不会自动改走后台。Windows 文件沙箱为部分隔离，不能保证阻止读取本机其他文件。应只向可信主人开放，避免在敏感应用上测试。

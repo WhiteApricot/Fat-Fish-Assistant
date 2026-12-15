@@ -15,7 +15,6 @@ from aiohttp import ClientSession, web
 
 from fat_fish_worker.artifacts import Artifacts
 from fat_fish_worker.codex import CodexEvents, codex_proxy_environment, desktop_url
-from fat_fish_worker.computer_use import ComputerUse, WindowIdentity
 from fat_fish_worker.dsh import DshSession, ModelRelay, result_from_events, run_dsh
 from fat_fish_worker.engines import EngineError, EngineResult, Engines, load_engines
 from fat_fish_worker.handoff import read_desktop_token, run_desktop_dsh
@@ -551,100 +550,26 @@ class EngineAuthorization(IsolatedAsyncioTestCase):
         self.assertEqual((await session.run(".", "test", "deepseek-flash")).summary, "done")
         self.assertEqual(session.events, [])
 
-    async def test_unavailable_computer_use_prevents_execution(self):
-        class FakeProvider:
-            atomic_window_binding = True
-            semantic_window_actions = True
-            execute_bound = AsyncMock()
-
-        provider = FakeProvider()
-        window = WindowIdentity(1, 2, 3, Path("visible.exe"), 4)
-        gate = ComputerUse(provider, resolve=AsyncMock(return_value=window), approved=lambda *_: False)
-        with self.assertRaises(EngineError):
-            await gate.execute(window, "click", {}, Context())
-        provider.execute_bound.assert_not_awaited()
-        with TemporaryDirectory() as folder:
-            engines = Engines({"dsh": {"enabled": True, "workspaces": {"scratch": folder}}}, folder)
-            with self.assertRaisesRegex(EngineError, "computer_use_unavailable"):
-                await engines.run({"engine": "dsh", "goal": "prompt", "workspace_id": "scratch",
-                                   "computer_use": True}, Context())
-
-    async def test_computer_use_full_requires_owner_and_exact_local_window_policy(self):
-        with TemporaryDirectory() as folder:
-            root = Path(folder)
-            window = {"executable": "fixture.exe", "title": "Fixture", "approval_mode": "full"}
-            config = {"computer_windows": {"editor": window}}
-            options = {"dsh": {"enabled": True, "workspaces": {"demo": folder},
-                               "workspace_tools": {"demo": {"computer_window": "editor"}}}}
-            request = {"engine": "dsh", "workspace_id": "demo", "goal": "fixture",
-                       "computer_use": True, "window_alias": "editor"}
-            engines = Engines(options, root, worker_config=config)
-            context = Context()
-            context.request = AsyncMock(return_value=True)
-            context.publish = AsyncMock(return_value={"artifact_id": "fixture"})
-            identity = (100, 200, 300, 400)
-            command = {"action": "click", "arguments": {"id": "button"}}
-
-            async def run(_options, _cwd, _goal, _mode, _context, _state, *, tools):
-                await tools.invoke("computer_action", command)
-                return EngineResult("finished", "fixture-session")
-
-            with patch("fat_fish_worker.native_cua.bind_window", return_value=identity) as bind, patch(
-                    "fat_fish_worker.native_cua.execute_registered", new_callable=AsyncMock) as execute, patch(
-                    "fat_fish_worker.dsh.run_dsh", side_effect=run) as dsh:
-                execute.return_value = {"done": True}
-                await engines.run(request, context)
-                context.request.assert_awaited_once_with("waiting_approval", {
-                    "prompt": "批准在已登记窗口「editor」执行此操作吗？",
-                    "action": {"tool": "computer_action", "window": "editor", **command},
-                })
-                execute.assert_awaited_once_with(window, "click", {"id": "button"}, context,
-                                                 expected_window=identity)
-
-                for local_mode, role in ((None, "owner"), ("review", "owner"), ("full", "global_admin")):
-                    with self.subTest(local_mode=local_mode, role=role):
-                        context.role = role
-                        if local_mode is None:
-                            window.pop("approval_mode", None)
-                        else:
-                            window["approval_mode"] = local_mode
-                        bind.reset_mock()
-                        dsh.reset_mock()
-                        with self.assertRaisesRegex(EngineError, "permission_denied"):
-                            await engines.run({**request, "approval_mode": "full"}, context)
-                        bind.assert_not_called()
-                        dsh.assert_not_awaited()
-
-                context.role = "owner"
-                context.request.reset_mock()
-                execute.reset_mock()
-                await engines.run({**request, "approval_mode": "full"}, context)
-                context.request.assert_not_awaited()
-                execute.assert_awaited_once_with(window, "click", {"id": "button"}, context,
-                                                 expected_window=identity)
-
-    async def test_computer_use_full_still_checks_liveness_and_bound_window(self):
-        window = {"executable": "fixture.exe", "title": "Fixture", "approval_mode": "full"}
+    async def test_retired_window_grants_never_authorize_tools_or_agents(self):
         context = Context()
-        context.request = AsyncMock(return_value=True)
-        context.live = Mock(return_value=True)
-        identity = (100, 200, 300, 400)
-        command = {"action": "click", "arguments": {"id": "button"}}
-        with patch("fat_fish_worker.native_cua.bind_window", return_value=identity) as bind, patch(
-                "fat_fish_worker.native_cua.run_process", new_callable=AsyncMock) as process:
-            tools = ProjectTools({"computer_windows": {"editor": window}}, {"computer_window": "editor"},
-                                 Path.cwd(), context, desktop=True, desktop_approval="full")
-            context.live.return_value = False
-            with self.assertRaisesRegex(EngineError, "permission_denied"):
-                await tools.invoke("computer_action", command)
-            context.live.return_value = True
-            with self.assertRaisesRegex(EngineError, "invalid_argument"):
-                await tools.invoke("computer_action", {"action": "click_screen", "arguments": {"x": 5}})
-            bind.return_value = (101, *identity[1:])
-            with self.assertRaisesRegex(EngineError, "target_changed"):
-                await tools.invoke("computer_action", command)
-            context.request.assert_not_awaited()
-            process.assert_not_awaited()
+        config = {"computer_windows": {"editor": {"approval_mode": "full"}}}
+        scope = {"computer_window": "editor"}
+        tools = ProjectTools(config, scope, Path.cwd(), context)
+        self.assertFalse(tools.names)
+        with self.assertRaisesRegex(EngineError, "permission_denied"):
+            await tools.invoke("computer_action", {"action": "observe", "arguments": {}})
+
+        options = {"dsh": {"enabled": True, "workspaces": {"demo": str(Path.cwd())},
+                           "workspace_tools": {"demo": scope}}}
+        engines = Engines(options, Path.cwd(), worker_config=config)
+        request = {"engine": "dsh", "workspace_id": "demo", "goal": "fixture"}
+        with patch("fat_fish_worker.dsh.run_dsh") as run:
+            for extra in ({"computer_use": True}, {"window_alias": "editor"}, {"approval_mode": "full"},
+                          {"computer_use": True, "window_alias": "editor", "approval_mode": "full"},
+                          {"workspace_id": "@official-cua", "mode": "app"}):
+                with self.subTest(extra=extra), self.assertRaises(EngineError):
+                    await engines.run({**request, **extra}, context)
+            run.assert_not_awaited()
 
     async def test_edit_report_drops_tool_verification_and_ordinary_final_text_stays_exact(self):
         with TemporaryDirectory() as temporary:

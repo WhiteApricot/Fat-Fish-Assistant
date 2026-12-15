@@ -35,7 +35,7 @@ WORK_MENU = (
     ("models [dsh|codex]", "查看模型和思考强度"),
     ("edit [dsh|codex] 工作区 要求", "修改隔离副本"),
     ("apply 任务编号", "预览并确认应用补丁"),
-    ("computer [--full] 工作区 窗口 要求", "操作登记窗口"),
+    ("computer --native 操作要求", "委托 DSH 操作桌面应用"),
     ("effect 类型 [对象]", "播放彩蛋"),
     ("effects [开关名] on|off|status", "管理彩蛋开关"),
     ("tasks", "列出任务"),
@@ -302,7 +302,7 @@ async def validate_agent_proposal(service, requester, message, args, *, context=
         if not intent or intent["action"] != "desktop":
             return "请明确要操作的桌面应用与目标，单纯截图请用 work screenshot。"
         return None
-    if args[:1] == ("computer",):
+    if args and args[0] == "computer":
         return "操作普通应用请使用 work computer --native 操作要求。项目任务才使用 work agent。"
     if args[:1] not in {("agent",), ("edit",)}:
         return None
@@ -367,7 +367,7 @@ _WORK_EXAMPLES = {
     "apply": f"/work apply {_EXAMPLE_TASK}",
     "answer": f"/work answer {_EXAMPLE_TASK} 选择第一项",
     "cancel": f"/work cancel {_EXAMPLE_TASK}",
-    "computer": "/work computer reports editor 检查当前文档",
+    "computer": "/work computer --native 打开计算器并计算 18 乘 7",
     "edit": "/work edit codex lab-codex 修正文档标题",
     "effect": '/work effect danmaku --theme "周末" --count 12',
     "fetch": f"/work fetch {_EXAMPLE_TASK}",
@@ -441,7 +441,7 @@ def _invalid_work_argument(sub, args, error):
     if sub == "models":
         return "查询模型时可省略引擎，或填写 dsh 或 codex。"
     if sub == "computer":
-        return "请提供已登记的工作区别名、窗口别名，以及要执行的操作。"
+        return "请用 /work computer --native 指定要操作的应用和具体要求。"
     if sub == "project":
         return {
             "forget": "请提供要移除的项目别名。",
@@ -496,7 +496,7 @@ def work_help(role, path):
     if sub == "screenshot" and role == "owner":
         return "/work screenshot [primary|shared|显示器编号|窗口别名|window:应用名] [describe] — 截图。主屏或指定窗口可加 describe 解读，例如 /work screenshot window:Typora describe。"
     if sub == "computer":
-        return "/work computer --native 要求 — 委托官方 DSH 操作应用，无需项目别名。\n/work computer [--full] 工作区别名 窗口别名 要求 — 使用登记窗口。"
+        return "/work computer --native 操作要求 — QQ 主人私聊中委托 DSH 操作桌面应用，核对预览后发送 /confirm。"
     if sub == "project":
         rows = [row for row in PROJECT_MENU if not tail or row[0].split()[1] == tail[0]]
         body = render_help("work", rows or PROJECT_MENU)
@@ -547,32 +547,14 @@ async def handle(service, runtime, message, admission, args, *, resend=None, eve
                 raise ValueError("Invalid patch source")
             return await preview_patch(service, runtime, pending_actions, message, admission, args[1])
         if sub == "computer":
-            from .approvals import preview_computer, submit_computer
+            from .approvals import preview_computer
 
-            if pending_actions is None:
-                return "请在原私聊直接发送 /work computer [--full] 工作区别名 窗口别名 操作要求。"
-            if tuple(args[1:2]) == ("--native",):
-                goal = original_text if natural else " ".join(args[2:])
-                if not goal or not goal.strip() or len(goal) > 1200 or "\x00" in goal:
-                    raise ValueError("Invalid native goal")
-                return await preview_computer(runtime, pending_actions, message, admission,
-                                              ("@official-cua", "@native", goal), natural=natural)
-            if natural:
-                return "自然语言仅支持原生窗口操作预览。"
-            full = args[1:2] == ["--full"]
-            inputs = args[2:] if full else args[1:]
-            if (len(inputs) < 3 or any(not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", alias) for alias in inputs[:2])):
-                raise ValueError("Invalid Work computer selectors")
-            goal = " ".join(inputs[2:])
-            if not 0 < len(goal.strip()) <= 1200 or "\x00" in goal:
-                raise ValueError("Invalid Work computer goal")
-            selectors = (*inputs[:2], goal)
-            if full:
-                if message.conversation.provider.platform != "qq":
-                    return "请在 QQ 主人私聊使用本机应用的完全模式。"
-                return await submit_computer(service, runtime, message, admission, message.event_id, selectors,
-                                             Origin.quote_message_id(message), full=True)
-            return await preview_computer(runtime, pending_actions, message, admission, selectors)
+            if pending_actions is None or message.conversation.provider.platform != "qq":
+                return "请在 QQ 主人私聊发送 /work computer --native 操作要求。"
+            if len(args) < 3 or args[1] != "--native" or natural and len(args) != 3:
+                raise ValueError("Invalid native computer command")
+            goal = original_text if natural else " ".join(args[2:])
+            return await preview_computer(runtime, pending_actions, message, admission, goal, natural=natural)
         if sub in {"save", "overwrite"} and event is not None:
             from pathlib import Path
             from fat_fish.adapters.onebot_files import receive_private_file
@@ -636,7 +618,7 @@ async def handle(service, runtime, message, admission, args, *, resend=None, eve
             return "\n".join(describe(row, show_type=True) for row in rows[:10]) or "当前会话没有电脑任务。"
         if sub in {"show", "cancel", "fetch"} and len(args) == 2:
             task_id = args[1]
-            row = await service.owned(requester, task_id)
+            row = await service.owned(requester, task_id, history_only=sub == "show")
             if sub == "show":
                 if row["state"] == "outcome_unknown":
                     await service.refresh(row)

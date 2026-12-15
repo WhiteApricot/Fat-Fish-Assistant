@@ -464,7 +464,6 @@
 | [codex.py](../../worker/windows-worker/src/fat_fish_worker/codex.py) | Codex 可执行文件、代理与运行环境 | `CodexEvents`、`run_codex`、`codex_proxy_environment` |
 | [codex_app_server.py](../../worker/windows-worker/src/fat_fish_worker/codex_app_server.py) | 处理 Codex 原生会话和异步提问 | `AppServer`、`open_server` |
 | [official_cua.py](../../worker/windows-worker/src/fat_fish_worker/official_cua.py) | 官方 DSH cua-mcp 会话与原生授权转发 | 运行时 |
-| [computer_use.py](../../worker/windows-worker/src/fat_fish_worker/computer_use.py) | 限定窗口操作范围 | `ComputerUse`、`WindowIdentity` |
 | [device.py](../../worker/windows-worker/src/fat_fish_worker/device.py) | 检查桌面与截图 | `capture`、`monitors`、`inspect_foreground` |
 | [document_text.py](../../worker/windows-worker/src/fat_fish_worker/document_text.py) | 提取 Office、PDF 和日志正文 | `extract` |
 | [dsh.py](../../worker/windows-worker/src/fat_fish_worker/dsh.py) | DSH 任务与会话 | `DshSession`、`ModelRelay`、`run_dsh` |
@@ -475,8 +474,6 @@
 | [files.py](../../worker/windows-worker/src/fat_fish_worker/files.py) | 文件收发与路径核验 | `put`、`find`、`locked_parent` |
 | [handoff.py](../../worker/windows-worker/src/fat_fish_worker/handoff.py) | 把会话交给桌面应用 | `run_desktop_dsh`、`desktop_host`、`read_desktop_token` |
 | [local_status.py](../../worker/windows-worker/src/fat_fish_worker/local_status.py) | 本机中文状态 | `main`、`LocalArgumentParser`、`history` |
-| [native_cua.ps1](../../worker/windows-worker/src/fat_fish_worker/native_cua.ps1) | Windows 控件自动化 | `Assert-Bound` |
-| [native_cua.py](../../worker/windows-worker/src/fat_fish_worker/native_cua.py) | 窗口动作适配 | `execute_registered`、`bind_window` |
 | [native_popup.ps1](../../worker/windows-worker/src/fat_fish_worker/native_popup.ps1) | 原生按钮弹窗 | — |
 | [overlay.ps1](../../worker/windows-worker/src/fat_fish_worker/overlay.ps1) | 动画、弹幕和文字绘制 | — |
 | [pairing.py](../../worker/windows-worker/src/fat_fish_worker/pairing.py) | 读取配对邀请 | `redeem`、`unprotect` |

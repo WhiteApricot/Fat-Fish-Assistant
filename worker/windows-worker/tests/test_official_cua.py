@@ -64,13 +64,31 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
     async def test_only_owner_can_use_provider_and_no_extra_grants(self):
         engines = Engines({"dsh": {"enabled": True}}, Path("."))
         task = dict(engine="dsh", mode="app", workspace_id="@official-cua",
-                    window_alias="@native", computer_use=True, goal="test")
+                    computer_use=True, goal="test")
         for role, extra in [("owner", {"mode": "background"}), ("admin", {}), ("owner", {"approval_mode": "full"}),
-                            ("owner", {"edit_workspace": True}), ("owner", {"window_alias": "other"})]:
+                            ("owner", {"edit_workspace": True}), ("owner", {"window_alias": "@native"}),
+                            ("owner", {"goal": "x" * 1201}), ("owner", {"computer_use": False})]:
             with self.assertRaises(EngineError):
                 await engines.run({**task, **extra}, SimpleNamespace(role=role))
 
-    async def test_native_cua_uses_desktop_without_model_relay(self):
+    async def test_missing_official_provider_never_falls_back(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from uuid import uuid4
+
+        with TemporaryDirectory() as folder:
+            state = Path(folder)
+            (state / "Computer Use").mkdir()
+            engines = Engines({"dsh": {"enabled": True}}, state)
+            context = SimpleNamespace(role="owner", authorized=lambda: True, task_id=str(uuid4()))
+            task = dict(engine="dsh", mode="app", workspace_id="@official-cua",
+                        computer_use=True, goal="test")
+            with patch("fat_fish_worker.dsh.run_dsh") as run:
+                with self.assertRaisesRegex(EngineError, "computer_use_unavailable"):
+                    await engines.run(task, context)
+                run.assert_not_awaited()
+
+    async def test_official_cua_uses_desktop_without_model_relay(self):
         from tempfile import TemporaryDirectory
         from unittest.mock import patch
         from uuid import uuid4
@@ -87,7 +105,7 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
                 connect.return_value.__aenter__.return_value = OfficialCUA(context, state)
                 run.return_value = EngineResult("391", "desktop", can_continue=True)
                 result = await engines.run(dict(engine="dsh", mode="app", workspace_id="@official-cua",
-                                                window_alias="@native", computer_use=True, goal="test"), context)
+                                                computer_use=True, goal="test"), context)
                 self.assertEqual(result["native_session_id"], "desktop")
                 self.assertEqual(run.await_args.args[1], cwd)
                 self.assertEqual(set(run.await_args.kwargs["cua"]), {"port", "token"})

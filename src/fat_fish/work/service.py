@@ -129,6 +129,8 @@ class WorkService:
         if action not in ACTIONS or upload is not None and action not in {"file.put", "file.stat"}:
             raise ValueError("Unknown Work action")
         args = authorize(requester, action, params)
+        if action == "agent.run" and args.get("computer_use") and (origin.platform != "qq" or origin.kind != "private"):
+            raise PermissionError("Computer Use requires the owner's QQ private chat")
         if action == "screen.capture" and requester.role == "owner" and origin.kind != "private":
             raise PermissionError("Owner screenshots require a private chat")
         if action == "effect.play":
@@ -187,12 +189,15 @@ class WorkService:
             Path(upload["path"]).unlink(missing_ok=True)
         return row
 
-    async def owned(self, requester, task_id):
+    async def owned(self, requester, task_id, *, history_only=False):
         row = await asyncio.to_thread(self.store.get, uuid_text(task_id))
         if row is None or any(row[key] != getattr(requester, key)
                               for key in ("principal", "account", "conversation", "role")):
             raise PermissionError("Task is outside actor's scope")
-        authorize(requester, row["action"], json.loads(row["params"]))
+        # Archived Agent receipts may predate the current submission schema.
+        # Only the original owner's read-only detail view may skip that schema.
+        if not (history_only and requester.role == "owner" and row["action"] == "agent.run"):
+            authorize(requester, row["action"], json.loads(row["params"]))
         return row
 
     async def control(self, requester, task_id, kind, **fields):

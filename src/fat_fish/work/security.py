@@ -62,6 +62,13 @@ async def verify_group_member(runtime, actor, room):
     raise PermissionError("Verified QQ group membership required")
 
 
+def computer_parameters(goal):
+    if not isinstance(goal, str) or not goal.strip() or len(goal) > 1200 or "\x00" in goal:
+        raise ValueError("Invalid native computer goal")
+    return {"engine": "dsh", "mode": "app", "workspace_id": "@official-cua",
+            "goal": goal, "computer_use": True}
+
+
 def authorize(requester, action, params):
     if action == "effect.play" and requester.role in {"owner", "global_admin", TRUSTED_GROUP}:
         if requester.role != "owner" and params.get("target", "primary") != "primary":
@@ -71,6 +78,13 @@ def authorize(requester, action, params):
             effect.pop("target", None)
         return effect
     if requester.role == "owner":
+        if action == "agent.run" and ("computer_use" in params or params.get("workspace_id") == "@official-cua"):
+            try:
+                expected = computer_parameters(params.get("goal"))
+            except ValueError as exc:
+                raise PermissionError("Invalid Computer Use request") from exc
+            if params.get("computer_use") is not True or params != expected:
+                raise PermissionError("Only official DSH Computer Use is allowed")
         if (action == "screen.capture" and "describe" in params
                 and (params["describe"] is not True
                      or params.get("target") != "primary" and not window_target(params.get("target")))):

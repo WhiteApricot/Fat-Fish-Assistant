@@ -33,13 +33,6 @@
     }
   },
   "effects": {"enabled": false},
-  "computer_windows": {
-    "editor": {
-      "executable": "C:\\Work\\DemoEditor.exe",
-      "title": "Worker Demo Editor",
-      "approval_mode": "review"
-    }
-  },
   "engines": {
     "dsh": {
       "enabled": false,
@@ -62,8 +55,7 @@
         "project": {
           "read_files": ["README.md"],
           "edit_files": ["README.md"],
-          "test_script": "project-tests",
-          "computer_window": "editor"
+          "test_script": "project-tests"
         }
       }
     },

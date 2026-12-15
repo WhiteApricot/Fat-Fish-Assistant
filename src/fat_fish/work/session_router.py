@@ -95,7 +95,7 @@ async def choose_session(service, requester, message, params, *, original_text=N
     if natural and action == "capture":
         raise SessionChoiceError("截图无需 Agent 工作区。请用 work screenshot window:应用名，需解读时在末尾加 describe。")
     if natural and action == "desktop":
-        raise SessionChoiceError("普通应用操作不属于 Agent 项目。用 work computer --native 操作应用，或用原有命令操作登记窗口。")
+        raise SessionChoiceError("普通应用操作不属于 Agent 项目。请使用 work computer --native 操作应用。")
     if natural and action not in {"new", "resume", "summary"}:
         raise SessionChoiceError("请确认是否要交给电脑执行，以及要新开还是接续。")
     summary = action == "summary"

@@ -79,7 +79,6 @@ QQ 主人私聊可直接描述要操作的应用和目标，或发 `/work comput
 
 需要改文件时用 `/work edit dsh demo 修正标题`。默认在应用会话中编辑，可以在引擎名后加 `--background` 选择后台编辑，或用 `--app` 明确在应用中编辑。需要人工应用时，用 `/work fetch 来源任务号` 取补丁，发送 `/work apply 来源任务号`，看完完整改动后再确认。
 
-操作已登记窗口用 `/work computer demo editor 填写测试表单`，先确认预览，改变窗口的操作还可能单独请求批准。`/work computer --full demo editor 填写测试表单` 需要本机允许完全模式，会直接提交，使用前请核对目标。
 ### 查询和回答任务
 
 用 `/work tasks` 看任务，`/work show 任务号` 看详情。`/work cancel 任务号` 请求停止，`/work fetch 任务号` 重取附件。

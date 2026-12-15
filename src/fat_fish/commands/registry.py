@@ -55,7 +55,7 @@ ROUTES = {
     'work': {'': {0}, 'help': {1}, 'status': {1}, 'screens': {1}, 'screenshot': set(range(1, 13)),
              'list': {2, 3}, 'find': {3}, 'get': {3}, 'save': {2, 3}, 'overwrite': {2, 3}, 'run': {2, 3},
              'agent': {5}, 'effects': {2, 3}, 'effect': set(range(2, 13)), 'tasks': {1},
-             'computer': {3, 4, 5}, 'edit': {3, 4, 5}, 'apply': {2}, 'show': {2}, 'cancel': {2}, 'fetch': {2}, 'answer': {3}},
+             'computer': {3}, 'edit': {3, 4, 5}, 'apply': {2}, 'show': {2}, 'cancel': {2}, 'fetch': {2}, 'answer': {3}},
 }
 ROUTES["bili"].update({
     "help": {1}, "login-status": {1}, "reply-policy": {1}, "policy": set(range(1, 11)), "recommend": set(range(1, 11)),

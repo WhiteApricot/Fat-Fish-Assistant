@@ -18,7 +18,7 @@ STATE_TEXT = {
     "rejected": "设备拒绝了任务",
 }
 FAILURE_TEXT = {
-    "target_missing": "未找到指定的文件、已登记窗口或显示器。请核对目标或本机登记。",
+    "target_missing": "未找到指定的文件、可见窗口或显示器。请核对目标。",
     "target_ambiguous": "找到多个符合登记条件的窗口。请关闭多余窗口后重试。",
     "target_busy": "目标当前不可用或正在被占用。请检查本机后重试。",
     "capture_timeout": "登记窗口抓图超时，请检查窗口是否响应。",
@@ -30,7 +30,7 @@ FAILURE_TEXT = {
     "invalid_capture_size": "目标画面尺寸超出支持范围。",
     "permission_denied": "当前账号或任务未获得该操作的权限。",
     "capability_unavailable": "本机尚未启用此能力，或目标不支持该操作。",
-    "computer_use_unavailable": "当前应用或工作区未启用窗口操作能力。",
+    "computer_use_unavailable": "官方 DSH 电脑操作服务不可用，请检查本机服务与应用配置。",
     "worker_paused": "Worker 已暂停接单。可使用 --resume 恢复。",
     "queue_full": "Worker 队列已满。请等待现有任务完成后重试。",
     "expired": "任务授权已过期。请重新发起。",

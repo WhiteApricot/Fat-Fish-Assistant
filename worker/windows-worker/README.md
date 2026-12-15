@@ -18,7 +18,7 @@
 
 ## 窗口操作、代码编辑和引擎选择
 
-Computer Use 默认逐步确认。要让主人通过 `/work computer --full <工作区> <窗口> <任务>` 直接执行，可在 `computer_windows` 对应窗口的配置中将 `approval_mode` 改为 `"full"`。这个命令仍只允许操作该工作区登记的窗口。使用普通 `/work computer` 时继续逐步确认。
+Computer Use 仅使用官方 DSH 组件。按 [Windows 配置说明](../../docs/WORK_WINDOWS.md) 配置桌面桥和官方运行时。主人私聊核对预览并确认后，应用授权由官方服务发起。
 
 代码编辑默认使用可续聊的原生会话。用 `/work edit codex <工作区> <修改要求>` 或 `/work edit dsh <工作区> <修改要求>` 开始，可显式加 `--app`。需要独立后台编辑时改用 `--background`。首轮在隔离副本中编辑并生成补丁。完成后用 `Worker.ps1 --state <状态目录> --open <任务号>` 打开 Codex 原线程，或取得 DSH 原会话编号。
 

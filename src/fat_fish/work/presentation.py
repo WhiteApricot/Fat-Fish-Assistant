@@ -1,11 +1,8 @@
 """Chinese operator-facing Work messages, separate from persisted wire values."""
 import re
 
-from fat_fish.memory.experience import sensitive_information
-
-
 ERROR_TEXT = {
-    "capture_timeout": "登记窗口在 5 秒内没有响应，请检查该窗口后重试",
+    "capture_timeout": "截图超时，请检查目标窗口后重试",
     "search_incomplete": "搜索范围过大，尚未查完，请指定子目录或补充文件线索",
     "agent_execution_failed": "任务引擎未能完成执行，请查看对应应用是否正常运行",
     "approval_denied": "操作未获批准，或批准后本机授权已变化",
@@ -19,7 +16,7 @@ ERROR_TEXT = {
     "artifact_too_large": "文件或截图超过此次传输的大小限制",
     "capability_unavailable": "电脑当前没有启用这项功能",
     "capture_unavailable": "电脑未能从指定窗口取得可用画面",
-    "computer_use_unavailable": "电脑未配置可用的界面操作功能，或目标窗口不在登记范围内",
+    "computer_use_unavailable": "DSH 原生 Computer Use 当前不可用，请核对桌面应用和授权状态",
     "delivery_failed": "任务结果未能送达聊天平台，请查看任务详情后再领取",
     "desktop_locked": "Windows 桌面可能已锁定或当前不可交互，请解锁电脑后再试",
     "engine_credentials_missing": "任务引擎缺少有效的登录凭据",
@@ -70,7 +67,7 @@ ERROR_TEXT = {
     "restarted_before_settlement": "Worker 在结果确认前重启，请先核对电脑上的实际结果",
     "script_failed": "脚本执行失败，请查看返回的日志",
     "submission_conflict": "已有同一任务编号的请求，但参数不一致，请核对原任务",
-    "target_ambiguous": "找到多个符合登记条件的窗口，无法确定要操作哪一个",
+    "target_ambiguous": "匹配到多个目标，无法确定要操作哪一个",
     "target_busy": "目标当前正忙、被占用或不可交互",
     "target_changed": "目标在任务执行前发生变化，请核对实际情况后重新发起",
     "target_missing": "找不到指定对象，请核对登记配置及电脑上的实际状态",
@@ -228,29 +225,3 @@ def screen_target_text(value):
     if re.fullmatch(r"display:[1-9][0-9]{0,3}", value):
         return f"显示器 {value.split(':', 1)[1]}（{value}）"
     return f"已登记窗口「{value}」" if re.fullmatch(r"[\w.-]{1,64}", value) else ""
-
-
-def approval_action_text(action):
-    """Render the bounded desktop operation without raw keys, paths or credentials."""
-    if not isinstance(action, dict) or action.get("tool") != "computer_action":
-        return ""
-    operation, arguments = action.get("action"), action.get("arguments")
-    if not isinstance(arguments, dict):
-        return ""
-    ident = arguments.get("id")
-    control = (f"控件「{ident}」" if isinstance(ident, str) and re.fullmatch(r"[\w .-]{1,120}", ident)
-               and not sensitive_information(ident) else "目标控件")
-    if operation == "click":
-        return f"拟执行：点击{control}。"
-    if operation == "scroll":
-        direction = arguments.get("direction")
-        direction = {"up": "向上", "down": "向下"}.get(direction) if isinstance(direction, str) else None
-        return f"拟执行：在{control}{direction}滚动。" if direction else ""
-    if operation == "type":
-        text = arguments.get("text")
-        if not isinstance(text, str):
-            return ""
-        if sensitive_information(text) or _ABSOLUTE_PATH.search(text):
-            return f"拟执行：在{control}输入 {len(text)} 个字符，内容包含敏感信息或本机路径，已隐藏。"
-        return f"拟执行：在{control}输入「{text[:160]}」" + ("（显示前 160 字）" if len(text) > 160 else "") + "。"
-    return ""

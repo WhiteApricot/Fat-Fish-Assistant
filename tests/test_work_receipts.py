@@ -62,28 +62,22 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(submit.await_args.args[3], {"engine": "dsh", "mode": mode,
                              "workspace_id": "project", "goal": "Edit the file", "edit_workspace": True})
 
-    async def test_computer_full_is_an_explicit_owner_action_with_its_original_message(self):
+    async def test_unsupported_computer_syntax_never_previews_or_submits(self):
         provider = ProviderId("qq", "fixture")
         actor = Account(provider, "456")
         room = Conversation(provider, "123", ChatKind.PRIVATE, actor.subject, "fixture")
-        words = ["computer", "--full", "project", "editor", "Fill the field"]
-        message = MessageEvent(room, actor, "-393", 1, "/work " + " ".join(words))
         owner = Admission("principal", Role.OWNER, "open")
-        runtime = SimpleNamespace(authorize=lambda event: owner,
-                                  identities=SimpleNamespace(authorization_revision=lambda: "revision"))
-        submit = AsyncMock(side_effect=lambda requester, source, action, params, origin, **_: {
-            "id": str(uuid4()), "action": action, "params": json.dumps(params),
-        })
-        service = SimpleNamespace(submit=submit, progress_event=True)
-        unavailable = await handle(service, runtime, message, owner, words)
-        self.assertIn("请在原私聊直接发送", unavailable)
-        submit.assert_not_awaited()
-        result = await handle(service, runtime, message, owner, words, pending_actions=PendingActions())
-        self.assertIsInstance(result, DeferredWorkReceipt)
-        requester, source, action, params, origin = submit.await_args.args
-        self.assertEqual((requester.role, source, action), ("owner", message.event_id, "agent.run"))
-        self.assertEqual((params["approval_mode"], params["window_alias"], origin.native_message_id),
-                         ("full", "editor", message.message_id))
+        runtime = SimpleNamespace(send=AsyncMock())
+        service = SimpleNamespace(submit=AsyncMock())
+        pending = PendingActions()
+        for args in (["computer", "project", "editor", "read"],
+                     ["computer", "--full", "project", "editor", "read"], ["computer", "--native"]):
+            message = MessageEvent(room, actor, "-393", 1, "/work " + " ".join(args))
+            result = await handle(service, runtime, message, owner, args, pending_actions=pending)
+            self.assertIn("/work computer --native", result)
+        service.submit.assert_not_awaited()
+        runtime.send.assert_not_awaited()
+        self.assertFalse(pending.pending)
 
     async def test_screenshot_status_and_image_have_separate_ordered_receipts(self):
         with TemporaryDirectory() as base:

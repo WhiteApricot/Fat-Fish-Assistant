@@ -12,9 +12,9 @@ from fat_fish.communication.model import Outgoing
 from fat_fish.core.identity import Role
 from fat_fish.work.commands import system_text
 from fat_fish.work.context import WorkAgentReply, task_reply
-from fat_fish.work.presentation import approval_action_text, evidence_text
+from fat_fish.work.presentation import evidence_text
 from fat_fish.work.protocol import uuid_text
-from fat_fish.work.security import Requester
+from fat_fish.work.security import Requester, computer_parameters
 
 
 @dataclass(frozen=True)
@@ -44,16 +44,13 @@ def pending_request(row, *, clock=time.time):
     return ident, digest, prompt
 
 
-async def preview_computer(runtime, pending_actions, message, admission, selectors, *, natural=False):
+async def preview_computer(runtime, pending_actions, message, admission, goal, *, natural=False):
     from .service import Origin
 
-    workspace, window, goal = selectors
-    args = message.event_id, workspace, window, goal, Origin.quote_message_id(message), natural is True
-    body = (f"DSH 将操作已登记窗口「{window}」，工作区「{workspace}」。\n"
-            f"任务：{goal}\n请发送 /confirm 开始，或发送 /cancel 取消。")
-    if workspace == "@official-cua":
-        body = ("DSH 原生 Computer Use 将按以下要求操作桌面应用，可能读取窗口内容并交给模型处理。"
-                f"\n任务：{goal}\n请发送 /confirm 开始，或发送 /cancel 取消。应用授权会另行询问。")
+    computer_parameters(goal)
+    args = message.event_id, goal, Origin.quote_message_id(message), natural is True
+    body = ("DSH 原生 Computer Use 将按以下要求操作桌面应用，可能读取窗口内容并交给模型处理。"
+            f"\n任务：{goal}\n请发送 /confirm 开始，或发送 /cancel 取消。应用授权会另行询问。")
     return await send_preview(runtime, pending_actions, message, admission, "work-computer", args, body)
 
 
@@ -106,30 +103,22 @@ async def send_preview(runtime, pending_actions, message, admission, operation, 
 async def decide_computer(service, runtime, message, admission, pending, *, approved):
     if not approved:
         return "已取消本机应用任务。"
-    source, workspace, window, goal, *native_source = pending
-    return await submit_computer(service, runtime, message, admission, source, (workspace, window, goal),
-                                 native_source[0] if native_source else None,
-                                 natural=len(native_source) > 1 and native_source[1] is True)
-
-
-async def submit_computer(service, runtime, message, admission, source, selectors, native_source, *, full=False, natural=False):
     from .commands import submission_receipt
     from .service import Origin
 
+    if len(pending) != 4 or type(pending[-1]) is not bool:
+        return "电脑操作预览已失效，请重新发送 /work computer --native 操作要求。"
+    source, goal, native_source, natural = pending
     actual = await asyncio.to_thread(runtime.authorize, message)
     requester = Requester.from_admission(actual, message)
-    if service is None or requester.role != "owner" or actual.principal_id != admission.principal_id:
-        raise PermissionError("Work permission denied")
-    workspace, window, goal = selectors
     room = message.conversation
+    if (service is None or requester.role != "owner" or room.provider.platform != "qq"
+            or actual.principal_id != admission.principal_id):
+        raise PermissionError("Work permission denied")
     origin = Origin(room.provider.platform, room.provider.instance, room.bot, room.peer, room.thread,
                     native_message_id=native_source, natural=natural)
     revision = await asyncio.to_thread(runtime.identities.authorization_revision)
-    parameters = {"engine": "dsh", "mode": "app" if workspace == "@official-cua" else "background",
-                  "workspace_id": workspace,
-                  "window_alias": window, "goal": goal, "computer_use": True}
-    if full:
-        parameters["approval_mode"] = "full"
+    parameters = computer_parameters(goal)
     try:
         row = await service.submit(requester, source, "agent.run", parameters, origin, policy_revision=revision)
     except (ConnectionError, NotImplementedError):
@@ -200,9 +189,6 @@ async def preview(service, runtime, pending_actions, row):
 
     body = f"电脑任务 {short_id(row['id'])}\n{evidence_text(prompt, limit=1200)}\n"
     if approval:
-        action = json.loads(row["result"]).get("action")
-        if detail := approval_action_text(action):
-            body += detail + "\n"
         body += "请引用这条消息回复「同意」或「拒绝」。只有一项待审批时，也可发送 /confirm 或 /cancel。"
         for label in project_preferences(row):
             body += f"\n回复「同意 {label}」可同时{label}。"

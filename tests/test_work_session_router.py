@@ -12,7 +12,7 @@ CLASSIFIER = "fat_fish.commands.contextual_intent.classify_scoped_intent"
 
 class SessionAndProjectRoutingTests(unittest.IsolatedAsyncioTestCase):
     async def test_desktop_actions_cannot_create_agent_sessions(self):
-        for action, label in (("capture", "截图无需"), ("desktop", "登记窗口")):
+        for action, label in (("capture", "截图无需"), ("desktop", "computer --native")):
             params = agent_parameters(["dsh", "editor", "执行"])
             with self.assertRaisesRegex(ValueError, label):
                 await _route_agent(None, None, None, params, original_text="执行", intent={"action": action})

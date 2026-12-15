@@ -33,8 +33,7 @@ def _file_scope(value):
 
 
 class ProjectTools:
-    def __init__(self, configuration, scope, workspace, context, *, desktop=False, desktop_approval="review",
-                 edit=False, review_edits=True):
+    def __init__(self, configuration, scope, workspace, context, *, edit=False, review_edits=True):
         self.config = configuration
         self.scope = scope
         self.cwd = workspace
@@ -45,10 +44,7 @@ class ProjectTools:
         self.definitions = {}
         self.uncertain = False
         self.mutation_active = False
-        self.bound_window = None
-        self.window_policy = None
         self.review_edits = review_edits
-        self.review_desktop = desktop_approval == "review"
         self.edit_files = _file_scope(scope.get("edit_files")) if edit else []
         self.read_files = list(dict.fromkeys(_file_scope(scope.get("read_files")) + self.edit_files))
         if self.read_files:
@@ -66,19 +62,6 @@ class ProjectTools:
                 "file": {"type": "string", "enum": self.edit_files},
                 "expected_sha256": {"type": ["string", "null"]},
                 "content": {"type": "string"},
-            })
-        if desktop and isinstance(scope.get("computer_window"), str):
-            from .native_cua import bind_window
-            self.window_policy = configuration["computer_windows"][scope["computer_window"]]
-            if desktop_approval not in ("review", "full"):
-                raise EngineError("invalid_agent_request")
-            if desktop_approval == "full" and (context.role != "owner"
-                                                or self.window_policy.get("approval_mode") != "full"):
-                raise EngineError("permission_denied")
-            self.bound_window = bind_window(self.window_policy, context)
-            self._tool("computer_action", "Inspect or operate the one locally approved application window.", {
-                "action": {"type": "string", "enum": ["observe", "click", "type", "scroll"]},
-                "arguments": {"type": "object"},
             })
 
     def _tool(self, name, description, fields):
@@ -189,31 +172,6 @@ class ProjectTools:
                 raise EngineError("permission_denied")
             result = await run_script(self.config, {"script_id": script_id, "args": {}}, 4_096)
             receipt = {"tool": name, "returncode": result["returncode"], "verified": True}
-            output = json.dumps(result, ensure_ascii=False)
-        elif name == "computer_action" and set(arguments) == {"action", "arguments"}:
-            from .native_cua import ACTIONS, execute_registered
-            if not self.context.live():
-                raise EngineError("permission_denied")
-            action = arguments["action"]
-            args = arguments["arguments"]
-            if (not isinstance(action, str) or action not in ACTIONS or not isinstance(args, dict) or
-                    len(json.dumps(args, ensure_ascii=False).encode("utf-8")) > 1000):
-                raise EngineError("invalid_argument")
-            if action != "observe" and self.review_desktop:
-                await self._approve(f"批准在已登记窗口「{self.scope['computer_window']}」执行此操作吗？",
-                                    {"tool": name, "window": self.scope["computer_window"],
-                                     "action": action, "arguments": args})
-            self.mutation_active = action != "observe"
-            try:
-                result = await execute_registered(self.window_policy, action, args, self.context,
-                                                  expected_window=self.bound_window)
-            except WorkError as error:
-                if error.code == "outcome_unknown":
-                    self.uncertain = True
-                raise
-            finally:
-                self.mutation_active = False
-            receipt = {"tool": name, "action": arguments["action"], "verified": True}
             output = json.dumps(result, ensure_ascii=False)
         else:
             raise EngineError("invalid_argument")

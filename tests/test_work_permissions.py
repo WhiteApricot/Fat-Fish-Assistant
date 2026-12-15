@@ -21,13 +21,12 @@ from fat_fish.communication.model import (
 from fat_fish.core.identity import Role
 from fat_fish.gateway.chat_turn import ChatTurns, Superseded
 from fat_fish.permissions.service import Admission
-from fat_fish.work.approvals import ApprovalPreview, decide, decide_computer, preview, preview_computer
+from fat_fish.work.approvals import ApprovalPreview, decide, decide_computer, preview
 from fat_fish.work.artifacts import ArtifactReceiver, prune_completed
 from fat_fish.work.commands import describe, direct, handle
 from fat_fish.work.overwrite import decide_overwrite, preview_overwrite
 from fat_fish.work.patches import decide_patch, preview_patch, verified_patch
 from fat_fish.work.protocol import decode, frame
-from fat_fish.work.presentation import approval_action_text
 from fat_fish.work.security import Requester, authorize
 from fat_fish.work.service import WorkService
 from fat_fish.work.store import WorkStore
@@ -79,18 +78,6 @@ class WorkPermissionsTests(unittest.TestCase):
         self.assertIn("显示器 2（display:2）", targets)
         self.assertIn("共享窗口（shared）", targets)
         self.assertNotIn('"targets"', targets)
-
-    def test_computer_approval_description_names_the_control_and_hides_absolute_paths(self):
-        row = {"tool": "computer_action", "action": "type",
-               "arguments": {"id": "fixtureInput", "text": r"C:\Users\owner\private.txt"}}
-        rendered = approval_action_text(row)
-        self.assertIn("控件「fixtureInput」", rendered)
-        self.assertIn("内容包含敏感信息或本机路径，已隐藏", rendered)
-        self.assertNotIn("private.txt", rendered)
-        self.assertNotIn("computer_action", rendered)
-        scroll = approval_action_text({"tool": "computer_action", "action": "scroll",
-                                       "arguments": {"id": "list1", "direction": "down"}})
-        self.assertIn("在控件「list1」向下滚动", scroll)
 
     def test_private_only_and_exact_admin_capabilities(self):
         admin = Requester.from_admission(Admission("p", Role.ADMIN, "all"), incoming())
@@ -238,14 +225,14 @@ class WorkApprovalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(params["workspace_id"], "@official-cua")
         self.assertTrue(params["computer_use"])
 
-    async def test_computer_requires_owner_supplied_selectors_and_verified_preview(self):
+    async def test_native_computer_requires_verified_preview_and_original_qq_owner(self):
         service = SimpleNamespace(submit=AsyncMock(return_value={"id": "task", "state": "queued"}))
-        args = ["computer", "lab", "editor", "Read an open file"]
-        original = replace(self.message, message_id="-2407")
+        args = ["computer", "--native", "Read an open file"]
+        original = replace(self.message, message_id="-2407", text="/work " + " ".join(args))
         confirmation = replace(self.message, message_id="2408", text="/confirm")
-        denied = await handle(service, self.runtime, self.message, self.admission, args)
-        self.assertIn("原私聊直接发送 /work computer", denied)
-        rejected = await preview_computer(self.runtime, self.pending, self.message, self.admission, tuple(args[1:]))
+        denied = await handle(service, self.runtime, original, self.admission, args)
+        self.assertIn("QQ 主人私聊", denied)
+        rejected = await handle(service, self.runtime, original, self.admission, args, pending_actions=self.pending)
         self.assertIn("未收到平台回执", rejected)
         self.assertIsNone(self.pending.peek(self.actor, self.scope))
         self.verified = True
@@ -255,13 +242,20 @@ class WorkApprovalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("work-computer", operation)
         self.assertIn("已取消", await decide_computer(service, self.runtime, self.message, self.admission,
                                                       pending, approved=False))
+        stale = ("source", "workspace", "editor", "goal", "original", False)
+        self.assertIn("已失效", await decide_computer(service, self.runtime, confirmation, self.admission,
+                                                       stale, approved=True))
         service.submit.assert_not_awaited()
         await decide_computer(service, self.runtime, confirmation, self.admission, pending, approved=True)
         owner, source, action, params, origin = service.submit.await_args.args
         self.assertEqual((self.owner, original.event_id, "agent.run", "qq"), (owner, source, action, origin.platform))
         self.assertEqual(origin.native_message_id, original.message_id)
-        self.assertEqual({"computer_use": True, "window_alias": "editor", "goal": "Read an open file",
-                          "engine": "dsh", "mode": "background", "workspace_id": "lab"}, params)
+        self.assertEqual({"computer_use": True, "goal": "Read an open file",
+                          "engine": "dsh", "mode": "app", "workspace_id": "@official-cua"}, params)
+        self.assertEqual(authorize(owner, action, params), params)
+        for change in ({"mode": "background"}, {"workspace_id": "lab"}, {"engine": "codex"}, {"extra": True}):
+            with self.assertRaises(PermissionError):
+                authorize(owner, action, dict(params, **change))
 
     async def test_worker_request_binds_digest_and_controls_use_latest_request_id(self):
         room = self.message.conversation
@@ -436,6 +430,13 @@ class WorkApprovalTests(unittest.IsolatedAsyncioTestCase):
                 row, _ = service.store.create(str(uuid4()), self.owner, "pc", action, params, {})
                 service.store.event(row["id"], "pc", 1, "succeeded", {})
                 expected.append((row["id"], label))
+                if params.get("computer_use"):
+                    with self.assertRaises(PermissionError):
+                        await service.owned(self.owner, row["id"])
+                    with self.assertRaises(PermissionError):
+                        await service.owned(replace(self.owner, conversation="other"), row["id"], history_only=True)
+                    with self.assertRaises(PermissionError):
+                        await service.submit(self.owner, "replay", action, params, SimpleNamespace())
             other = replace(self.owner, conversation="other-owner-chat")
             hidden, _ = service.store.create("other", other, "pc", "device.status", {}, {})
             listing = await handle(service, self.runtime, self.message, self.admission, ["tasks"])

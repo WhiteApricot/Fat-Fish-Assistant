@@ -362,7 +362,7 @@ async def offer_management(event, request):
            "或用 work effect 播放主屏彩蛋。派发后给出简短的普通聊天回复。"
            if "work" in routes and work_shared else "")
         + ("用户明确要求直接操作电脑应用界面时，使用 work computer --native 操作要求，完整保留本轮用户原话作为一个参数。"
-           "由主人确认原生控制预览，不需要工作区或窗口别名。单纯截图、读屏使用 screenshot。关闭应用不等于允许强制终止或丢弃修改。"
+           "由主人确认 DSH 原生操作预览，应用授权需另行确认。单纯截图、读屏使用 screenshot。关闭应用不等于允许强制终止或丢弃修改。"
            "用户明确要求改代码时，用 work edit [dsh|codex] 工作区别名 修改要求，省略引擎时使用 Codex。"
            "引擎工作区可以用用户已记住的项目别名，含空格的别名作为一个参数。记住项目不代表原生应用已授权。新建 DSH 任务时优先用 work agent dsh background 项目 要求，明确指定原生应用或续接时除外。失败后不要自行重试。"
            "用户想在电脑上找文件，即使仅模糊描述位置、时间、类型或内容，也调用 work project find 项目 [线索]，"
