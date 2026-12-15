@@ -708,8 +708,9 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         async def submit(actor, event_id, action, args, origin, **options):
             self.assertEqual(action, "project.lookup")
             row, _ = service.store.create(event_id, actor, "pc", action, args, vars(origin))
-            task, ident, data = row["id"], str(uuid4()), b"epoch=200 accuracy=98%"
-            meta = {"artifact_id": ident, "filename": "epoch200.log", "size": len(data),
+            task, ident = row["id"], str(uuid4())
+            data = b"epoch=20 accuracy=73%" if args["query"] == "epoch20.log" else b"epoch=200 accuracy=98%"
+            meta = {"artifact_id": ident, "filename": args["query"], "size": len(data),
                     "sha256": sha256(data).hexdigest(), "content_type": "text/plain"}
             path = service.artifacts.path / f"{task}.{ident}.bin"
             path.write_bytes(data)
@@ -763,6 +764,32 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         })
         self.assertEqual(sent.tool_result["observation"]["file_excerpt"], "epoch=200 accuracy=98%")
         self.assertIn("accuracy=98%", "".join(sent.sent))
+
+        short = "把epoch20的日志给我，并告诉里边写了什么"
+        proposed = ("work", "project", "get", "-", "epoch20.log")
+        with patch("fat_fish.commands.contextual_intent.classify_scoped_intent", AsyncMock(return_value="deny")) as verify:
+            sent = await quote("859", "852", short, proposed)
+            verify.assert_not_awaited()
+            self.assertEqual(service.submit.await_args.args[3], {
+                "operation": "get", "project": "N04-training", "query": "epoch20.log", "location": "outputs",
+                "extensions": [".log"], "search_text": short,
+            })
+            self.assertIn("accuracy=73%", "".join(sent.sent))
+            ambiguous = await quote("860", "852", "把epoch20和epoch200的日志给我", proposed)
+            self.assertIn("明确指定一个文件名", ambiguous.tool_result["receipt"])
+            summary = await quote("861", "852", "把epoch20的日志摘要给我", proposed)
+            self.assertEqual(summary.tool_result["status"], "clarify")
+            idle = await quote("862", "852", "epoch20.log 是哪个文件？", proposed)
+            self.assertEqual(idle.tool_result["status"], "clarify")
+            followup = "再把epoch200的日志也发给我，并告诉我里面写了什么"
+            sent = await quote("863", "852", followup, proposed)
+            self.assertEqual(service.submit.await_args.args[3], {
+                "operation": "get", "project": "N04-training", "query": "epoch200.log", "location": "outputs",
+                "extensions": [".log"], "search_text": followup,
+            })
+            self.assertIn("accuracy=98%", "".join(sent.sent))
+            verify.assert_not_awaited()
+        self.assertEqual(service.submit.await_count, 3)
 
     async def test_quoted_inline_report_resumes_dsh_using_its_verified_onebot_receipt(self):
         from hashlib import sha256

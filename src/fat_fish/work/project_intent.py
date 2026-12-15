@@ -193,19 +193,15 @@ async def _natural_project_search(service, requester, params, text):
 
 
 # The requesting user supplies the action. Only a recorded result selects files.
-_SEND_LISTED = re.compile(
-    r"^(?:(?:请|麻烦|帮我|你|一下)\s*)*(?:把|将)\s*(.{1,120}?)"
-    r"(?:发送|发|传)(?:一下)?给?我(?:$|[，,。?？!！\s]|并|然后|再)"
-)
+_SEND_LISTED = re.compile(r"(?:发(?:送)?|传)(?:一下)?给?我|给我(?=$|[，,。?？!！\s]|并|然后|再|发|传)")
 
 
 def quoted_project_file(service, runtime, requester, message):
     from .presentation import relative_name
 
     text = message.text.strip()
-    request = _SEND_LISTED.match(text)
-    if not request or _NO_PROJECT_DELIVERY.search(text):
-        return None
+    # Resolve the quoted list independently of phrasing. Once matched, an
+    # ambiguous request must not fall through to a new, unscoped tool proposal.
     link = service.transport.link
     matches = []
     for row in service.store.list_for(requester, action="project.lookup"):
@@ -217,10 +213,17 @@ def quoted_project_file(service, runtime, requester, message):
         key = hashlib.sha256(f"work:{row['id']}:{row['seq']}:False".encode()).hexdigest()
         if runtime.outbound_receipt_id(message.conversation, key) == message.reply_to:
             matches.append((params, json.loads(row["result"] or "{}")))
+    request = _SEND_LISTED.search(text)
+    if not matches and not (request and re.match(r"^(?:请|麻烦|帮我|你|一下|再)*\s*(?:把|将)", text)):
+        return None
     if len(matches) != 1:
         return "我没能核对这条引用对应的文件列表，未取件。请重新查找并引用新列表，或直接告诉我项目和文件名。"
     params, result = matches[0]
-    clue = request[1].casefold()
+    if (not request or _NO_PROJECT_DELIVERY.search(text)
+            or re.search(r"不用|不必|不要|暂不|先别|别给我|不给我|如果|假如|举例|转述", text)
+            or re.search(r"摘要|内容|总结|说明|名字|名称|路径|链接", text[:request.start()])):
+        return "我还没取件。要发送原文件，请明确告诉我列表里的文件名和取件要求。"
+    clue = text.casefold()
     candidates = []
     for item in result.get("items", [])[:10]:
         path = relative_name(item.get("path")) if isinstance(item, dict) else None
@@ -235,7 +238,10 @@ def quoted_project_file(service, runtime, requester, message):
     if len(candidates) != 1:
         return "请在这条列表里明确指定一个文件名，我还没取件。"
     file = candidates[0]
-    args = ["project", "get", params["project"] or "-"]
+    project = params.get("project") or (file.parts[0] if len(file.parts) > 1 else "")
+    if not project:
+        return "无法核对文件所属项目，请重新指定项目和文件名。"
+    args = ["project", "get", project]
     if len(file.parts) > 2:
         args.extend(["--location", "/".join(file.parts[1:-1])])
     if file.suffix:
