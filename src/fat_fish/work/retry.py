@@ -1,4 +1,4 @@
-"""Retry only a verified pre-turn Agent failure from its original private chat."""
+"""Route explicit continuations and safe retries from their original private chat."""
 import asyncio
 from dataclasses import replace
 import hashlib
@@ -9,7 +9,8 @@ from .task_numbers import short_id
 from fat_fish.communication.model import ChatKind
 from fat_fish.core.identity import Role
 
-from .commands import DeferredWorkReceipt
+from .commands import DeferredWorkReceipt, agent_parameters
+from .session_router import choose_session, SessionChoiceError
 from .security import Requester
 from .service import Origin
 
@@ -90,4 +91,55 @@ async def retry_failure(service, runtime, message, admission, *, enabled, allowe
         return "电脑当前未连接，未重试。"
     except NotImplementedError:
         return "当前电脑暂不支持接续原会话。"
+    return DeferredWorkReceipt(row["id"], "agent.run")
+
+# A command-like opening is required. Quoting a report for discussion is ordinary chat.
+_CONTINUE = re.compile(
+    r"^(?:请|麻烦)?\s*(?:(?:让|用)\s*(?:Codex|DSH)\s*)?(?:继续|接续|接着)"
+    r"\s*(?:这(?:个|项|条)?|该|原(?:来)?的?|上(?:个|一项))?\s*(?:任务|会话|对话)(?=$|[\s，,。！!：:；;])", re.I,
+)
+
+
+async def continue_quoted(service, runtime, message, admission, *, enabled, allowed, before_submit):
+    room = message.conversation
+    if (service is None or admission.role != Role.OWNER or room.kind is not ChatKind.PRIVATE
+            or room.provider.platform not in {"qq", "lark"} or not message.reply_to or message.media
+            or not _CONTINUE.match(message.text.strip())):
+        return None
+    if not await asyncio.to_thread(allowed) or not await asyncio.to_thread(enabled):
+        return "当前会话权限已变化或自然语言指令已关闭，未接续。"
+    requester = Requester.from_admission(admission, message)
+    link = service.transport.link
+    if link is None:
+        return "发起原任务的电脑当前未连接，未接续。"
+    if "agent.sessions" not in link.capabilities:
+        return "当前电脑暂不支持接续原会话。"
+    try:
+        params = agent_parameters([message.text], natural=True)
+        choice, source, reason = await choose_session(
+            service, requester, message, params, original_text=message.text,
+            receipt_lookup=runtime.outbound_receipt_id,
+        )
+        if choice != "resume":
+            return "请明确要接续原会话还是新开会话。"
+        prior = await service.owned(requester, source)
+    except SessionChoiceError as exc:
+        return str(exc)
+    except (PermissionError, ValueError):
+        return "无法核对原任务和接续要求，未接续。"
+    old = json.loads(prior["params"])
+    if (prior["worker_id"] != link.worker_id or prior["state"] != "succeeded"
+            or old.get("computer_use") or old.get("edit_workspace")):
+        return "请引用这台电脑上的只读 App 任务成功回执。"
+    origin = replace(Origin.from_message(message, native_quote=True, natural=True),
+                     session_source=source, session_reason=reason)
+    await before_submit()
+    revision = await asyncio.to_thread(runtime.identities.authorization_revision)
+    if (not await asyncio.to_thread(allowed) or not await asyncio.to_thread(enabled)
+            or service.transport.link is not link):
+        return "会话权限或电脑连接已变化，未接续。"
+    try:
+        row = await service.submit(requester, message.event_id, "agent.run", params, origin, policy_revision=revision)
+    except (ConnectionError, NotImplementedError):
+        return "当前电脑暂时无法接续任务，请核对连接和会话支持。"
     return DeferredWorkReceipt(row["id"], "agent.run")

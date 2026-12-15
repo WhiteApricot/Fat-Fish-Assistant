@@ -40,9 +40,9 @@ _SUMMARY = re.compile(
 _TASK_REF = re.compile(r"任务(?:编号|号|ID)?\s*[:：#]?\s*([a-z0-9_-]+)", re.I)
 
 
-def _quoted_tasks(service, message, records):
+def _quoted_tasks(service, message, records, lookup=None):
     matches = set()
-    lookup = getattr(service, "outbound_receipt_id", None)
+    lookup = lookup or getattr(service, "outbound_receipt_id", None)
     for ident, (row, _) in records.items():
         if json.loads(row["origin"]).get("native_message_id") == message.reply_to:
             matches.add(ident)
@@ -50,7 +50,7 @@ def _quoted_tasks(service, message, records):
             continue
         receipt = f"{ident}:{row['seq']}"
         persona = f"work-agent-persona:{receipt}"
-        keys = [f"work-agent-text:{receipt}", persona, f"work-agent-report:{receipt}"]
+        keys = [f"work-agent-text:{receipt}", f"work-edit-summary:{receipt}", persona, f"work-agent-report:{receipt}"]
         keys.extend(f"{persona}:{index}" for index in range(1, 6))
         if any(lookup(message.conversation, hashlib.sha256(key.encode()).hexdigest()) == message.reply_to
                for key in keys):
@@ -78,7 +78,7 @@ def _workspace_mentioned(alias, text):
                 and re.search(r"(?<![A-Za-z0-9_-])" + re.escape(alias) + r"(?![A-Za-z0-9_-])", text, re.IGNORECASE))
 
 
-async def choose_session(service, requester, message, params, *, original_text=None):
+async def choose_session(service, requester, message, params, *, original_text=None, receipt_lookup=None):
     new = params.pop("new", False)
     resume_requested = params.pop("resume_requested", False)
     source = params.get("resume_task_id")
@@ -107,7 +107,7 @@ async def choose_session(service, requester, message, params, *, original_text=N
     summary = new and original_text and _SUMMARY.search(text)
     if summary and re.search(r"(?:不要|不用|不必|无需|别|不)\s*$", text[:summary.start()]):
         summary = None
-    follows = _SAME_AGENT_SESSION.search(text) or re.search(r"继续|接着|上一轮|上次|刚才|再检查|再跑|复查", text)
+    follows = _SAME_AGENT_SESSION.search(text) or re.search(r"继续|接续|接着|上一轮|上次|刚才|再检查|再跑|复查", text)
     infer = original_text and not new and (follows or source or resume_requested)
     if (new or not infer) and not workspace_alias(params["workspace_id"]):
         raise SessionChoiceError("请告诉我要使用的登记工作区别名。")
@@ -138,7 +138,7 @@ async def choose_session(service, requester, message, params, *, original_text=N
         workspace = next(iter(mentioned), None)
     scoped = {}
     for ident, (row, old) in records.items():
-        if (old.get("mode") != "app" or old.get("engine") not in {"codex", "dsh"}
+        if (old.get("computer_use") or old.get("mode") != "app" or old.get("engine") not in {"codex", "dsh"}
                 or engine and old["engine"] != engine or workspace and old.get("workspace_id") != workspace
                 or bool(old.get("edit_workspace")) != bool(params.get("edit_workspace"))):
             continue
@@ -154,13 +154,14 @@ async def choose_session(service, requester, message, params, *, original_text=N
                 source = choose_number(matches)
             except TaskNumberError as error:
                 raise SessionChoiceError(str(error)) from None
-        if message.reply_to:
-            quoted = await asyncio.to_thread(_quoted_tasks, service, message, scoped)
-            if len(quoted) != 1 or source and source not in quoted:
-                raise SessionChoiceError("请核对引用的原回执和任务编号。")
-            source = quoted.pop()
-        elif not source and "回执" in summary.group():
+        if not message.reply_to and not source and "回执" in summary.group():
             raise SessionChoiceError("请引用原回执或提供任务编号。")
+    if message.reply_to and (summary or original_text or not source):
+        quoted = await asyncio.to_thread(_quoted_tasks, service, message, scoped, receipt_lookup)
+        if len(quoted) > 1 or (summary or original_text) and (not quoted or source and source not in quoted):
+            raise SessionChoiceError("请核对引用的原回执和任务编号。")
+        if quoted:
+            source = quoted.pop()
     roots = {}
     for ident, (_, old) in reversed(records.items()):
         parent = old.get("resume_task_id")

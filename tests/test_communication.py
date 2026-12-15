@@ -607,6 +607,75 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(draw.await_count, 2)
         self.gateway._work_service.submit.assert_not_awaited()
 
+    async def test_quoted_success_resumes_exact_app_session_before_chat(self):
+        from hashlib import sha256
+        from fat_fish.commands.usage_mode import set_mode
+        from fat_fish.work.security import Requester
+        from fat_fish.work.service import Origin, WorkService
+
+        owner = Account(QQ, "31")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        source = convert(NativeEvent("aiocqhttp", QQ.instance, sender=owner.subject, ident="801"))
+        requester = Requester.from_admission(self.runtime.authorize(source), source)
+        root = self.gateway.path.parent
+        set_mode(root, "daily")
+        service = WorkService(root / "continuation", {"worker_id": "pc", "token_sha256": "a" * 64},
+                              progress=AsyncMock())
+        self.gateway._work_service = service
+        self.addAsyncCleanup(service.close)
+        send = AsyncMock()
+        service.transport.link = SimpleNamespace(worker_id="pc", capabilities={"agent.run", "agent.sessions"},
+                                                 send=send, socket=SimpleNamespace(close=AsyncMock()))
+        for engine, receipt in (("codex", "901"), ("dsh", "902")):
+            params = {"engine": engine, "mode": "app", "workspace_id": engine + "-app-edit", "goal": "记住代号"}
+            origin = Origin.from_message(source, native_quote=True, natural=False)
+            row, _ = service.store.create(engine, requester, "pc", "agent.run", params, vars(origin))
+            service.store.event(row["id"], "pc", 1, "succeeded", {"result": {"can_continue": True}})
+            if engine == "codex":
+                prior = row["id"]
+            operation = sha256(f"work-agent-text:{row['id']}:1".encode()).hexdigest()
+            target = "outbound:" + requester.conversation
+            self.runtime.seen.begin_delivery(target, operation)
+            self.runtime.seen.finish_delivery(target, operation, "submitted", receipt=receipt)
+
+        async def quote(ident, parent, text):
+            event = NativeEvent("aiocqhttp", QQ.instance, sender=owner.subject, ident=ident, text=text,
+                                parts=[Reply(parent, "900")])
+            downstream = AsyncMock()
+            with patch("fat_fish.gateway.platform_gateway.render", AsyncMock(return_value=None)):
+                await self.gateway.run(event, downstream)
+            return event, downstream
+
+        goal = "继续这个任务，只重复上一轮的代号"
+        _, conversational = await quote("811", "901", "这个任务是怎么做的？")
+        conversational.assert_awaited_once()
+        rejected, downstream = await quote("812", "999", goal)
+        downstream.assert_not_awaited()
+        self.assertEqual(len(rejected.sent), 1)
+        self.assertIn("核对", rejected.sent[0])
+        send.assert_not_awaited()
+        with patch("fat_fish.gateway.work_turn.feature_enabled", side_effect=[True, False]):
+            denied, downstream = await quote("815", "901", goal)
+        downstream.assert_not_awaited()
+        self.assertIn("权限", denied.sent[0])
+        send.assert_not_awaited()
+        event, downstream = await quote("813", "901", goal)
+        downstream.assert_not_awaited()
+        self.assertEqual(event.sent, [])
+        send.assert_awaited_once()
+        self.assertEqual(send.await_args.args, ("task.submit",))
+        self.assertEqual(send.await_args.kwargs["params"], {
+            "engine": "codex", "workspace_id": "codex-app-edit", "mode": "app",
+            "goal": goal, "resume_task_id": prior,
+        })
+        stored = json.loads(service.store.get(send.await_args.kwargs["task_id"])["origin"])
+        self.assertEqual((stored["native_message_id"], stored["natural"], stored["session_source"]),
+                         ("813", True, prior))
+        busy, downstream = await quote("814", "901", goal)
+        downstream.assert_not_awaited()
+        self.assertIn("还在运行", busy.sent[0])
+        send.assert_awaited_once()
+
     async def test_quoted_safe_codex_failure_can_retry_once_using_its_original_request(self):
         from hashlib import sha256
 
