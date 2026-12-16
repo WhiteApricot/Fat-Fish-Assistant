@@ -43,6 +43,21 @@ class DesktopReview(unittest.TestCase):
         with self.assertRaises(ValueError):
             market.plugin_overlay.require_review(self.root, row)
 
+    def test_suggestion_is_display_only_and_replaced_on_reanalysis(self):
+        row = self.request()
+        worker = AsyncMock()
+        with patch("fat_fish.external_platform.dsh_launcher.configured_dsh", return_value=worker):
+            worker._complete.return_value = '{"decision":"allow","summary":"后台任务","suggestion":"建议批准并授权"}'
+            review.action(self.root, "plugin-analyze", "demo", row["sha256"])
+            item, = review.reviews(self.root)
+            self.assertEqual(item["suggestion"], "建议批准并授权")
+            self.assertEqual(item["capabilities"], ["create_task"])
+            self.assertEqual(item["status"], "pending")
+            self.assertFalse(review._tools_file(self.root).exists())
+            worker._complete.return_value = '{"decision":"manual","summary":"待核对"}'
+            review.action(self.root, "plugin-analyze", "demo", row["sha256"])
+            self.assertFalse(review.reviews(self.root)[0].get("suggestion"))
+
     def test_release_digest_and_package_change(self):
         row = self.request()
         with self.assertRaises(ValueError):

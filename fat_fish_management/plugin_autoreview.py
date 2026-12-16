@@ -90,6 +90,7 @@ async def review_install(instance, manager, row, package, source, expected):
     atomic_json(review._path(instance, row["name"]), {
         **record, "numbered": numbered, **({"adapter_plan": plan} if plan else {}),
         "analysis": f"{label}。{result['summary']}" + (plan["summary"] if plan else ""),
+        "suggestion": result.get("suggestion", ""),
     })
     if allowed:
         overlay.approve(instance, row, proposal["sha256"])

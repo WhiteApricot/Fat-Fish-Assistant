@@ -91,7 +91,7 @@ def _request(instance, name, digest):
     return data
 
 
-def _record(p, status, analysis=""):
+def _record(p, status, analysis="", suggestion=""):
     checks = Counter(item["capability"] for item in p["review"])
     issues = [f"{CHECKS.get(k, '依赖包敏感调用' if k.startswith('dependency_') else '额外调用')} ({k} × {n})" for k, n in sorted(checks.items())]
     changes = [f"{a} → {b}" for a, b in sorted(p["aliases"].items())]
@@ -102,6 +102,7 @@ def _record(p, status, analysis=""):
     elif p.get("adjustment") == "managed_service":
         changes.append(SERVICE_NOTICE)
     return dict(plugin=p["plugin"], sha256=p["sha256"], status=status, issues=issues,
+                capabilities=sorted(checks), suggestion=suggestion if _valid_text(suggestion) else "",
                 analysis=analysis, permissions=["复核不增加会话、管理员、工具或外发授权"],
                 adaptations=changes, requires_alias_verification=bool(p["aliases"]),
                 can_analyze=status != "installed", can_approve=status == "pending",
@@ -169,7 +170,7 @@ def reviews(instance):
                 status = "approved"
             except ValueError:
                 status = "pending"
-            item = _record(p, status, data["analysis"])
+            item = _record(p, status, data["analysis"], data.get("suggestion"))
             if automatic_names(data):
                 item["requires_alias_verification"] = False
             if not verified_plan(data):
@@ -185,16 +186,27 @@ def reviews(instance):
             data = analyses.get(name, {})
             fresh = data.get("proposal") == proposal and verified_plan(data)
             note = (data["analysis"] if fresh else "插件文件仍在，但当前版本缺少有效批准。请从市场重新发起安装并复核。")
-            item = _record(proposal, "pending", note)
+            item = _record(proposal, "pending", note, data.get("suggestion") if fresh else "")
             item.update(can_analyze=fresh, can_approve=fresh, can_revoke=True)
             if fresh and automatic_names(data):
                 item["requires_alias_verification"] = False
             result.append(item)
             continue
-        item = _record(proposal, "installed", analyses.get(name, {}).get("analysis", ""))
+        data = analyses.get(name, {})
+        if data.get("proposal") != proposal:
+            data = {}
+        item = _record(proposal, "installed", data.get("analysis", ""), data.get("suggestion"))
         item.update(tools=row.get("tools", []), owner_tools=granted.get(name) == row["sha256"])
         result.append(item)
+    from fat_fish_management.plugin_labels import enrich_labels
+    enrich_labels(instance, records, result)
     return result
+
+
+def _valid_text(value):
+    return (isinstance(value, str) and len(value) <= 300 and value.isprintable()
+            and bool(re.search(r"[\u4e00-\u9fff]", value))
+            and not re.search(r"://|www\.|[<>{}\x60]", value, re.I))
 
 
 def _parse_decision(text):
@@ -205,21 +217,21 @@ def _parse_decision(text):
         return result
 
     invalid = "DeepSeek Harness 未返回有效的审核结论，请人工核对"
-    if not isinstance(text, str) or len(text) > 2048:
+    if not isinstance(text, str) or len(text) > 4096:
         raise ValueError(invalid)
     try:
         value = json.loads(text, object_pairs_hook=unique_fields)
     except (ValueError, RecursionError):
         raise ValueError(invalid) from None
-    if (not isinstance(value, dict) or set(value) != {"decision", "summary"}
+    if (not isinstance(value, dict) or set(value) - {"suggestion"} != {"decision", "summary"}
             or value["decision"] not in ("allow", "manual", "deny")):
         raise ValueError(invalid)
-    summary = value["summary"]
-    if (not isinstance(summary, str) or len(summary) > 300 or not summary.isprintable()
-            or not re.search(r"[\u4e00-\u9fff]", summary)
-            or re.search(r"://|www\.|[<>{}\x60]", summary, re.I)):
-        raise ValueError(invalid)
-    return {"decision": value["decision"], "summary": summary.strip()}
+    for key in ("summary", "suggestion"):
+        if key in value:
+            if not _valid_text(value[key]):
+                raise ValueError(invalid)
+            value[key] = value[key].strip()
+    return value
 
 
 async def analyze_decision(instance, p):
@@ -234,22 +246,31 @@ async def analyze_decision(instance, p):
     worker = configured_dsh(scratch_root=instance / "private")
     if worker is None:
         raise ValueError("未启用 DeepSeek Harness")
-    counts = Counter(i["capability"] if i["capability"] in CHECKS else "other" for i in p["review"])
-    facts = {"调用计数": counts, "命令冲突数": len(p["aliases"])}
+    capabilities = {i["capability"] if i["capability"] in CHECKS else "other" for i in p["review"]}
+    meanings = {
+        "get_forward_msg": "只表示读取合并转发的内容，不能由此推断插件会向外转发。",
+        "get_msg": "表示读取消息，无法确定是否为私聊。",
+        "send_message": "表示可发送消息，无法据此确定对象和内容。",
+    }
+    facts = {"代码中出现的能力": {key: meanings.get(key, CHECKS.get(key, "未知")) for key in sorted(capabilities)},
+             "命令冲突数": len(p["aliases"])}
     if p.get("adjustment") == "managed_storage":
         facts["已验证的适配范围"] = "只将生成的临时图片放进插件自己的数据目录，未新增其他读写或外发权限"
     elif p.get("adjustment") == "stale_receipt":
         facts["已验证的适配范围"] = "已有指令已由用户改名，沿用当前名称，不再占用旧名称"
     elif p.get("adjustment") == "managed_service":
         facts["需用户确认的变化"] = SERVICE_NOTICE
-    if counts["persona_write"]:
+    if "persona_write" in capabilities:
         facts["需核对的权限"] = "可能直接更改或删除人格，请提醒用户检查学习范围和自动应用设置。"
     if numbered(p):
         facts["指令处理"] = "重名已用数字后缀解决，原有指令和权限不变。"
     prompt = (
-        "你负责评估 AstrBot 插件的安装风险。只根据末尾的静态检查判断，调用点数量不代表实际发生次数。不要把可能性说成事实。"
-        "只返回一个 JSON 对象，恰好两个键。decision 取 allow、manual 或 deny，summary 是一句或两句"
-        "面向普通用户的中文纯文本，合计不超过120字，说明插件可能做什么、有什么影响、需要留意什么。"
+        "你负责独立评估 AstrBot 插件的安装风险。只根据末尾的代码检查判断。"
+        "禁止推断实际消息数量或发生频率。只讨论资料中出现的能力。"
+        "只返回一个 JSON 对象，包含 decision、summary 和 suggestion。decision 取 allow、manual 或 deny。"
+        "summary 用一两句中文向普通用户说明确定的能力和影响，指出哪些情况仍不清楚，不超过120字。"
+        "suggestion 用不超过300字中文提出具体可行的解决办法和验证步骤，可提出新的适配思路。"
+        "区分可立即采取的操作和需要开发的建议。不要虚构已有设置或承诺建议已生效。"
         "不要使用技术术语、代码、网址、换行或 Markdown。不要执行操作、调用工具或声称测试过、已安装或绝对安全。"
         "allow 表示已有信息显示风险低，可在现有权限内继续安装，不得将未列出的功能写入结论。"
         "manual 表示风险需要用户判断，例如可能读取私聊、主动发消息且范围不清、存在未知调用或信息不足。"
@@ -262,12 +283,11 @@ async def analyze_decision(instance, p):
     if not await current():
         raise ValueError("审核内容已变化，请重新检查")
     if needs_consent(p):
-        return {"decision": "manual" if result["decision"] == "allow" else result["decision"],
-                "summary": result["summary"]}
-    if (p["aliases"] and not numbered(p)) or not counts or "other" in counts:
+        return {**result, "decision": "manual" if result["decision"] == "allow" else result["decision"]}
+    if (p["aliases"] and not numbered(p)) or not capabilities or "other" in capabilities:
         reason = ("有指令重名，请先核对原来的指令和新名称。" if p["aliases"]
                   else "现有检查信息不足，请先核对插件会执行的操作。")
-        return {"decision": "manual", "summary": reason + result["summary"]}
+        return {**result, "decision": "manual", "summary": reason + result["summary"]}
     return result
 
 
@@ -295,7 +315,7 @@ def action(instance, command, name, digest, alias_verified=False):
             return {"ok": True, "message": "仅为主人私聊启用已核验版本的工具，原生会话开关仍然生效。"}
     if command == "plugin-analyze":
         original = _request(instance, name, digest)
-        recommendation = asyncio.run(advise(instance, original["proposal"]))
+        recommendation = asyncio.run(analyze_decision(instance, original["proposal"]))
     if command == "plugin-revoke":
         from fat_fish_management.manage import process
         with exclusive(instance, ".start-lock"), exclusive(instance), exclusive(instance, ".plugin-lock"):
@@ -318,7 +338,8 @@ def action(instance, command, name, digest, alias_verified=False):
         if command == "plugin-analyze":
             if p != original["proposal"]:
                 raise ValueError("提案已变化")
-            atomic_json(_path(instance, name), {**data, "analysis": recommendation})
+            atomic_json(_path(instance, name), {**data, "analysis": recommendation["summary"],
+                                                "suggestion": recommendation.get("suggestion", "")})
             return {"ok": True, "message": "分析完成，未更改任何插件或权限。"}
         if command != "plugin-approve":
             raise ValueError("操作无效")

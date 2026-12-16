@@ -35,6 +35,22 @@ class DecisionTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(review.reviews(self.root)[0]["status"], "pending")
             self.assertFalse(review._tools_file(self.root).exists())
 
+    async def test_suggestion_is_bounded_and_advisory(self):
+        p = self.proposal("get_forward_msg", "get_forward_msg", "persona_write")
+        response = {"decision": "allow", "summary": "可读取合并转发", "suggestion": "试" * 300}
+        self.worker._complete.return_value = json.dumps(response)
+        result = await review.analyze_decision(self.root, p)
+        self.assertEqual(result, {**response, "decision": "manual"})
+        prompt = self.worker._complete.await_args.args[1]
+        self.assertIn("不能由此推断插件会向外转发", prompt)
+        self.assertIn("禁止推断实际消息数量", prompt)
+        self.assertEqual(prompt.count("get_forward_msg"), 1)
+        self.assertNotIn("send_message", prompt)
+        self.assertNotIn("调用计数", prompt)
+        for invalid in (None, True, [], "only english", "试" * 301, "链接 https://example.com", "测试\n备注", "<试>"):
+            with self.subTest(suggestion=invalid), self.assertRaises(ValueError):
+                review._parse_decision(json.dumps({**response, "suggestion": invalid}))
+
     async def test_unknown_capabilities_and_collisions_stay_manual(self):
         for names, aliases in ((["unknown_private_marker"], {}),
                                (["create_task"], {"secret_marker": "demo_secret_marker"}),

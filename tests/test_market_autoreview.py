@@ -16,13 +16,15 @@ class AutoReview(unittest.IsolatedAsyncioTestCase):
 
     async def test_reviewed_once_then_native_install(self):
         with patch.object(plugin_review, "analyze_decision", return_value={
-                "decision": "allow", "summary": "后台刷新"}) as analyze:
+                "decision": "allow", "summary": "后台刷新", "suggestion": "检查停用后是否停止刷新"}) as analyze:
             await self.f.install()
             await self.f.install()
             analyze.assert_awaited_once()
         row, = plugin_review.reviews(self.f.root)
         self.assertEqual(row["status"], "installed")
         self.assertIn("自动审核通过", row["analysis"])
+        self.assertEqual(row["suggestion"], "检查停用后是否停止刷新")
+        self.assertEqual(row["capabilities"], ["create_task"])
 
     async def test_manual_and_timeout_cache_only(self):
         for result in ["manual", "deny", asyncio.TimeoutError()]:

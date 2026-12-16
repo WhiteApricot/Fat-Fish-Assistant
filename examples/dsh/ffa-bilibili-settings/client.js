@@ -440,19 +440,63 @@ window.__ModuleLoader__.load({
       }
       function plan(item,pairs) {
         if (!pairs) return h("p",{className:"fb-note",role:"alert"},"无法核对指令改名方案，请刷新审核列表后再决定。");
-        if (!pairs.length) return lines("适配方案",item.adaptations,"无需额外适配。是否允许安装请另看审核说明。");
+        if (!pairs.length) return item.adaptations.length?
+          lines("系统会做哪些调整",item.adaptations,""):
+          h("p",null,"无需更改插件。原有指令和权限保持不变。");
         return h("div",{className:"fb-review-block"},
-          h("strong",null,"适配方案 · 只给新插件的重名指令改名"),
-          h("p",null,"现有插件继续用原来的指令。改名不会增加权限，也不用手动修改源码。"),
-          h("strong",null,"安装后的用法"),
-          h("ul",{className:"fb-list"},...pairs.map(([oldName,newName])=>
-            h("li",{key:oldName},"原插件继续发送 ",h("code",null,"/"+oldName),
-              "，要用新插件就发送 ",h("code",null,"/"+newName),"。"))),
-          h("p",{className:"fb-muted"},"如果指令需要参数，仍按插件说明把参数写在新指令后面。"),
-          item.can_approve?h("p",null,"不批准时，这个版本不会安装，原插件照常使用。"):null);
+          h("strong",null,"指令重名，原来的用法不变"),
+          ...pairs.map(([oldName,newName])=>
+            h("p",{key:oldName},h("code",null,"/"+oldName)," 已经在用。新插件的这条指令改为 ",
+              h("code",null,"/"+newName),"。")),
+          h("p",{className:"fb-muted"},"只改上面列出的指令，其他功能仍按插件说明使用。"));
+      }
+      function effects(item) {
+        const messages={
+          get_forward_msg:"可以查看合并转发中的聊天内容。",
+          get_msg:"可以读取之前的消息。",
+          get_group_msg_history:"可以查看群聊历史记录。",
+          get_group_member_info:"可以查看群成员资料。",
+          send_message:"可以发送消息。请确认你接受它发消息的对象和时机。",
+          send_poke:"可以向他人发起戳一戳。",
+          persona_write:"可能修改或删除现有人格。请先检查学习范围和自动应用设置。",
+          add_job:"可以定时执行操作，请核对执行时间。",
+          create_task:"可以在后台运行。停用后请留意是否还有活动。",
+          service_guard:"独立面板可能与电脑上的其他程序争用同一端口。",
+          data_directory:"插件原本会把临时图片放在安装目录。",
+          respect_native_name:"沿用你在 AstrBot 中设置的指令名。",
+          get_handlers_by_event_type:"可以查看哪些插件正在处理消息。",
+          local_set_provider:"可能切换当前使用的模型服务。",
+          local_send_message:"可调用插件内部的消息发送功能。",
+          add_llm_tools:"可以添加供模型调用的工具，使用前还需单独授权。",
+          native_dependency:"需要额外安装系统组件，请确认来源可信。"
+        };
+        // Older cores only expose the capability in the diagnostic suffix.
+        const keys=item.capabilities??item.issues.map(line=>line.match(/\((\w+) × \d+\)$/)?.[1]);
+        const notes=new Set();
+        for (const key of keys) {
+          if (key==="get_msg" && keys.includes("get_forward_msg")) continue;
+          if (key==="get_forward_msg" && keys.includes("get_msg")) notes.add("可以读取历史消息和合并转发里的聊天内容。");
+          else notes.add(Object.hasOwn(messages,key)?messages[key]:"有一项操作暂时无法判断影响，请展开检查详情，确认前暂缓安装。");
+        }
+        return notes.size?lines("需要你确认的影响",[...notes],""):null;
+      }
+      function explanation(item) {
+        const analysis=display(item.analysis);
+        const current=!!item.suggestion || item.can_approve===false && item.status==="pending";
+        return h("div",null,
+          effects(item),
+          current&&analysis?h("p",{className:"fb-note"},analysis):null,
+          !current&&analysis.startsWith("建议暂缓安装")?h("p",{role:"alert"},"DeepSeek Harness 建议暂缓安装，请先查看检查详情。"):null,
+          item.suggestion?h("div",{className:"fb-review-block"},h("strong",null,"DeepSeek Harness 的建议（不会自动执行）"),
+            h("p",null,display(item.suggestion))):null,
+          h("details",{className:"fb-muted"},h("summary",null,"检查详情"),
+            !current&&analysis?h("p",null,analysis):null,
+            lines("代码中出现的位置数，与实际执行次数无关",item.issues,"未发现需要列出的调用。"),
+            lines("权限范围",item.permissions,"未列出额外权限。"),
+            h("p",null,"分析只使用功能和冲突信息。插件源码、配置和聊天内容不会发送给 DeepSeek Harness。")));
       }
       const states={pending:"待审核",approved:"已批准，请刷新查看安装结果",installed:"已安装"};
-      return h(Card,{title:"市场插件审核",hint:"批准仅适用于列出的插件包。普通命令限全局管理员使用，审核不会扩大其他权限。",
+      return h(Card,{title:"市场插件审核",hint:"批准只对当前版本生效，不会增加管理员、聊天范围或工具权限。",
         action:h("button",{type:"button",className:"fb-btn",disabled:busy,onClick:()=>run()},"刷新审核列表")},
         busy?h("p",{className:"fb-note",role:"status"},active==="plugin-analyze"?
           "DeepSeek Harness 正在分析，请等待约 90 秒。":active==="plugin-reviews"?"正在读取审核列表…":"正在提交并核对审核结果…"):null,
@@ -467,15 +511,10 @@ window.__ModuleLoader__.load({
           const enabled=item.owner_tools===true;
           const confirmed=!!toolConsent[plugin+sha256];
           return h("details",{key:plugin+sha256,className:"fb-review",open:status==="pending"},
-            h("summary",null,h("bdi",null,plugin)," · ",states[status]),
-            h("p",{className:"fb-muted"},"SHA-256 ",h("code",null,sha256)),
-            lines("发现的问题",item.issues,"未报告问题。"),
-            h("div",{className:"fb-review-block"},h("strong",null,"审核说明"),
-              h("p",null,display(item.analysis)||"暂无分析结论。")),
-            lines("权限范围",item.permissions,"未列出额外权限。"),
+            h("summary",null,h("bdi",null,item.display_name||plugin.replace(/^astrbot[_-](?:plugin[_-])?/i,"").replace(/[_-]+/g," ")||"未命名插件"),
+              item.author?h("span",{className:"fb-muted"}," · ",h("bdi",null,item.author)):null," · ",states[status]),
             plan(item,pairs),
-            item.can_analyze?h("p",{className:"fb-muted"},
-              "审核时，DeepSeek Harness 仅接收能力名、数量、别名冲突数量和规则检查项。不会发送插件名、源码、配置或用户消息。"):null,
+            explanation(item),
             tools.length?h("div",{className:"fb-review-block"},
               lines("插件声明的工具",tools,""),
               h("p",{className:"fb-muted"},enabled?"已启用，仅主人私聊可用。撤回无需停机。":"工具权限已关闭。启用无需停机。"),
@@ -488,8 +527,8 @@ window.__ModuleLoader__.load({
                 enabled?"撤回工具权限":"仅主人私聊启用这些工具")):null,
             status==="installed"&&can_revoke?h("p",{className:"fb-note"},
               "先在上方关闭核心。撤销会隔离已安装的插件并保留插件数据，完成后可重新启动核心。"):null,
-            status!=="installed"?h("p",{className:"fb-muted"},
-              "批准后系统会自动继续安装，无需回到市场再次安装。若未收到结果，请刷新已安装插件列表。"):null,
+            can_approve?h("p",{className:"fb-muted"},
+              "批准后自动继续安装。暂不批准，现有插件照常使用。"):null,
             aliases&&pairs&&can_approve?h("label",{className:"fb-review-check"},
               h("input",{type:"checkbox",disabled:!allow,checked:!!verified[plugin+sha256],
                 onChange:e=>setVerified({...verified,[plugin+sha256]:e.target.checked})}),

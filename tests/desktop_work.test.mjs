@@ -94,7 +94,7 @@ for (const [index, folder] of reviewSources.entries()) {
     assert.equal(display(ids), ids);
   });
   const digest = "8".repeat(64);
-  const item = {plugin:"demo_插件",sha256:digest,status:"pending",analysis:"需核对数据范围",
+  const item = {plugin:"astrbot_plugin_demo",display_name:"好用的工具",author:"作者甲",sha256:digest,status:"pending",analysis:"需核对数据范围",
     issues:["命令冲突"], permissions:["全局管理员"], adaptations:["hello → demo_hello","查询 → demo_查询"],
     can_approve:true, can_analyze:true, can_revoke:false, requires_alias_verification:true};
   function handler(execFile) {
@@ -141,7 +141,7 @@ for (const [index, folder] of reviewSources.entries()) {
     const installed=(await call("plugin-reviews")).reviews[0];
     assert.deepEqual([...installed.tools],["weather"]);
     assert.equal(installed.owner_tools,true);
-    for (const invalid of [{tools:[false]},{tools:"weather"},{owner_tools:"false"}]) {
+    for (const invalid of [{display_name:1},{author:[]},{suggestion:{}},{capabilities:[null]},{tools:[false]},{tools:"weather"},{owner_tools:"false"}]) {
       output={reviews:[{...item,...invalid}]};
       assert.equal((await call("plugin-reviews")).code,503);
     }
@@ -186,15 +186,15 @@ for (const [index, folder] of reviewSources.entries()) {
     const refresh=()=>draw().tree.props.action.props.onClick();
     await refresh();
     assert.deepEqual(calls,[{section:"host",action:"plugin-reviews",values:[]}]);
-    for (const detail of [item.analysis,item.issues[0],item.permissions[0],digest])
+    for (const detail of [item.analysis,item.issues[0],item.permissions[0],item.display_name,item.author])
       assert.ok(draw().nodes.some(n=>n.children.includes(detail)));
     const text=n=>typeof n==="string"?n:(n?.children||[]).map(text).join("");
     const copy=()=>text(draw().tree);
-    for (const phrase of ["只给新插件的重名指令改名","原插件继续发送 /hello，要用新插件就发送 /demo_hello",
-                          "原插件继续发送 /查询，要用新插件就发送 /demo_查询","不会增加权限","不用手动修改源码",
-                          "无需回到市场再次安装","不批准时，这个版本不会安装","没做过这些检查请勿勾选"])
+    for (const phrase of ["指令重名","/hello 已经在用。新插件的这条指令改为 /demo_hello",
+                          "/查询 已经在用。新插件的这条指令改为 /demo_查询","批准后自动继续安装","没做过这些检查请勿勾选"])
       assert.ok(copy().includes(phrase),phrase);
-    const cards=draw().nodes.filter(n=>n.tag==="details");
+    assert.ok(!copy().includes(digest) && !copy().includes(item.plugin) && !copy().includes("SHA-256"));
+    const cards=draw().nodes.filter(n=>n.tag==="details"&&n.props.className==="fb-review");
     assert.deepEqual(cards.map(n=>n.props.key),[item.plugin+digest,item.plugin+older.sha256]);
     assert.deepEqual(cards.map(n=>n.props.open),[true,false]);
     assert.equal(draw().nodes.filter(n=>n.tag==="input").length,1);
@@ -221,7 +221,14 @@ for (const [index, folder] of reviewSources.entries()) {
     assert.equal(draw().nodes.filter(n=>n.tag==="input").length,0);
     row={...item,requires_alias_verification:false,adaptations:[]};
     await refresh();
-    assert.match(copy(),/无需额外适配。是否允许安装请另看审核说明/);
+    assert.match(copy(),/无需更改插件/);
+    row={...row,capabilities:["get_msg","get_forward_msg","send_message","create_task"],
+         suggestion:"先限定测试群。",issues:["读取转发内容 (get_forward_msg × 1)"]};
+    await refresh();
+    assert.match(copy(),/可以读取历史消息和合并转发/);
+    assert.match(copy(),/不会自动执行.*先限定测试群/);
+    assert.ok(draw().nodes.some(n=>n.tag==="details"&&!n.props.open&&text(n).includes("get_forward_msg")));
+    assert.doesNotMatch(copy(),/插件会转发|发送一条/);
     assert.doesNotMatch(copy(),/原插件继续发送|指令确实重名/);
     await draw().button("批准此插件包").onClick();
     assert.deepEqual(calls.at(-2).values,[item.plugin,digest]);

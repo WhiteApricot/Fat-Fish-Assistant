@@ -232,6 +232,8 @@ function publicReview(item) {
   if (!item || !reviewTarget(item.plugin, item.sha256)
       || !["pending", "approved", "installed"].includes(item.status)
       || typeof item.analysis !== "string"
+      || ["display_name","author","suggestion"].some(k=>item[k]!==undefined && typeof item[k]!=="string")
+      || (item.capabilities!==undefined && (!Array.isArray(item.capabilities)||item.capabilities.some(k=>typeof k!=="string")))
       || !["issues", "permissions", "adaptations"].every(key =>
         Array.isArray(item[key]) && item[key].every(line => typeof line === "string"))
       || (item.tools !== undefined && (!Array.isArray(item.tools) || !item.tools.every(name => typeof name === "string" && name.trim())))
@@ -243,6 +245,7 @@ function publicReview(item) {
   }
   const {plugin, sha256, status, issues, analysis, permissions, adaptations, can_approve, can_revoke, can_analyze, requires_alias_verification} = item;
   return {plugin, sha256, status, issues, analysis, permissions, adaptations, can_approve, can_revoke, can_analyze, requires_alias_verification,
+    display_name:item.display_name, author:item.author, capabilities:item.capabilities, suggestion:item.suggestion,
     tools:item.tools ?? [], owner_tools:item.owner_tools ?? false};
 }
 
