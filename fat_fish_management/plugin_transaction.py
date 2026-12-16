@@ -283,6 +283,9 @@ async def transaction(manager, *, staged=None, source="", expected=None, remove=
             raise ValueError("插件来源变化，请先卸载原版本并复核授权")
         if candidate:
             from fat_fish_management.plugin_autoreview import review_install
+            if candidate.get("pending_patterns"):
+                from fat_fish_management import plugin_source_adapter
+                await plugin_source_adapter.prepare(instance, directory, candidate, records.get(name))
             await review_install(instance, manager, candidate, Path(staged), source, expected)
             if receipt is not None:
                 from fat_fish_management.plugin_review import installation_notice

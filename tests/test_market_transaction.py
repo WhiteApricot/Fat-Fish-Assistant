@@ -102,6 +102,43 @@ class Market(unittest.IsolatedAsyncioTestCase):
     async def install(self):
         return await simulate_native(self.manager, staged=self.package)
 
+    async def test_generated_route_install_and_reload(self):
+        import sys
+        from types import ModuleType
+        from unittest.mock import AsyncMock
+        from fat_fish_management import plugin_overlay as overlay
+        from fat_fish_management.plugin_inventory import inventory, fingerprint
+        self.manager._pm_lock = object()
+        self.code.write_text("""import os
+from PIL import Image
+def render(uid):
+    image = Image.new('RGB', (1, 1))
+    target = os.path.join(os.path.dirname(__file__), f'report_{uid}.png')
+    image.save(target)
+    return target
+""")
+        (self.package / "report_logo.png").write_bytes(b"asset")
+        code = 'def matches(name): return name.startswith("report_") and name.endswith(".png")'
+        fake = SimpleNamespace(_complete=AsyncMock(return_value=code))
+        with patch("fat_fish.external_platform.dsh_launcher.configured_dsh", return_value=fake):
+            await self.install()
+            await self.install()
+            fake._complete.assert_awaited_once()
+        row = inventory(self.root)["demo"]
+        self.assertEqual(row["route_code"], code)
+        target = self.manager.plugin_store_path / "demo"
+        module = ModuleType("data.plugins.demo.main")
+        module.__file__ = str(target / "main.py")
+        module.os = os
+        with patch.dict(sys.modules, {module.__name__: module}):
+            overlay.aliases(self.root, "demo", module)
+            overlay.aliases(self.root, "demo", module)
+            output = module.os.path.join(target, "report_42.png")
+            self.assertEqual(Path(output), self.root / "data/plugin_data/demo/report_42.png")
+            for name in ("report_logo.png", "report_../file.png", "report_x.txt", "other.png"):
+                self.assertEqual(module.os.path.join(target, name), os.path.join(target, name))
+        self.assertEqual(fingerprint(target), row["files"])
+
     async def test_new_tool_defaults_global_but_never_reopens_on_update_or_explicit_off(self):
         from fat_fish_management import plugin_review as review
         self.code.write_text("@llm_tool(name='forecast')\ndef forecast(): pass")

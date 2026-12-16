@@ -306,7 +306,7 @@ def convert_queue(instance):
 
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('command',choices=['recover-plugin','plugin-inspect','plugin-approve','plugin-revoke','plugin-rollback','plugin-list','plugin-quarantine','start','stop','status','upgrade','rollback','recover-upgrade','recover-lifecycle','convert-memory','convert-queue','retire-memory'])
+    p.add_argument('command',choices=['recover-plugin','plugin-inspect','plugin-draft','plugin-approve','plugin-revoke','plugin-rollback','plugin-list','plugin-quarantine','start','stop','status','upgrade','rollback','recover-upgrade','recover-lifecycle','convert-memory','convert-queue','retire-memory'])
     p.add_argument('--instance',required=True,type=Path)
     p.add_argument('--python',type=Path,default=Path(sys.executable))
     p.add_argument('--release',type=Path)
@@ -317,11 +317,22 @@ if __name__=='__main__':
     p.add_argument('--plugin')
     p.add_argument('--sha256')
     p.add_argument('--evidence',type=Path)
+    p.add_argument('--source-file', action='append', help='Send this package-relative Python file to DeepSeek Harness')
+    p.add_argument('--problem', help='Describe the uncovered managed-only incompatibility')
     a=p.parse_args();root=a.instance.resolve()
-    if a.command in {'recover-plugin','plugin-inspect','plugin-approve','plugin-revoke','plugin-rollback','plugin-list','plugin-quarantine'}:
+    if a.command in {'recover-plugin','plugin-inspect','plugin-draft','plugin-approve','plugin-revoke','plugin-rollback','plugin-list','plugin-quarantine'}:
         from fat_fish_management import plugin_transaction as market
         if a.command == 'plugin-list':
             print(json.dumps(market.inventory(root)))
+        elif a.command == 'plugin-draft':
+            import asyncio
+            from fat_fish_management.plugin_adapter_draft import write_draft
+            if not (a.package and a.sha256 and a.source_file and a.problem):
+                p.error('--package, --sha256, --source-file and --problem are required')
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+            with market.normalized_package(a.package, root / 'private') as staged:
+                result = asyncio.run(write_draft(root, staged, a.sha256, a.source_file, a.problem))
+            print(json.dumps({'draft': str(result) if result else None, 'activated': False}))
         elif a.command == 'plugin-inspect':
             if not a.package:
                 p.error('--package is required')

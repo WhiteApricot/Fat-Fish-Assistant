@@ -548,7 +548,7 @@ window.__ModuleLoader__.load({
             steps.length&&pending&&!canApprove(item)&&!blocked?details:null,
             lines("代码中出现的位置数，与实际执行次数无关",item.issues,"未发现需要列出的调用。"),
             lines("权限范围",item.permissions,"未列出额外权限。"),
-            h("p",null,"分析会对照肥鱼助手和已安装插件的功能。插件源码、配置和聊天内容不会发送给 DeepSeek Harness。")));
+            h("p",null,"分析会对照肥鱼助手和已安装插件的功能。常规分析不发送源码。现有方案无法处理动态图片名时，DeepSeek Harness 会根据去掉变量名的图片保存代码编写适配规则。不会发送配置或聊天内容。")));
       }
       const states={pending:"待审核",approved:"已批准，请刷新查看安装结果",installed:"已安装"};
       return h(Card,{title:"市场插件审核",hint:"普通功能和指令自动改名仅作提醒。需要改变插件行为时，请先查看调整方案。",

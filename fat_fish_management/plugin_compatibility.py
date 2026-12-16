@@ -560,21 +560,23 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
         review.append({"file": "", "line": 0, "capability": "respect_native_name"})
     commands = {aliases.get(command, command) for command in commands}
     from fat_fish_management.plugin_storage_adapter import detect
-    outputs = detect(directory, files)
+    patterns = {}
+    outputs = detect(directory, files, patterns=patterns)
     if services:
-        if outputs:
+        if outputs or patterns:
             raise ValueError("独立面板和图片目录需要同时调整，请先核验组合方案")
         adjustment = "managed_service"
         for path in services:
             review.append({"file": path, "line": 0, "capability": "service_guard"})
-    if outputs:
+    if outputs or patterns:
         if adjustment and adjustment not in {"command_conflict", "stale_receipt"}:
             raise ValueError("需要同时调整多项行为，请先在独立环境验证")
         adjustment = "managed_storage"
         review.append({"file": "", "line": 0, "capability": "data_directory"})
     return {**({"adjustment": adjustment} if adjustment else {}),
             **({"managed_services": services, "adapter": "service_guard"} if services else {}),
-            **({"managed_storage": outputs, "adapter": "data_directory"} if outputs else {}),
+            **({"managed_storage": outputs or {}, "adapter": "data_directory"} if outputs or patterns else {}),
+            **({"pending_patterns": patterns} if patterns else {}),
             "features": signals.result(), "dynamic_tools": "add_llm_tools" in signals.calls,
             "tools": sorted(tools), "review": review, "aliases": aliases, "name": name, "version": str(meta["version"]), "host": HOST, "source": source_key(source),
             "files": files, "sha256": checksum(files), "dependencies": lock, "commands": sorted(commands),

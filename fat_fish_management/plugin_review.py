@@ -76,6 +76,8 @@ def installation_notice(row, warnings=()):
     """Describe confirmed changes first. Never include model prose or file paths."""
     notes = [f"/{old} 仍按原来的方式使用，新插件的同名指令改为 /{new}。"
              for old, new in sorted(row["aliases"].items())]
+    if row.get("route_digest"):
+        notes.append("DeepSeek Harness 已根据插件的图片保存代码编写并验证文件名识别规则，原插件文件保持不变。")
     notes.extend(warnings[:2])
     if len(warnings) > 2:
         notes.append(f"另有 {len(warnings)-2} 项提醒，请在 DeepSeek Harness 的市场插件审核中查看。")
@@ -142,6 +144,8 @@ def _record(p, status, analysis="", suggestion=""):
     checks = Counter(item["capability"] for item in p["review"])
     issues = [f"{CHECKS.get(k, '依赖包敏感调用' if k.startswith('dependency_') else '额外调用')} ({k} × {n})" for k, n in sorted(checks.items())]
     changes = [f"{a} → {b}" for a, b in sorted(p["aliases"].items())]
+    if p.get("route_digest"):
+        changes.append("DeepSeek Harness 已为这个版本编写图片保存规则，更新插件时将重新检查。")
     if p.get("adjustment") == "managed_storage":
         changes.append("生成的临时图片将保存在这个插件自己的数据目录中。指令和图片内容不变。")
     elif p.get("adjustment") == "stale_receipt":

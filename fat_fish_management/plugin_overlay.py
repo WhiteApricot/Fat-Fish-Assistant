@@ -12,7 +12,8 @@ from fat_fish_management.plugin_inventory import atomic_json, identifier, invent
 def draft(instance, row):
     release = Path(json.loads((instance / "instance.json").read_bytes())["release"])
     release_hash = hashlib.sha256((release / "payload-manifest.json").read_bytes()).hexdigest()
-    return {**({"managed_services": row["managed_services"]} if row.get("managed_services") else {}),
+    return {**({"route_digest": row["route_digest"]} if row.get("route_digest") else {}),
+            **({"managed_services": row["managed_services"]} if row.get("managed_services") else {}),
             **({"adjustment": row["adjustment"]} if row.get("adjustment") else {}),
             "schema": 1, "plugin": identifier(row["name"]), "sha256": row["sha256"],
             "astrbot": row["host"], "release": release_hash, "version": row["version"],
