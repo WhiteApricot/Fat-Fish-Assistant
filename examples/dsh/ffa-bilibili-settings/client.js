@@ -434,7 +434,7 @@ window.__ModuleLoader__.load({
             h("p",{className:"fb-muted"},empty));
       }
       function commandChanges(item) {
-        if (!item.requires_alias_verification) return [];
+        if (!item.requires_alias_verification && (!item.adaptations.length || !item.adaptations.every(line=>line.includes(" → ")))) return [];
         const pairs=item.adaptations.map(line=>line.split(" → "));
         return pairs.length&&pairs.every(pair=>pair.length===2&&pair.every(name=>name&&!/[\s/]/.test(name)))?pairs:null;
       }

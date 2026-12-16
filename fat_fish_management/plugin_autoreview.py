@@ -58,7 +58,12 @@ async def review_install(instance, manager, row, package, source, expected):
         pending = notice
     proposal = overlay.draft(instance, row)
     plan = None
-    if proposal.get("adjustment"):
+    numbered = review.numbered(proposal)
+    local = numbered and proposal["adjustment"] == "command_conflict"
+    if local:
+        plan = {"decision": "adapt", "patches": ["command_alias"],
+                "summary": "原有指令保持不变，新插件的重名指令已加数字后缀。"}
+    elif proposal.get("adjustment"):
         try:
             plan = await _select_patch(instance, proposal)
         except (TimeoutError, ValueError, RuntimeError, OSError):
@@ -66,7 +71,10 @@ async def review_install(instance, manager, row, package, source, expected):
         if plan is None:
             raise overlay.UnavailablePlan()
     try:
-        result = await asyncio.wait_for(review.analyze_decision(instance, proposal), timeout=80)
+        if local and not proposal["review"]:
+            result = {"decision": "allow", "summary": "已在本机解决指令重名。"}
+        else:
+            result = await asyncio.wait_for(review.analyze_decision(instance, proposal), timeout=80)
     except Exception as exc:
         log.warning("Market review unavailable (%s)", type(exc).__name__)
         result = {"decision": "manual", "summary": "这次自动审核没有完成，请核对下方权限后再决定是否安装。"}
@@ -74,12 +82,13 @@ async def review_install(instance, manager, row, package, source, expected):
     if record["proposal"] != proposal:
         raise ValueError("审核内容已变化")
     decision = result["decision"]
-    allowed = decision == "allow" and not proposal["aliases"] and bool(proposal["review"]) and all(
-        item["capability"] in review.CHECKS for item in proposal["review"]
-    )
+    allowed = (decision == "allow" and (not proposal["aliases"] or numbered)
+               and not review.needs_consent(proposal)
+               and (local or bool(proposal["review"]))
+               and all(item["capability"] in review.CHECKS for item in proposal["review"]))
     label = "自动审核通过" if allowed else ("建议暂缓安装" if decision == "deny" else "需要确认")
     atomic_json(review._path(instance, row["name"]), {
-        **record, **({"adapter_plan": plan} if plan else {}),
+        **record, "numbered": numbered, **({"adapter_plan": plan} if plan else {}),
         "analysis": f"{label}。{result['summary']}" + (plan["summary"] if plan else ""),
     })
     if allowed:

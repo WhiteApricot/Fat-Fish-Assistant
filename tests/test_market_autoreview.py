@@ -47,3 +47,45 @@ class AutoReview(unittest.IsolatedAsyncioTestCase):
             self.f.code.write_text("pass")
             await self.f.install()
             analyze.assert_not_awaited()
+
+    async def test_numbered_command_uses_local_plan_and_preserves_other_checks(self):
+        self.f.code.write_text("@filter.command('hello')\ndef f(): pass")
+        with patch.object(market, "_reserved_names", return_value=market.CommandSnapshot({"hello"})), \
+             patch("fat_fish_management.plugin_autoreview._select_patch") as plan, \
+             patch.object(plugin_review, "analyze_decision") as analyze:
+            await self.f.install()
+            self.assertEqual(market.inventory(self.f.root)["demo"]["aliases"], {"hello": "hello1"})
+            analyze.assert_not_awaited()
+            self.f.code.write_text(self.f.code.read_text() + "\nasyncio.create_task(job())")
+            analyze.return_value = {"decision": "manual", "summary": "需要核对"}
+            with self.assertRaises(plugin_overlay.PendingReview):
+                await self.f.install()
+            pending, = (r for r in plugin_review.reviews(self.f.root) if r["status"] == "pending")
+            self.assertFalse(pending["requires_alias_verification"])
+            self.assertTrue(pending["can_approve"])
+            analyze.assert_awaited_once()
+            plan.assert_not_awaited()
+
+    async def test_service_requires_verified_plan_and_consent(self):
+        from test_plugin_service_adapter import SOURCE
+        self.f.code.write_text(SOURCE)
+        with patch("fat_fish_management.plugin_autoreview._select_patch", return_value=None):
+            with self.assertRaises(plugin_overlay.UnavailablePlan):
+                await self.f.install()
+        with patch("fat_fish_management.plugin_autoreview._select_patch", return_value={
+                "decision": "adapt", "patches": ["service_guard"], "summary": "仅本机可用"}), \
+             patch.object(plugin_review, "analyze_decision", return_value={"decision":"allow", "summary":"仅本机"}):
+            with self.assertRaises(plugin_overlay.PendingReview):
+                await self.f.install()
+            row, = plugin_review.reviews(self.f.root)
+            self.assertTrue(row["can_approve"])
+            self.assertIn("端口", row["adaptations"][0])
+            self.assertFalse(market.inventory(self.f.root))
+
+    async def test_persona_writes_require_human_even_if_model_allows(self):
+        self.f.code.write_text("self.persona_manager.update_persona(user, profile)")
+        with patch.object(plugin_review, "analyze_decision", return_value={"decision":"allow", "summary":"允许"}):
+            with self.assertRaises(plugin_overlay.PendingReview):
+                await self.f.install()
+        item, = plugin_review.reviews(self.f.root)
+        self.assertIn("persona_write", item["issues"][0])

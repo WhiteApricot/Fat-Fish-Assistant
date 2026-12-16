@@ -12,7 +12,8 @@ from fat_fish_management.plugin_inventory import atomic_json, identifier, invent
 def draft(instance, row):
     release = Path(json.loads((instance / "instance.json").read_bytes())["release"])
     release_hash = hashlib.sha256((release / "payload-manifest.json").read_bytes()).hexdigest()
-    return {**({"adjustment": row["adjustment"]} if row.get("adjustment") else {}),
+    return {**({"managed_services": row["managed_services"]} if row.get("managed_services") else {}),
+            **({"adjustment": row["adjustment"]} if row.get("adjustment") else {}),
             "schema": 1, "plugin": identifier(row["name"]), "sha256": row["sha256"],
             "astrbot": row["host"], "release": release_hash, "version": row["version"],
             "review": row["review"], "aliases": row["aliases"]}
@@ -38,11 +39,11 @@ def approve(instance, row, expected, evidence=None):
         raise ValueError("包摘要不符或无需审核")
     proposal = draft(instance, row)
     if proposal.get("adjustment"):
-        from fat_fish_management.plugin_review import _request, verified_plan
+        from fat_fish_management.plugin_review import _request, verified_plan, automatic_names
         data = _request(instance, row["name"], expected)
         if data["proposal"] != proposal or not verified_plan(data):
             raise UnavailablePlan()
-    if row["aliases"]:
+    if row["aliases"] and not (proposal.get("adjustment") and automatic_names(data) and evidence is None):
         # Only the exact namespace substitution produced by the scanner can be authorized.
         if not evidence or evidence != {
             "proposal": proposal, "reproduced": True, "native_settings_insufficient": True,
@@ -147,10 +148,12 @@ def aliases(instance, name, module=None):
 
 def apply_aliases(handler, mapping, command_type):
     for event_filter in handler.event_filters:
-        if type(event_filter) is not command_type:
+        if type(event_filter) is not command_type or any(getattr(event_filter, "parent_command_names", ())):
             continue
         old = event_filter.command_name
-        if old in mapping:
-            event_filter.command_name = mapping[old]
-            event_filter.alias.discard(old)
+        if old in mapping or mapping.keys() & set(event_filter.alias):
+            event_filter.command_name = mapping.get(old, old)
+            # Decorator arguments can be shared across handlers. Do not mutate
+            # the plugin's original set or propagate changes to other filters.
+            event_filter.alias = {mapping.get(a, a) for a in event_filter.alias} - {event_filter.command_name}
             event_filter._cmpl_cmd_names = None

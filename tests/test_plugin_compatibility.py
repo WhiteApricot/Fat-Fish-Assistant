@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 import zipfile
+from types import SimpleNamespace
 from pathlib import Path
 
 from fat_fish_management.plugin_compatibility import inspect_package, source_key
@@ -50,12 +51,14 @@ class Compatibility(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "main.py:1"):
                 inspect_package(self.plugin)
         self.main.write_text("@filter.command('ping')\ndef f(): pass")
-        from fat_fish_management.plugin_compatibility import CommandSnapshot, NativeConflict
+        from fat_fish_management.plugin_compatibility import CommandSnapshot
         peer = {"other": {"routes": [], "commands": ["ping"]}}
         state = CommandSnapshot()
         state.record("other", "ping", ["ping"])
-        with self.assertRaises(NativeConflict):
-            inspect_package(self.plugin, installed=peer, reserved=state)
+        resolved = inspect_package(self.plugin, installed=peer, reserved=state)
+        self.assertEqual(resolved["adjustment"], "command_conflict")
+        self.assertEqual(resolved["aliases"], {"ping": "ping1"})
+        self.assertEqual(peer["other"]["commands"], ["ping"])
         state = CommandSnapshot()
         state.record("other", "ping", ["pong"])
         resolved = inspect_package(self.plugin, installed=peer, reserved=state)
@@ -78,10 +81,43 @@ class Compatibility(unittest.TestCase):
         other = {"other": {"routes": [], "commands": ["ping1"]}}
         row = inspect_package(self.plugin, installed=other, reserved=state)
         self.assertEqual(row["aliases"], {"ping": "ping5"})
-        self.assertEqual(row["commands"], ["ping4", "ping5"])
+        self.assertEqual(row["commands"], ["ping2", "ping4", "ping5"])
         state.record("fixture_plugin", "ping", {"ping5"})
         updated = inspect_package(self.plugin, installed=other, reserved=state)
         self.assertEqual(updated["aliases"], row["aliases"])
+
+    def test_native_and_managed_alias_collisions_are_stable(self):
+        from fat_fish_management.plugin_compatibility import CommandSnapshot
+        self.main.write_text("@filter.command(command_name='name', alias={'nick','free'})\ndef f(): pass")
+        state = CommandSnapshot({"nick", "name1"})
+        state.record("peer", "other", {"other", "name", "nick1"})
+        row = inspect_package(self.plugin, reserved=state)
+        self.assertEqual(row["aliases"], {"name": "name2", "nick": "nick2"})
+        self.assertEqual(row["commands"], ["free", "name2", "nick2"])
+        state.record("fixture_plugin", "name", row["commands"])
+        updated = inspect_package(self.plugin, installed={"fixture_plugin": row}, reserved=state)
+        self.assertEqual(updated["aliases"], row["aliases"])
+        self.assertEqual(updated["commands"], row["commands"])
+
+    def test_overlay_only_updates_standalone_filter_and_leaves_shared_aliases(self):
+        from fat_fish_management.plugin_overlay import apply_aliases
+        shared = {"nick", "free"}
+        def rule(parent):
+            return SimpleNamespace(command_name="name", _original_command_name="name",
+                                   alias=shared, parent_command_names=[parent],
+                                   _cmpl_cmd_names=["cached"])
+        command, subcommand = rule(""), rule("group")
+        handler = SimpleNamespace(event_filters=[command, subcommand])
+        for _ in range(2):
+            apply_aliases(handler, {"name": "name1", "nick": "nick1"}, SimpleNamespace)
+            self.assertEqual(command.command_name, "name1")
+            self.assertEqual(command.alias, {"nick1", "free"})
+            self.assertEqual(command._original_command_name, "name")
+            self.assertIsNone(command._cmpl_cmd_names)
+            self.assertEqual(shared, {"nick", "free"})
+            self.assertIs(subcommand.alias, shared)
+            self.assertEqual(subcommand.command_name, "name")
+            self.assertEqual(subcommand._cmpl_cmd_names, ["cached"])
 
     def test_local_wheel_install(self):
         self.req.write_text("ffa-test-isolated-lib==1.0")

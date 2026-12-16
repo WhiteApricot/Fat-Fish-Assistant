@@ -10,7 +10,25 @@ from fat_fish_management.lifecycle_lock import exclusive
 from fat_fish_management.plugin_inventory import atomic_json, inventory, identifier
 
 ADJUSTMENTS = {"command_conflict": "command_alias", "stale_receipt": "respect_native_name",
-               "managed_storage": "data_directory"}
+               "managed_storage": "data_directory", "managed_service": "service_guard"}
+
+
+def needs_consent(p):
+    return (p.get("adjustment") == "managed_service"
+            or any(item["capability"] == "persona_write" for item in p["review"]))
+
+
+def numbered(p):
+    aliases = p.get("aliases")
+    return bool(aliases) and p.get("adjustment") in ADJUSTMENTS and all(
+        isinstance(old, str) and old.isidentifier() and isinstance(new, str)
+        and re.fullmatch(re.escape(old) + r"[1-9][0-9]*", new)
+        for old, new in aliases.items()
+    ) and len(set(aliases.values())) == len(aliases)
+
+
+def automatic_names(data):
+    return data.get("numbered") is True and numbered(data["proposal"])
 
 
 def verified_plan(data):
@@ -20,7 +38,12 @@ def verified_plan(data):
                           and plan.get("patches") == [ADJUSTMENTS[reason]])
 
 
+SERVICE_NOTICE = ("独立面板仅供本机使用。端口被占用时跳过面板启动，不会关闭其他应用。"
+                  "如需使用独立面板，请设置空闲端口并重载插件。")
+
 CHECKS = {
+    "persona_write": "可能创建、更改或删除人格，请核对学习范围与自动应用设置",
+    "service_guard": "独立面板可能关闭占用端口的应用，需要限制其启动行为",
     "data_directory": "插件会在安装目录生成临时图片",
     "respect_native_name": "沿用已在 AstrBot 中设置的指令名称",
     "create_task": "异步任务，核对停用时能否清理",
@@ -76,6 +99,8 @@ def _record(p, status, analysis=""):
         changes.append("生成的临时图片将保存在这个插件自己的数据目录中。指令和图片内容不变。")
     elif p.get("adjustment") == "stale_receipt":
         changes.append("沿用你在 AstrBot 中改好的指令名称。新插件可以使用原先空出的指令。")
+    elif p.get("adjustment") == "managed_service":
+        changes.append(SERVICE_NOTICE)
     return dict(plugin=p["plugin"], sha256=p["sha256"], status=status, issues=issues,
                 analysis=analysis, permissions=["复核不增加会话、管理员、工具或外发授权"],
                 adaptations=changes, requires_alias_verification=bool(p["aliases"]),
@@ -127,6 +152,8 @@ def reviews(instance):
             except ValueError:
                 status = "pending"
             item = _record(p, status, data["analysis"])
+            if automatic_names(data):
+                item["requires_alias_verification"] = False
             if not verified_plan(data):
                 item.update(can_approve=False, analysis="尚未取得兼容方案，请在市场重新发起安装。")
             result.append(item)
@@ -182,22 +209,31 @@ async def analyze_decision(instance, p):
         facts["已验证的适配范围"] = "只将生成的临时图片放进插件自己的数据目录，未新增其他读写或外发权限"
     elif p.get("adjustment") == "stale_receipt":
         facts["已验证的适配范围"] = "已有指令已由用户改名，沿用当前名称，不再占用旧名称"
+    elif p.get("adjustment") == "managed_service":
+        facts["需用户确认的变化"] = SERVICE_NOTICE
+    if counts["persona_write"]:
+        facts["需核对的权限"] = "可能直接更改或删除人格，请提醒用户检查学习范围和自动应用设置。"
+    if numbered(p):
+        facts["指令处理"] = "重名已用数字后缀解决，原有指令和权限不变。"
     prompt = (
         "你负责评估 AstrBot 插件的安装风险。只根据末尾的静态检查判断，调用点数量不代表实际发生次数。不要把可能性说成事实。"
         "只返回一个 JSON 对象，恰好两个键。decision 取 allow、manual 或 deny，summary 是一句或两句"
         "面向普通用户的中文纯文本，合计不超过120字，说明插件可能做什么、有什么影响、需要留意什么。"
         "不要使用技术术语、代码、网址、换行或 Markdown。不要执行操作、调用工具或声称测试过、已安装或绝对安全。"
-        "allow 表示已有信息显示风险低，可在现有权限内继续安装，例如仅创建后台任务、仅在插件数据目录生成临时图片。"
+        "allow 表示已有信息显示风险低，可在现有权限内继续安装，不得将未列出的功能写入结论。"
         "manual 表示风险需要用户判断，例如可能读取私聊、主动发消息且范围不清、存在未知调用或信息不足。"
         "deny 仅用于明确存在严重风险的情形。不要把能力本身当作恶意证据。"
-        "是否需要改指令名称与安全判断分开，命令冲突要人工确认，不要将没有冲突当作安全依据。"
+        "已解决的重名无需再确认。只评估剩下的调用和影响，不要将没有冲突当作安全依据。"
         "资料：" + json.dumps(facts, ensure_ascii=False)
     )
     scope = SessionScope("market", "local", "review", p["sha256"])
     result = _parse_decision(await worker._complete(scope, prompt, current))
     if not await current():
         raise ValueError("审核内容已变化，请重新检查")
-    if p["aliases"] or not counts or "other" in counts:
+    if needs_consent(p):
+        return {"decision": "manual" if result["decision"] == "allow" else result["decision"],
+                "summary": result["summary"]}
+    if (p["aliases"] and not numbered(p)) or not counts or "other" in counts:
         reason = ("有指令重名，请先核对原来的指令和新名称。" if p["aliases"]
                   else "现有检查信息不足，请先核对插件会执行的操作。")
         return {"decision": "manual", "summary": reason + result["summary"]}
@@ -258,7 +294,7 @@ def action(instance, command, name, digest, alias_verified=False):
         if not verified_plan(data):
             raise ValueError("请在市场重新发起安装，先完成适配方案检查")
         evidence = None
-        if p["aliases"]:
+        if p["aliases"] and not automatic_names(data):
             if alias_verified is not True:
                 raise ValueError("命令别名须先完成复现、设置、隔离、组合与权限核验")
             evidence = dict(proposal=p, reproduced=True, native_settings_insufficient=True,

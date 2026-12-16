@@ -60,6 +60,11 @@ def check_import(name, directory, *, activate=True):
     if activate:
         if actual is not None:
             plugin_wheels.deactivate(directory)
+        from fat_fish_management import plugin_service_adapter
+        if row.get("adapter") == "service_guard":
+            plugin_service_adapter.prepare(instance, name, row)
+        else:
+            plugin_service_adapter.deactivate(instance, name)
         plugin_wheels.activate(directory, row)
     return True
 
@@ -288,6 +293,8 @@ async def transaction(manager, *, staged=None, source="", expected=None, remove=
             if loaded:
                 await manager._terminate_plugin(loaded)
             manager._cleanup_plugin_state(name)
+            from fat_fish_management import plugin_service_adapter
+            plugin_service_adapter.deactivate(instance, name)
             plugin_wheels.deactivate(instance / "data/plugins" / name)
             if (instance / "private/plugin-journal.json").exists():
                 recover(instance)
@@ -297,6 +304,8 @@ async def transaction(manager, *, staged=None, source="", expected=None, remove=
                     raise RuntimeError(error or "旧插件恢复加载失败")
             raise
         if removal:
+            from fat_fish_management import plugin_service_adapter
+            plugin_service_adapter.deactivate(instance, name)
             plugin_wheels.deactivate(instance / "data/plugins" / name)
             plugin_overlay.forget(instance, name)
             removal.discard()

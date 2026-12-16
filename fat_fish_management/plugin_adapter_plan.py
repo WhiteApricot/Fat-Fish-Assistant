@@ -10,6 +10,8 @@ from fat_fish_management import plugin_review
 _OPTIONS = {
     "command_conflict": ("command_alias", "指令与肥鱼助手自带指令重名，只改新插件的指令名，保留原指令。"),
     "stale_receipt": ("respect_native_name", "原生设置已改好指令名称，沿用现有名称，避免重复改名。"),
+    "managed_service": ("service_guard", "独立面板遇到端口占用会尝试终止其他程序。"
+                        "仅允许本机访问、跳过端口清理并在占用时放弃面板启动，保留主插件。必须由用户确认。"),
     "managed_storage": ("data_directory", "插件安装目录只读，改用该插件自己的数据目录保存文件。"),
 }
 PATCHES = tuple(name for name, _ in _OPTIONS.values())
@@ -39,7 +41,7 @@ def _eligible(p, evidence, allowed):
             isinstance(old, str) and old.isidentifier() and isinstance(new, str)
             and re.fullmatch(re.escape(old) + r"[1-9][0-9]*", new)
             for old, new in aliases.items())
-    return not aliases
+    return not aliases or plugin_review.numbered(p)
 
 
 def _parse(text, patch):
@@ -87,7 +89,7 @@ async def plan_adaptation(instance, p, evidence, *, allowed=PATCHES):
         facts = {"检查结果和可选处理方式": description, "可选项": patch,
                  "指令改名数量": len(p["aliases"]), "调用计数": counts}
         prompt = (
-            "请判断一个 AstrBot 插件的兼容性方案。宿主规则已确认问题来自肥鱼助手，原生配置无法再解决。"
+            "请判断一个 AstrBot 插件的兼容性方案。宿主已定位调用位置并提供受限的兼容措施。"
             "只评估给出的调整是否对症。权限与安全由独立流程审核，不能在这里批准安装或授予权限。"
             "适合就返回 decision 为 adapt，patches 为只含所给可选项标识的数组。"
             "无法确定或无法解决则返回 decision 为 manual，patches 为空数组。"

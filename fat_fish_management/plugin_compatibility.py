@@ -222,9 +222,8 @@ def verify_dependencies(row):
 
 
 class NativeConflict(ValueError):
-    public_message = ("肥鱼助手已阻止安装：这条指令已被其他 AstrBot 插件使用。"
-                      "请先在 AstrBot 指令管理中为已有指令改名并移除重名别名，再重新安装。"
-                      "此冲突不能通过 DeepSeek Harness 批准。")
+    public_message = ("肥鱼助手暂停安装。重名的指令或别名格式较复杂，无法自动添加数字后缀。"
+                      "请先在 AstrBot 指令管理中调整重名的指令或别名，再重新安装。")
 
     def __init__(self):
         super().__init__(self.public_message)
@@ -260,10 +259,11 @@ def _command_plan(name, commands, installed, snapshot, occupied):
                 stale.add(cmd)
             else:
                 native.add(cmd)
-    if commands.intersection(native):
-        raise NativeConflict()
-    conflicts = commands.intersection(snapshot.managed) if live else set()
-    aliases = _numbered_aliases(commands, conflicts, occupied | native)
+    # An installed entry always keeps its name. Only new top-level filters
+    # are changed, including their aliases, never the existing owner's filter.
+    managed = snapshot.managed if live else set()
+    taken = native | managed
+    aliases = _numbered_aliases(commands, commands & taken, occupied | taken)
     return aliases, ("command_conflict" if aliases else "stale_receipt" if stale else "")
 
 
@@ -272,7 +272,7 @@ def _numbered_aliases(commands, collisions, occupied):
     mapping = {}
     for command in sorted(collisions):
         if not command.isidentifier():
-            raise ValueError("多段指令重名，请在原生设置中调整别名")
+            raise NativeConflict()
         index = 1
         while (command + str(index)).casefold() in used:
             index += 1
@@ -315,6 +315,7 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
     # Updating a plugin must not force its own alias to move to the next number.
     occupied = ({cmd for owner, names in reserved.items() if owner != name for cmd in names}
                 if isinstance(reserved, dict) else set(reserved))
+    services = {}
     standalone = set()
     declared_aliases = set()
     for file in sorted(files):
@@ -323,6 +324,13 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
         tree = ast.parse((directory / file).read_bytes(), filename=file)
         fallbacks = set(_registry_fallbacks(tree)) | set(_local_tool_lists(tree))
         _check_dashboard_writes(tree, file)
+        covered = set()
+        if file not in verified_files:
+            from fat_fish_management.plugin_service_adapter import detect as detect_service
+            service = detect_service(file, tree)
+            if service:
+                services[file] = service
+                covered = {tuple(pair) for pair in service["covered"]}
         # Prefer the actionable process-control finding over incidental event loop setup.
         for call in ast.walk(tree):
             if not isinstance(call, ast.Call) or not call.args:
@@ -335,15 +343,21 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
                 program = program.elts[0]
             if (isinstance(program, ast.Constant) and isinstance(program.value, str)
                     and re.split(r"[\\/]", program.value)[-1].lower() in {"taskkill", "taskkill.exe", "kill", "pkill"}):
-                raise BlockedOperation(file, call.lineno, operation="process_control")
+                if (call.lineno, call.col_offset) not in covered:
+                    raise BlockedOperation(file, call.lineno, operation="process_control")
         joined = set(_joined_tasks(tree))
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):
                 symbol = ast.unparse(node.func)
                 key = symbol.split(".")[-1]
+                if (file not in verified_files and key in {"create_persona", "update_persona", "delete_persona"}
+                        and "persona_manager" in symbol.split(".")[:-1]):
+                    review.append({"file": file, "line": node.lineno, "capability": "persona_write"})
                 action = None
                 if key == "call_action" and node.args and isinstance(node.args[0], ast.Constant):
                     action = node.args[0].value
+                if key == "set_event_loop" and (node.lineno, node.col_offset) in covered:
+                    continue
                 if node in joined or node in fallbacks or (symbol == "platform.system" and not node.args and not node.keywords):
                     continue
                 if (file not in verified_files and key in {"send_message", "set_provider"}
@@ -375,19 +389,24 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
                             and not arg.value.startswith("ffa_")):
                         tools.add(arg.value)
                 if key == "command":
-                    for option in node.keywords:
-                        if option.arg == "alias":
-                            values = {x.value for x in ast.walk(option.value)
-                                      if isinstance(x, ast.Constant) and isinstance(x.value, str)}
-                            occupied.update(values)
-                            if symbol == "command" or symbol.endswith("filter.command"):
-                                declared_aliases.update(values)
-                if key in {"command", "register_web_api", "register_plugin_page_api"} and node.args:
+                    options = {kw.arg: kw.value for kw in node.keywords}
+                    standalone_filter = symbol == "command" or symbol.endswith("filter.command")
+                    arg = node.args[0] if node.args else options.get("command_name")
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                        commands.add(arg.value)
+                        if standalone_filter:
+                            standalone.add(arg.value)
+                    alias = node.args[2] if len(node.args) > 2 else options.get("alias")
+                    if isinstance(alias, (ast.List, ast.Set, ast.Tuple)):
+                        values = {x.value for x in alias.elts
+                                  if isinstance(x, ast.Constant) and isinstance(x.value, str)}
+                        occupied.update(values)
+                        if standalone_filter:
+                            declared_aliases.update(values)
+                if key in {"register_web_api", "register_plugin_page_api"} and node.args:
                     arg = node.args[0]
                     if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-                        (commands if key == "command" else routes).add(arg.value)
-                        if key == "command" and (symbol == "command" or symbol.endswith("filter.command")):
-                            standalone.add(arg.value)
+                        routes.add(arg.value)
             elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
                 if node in fallbacks:
                     continue
@@ -405,22 +424,27 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
         if other.casefold() == name.casefold() or routes.intersection(row["routes"]):
             raise ValueError(f"与 {other} 的标识或路由冲突，请保留一个版本")
         occupied.update(row["commands"])
-    if isinstance(reserved, CommandSnapshot):
-        for owner, names in reserved.items():
-            if owner != name and declared_aliases.intersection(names):
-                raise NativeConflict()
-    aliases, adjustment = _command_plan(name, standalone, installed or {}, reserved, occupied | commands)
+    commands.update(declared_aliases)
+    aliases, adjustment = _command_plan(name, standalone | declared_aliases,
+                                         installed or {}, reserved, occupied | commands)
     if adjustment == "stale_receipt":
         review.append({"file": "", "line": 0, "capability": "respect_native_name"})
     commands = {aliases.get(command, command) for command in commands}
     from fat_fish_management.plugin_storage_adapter import detect
     outputs = detect(directory, files)
+    if services:
+        if outputs:
+            raise ValueError("独立面板和图片目录需要同时调整，请先核验组合方案")
+        adjustment = "managed_service"
+        for path in services:
+            review.append({"file": path, "line": 0, "capability": "service_guard"})
     if outputs:
-        if adjustment:
+        if adjustment and adjustment not in {"command_conflict", "stale_receipt"}:
             raise ValueError("需要同时调整多项行为，请先在独立环境验证")
         adjustment = "managed_storage"
         review.append({"file": "", "line": 0, "capability": "data_directory"})
     return {**({"adjustment": adjustment} if adjustment else {}),
+            **({"managed_services": services, "adapter": "service_guard"} if services else {}),
             **({"managed_storage": outputs, "adapter": "data_directory"} if outputs else {}),
             "tools": sorted(tools), "review": review, "aliases": aliases, "name": name, "version": str(meta["version"]), "host": HOST, "source": source_key(source),
             "files": files, "sha256": checksum(files), "dependencies": lock, "commands": sorted(commands),
