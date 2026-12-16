@@ -170,6 +170,42 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(visible_plugins(self.event, None))
         self.assertTrue(command_allowed(self.event, "example"))
 
+    async def _check_dialog_input(self, stage, event):
+        from astrbot.core.pipeline.waking_check import stage as waking
+
+        future = asyncio.get_running_loop().create_future()
+        waiter = SimpleNamespace(session_controller=SimpleNamespace(future=future))
+        selector = Mock()
+        selector.filter.return_value = "current"
+        with patch.object(waking, "FILTERS", [selector]), patch.object(
+            waking, "USER_SESSIONS", {"current": waiter}
+        ):
+            event.stop_event.reset_mock()
+            event.message_str = "/dialog-choice 7"
+            event.call_llm = False
+            await stage.process(event)
+            event.stop_event.assert_not_called()
+            self.assertEqual(event.message_str, "/dialog-choice 7")
+            self.assertTrue(event.call_llm)
+            self.assertEqual(self.data.pop("activated_handlers"), [])
+            self.assertNotIn("_ffa_native_command_missing", self.data)
+
+            self.data["_ffa_native_command_fallback"] = False
+            self.data["_ffa_native_command_only"] = True
+            event.message_str = "/dialog-choice"
+            await stage.process(event)
+            event.stop_event.assert_called_once()
+            self.assertNotIn("_ffa_native_command_missing", self.data)
+            self.data.pop("_ffa_native_command_only")
+            self.data["_ffa_native_command_fallback"] = True
+            for key in ("other", "current"):
+                if key == "current":
+                    future.cancel()
+                selector.filter.return_value = key
+                event.message_str = "/dialog-choice"
+                await stage.process(event)
+                self.assertTrue(self.data.pop("_ffa_native_command_missing"))
+
     @unittest.skipUnless(find_spec("astrbot"), "Requires patched AstrBot")
     async def test_native_alias_filter_and_permission_with_real_waking_stage(self):
         from astrbot.core.pipeline.waking_check.stage import WakingCheckStage, SessionPluginManager
@@ -224,6 +260,7 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
             await stage.process(event)
             self.assertTrue(self.data.pop("_ffa_native_command_missing"))
             self.assertNotIn("activated_handlers", self.data)
+            await self._check_dialog_input(stage, event)
             event.stop_event.reset_mock()
             star_handlers_registry.get_handlers_by_event_type.return_value = [handler]
             built = "astrbot.builtin_stars.builtin_commands.main"

@@ -4,6 +4,8 @@
 
 ## 聊天入口
 
+私聊和明确提及机器人的消息，先匹配肥鱼助手和原生插件指令。两边都未匹配时，如果当前会话有正在等待输入的 AstrBot 插件，保留斜杠并交给原生会话处理。输入仍经过权限和安全检查。其他会话和已结束的交互不会接收这条消息。
+
 QQ 消息由 SnowLuma 经反向 OneBot WebSocket 送到 AstrBot。飞书消息由 AstrBot 的 Lark 适配器接收。固定版补丁在 AstrBot 消息管线入口调用 `PlatformGateway.run(event, downstream)`。获准的 B 站主人私信通过独立 Bot 轮询和 `CommunicationRuntime.receive` 进入同一 Core。
 
 适配器转换原生事件为 `MessageEvent`，带上平台实例、机器人、私聊或群聊、账号、消息 ID、@、引用及媒体。私聊以发件人作对端，群聊使用原生群 ID，线程继续区分会话。[AstrBot 补丁](../../patches/astrbot/changes.json) · [事件转换](../../src/fat_fish/adapters/astrbot_communication.py)
