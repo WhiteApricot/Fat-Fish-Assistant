@@ -350,6 +350,7 @@ for (const [index, folder] of reviewSources.entries()) {
     assert.equal(draw().button("批准并开启智能分流"),undefined);
     row={...row,status:"installed"};
     await refresh();
+    assert.ok(draw().tree.children.some(n=>n?.tag==="section" && n.children.some(c=>c?.tag==="button")));
     assert.match(copy(),/单独发送链接.*肥鱼助手回答.*手动输入插件指令/);
     assert.match(copy(),/函数名、装饰器类型和行为标签.*不会发送源码正文或聊天记录/);
     row={...row,link_dialog_enabled:true};

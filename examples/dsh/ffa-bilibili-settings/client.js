@@ -472,13 +472,13 @@ window.__ModuleLoader__.load({
       function dialogPanel(item,allow) {
         if (item.status!=="installed"||item.link_dialog_available!==true) return null;
         const enabled=item.link_dialog_enabled===true;
-        return h("div",{className:"fb-review-block"},
-          h("strong",null,enabled?"链接智能分流已开启":"可选功能 · 链接智能分流"),
+        return h("section",{key:"dialog-"+item.plugin,className:"fb-review"},
+          h("strong",null,enabled?"链接智能分流已开启":"链接智能分流", " · ", h("bdi",null,item.display_name||"链接解析插件")),
           h("p",null,"开启后，单独发送链接仍由这个插件处理。带着问题发送链接时，由肥鱼助手回答。手动输入插件指令仍然有效。"),
           h("p",{className:"fb-muted"},enabled?
             "撤销后恢复插件原来的链接处理方式，插件会继续运行。":
             "批准后，DeepSeek Harness 会读取插件自动解析链接的函数名、装饰器类型和行为标签，生成分流规则。不会发送源码正文或聊天记录。"),
-          h("button",{type:"button",className:"fb-btn",disabled:!allow,
+          h("button",{type:"button",className:enabled?"fb-btn":"fb-btn fb-primary",disabled:!allow,
             onClick:()=>run(enabled?"plugin-dialog-off":"plugin-dialog-on",item)},
           enabled?"撤销智能分流":"批准并开启智能分流"));
       }
@@ -584,6 +584,7 @@ window.__ModuleLoader__.load({
         receipt?h("p",{className:"fb-note",role:"status"},receipt):null,
         error?h("p",{className:"fb-note",role:"alert"},display(error)):null,
         reviews?.length===0?h("p",{className:"fb-muted"},"暂无需要审核的插件。"):null,
+        ...(reviews||[]).map(item=>dialogPanel(item,!busy&&!operating)),
         ...(reviews||[]).map(item=>{
           const {plugin,sha256,status,can_revoke,requires_alias_verification:aliases}=item;
           const can_approve=canApprove(item);
@@ -596,7 +597,6 @@ window.__ModuleLoader__.load({
               item.author?h("span",{className:"fb-muted"}," · ",h("bdi",null,item.author)):null," · ",state,item.warnings?.length?" · 有使用提醒":null),
             item.review_level==="blocked"?null:plan(item,pairs),
             explanation(item),
-            dialogPanel(item,allow),
             toolPanel(item,allow),
             status==="installed"&&can_revoke?h("p",{className:"fb-note"},
               "先在上方关闭核心。撤销会隔离已安装的插件并保留插件数据，完成后可重新启动核心。"):null,
