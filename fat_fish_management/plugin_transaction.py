@@ -201,6 +201,8 @@ def _reserved_names(manager):
                 owner = getattr(star_map.get(handler.handler_module_path), "name", "")
                 if not any(rule.parent_command_names):
                     names.record(owner, rule._original_command_name, rule.get_complete_command_names())
+                else:
+                    names.record_child(owner, rule._original_command_name, rule.parent_command_names)
     return names
 
 

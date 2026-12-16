@@ -34,6 +34,20 @@ class Compatibility(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "AstrBot"):
             inspect_package(self.plugin)
 
+    def test_group_child_does_not_occupy_top_level_or_mask_real_command(self):
+        from fat_fish_management.plugin_compatibility import CommandSnapshot
+        self.main.write_text("@filter.command_group('group', alias={'g'})\ndef root(): pass\n"
+                             "@root.command('status')\ndef child(): pass")
+        row = inspect_package(self.plugin)
+        self.assertEqual(set(row["commands"]), {"group", "g"})
+        self.main.write_text("@filter.command('status')\ndef check(): pass")
+        older = {"peer": {**row, "commands": ["status"]}}
+        snapshot = CommandSnapshot()
+        snapshot.record_child("peer", "status", ["group", "g"])
+        self.assertFalse(inspect_package(self.plugin, installed=older, reserved=snapshot)["aliases"])
+        snapshot.record("peer", "status", ["status"])
+        self.assertEqual(inspect_package(self.plugin, installed=older, reserved=snapshot)["aliases"], {"status": "status1"})
+
     def test_source_redaction(self):
         self.assertEqual(source_key("https://example.org/a.git?token=test"), "https://example.org/a")
         with self.assertRaises(ValueError):

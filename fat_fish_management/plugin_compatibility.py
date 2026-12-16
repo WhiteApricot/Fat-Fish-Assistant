@@ -328,11 +328,24 @@ class CommandSnapshot(dict):
         super().__init__()
         self.managed = set(managed)
         self.renamed = set()
+        self.nested = set()
+
+    def record_child(self, owner, original, parents):
+        # Receipts from older cores also listed subcommands as top-level names.
+        self.nested.add((owner, original))
+        self.setdefault(owner, set()).update(p.split()[0] for p in parents if p.strip())
 
     def record(self, owner, original, current):
         self.setdefault(owner, set()).update(current)
         if original and current and original not in current:
             self.renamed.add((owner, original))
+
+
+def _roots(owner, row, snapshot):
+    if not isinstance(snapshot, CommandSnapshot):
+        return row["commands"]
+    return {cmd for cmd in row["commands"]
+            if (owner, cmd) not in snapshot.nested or cmd in snapshot.get(owner, ())}
 
 
 def _command_plan(name, commands, installed, snapshot, occupied):
@@ -347,7 +360,7 @@ def _command_plan(name, commands, installed, snapshot, occupied):
     for other, row in installed.items():
         if other == name:
             continue
-        for cmd in commands.intersection(row["commands"]):
+        for cmd in commands.intersection(_roots(other, row, snapshot)):
             if live and (other, cmd) in snapshot.renamed:
                 stale.add(cmd)
             else:
@@ -421,6 +434,9 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
         tree = ast.parse((directory / file).read_bytes(), filename=file)
         if not set(Path(file).parts) & {DIRECTORY, "test", ".venv", "venv"}:
             signals.observe(tree)
+        groups = {fn.name for fn in ast.walk(tree) if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
+                  for decorator in fn.decorator_list if isinstance(decorator, ast.Call)
+                  and ast.unparse(decorator.func).split(".")[-1] in {"command_group", "group"}}
         fallbacks = set(_registry_fallbacks(tree)) | set(_local_tool_lists(tree))
         _check_dashboard_writes(tree, file)
         covered = set()
@@ -497,20 +513,24 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
                             and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", arg.value)
                             and not arg.value.startswith("ffa_")):
                         tools.add(arg.value)
-                if key == "command":
+                if key in ("command", "command_group"):
+                    if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id in groups:
+                        continue
                     options = {kw.arg: kw.value for kw in node.keywords}
                     standalone_filter = symbol == "command" or symbol.endswith("filter.command")
-                    arg = node.args[0] if node.args else options.get("command_name")
+                    arg = node.args[0] if node.args else options.get("command_name" if key == "command" else "group_name")
                     if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
                         commands.add(arg.value)
                         if standalone_filter:
                             standalone.add(arg.value)
-                    alias = node.args[2] if len(node.args) > 2 else options.get("alias")
+                    alias = node.args[2] if key == "command" and len(node.args) > 2 else options.get("alias")
                     if isinstance(alias, (ast.List, ast.Set, ast.Tuple)):
                         values = {x.value for x in alias.elts
                                   if isinstance(x, ast.Constant) and isinstance(x.value, str)}
                         occupied.update(values)
-                        if standalone_filter:
+                        if key == "command_group":
+                            commands.update(values)
+                        elif standalone_filter:
                             declared_aliases.update(values)
                 if key in {"register_web_api", "register_plugin_page_api"} and node.args:
                     arg = node.args[0]
@@ -532,7 +552,7 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
             raise ValueError(f"与 {other} 的独立模块重名")
         if other.casefold() == name.casefold() or routes.intersection(row["routes"]):
             raise ValueError(f"与 {other} 的标识或路由冲突，请保留一个版本")
-        occupied.update(row["commands"])
+        occupied.update(_roots(other, row, reserved))
     commands.update(declared_aliases)
     aliases, adjustment = _command_plan(name, standalone | declared_aliases,
                                          installed or {}, reserved, occupied | commands)
