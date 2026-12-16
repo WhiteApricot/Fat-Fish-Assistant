@@ -398,26 +398,20 @@ window.__ModuleLoader__.load({
       const [error,setError]=useState("");
       const [receipt,setReceipt]=useState("");
       const [verified,setVerified]=useState({});
-      const [toolEdits,setToolEdits]=useState({});
+      const [saving,setSaving]=useState(null);
       const scopes={off:"关闭",owner:"仅主人私聊",global:"全局（已获准的私聊和群聊）"};
       const actions={off:"plugin-tools-off",owner:"plugin-tools-on",global:"plugin-tools-global"};
-      function toolChange(item) {
-        const key=JSON.stringify([item.plugin,item.sha256,item.tool_sha256]);
-        const current=item.tool_scope??(item.owner_tools?"owner":"off");
-        const {scope=current,confirmed=false}=toolEdits[key]||{};
-        const expands=scope!==current&&scope!=="off"&&current!=="global";
-        const valid=Object.hasOwn(actions,scope)&&(scope!=="global"||item.tool_scope!==undefined);
-        const ready=valid&&scope!==current&&(!expands||confirmed);
-        return {key,current,scope,confirmed,expands,ready};
-      }
+      const currentScope=item=>item.tool_scope??(item.owner_tools?"owner":"off");
       const lock=useRef(false);
       const busy=!!active;
       async function run(action="plugin-reviews", item=null) {
         if (lock.current) return;
         const values=item ? [item.plugin,item.sha256] : [];
         if (action.startsWith("plugin-tools-")) {
-          const {ready,scope}=toolChange(item);
-          if (!ready||action!==actions[scope]||item.status!=="installed"||!item.tools?.length) return;
+          const scope=Object.keys(actions).find(key=>actions[key]===action);
+          if (!scope||!item||scope===currentScope(item)||item.status!=="installed"||!item.tools?.length
+              ||(scope==="global"&&item.tool_scope===undefined)) return;
+          setSaving({item,scope});
           if (scope!=="off"&&item.tool_sha256) values.push(item.tool_sha256);
         }
         if (action==="plugin-approve"&&!canApprove(item)) return;
@@ -426,19 +420,25 @@ window.__ModuleLoader__.load({
           values.push("alias-verified");
         }
         lock.current=true;
-        setActive(action); setError(""); setReceipt(""); setVerified({}); setToolEdits({});
+        setActive(action); setError(""); setReceipt(""); setVerified({});
         try {
           if (item) {
-            const result=await api(endpoint,{section:"host",action,values},action==="plugin-analyze"?115000:35000);
-            setReceipt(display(result.message));
+            try {
+              const result=await api(endpoint,{section:"host",action,values},action==="plugin-analyze"?115000:35000);
+              setReceipt(display(result.message));
+            } catch (err) {
+              if (!action.startsWith("plugin-tools-")) throw err;
+              setError("工具范围未能确认保存，已重新读取当前设置。"+err.message);
+            }
           }
           const data=await api(endpoint,{section:"host",action:"plugin-reviews",values:[]},35000);
           if (!Array.isArray(data.reviews)) throw new Error("审核列表不可用，请更新本机设置插件。");
           setReviews(data.reviews);
         } catch (err) {
           setReviews(null);
-          setError(err.message);
+          setError(action.startsWith("plugin-tools-")?"无法核对当前工具范围，请刷新后再试。"+err.message:err.message);
         } finally {
+          setSaving(null);
           lock.current=false;
           setActive("");
         }
@@ -461,20 +461,17 @@ window.__ModuleLoader__.load({
       }
       function toolPanel(item,allow) {
         if (item.status!=="installed"||!item.tools?.length) return null;
-        const {key,current,scope,confirmed,expands,ready}=toolChange(item);
+        const pending=saving?.item===item;
+        const scope=pending?saving.scope:currentScope(item);
         const choices=Object.entries(scopes).filter(([k])=>k!=="global"||item.tool_scope!==undefined);
         return h("div",{className:"fb-review-block"},
           lines("插件提供的工具",item.tools,""),
           item.tool_sha256?h("p",{className:"fb-muted"},"工具清单变化后，需要重新授权。"):null,
-          label("工具使用范围",pick(choices,scope,value=>setToolEdits({...toolEdits,[key]:{scope:value}}),{disabled:!allow})),
-          h("p",{className:"fb-muted"},"当前范围为"+scopes[current]+"。保存后生效，无需重启。"),
-          scope==="global"?h("p",null,"其他用户也可在已获准的会话中触发工具。原有白名单、会话和插件权限仍然有效。"):null,
-          expands?h("label",{className:"fb-review-check"},
-            h("input",{type:"checkbox",disabled:!allow,checked:confirmed,
-              onChange:e=>setToolEdits({...toolEdits,[key]:{scope,confirmed:e.target.checked}})}),
-            "我同意在所选范围使用以上工具。调用时，插件可能收到聊天中的敏感信息。"):null,
-          h("button",{type:"button",className:"fb-btn",disabled:!allow||!ready,
-            onClick:()=>run(actions[scope],item)},"保存工具范围"));
+          label("工具使用范围",pick(choices,scope,value=>{
+            if (allow&&Object.hasOwn(actions,value)) return run(actions[value],item);
+          },{disabled:!allow})),
+          h("p",{className:"fb-muted",role:"status"},pending?"正在保存…":"选择后自动保存，无需重启。调用工具时，插件可能收到聊天内容。"),
+          item.tool_scope!==undefined?h("p",null,"选择全局后，其他用户也可在已获准的会话中触发工具。原有白名单、会话和插件权限仍然有效。"):null);
       }
       function plan(item,pairs) {
         if (!pairs) return h("p",{className:"fb-note",role:"alert"},"无法核对指令改名方案，请刷新审核列表后再决定。");
