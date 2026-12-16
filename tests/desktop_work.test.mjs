@@ -105,6 +105,55 @@ for (const [index, folder] of reviewSources.entries()) {
     });
   }
 
+  test("plugin feedback stays off the command line and approvals bind to proposals " + index, async () => {
+    const calls=[];
+    const dispatch=handler((_,argv,options,done)=>{
+      calls.push({argv:[...argv],options});
+      const reply=()=>done(null,JSON.stringify({ok:true,message:"已排查"}));
+      if (!argv.includes("plugin-feedback")) { reply(); return; }
+      return {stdin:{on(){},end(text,encoding){
+        calls.at(-1).problem=JSON.parse(text).problem;
+        calls.at(-1).encoding=encoding;
+        reply();
+      }}};
+    });
+    const send=(action,values)=>dispatch("local",{action,values});
+    for (const bad of [["",digest,"文字"],[item.plugin,"","文字"],["",""," "],["","","a".repeat(801)],
+                       ["--plugin",digest,"注入"],["","","消息","额外参数"],["","",false]]) {
+      assert.equal((await send("plugin-feedback",bad)).code,400);
+    }
+    assert.equal(calls.length,0);
+    const problem="--plugin 只看到图片，没有回答";
+    for(const values of [["","",problem],[item.plugin,digest,problem]]) {
+      assert.equal((await send("plugin-feedback",values)).ok,true);
+      const {argv,options,encoding,problem:received}=calls.at(-1);
+      assert.ok(!argv.includes(problem));
+      assert.equal(encoding,"utf8");
+      assert.equal(received,problem);
+      assert.equal(options.timeout,300000);
+      assert.deepEqual(argv.slice(4),values[0]?["--plugin",item.plugin,"--sha256",digest]:[]);
+    }
+    const id="a".repeat(64);
+    for (const op of ["plugin-feedback-source","plugin-feedback-apply","plugin-feedback-dismiss"]) {
+      assert.equal((await send(op,[item.plugin,digest])).code,400);
+      assert.equal((await send(op,["","",id])).code,400);
+      assert.equal((await send(op,[item.plugin,digest,id])).ok,true);
+      assert.deepEqual(calls.at(-1).argv.slice(-2),["--source-id",id]);
+    }
+    async function list(status) {
+      const report={id,status,summary:"说明",impact:"影响",tests:[],files:["tools.py"],code:"hidden",problem};
+      const render=handler((_,argv,options,done)=>done(null,JSON.stringify({reviews:[{...item,feedback:report}]})));
+      return render("local",{action:"plugin-reviews",values:[]});
+    }
+    assert.equal((await list("invalid")).code,503);
+    for (const status of ["active","source","proposal","native","conflict","existing","uncertain"]) {
+      const {feedback}= (await list(status)).reviews[0];
+      assert.equal(feedback.status,status);
+      assert.equal(feedback.problem,undefined);
+      assert.equal(feedback.code,undefined);
+    }
+  });
+
   test("DSH review controls pin CLI arguments and keep local data private " + index, async () => {
     const calls = [];
     let output = {reviews:[{...item, private_path:"hidden"}]};
@@ -361,6 +410,62 @@ for (const [index, folder] of reviewSources.entries()) {
     await draw().button("撤销智能分流").onClick();
     assert.deepEqual(calls.at(-2),{section:"host",action:"plugin-dialog-off",values:[item.plugin,digest]});
     assert.equal(draw().button("撤销智能分流"),undefined);
+    draw().button("反馈插件问题").onClick();
+    const describe=()=>draw().nodes.find(n=>n.tag==="textarea").props;
+    const submit=()=>draw().button("提交问题并排查");
+    assert.equal(submit().disabled,true);
+    describe().onChange({target:{value:"只看到卡片"}});
+    await submit().onClick();
+    assert.deepEqual(calls.at(-2).values,["","","只看到卡片"]);
+    assert.equal(describe().value,"");
+    const selector=draw().nodes.find(n=>n.tag==="select").props;
+    selector.change(item.plugin+"-"+digest);
+    describe().onChange({target:{value:"没有回答问题"}});
+    await submit().onClick();
+    assert.deepEqual(calls.at(-2).values,[item.plugin,digest,"没有回答问题"]);
+    const id="2".repeat(64);
+    for (const status of ["source","proposal","active","native","conflict","existing","uncertain"]) {
+      row={...row,feedback:{id,status,summary:"分析结果",impact:"说明影响",tests:["测试结果"],files:["main.py"]}};
+      await refresh();
+      assert.match(copy(),/分析结果.*说明影响.*测试结果/);
+      assert.ok(!copy().includes(id));
+      assert.equal(!!draw().button("同意发送源码并分析"),status==="source");
+      assert.equal(!!draw().button("批准并启用此方案"),status==="proposal");
+      if (status==="source") {
+        assert.match(copy(),/main\.py/);
+        await draw().button("同意发送源码并分析").onClick();
+        assert.equal(calls.at(-2).action,"plugin-feedback-source");
+      }
+      if (status==="proposal") {
+        await draw().button("批准并启用此方案").onClick();
+        assert.equal(calls.at(-2).action,"plugin-feedback-apply");
+      }
+      if (status==="active") {
+        describe().onChange({target:{value:"再申请"}});
+        assert.ok(submit().disabled);
+        await draw().button("撤销此适配").onClick();
+        assert.equal(calls.at(-2).action,"plugin-feedback-dismiss");
+        assert.deepEqual(calls.at(-2).values,[item.plugin,digest,id]);
+      }
+    }
+    const installed=row;
+    row={...item,feedback:{id,status:"proposal",summary:"调整",impact:"影响",files:[],tests:[]}};
+    await refresh();
+    assert.match(copy(),/批准适配不会批准安装/);
+    assert.match(copy(),/待审核.*已安装/);
+    assert.ok(!copy().includes(digest));
+    assert.ok(!copy().includes(item.plugin));
+    assert.ok(!copy().includes(older.sha256));
+    await draw().button("拒绝此方案").onClick();
+    assert.deepEqual(calls.at(-2),{section:"host",action:"plugin-feedback-dismiss",values:[item.plugin,digest,id]});
+    row={...item,sha256:"f".repeat(64)};
+    await refresh();
+    assert.ok(submit().disabled);
+    const count=calls.length;
+    await submit().onClick();
+    assert.equal(calls.length,count);
+    row=installed;
+    await refresh();
     denied=true;
     await draw().button("撤销并隔离插件").onClick();
     assert.equal(calls.at(-1).action,"plugin-revoke");

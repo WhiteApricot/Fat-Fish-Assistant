@@ -49,6 +49,31 @@ class AutoReview(unittest.IsolatedAsyncioTestCase):
             await self.f.install()
             analyze.assert_not_awaited()
 
+    async def test_stale_help_is_only_a_local_notice(self):
+        from fat_fish_management.plugin_features import alias_help_warnings
+        self.f.code.write_text(
+            "@filter.command('hello')\nasync def f(event):\n"
+            "    if event.message_str == '/hello':\n"
+            "        yield event.plain_result('/hello1 /hello-extra https://example.com/hello')\n"
+            "    logger.info('/hello')\n"
+        )
+        from fat_fish_management.plugin_compatibility import inspect_package
+        row = inspect_package(self.f.package)
+        row["aliases"] = {"hello": "hello1"}
+        self.assertEqual(alias_help_warnings(self.f.package, row), [])
+        self.f.code.write_text(self.f.code.read_text() + "    yield event.plain_result(f'Help /hello {1}')\n")
+        self.assertEqual(alias_help_warnings(self.f.package, row), [])  # stale digest
+        receipt = {}
+        with patch.object(market, "_reserved_names", return_value=market.CommandSnapshot({"hello"})), \
+             patch.object(plugin_review, "analyze_decision") as analyze:
+            await fixtures.simulate_native(self.f.manager, staged=self.f.package, receipt=receipt)
+            analyze.assert_not_awaited()
+        item, = plugin_review.reviews(self.f.root)
+        self.assertEqual(item["status"], "installed")
+        self.assertIn("可能仍写着 /hello", item["warnings"][0])
+        self.assertIn("/hello1", item["warnings"][0])
+        self.assertIn(item["warnings"][0], receipt["ffa_notice"])
+
     async def test_numbered_command_uses_local_plan_and_preserves_other_checks(self):
         self.f.code.write_text("@filter.command('hello')\ndef f(): pass")
         with patch.object(market, "_reserved_names", return_value=market.CommandSnapshot({"hello"})), \

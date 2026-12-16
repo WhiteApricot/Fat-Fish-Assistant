@@ -319,10 +319,11 @@ async def transaction(manager, *, staged=None, source="", expected=None, remove=
                 attach(instance, candidate, records.get(name))
             if receipt is not None:
                 from fat_fish_management.plugin_review import installation_notice
-                from fat_fish_management.plugin_features import interactions, profiles, warnings
+                from fat_fish_management.plugin_features import alias_help_warnings, interactions, profiles, warnings
                 installed = await asyncio.to_thread(profiles, instance, records)
                 matches = interactions(name, candidate.get("features"), installed)
-                message = installation_notice(candidate, warnings(matches))
+                help_notes = await asyncio.to_thread(alias_help_warnings, directory, candidate)
+                message = installation_notice(candidate, help_notes + warnings(matches))
                 if message:
                     receipt["ffa_notice"] = message
         change = prepare(instance, name, candidate, native=True, delete_data=delete_data)

@@ -35,6 +35,8 @@ def forget(instance, name):
     _advice(instance, name).unlink(missing_ok=True)
     from fat_fish_management.plugin_dialog import path_for
     path_for(instance, name).unlink(missing_ok=True)
+    for feedback in (instance / "private").glob(f"plugin-feedback-{identifier(name)}-*.json"):
+        feedback.unlink()
     for path in (instance / "private").glob(f"plugin-review-{identifier(name)}-*.json"):
         path.unlink()
 
@@ -165,6 +167,9 @@ def apply_aliases(handler, mapping, command_type):
             continue
         old = event_filter.command_name
         if old in mapping or mapping.keys() & set(event_filter.alias):
+            event_filter._ffa_original_names = {
+                mapping[key]: key for key in (old, *event_filter.alias) if key in mapping
+            }
             event_filter.command_name = mapping.get(old, old)
             # Decorator arguments can be shared across handlers. Do not mutate
             # the plugin's original set or propagate changes to other filters.

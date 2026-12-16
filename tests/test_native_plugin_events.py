@@ -177,6 +177,60 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
         self.data["_ffa_platform_admission"] = replace(self.admission, role=Role.MEMBER, room_moderator=True)
         self.assertFalse(filter_matches(self.event, "example", checker, {}))
 
+    async def test_renamed_command_view_exists_only_during_authorized_callback(self):
+        from fat_fish_management.plugin_overlay import apply_aliases
+        handler = SimpleNamespace(handler_name="notes")
+        matcher = SimpleNamespace(command_name="note", alias={"memo"}, filter=lambda *_: True,
+                                  get_handler_md=lambda: handler)
+        handler.event_filters = [matcher]
+        apply_aliases(handler, {"note": "note1", "memo": "memo1"}, SimpleNamespace)
+        self.data["_ffa_native_selected"] = {"example", "other"}
+        self.data["_ffa_reply_is_command"] = True
+        self.event.stop_event = Mock()
+        for raw, expected in (("note1  help note1", "note  help note1"),
+                              ("/memo1 arg", "/memo arg"), ("note10", "note10")):
+            self.event.message_str = raw
+            self.assertTrue(filter_matches(self.event, "example", matcher, {}))
+            self.assertEqual(self.event.message_str, raw)
+            seen = []
+
+            async def callback():
+                seen.append(self.event.message_str)
+                yield None
+                seen.append(self.event.message_str)
+                raise asyncio.CancelledError()
+
+            for plugin, method, category in (
+                ("other", "notes", "command"), ("example", "different", "command"),
+                ("example", "notes", "listener"), ("example", "notes", "command"),
+            ):
+                wrapped = call_scoped(self.event, plugin, callback(), method, category)
+                await anext(wrapped)
+                self.assertEqual(self.event.message_str, raw)
+                with self.assertRaises(asyncio.CancelledError):
+                    await anext(wrapped)
+                self.assertEqual(self.event.message_str, raw)
+            self.assertEqual(seen, [raw] * 6 + [expected] * 2)
+
+    async def test_alias_does_not_rename_unauthorized_or_unselected_callbacks(self):
+        self.event.stop_event = Mock()
+        self.event.message_str = "note1 help"
+        self.data["_ffa_command_view"] = ("example", "notes", "note1 help", "note help")
+        seen = []
+
+        async def callback():
+            seen.append(self.event.message_str)
+            yield None
+
+        async for _ in call_scoped(self.event, "example", callback(), "notes", "command"):
+            pass
+        self.data["_ffa_native_selected"] = {"example"}
+        self.data["_ffa_platform_authorize"] = lambda: False
+        async for _ in call_scoped(self.event, "example", callback(), "notes", "command"):
+            self.fail("revoked callback ran")
+        self.assertEqual(seen, ["note1 help"])
+        self.event.stop_event.assert_called_once()
+
     def test_origin_does_not_outlive_originating_turn(self):
         with origin(self.event, self.data["_ffa_platform_authorize"]):
             self.assertTrue(is_current(self.event))

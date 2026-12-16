@@ -150,9 +150,8 @@ class Signals:
         return [key for key, present in cases.items() if present]
 
 
-def scan(folder, files=None):
-    """Also support legacy installations. Skip unrelated files, dependencies and links."""
-    signals = Signals()
+def _sources(folder, files):
+    """Share the same bounded, receipt-checked reader for advisory scans."""
     if files is None:
         files = {p.relative_to(folder).as_posix(): None for p in folder.rglob("*") if p.is_file()}
     if any(p.is_symlink() or p.is_junction() for p in (folder, folder.parent)):
@@ -175,6 +174,16 @@ def scan(folder, files=None):
             remaining -= len(raw)
             if files[name] is not None and hashlib.sha256(raw).hexdigest() != files[name]:
                 continue
+            yield name, raw
+        except OSError:
+            continue
+
+
+def scan(folder, files=None):
+    """Also support legacy installations. Skip unrelated files, dependencies and links."""
+    signals = Signals()
+    for name, raw in _sources(folder, files):
+        try:
             if name == "_conf_schema.json":
                 signals.schema(raw)
             else:
@@ -182,6 +191,60 @@ def scan(folder, files=None):
         except (OSError, SyntaxError, ValueError, RecursionError, OverflowError):
             continue
     return signals.result()
+
+
+def _output_literals(expr):
+    # Follow text construction only. Conditions, comparisons and decorators are not output.
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        yield expr.value
+    elif isinstance(expr, ast.JoinedStr):
+        for value in expr.values:
+            if isinstance(value, ast.Constant):
+                yield from _output_literals(value)
+    elif isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Mod)):
+        yield from _output_literals(expr.left)
+        yield from _output_literals(expr.right)
+    elif isinstance(expr, ast.Call) and _leaf(expr) == "format" and isinstance(expr.func, ast.Attribute):
+        yield from _output_literals(expr.func.value)
+
+
+def _reply_text(tree):
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _leaf(node) in {
+            "plain_result", "chain_result", "send", "send_message", "reply", "plain",
+        }:
+            for arg in node.args:
+                yield from _output_literals(arg)
+            for keyword in node.keywords:
+                if keyword.arg in {"text", "message", "content"}:
+                    yield from _output_literals(keyword.value)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and "help" in node.name.lower():
+            for line in ast.walk(node):
+                if isinstance(line, ast.Return):
+                    yield from _output_literals(line.value)
+        elif isinstance(node, ast.Assign) and any("help" in _leaf(t) for t in node.targets):
+            yield from _output_literals(node.value)
+
+
+def alias_help_warnings(folder, row):
+    """One advisory per package. Never change help text or command routing."""
+    aliases = row.get("aliases")
+    files = row.get("files")
+    if not aliases or not files:
+        return []
+    for name, raw in _sources(folder, files):
+        if not name.endswith(".py") or b"/" not in raw:
+            continue
+        try:
+            for text in _reply_text(ast.parse(raw)):
+                for match in re.finditer(r"(?<![\w/.:])/(\w+(?:-\w+)*)(?![\w/.-])", text):
+                    old = match[1]
+                    if old in aliases:
+                        return [f"插件提示里可能仍写着 /{old}。使用这个插件请改发 /{aliases[old]}。"
+                                "如有疑问，可到市场插件审核页反馈。"]
+        except (SyntaxError, ValueError, RecursionError, OverflowError):
+            continue
+    return []
 
 
 # The cache only avoids re-parsing legacy packages on every settings refresh.

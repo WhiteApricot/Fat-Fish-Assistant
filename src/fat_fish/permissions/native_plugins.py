@@ -108,8 +108,17 @@ def load_grants(path, room, owner_private=False, *, admission=None, command_text
     # The grant file cannot itself authorize handler suppression. Only a
     # separately verified decision for this installed package can do that.
     for name, grant in result.items():
+        grant.pop("adapter", None)
         grant.pop("link_dialog", None)
         receipt = market.get(name)
+        if receipt and receipt.get("name") == name:
+            from fat_fish_management.plugin_feedback import active_adapter
+            try:
+                approved = active_adapter(path.parent.parent, receipt)
+                if approved:
+                    grant["adapter"] = approved
+            except (OSError, TypeError, ValueError, LookupError, RecursionError):
+                pass  # An unreadable optional plan must not disable the native handler.
         if not receipt or "intercept" not in (receipt.get("features") or ()):
             continue
         if command_text and not _link_with_body(command_text):
@@ -169,7 +178,34 @@ def filter_matches(event, plugin, matcher, config):
                 and getattr(getattr(matcher, "permission_type", None), "name", None) == "SHARED_GROUP_ADMIN"
                 and event.get_group_id() and not event.is_admin()):
             return False
-        return matcher.filter(event, config)
+        matched = matcher.filter(event, config)
+        aliases = getattr(matcher, "_ffa_original_names", None)
+        if matched and isinstance(aliases, dict) and event.get_extra("_ffa_reply_is_command"):
+            # Remember only a name actually matched by the approved command
+            # filter. Permission checks and argument binding still see the alias.
+            handler = matcher.get_handler_md()
+            text = event.message_str
+            for alias in sorted(aliases, key=len, reverse=True):
+                word = r"\s+".join(re.escape(part) for part in alias.split())
+                match = re.match(r"\s*/?(" + word + r")(?=\s|$)", text)
+                if match:
+                    restored = text[:match.start(1)] + aliases[alias] + text[match.end(1):]
+                    event.set_extra("_ffa_command_view", (plugin, handler.handler_name, text, restored))
+                    break
+        return matched
+
+
+@contextmanager
+def _command_view(event, plugin, handler, category):
+    view = event.get_extra("_ffa_command_view") if category == "command" else None
+    if not view or view[:3] != (plugin, handler, event.message_str):
+        yield
+        return
+    try:
+        event.message_str = view[3]
+        yield
+    finally:
+        event.message_str = view[2]
 
 
 _URL = re.compile(r"https?://[^\s<>【】《》，。！？、；]+", re.I)
@@ -266,20 +302,36 @@ def as_handler(event, name):
         event.role = old
 
 
-async def call_scoped(event, name, iterator):
+async def call_scoped(event, name, iterator, handler_name=None, category=None):
     # Yield back to the Agent with the original role. A downstream hook or
     # another listener must never inherit a command handler's admin status.
     scoped = name in (event.get_extra("_ffa_native_selected") or ())
     try:
         while True:
+            plan = None
             if scoped:
                 authorize = event.get_extra("_ffa_platform_authorize")
-                if not authorize or not await asyncio.to_thread(authorize) or name not in grants(event):
+                current = grants(event).get(name) if authorize and await asyncio.to_thread(authorize) else None
+                if current is None:
                     event.stop_event()
                     return
+                candidate = current.get("adapter")
+                if handler_name and isinstance(candidate, dict) and candidate.get("handler") == handler_name:
+                    plan = candidate
             try:
-                with as_handler(event, name):
-                    result = await anext(iterator)
+                with (as_handler(event, name),
+                      _command_view(event, name, handler_name, category if scoped else None)):
+                    if plan:
+                        from fat_fish.permissions.plugin_adapter import before_handler, after_handler
+                        with before_handler(event, plan, category) as proceed:
+                            if not proceed:
+                                return
+                            previous = event.get_result() if plan.get("phase") == "output" else None
+                            result = await anext(iterator)
+                        if plan.get("phase") == "output" and grants(event).get(name, {}).get("adapter") == plan:
+                            after_handler(event, plan, previous)
+                    else:
+                        result = await anext(iterator)
             except StopAsyncIteration:
                 break
             if scoped and result is not None:

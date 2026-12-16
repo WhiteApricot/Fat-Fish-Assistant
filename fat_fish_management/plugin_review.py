@@ -242,6 +242,9 @@ def _enrich(instance, records, items, pending):
             keys = pending.get((name, item["sha256"]))
         matches = features.interactions(name, keys, profiles)
         item["warnings"] = features.warnings(matches, labels)
+        if item["status"] == "installed":
+            folder = instance / "data/plugins" / name
+            item["warnings"][:0] = features.alias_help_warnings(folder, records[name])
         if item["status"] != "installed" or not matches:
             continue
         from fat_fish_management import plugin_dialog
@@ -334,6 +337,12 @@ def reviews(instance):
     from fat_fish_management.plugin_labels import enrich_labels
     enrich_labels(instance, records, result)
     _enrich(instance, records, result, pending)
+    from fat_fish_management.plugin_feedback import state
+    for item in result:
+        current = {"name": item["plugin"], "sha256": item["sha256"]}
+        report = state(instance, records[item["plugin"]] if item["status"] == "installed" else current)
+        if report:
+            item["feedback"] = report
     from fat_fish_management.plugin_adapter_draft import requests
     result.extend(requests(instance))
     return result
@@ -452,6 +461,9 @@ def action(instance, command, name, digest, alias_verified=False, tool_sha256=No
     if command in {"plugin-draft-allow", "plugin-draft-deny"}:
         from fat_fish_management.plugin_adapter_draft import decide
         return decide(instance, name, digest, source_id, command == "plugin-draft-allow")
+    if command in {"plugin-feedback-source", "plugin-feedback-apply", "plugin-feedback-dismiss"}:
+        from fat_fish_management.plugin_feedback import decide
+        return decide(instance, name, digest, source_id, command.removeprefix("plugin-feedback-"))
     if command in {"plugin-dialog-on", "plugin-dialog-off"}:
         from fat_fish_management.plugin_dialog import configure
         return configure(instance, name, digest, command == "plugin-dialog-on")

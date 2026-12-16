@@ -461,11 +461,11 @@
         ],
         "new": [
           "                from fat_fish.permissions.native_plugins import call_scoped\n",
-          "                async for ret in call_scoped(event, md.name, wrapper):\n"
+          "                async for ret in call_scoped(event, md.name, wrapper, handler.handler_name, handler_category):\n"
         ]
       }
     ],
-    "after": "3d50f23e6bea7ffeab31e96fa228c8532b0575bf8ad925d3108baccef40a822d"
+    "after": "0c09dfc1fdf6d86316340e6a784ab389352302c1a43f25a6c363a7412d6b6b55"
   },
   {
     "path": "astrbot/core/platform/sources/lark/lark_adapter.py",

@@ -220,12 +220,24 @@ export function healthView(probe, snapshot) {
   ]};
 }
 
-const pluginActions = new Set(["plugin-reviews", "plugin-dialog-on", "plugin-dialog-off", "plugin-adapt", "plugin-draft-allow", "plugin-draft-deny", "plugin-analyze", "plugin-approve", "plugin-revoke", "plugin-tools-on", "plugin-tools-global", "plugin-tools-off"]);
+const pluginActions = new Set(["plugin-reviews", "plugin-feedback", "plugin-feedback-source", "plugin-feedback-apply", "plugin-feedback-dismiss", "plugin-dialog-on", "plugin-dialog-off", "plugin-adapt", "plugin-draft-allow", "plugin-draft-deny", "plugin-analyze", "plugin-approve", "plugin-revoke", "plugin-tools-on", "plugin-tools-global", "plugin-tools-off"]);
 const reviewsInProgress = new Set();
 
 function reviewTarget(name, digest) {
   return typeof name === "string" && /^[_\p{ID_Start}][_\p{ID_Continue}]*$/u.test(name)
     && typeof digest === "string" && /^[a-f0-9]{64}$/.test(digest);
+}
+
+function publicFeedback(report, name) {
+  if (report == null) return;
+  if (!report || !reviewTarget(name,report.id)
+      || !["source","proposal","active","native","conflict","existing","uncertain"].includes(report.status)
+      || typeof report.summary !== "string" || typeof report.impact !== "string"
+      || ![report.files,report.tests].every(arr=>Array.isArray(arr)&&arr.every(v=>typeof v==="string"))) {
+    throw new Error("Invalid feedback");
+  }
+  const {id,status,summary,impact,files,tests}=report;
+  return {id,status,summary,impact,files,tests};
 }
 
 function publicReview(item) {
@@ -253,7 +265,7 @@ function publicReview(item) {
   }
   const {plugin, sha256, status, issues, analysis, permissions, adaptations, can_approve, can_revoke, can_analyze, requires_alias_verification} = item;
   return {plugin, sha256, status, issues, analysis, permissions, adaptations, can_approve, can_revoke, can_analyze, requires_alias_verification,
-    source_id:item.source_id, draft_only:item.draft_only, display_name:item.display_name, author:item.author, capabilities:item.capabilities, suggestion:item.suggestion, warnings:item.warnings,
+    feedback:publicFeedback(item.feedback,item.plugin), source_id:item.source_id, draft_only:item.draft_only, display_name:item.display_name, author:item.author, capabilities:item.capabilities, suggestion:item.suggestion, warnings:item.warnings,
     review_level:item.review_level, tool_scope:item.tool_scope, tool_sha256:item.tool_sha256,
     link_dialog_available:item.link_dialog_available, link_dialog_enabled:item.link_dialog_enabled,
     tools:item.tools ?? [], owner_tools:item.owner_tools ?? false};
@@ -263,12 +275,19 @@ function publicReview(item) {
 async function pluginAction(dir, body, res) {
   const {action, values} = body;
   const listing = action === "plugin-reviews";
+  const reporting = action === "plugin-feedback";
+  const feedbackAction = ["plugin-feedback-source","plugin-feedback-apply","plugin-feedback-dismiss"].includes(action);
+  const globalReport = reporting && values[0] === "" && values[1] === "";
   const verified = action === "plugin-approve" && values[2] === "alias-verified";
   const sourceAction=["plugin-adapt","plugin-draft-allow","plugin-draft-deny"].includes(action);
-  const catalog = (sourceAction || action==="plugin-tools-on" || action==="plugin-tools-global")
+  const catalog = (sourceAction || feedbackAction || action==="plugin-tools-on" || action==="plugin-tools-global")
     && reviewTarget(values[0], values[2]);
-  if ((sourceAction&&!catalog)||!pluginActions.has(action) || (listing ? values.length !== 0
-      : values.length !== (verified || catalog ? 3 : 2) || !reviewTarget(values[0], values[1]))) {
+  if (reporting && (typeof values[2] !== "string" || !values[2].trim()
+      || [...values[2]].length > 800 || /[\x00-\x08\x0b-\x1f\x7f]/.test(values[2]))) {
+    return respond(res, 400, {ok:false, error:"请用 1 到 800 个字描述遇到的问题。"});
+  }
+  if (((sourceAction||feedbackAction)&&!catalog)||!pluginActions.has(action) || (listing ? values.length !== 0
+      : values.length !== (reporting || verified || catalog ? 3 : 2) || (!globalReport && !reviewTarget(values[0], values[1])))) {
     return respond(res, 400, {ok:false, error:"插件标识、操作或包摘要无效，请刷新审核列表。"});
   }
   const key = JSON.stringify([dir, values[0]]);
@@ -278,13 +297,19 @@ async function pluginAction(dir, body, res) {
   if (!listing) reviewsInProgress.add(key);
   try {
     const {python, argv} = await hostCommand(dir, action);
-    if (!listing) argv.push("--plugin", values[0], "--sha256", values[1]);
+    if (!listing && !globalReport) argv.push("--plugin", values[0], "--sha256", values[1]);
     if (verified) argv.push("--alias-verified");
-    if (catalog) argv.push(sourceAction?"--source-id":"--tool-sha256", values[2]);
-    const {error, stdout} = await new Promise(resolve =>
-      execFile(python, ["-X", "utf8", ...argv],
-        {windowsHide:true, timeout:sourceAction||action==="plugin-dialog-on"?200000:action === "plugin-analyze" ? 110000 : 30000, maxBuffer:2 * 1024 * 1024},
-        (error, stdout) => resolve({error, stdout})));
+    if (catalog) argv.push(sourceAction||feedbackAction?"--source-id":"--tool-sha256", values[2]);
+    const {error, stdout} = await new Promise((resolve,reject) => {
+      const child = execFile(python, ["-X", "utf8", ...argv],
+        {windowsHide:true, timeout:reporting||feedbackAction?300000:sourceAction||action==="plugin-dialog-on"?200000:action === "plugin-analyze" ? 110000 : 30000, maxBuffer:2 * 1024 * 1024},
+        (error, stdout) => resolve({error, stdout}));
+      // Never expose the problem text on the child process command line.
+      if (reporting) {
+        child.stdin.on("error",reject);
+        child.stdin.end(JSON.stringify({problem:values[2].trim()}),"utf8");
+      }
+    });
     const result = JSON.parse(stdout);
     if (result?.ok === false && typeof result.message === "string" && result.message) {
       return respond(res, 409, {ok:false, error:result.message});

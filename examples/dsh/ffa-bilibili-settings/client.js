@@ -399,6 +399,13 @@ window.__ModuleLoader__.load({
       const [receipt,setReceipt]=useState("");
       const [verified,setVerified]=useState({});
       const [saving,setSaving]=useState(null);
+      const [editing,setEditing]=useState(false);
+      const [problem,setProblem]=useState("");
+      const [targetKey,setTargetKey]=useState("");
+      const targets=(reviews||[]).filter(item=>!item.draft_only&&["installed","pending"].includes(item.status));
+      const issueKey=item=>item.plugin+"-"+item.sha256;
+      const pluginTitle=item=>(item.display_name||item.plugin.replace(/^astrbot[_-](?:plugin[_-])?/i,"").replace(/[_-]+/g," ")||"未命名插件")
+        +(item.author?" · "+item.author:"")+(item.status==="pending"?"（待审核）":"（已安装）");
       const scopes={off:"关闭",owner:"仅主人私聊",global:"全局（已获准的私聊和群聊）"};
       const actions={off:"plugin-tools-off",owner:"plugin-tools-on",global:"plugin-tools-global"};
       const currentScope=item=>item.tool_scope??(item.owner_tools?"owner":"off");
@@ -407,6 +414,21 @@ window.__ModuleLoader__.load({
       async function run(action="plugin-reviews", item=null) {
         if (lock.current) return;
         const values=item ? [item.plugin,item.sha256] : [];
+        const feedback=action.startsWith("plugin-feedback");
+        if (feedback) {
+          if (operating) return;
+          if (action==="plugin-feedback") {
+            if (!problem.trim()||problem.length>800||(targetKey&&(!item||issueKey(item)!==targetKey))
+                ||["active","proposal","source"].includes(item?.feedback?.status)) return;
+            if (!item) values.push("","");
+            values.push(problem.trim());
+          } else {
+            const report=item?.feedback;
+            if (!report?.id||(action==="plugin-feedback-source"&&report.status!=="source")
+                ||(action==="plugin-feedback-apply"&&report.status!=="proposal")) return;
+            values.push(report.id);
+          }
+        }
         if (action==="plugin-dialog-on"||action==="plugin-dialog-off") {
           if (operating||item?.status!=="installed"||item.link_dialog_available!==true
               ||(item.link_dialog_enabled===true)===(action==="plugin-dialog-on")) return;
@@ -431,10 +453,11 @@ window.__ModuleLoader__.load({
         lock.current=true;
         setActive(action); setError(""); setReceipt(""); setVerified({});
         try {
-          if (item) {
+          if (item||feedback) {
             try {
-              const result=await api(endpoint,{section:"host",action,values},sourceAction||action==="plugin-dialog-on"?205000:action==="plugin-analyze"?115000:35000);
+              const result=await api(endpoint,{section:"host",action,values},feedback?305000:sourceAction||action==="plugin-dialog-on"?205000:action==="plugin-analyze"?115000:35000);
               setReceipt(display(result.message));
+              if (action==="plugin-feedback") setProblem("");
             } catch (err) {
               if (!action.startsWith("plugin-tools-")) throw err;
               setError("工具范围未能确认保存，已重新读取当前设置。"+err.message);
@@ -468,6 +491,62 @@ window.__ModuleLoader__.load({
       }
       function canApprove(item) {
         return item.status==="pending"&&item.can_approve&&(!item.review_level||item.review_level==="confirm");
+      }
+      const feedbackLabels={
+        source:"需要你同意发送源码",proposal:"适配方案待确认",active:"已启用适配",
+        native:"插件本来的行为",conflict:"存在严重冲突",existing:"可用已有方案",uncertain:"还需要更多信息"
+      };
+      function feedbackPanel(item) {
+        const report=item.feedback;
+        if (!report) return null;
+        const disabled=busy||operating;
+        const {status,summary,impact,files,tests}=report;
+        const ready=status==="proposal";
+        const source=status==="source";
+        const enabled=status==="active";
+        return h("section",{className:"fb-review",key:"issue-"+item.plugin+item.sha256},
+          h("strong",null,h("bdi",null,pluginTitle(item)), " · ",feedbackLabels[status]),
+          h("p",null,display(summary)),
+          impact?h("p",null,display(impact)):null,
+          status==="conflict"?h("p",{className:"fb-note"},"建议先不要安装。若已安装，请考虑停用冲突的插件。"):null,
+          item.status==="pending"&&(source||ready||enabled)?h("p",{className:"fb-note"},"此插件还在等待安装审核。批准适配不会批准安装，请分别确认。"):null,
+          source?lines("将发送这些源码文件",files,"没有可供审核的文件。"):null,
+          source?h("p",{className:"fb-muted"},"只在已有方案无法解决时，才把问题和这些文件交给 DeepSeek Harness 分析。它可以编写并隔离测试适配方案。启用前还会再问你。"):null,
+          tests.length?lines("验证情况",tests,""):null,
+          ready?h("p",null,"仅适用于这次审核的版本。你随时可以撤销。"):null,
+          h("div",{className:"fb-actions"},
+            source&&files.length?h("button",{type:"button",className:"fb-btn",disabled,
+              onClick:()=>run("plugin-feedback-source",item)},"同意发送源码并分析"):null,
+            ready?h("button",{type:"button",className:"fb-btn fb-primary",disabled,
+              onClick:()=>run("plugin-feedback-apply",item)},"批准并启用此方案"):null,
+            h("button",{type:"button",className:"fb-btn",disabled,
+              onClick:()=>run("plugin-feedback-dismiss",item)},
+              enabled?"撤销此适配":source?"不发送源码":ready?"拒绝此方案":"关闭反馈结果")));
+      }
+      function feedbackForm() {
+        if (!targets.length) return null;
+        const disabled=busy||operating;
+        const selected=targets.find(item=>issueKey(item)===targetKey);
+        const stale=!!targetKey&&!selected;
+        const pending=["active","proposal","source"].includes(selected?.feedback?.status);
+        return h("section",{className:"fb-review"},
+          h("button",{type:"button",className:"fb-btn","aria-expanded":editing,
+            onClick:()=>setEditing(!editing)},editing?"收起问题反馈":"反馈插件问题"),
+          editing?h("div",{className:"fb-review-block"},
+            label("问题来自哪个插件",pick([
+              ["","不确定，请先帮我定位"],
+              ...(stale?[[targetKey,"插件版本已变更，请重新选择"]]:[]),
+              ...targets.map(item=>[issueKey(item),pluginTitle(item)])
+            ],targetKey,setTargetKey,{disabled})),
+            label("遇到了什么问题",h("textarea",{value:problem,disabled,maxLength:800,
+              placeholder:"说说你做了什么、期待什么、实际发生了什么。请勿粘贴密钥或私人聊天。",
+              onChange:e=>setProblem(e.target.value)})),
+            h("p",{className:"fb-muted"},targetKey?"只检查所选插件。":"先从市场插件列表中定位可能的原因。",
+              "将向 DeepSeek Harness 发送你填写的问题和插件公开说明、功能及指令信息。此次不发送源码，也不会改变插件。"),
+            pending?h("p",null,"请先处理下方已有申请或撤销已启用的适配。"):null,
+            h("button",{type:"button",className:"fb-btn fb-primary",
+              disabled:disabled||stale||pending||!problem.trim(),
+              onClick:()=>run("plugin-feedback",selected)},"提交问题并排查")):null);
       }
       function dialogPanel(item,allow) {
         if (item.status!=="installed"||item.link_dialog_available!==true) return null;
@@ -579,11 +658,13 @@ window.__ModuleLoader__.load({
       const states={pending:"待审核",approved:"已批准，请刷新查看安装结果",installed:"已安装"};
       return h(Card,{title:"市场插件审核",hint:"已有方案带来的用法变化会直接提醒。需要编写新方案时，先由你确认。",
         action:h("button",{type:"button",className:"fb-btn",disabled:busy,onClick:()=>run()},"刷新审核列表")},
-        busy?h("p",{className:"fb-note",role:"status"},["plugin-adapt","plugin-draft-allow","plugin-dialog-on"].includes(active)?"正在按你批准的范围编写并检查方案，请稍候。":active==="plugin-analyze"?
+        busy?h("p",{className:"fb-note",role:"status"},active.startsWith("plugin-feedback")?"正在处理插件反馈，可能需要几分钟。":["plugin-adapt","plugin-draft-allow","plugin-dialog-on"].includes(active)?"正在按你批准的范围编写并检查方案，请稍候。":active==="plugin-analyze"?
           "DeepSeek Harness 正在分析，请等待约 90 秒。":active==="plugin-reviews"?"正在读取审核列表…":"正在提交并核对审核结果…"):null,
         receipt?h("p",{className:"fb-note",role:"status"},receipt):null,
         error?h("p",{className:"fb-note",role:"alert"},display(error)):null,
         reviews?.length===0?h("p",{className:"fb-muted"},"暂无需要审核的插件。"):null,
+        feedbackForm(),
+        ...(reviews||[]).map(feedbackPanel),
         ...(reviews||[]).map(item=>dialogPanel(item,!busy&&!operating)),
         ...(reviews||[]).map(item=>{
           const {plugin,sha256,status,can_revoke,requires_alias_verification:aliases}=item;

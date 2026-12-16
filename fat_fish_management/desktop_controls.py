@@ -235,7 +235,7 @@ def _refresh_login(instance):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("plugin-dialog-on", "plugin-dialog-off", "plugin-tools-on", "plugin-tools-global", "plugin-tools-off", "plugin-reviews", "plugin-adapt", "plugin-draft-allow", "plugin-draft-deny", "plugin-analyze", "plugin-approve", "plugin-revoke", "mode-daily", "mode-developer", "start", "restart", "stop", "astrbot", "snowluma", "snowluma-credential", "snowluma-start", "health"))
+    parser.add_argument("action", choices=("plugin-feedback", "plugin-feedback-source", "plugin-feedback-apply", "plugin-feedback-dismiss", "plugin-dialog-on", "plugin-dialog-off", "plugin-tools-on", "plugin-tools-global", "plugin-tools-off", "plugin-reviews", "plugin-adapt", "plugin-draft-allow", "plugin-draft-deny", "plugin-analyze", "plugin-approve", "plugin-revoke", "mode-daily", "mode-developer", "start", "restart", "stop", "astrbot", "snowluma", "snowluma-credential", "snowluma-start", "health"))
     parser.add_argument("--instance", required=True, type=Path)
     parser.add_argument("--snowluma-port", type=int, default=5099)
     parser.add_argument("--snowluma-root", type=Path)
@@ -259,10 +259,17 @@ def main():
     if args.action.startswith("plugin-"):
         from fat_fish_management.plugin_review import action
         try:
-            payload = action(instance, args.action, args.plugin, args.sha256, args.alias_verified, args.tool_sha256, source_id=args.source_id)
+            if args.action == "plugin-feedback":
+                from fat_fish_management.plugin_feedback import submit
+                problem = json.loads(sys.stdin.buffer.read(8193).decode("utf-8"))["problem"]
+                payload = submit(instance, args.plugin or "", args.sha256 or "", problem)
+            else:
+                payload = action(instance, args.action, args.plugin, args.sha256, args.alias_verified, args.tool_sha256, source_id=args.source_id)
         except Exception:
             payload = {"ok": False, "message": "复核未完成，请检查运行状态、版本摘要和核验记录。"
                        if args.action != "plugin-analyze" else "DeepSeek Harness 分析未完成，请检查模型服务和当前提案。"}
+            if args.action.startswith("plugin-feedback"):
+                payload["message"] = "本次排查未完成。请检查问题中是否包含敏感信息、插件是否更新或模型是否可用。没有启用新方案。"
             if args.action == "plugin-dialog-on":
                 payload["message"] = "未能生成或验证分流规则。请检查 DeepSeek Harness 连接并刷新插件列表后重试。"
         print(json.dumps(payload))
