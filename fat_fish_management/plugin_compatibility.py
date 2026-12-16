@@ -116,6 +116,59 @@ def _local_tool_lists(tree):
                     yield call
 
 
+def _lifecycle_tasks(tree):
+    """Recognize a single stored task with a matching unconditional cleanup path.
+
+    Only the create_task call is accounted for here. Scan the coroutine and
+    all other calls as usual, including new tasks spawned by the coroutine.
+    """
+    def methods(cls, name):
+        return [n for n in cls.body if isinstance(n, (ast.AsyncFunctionDef, ast.FunctionDef))
+                and n.name == name]
+
+    def cancels(stmt, field):
+        if isinstance(stmt, ast.If) and ast.unparse(stmt.test) == field and stmt.body:
+            stmt = stmt.body[0]
+        return (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)
+                and ast.unparse(stmt.value) == field + ".cancel()")
+
+    for cls in tree.body:
+        if not isinstance(cls, ast.ClassDef):
+            continue
+        init, stop = methods(cls, "initialize"), methods(cls, "terminate")
+        if any(len(m) != 1 or not isinstance(m[0], ast.AsyncFunctionDef)
+               or m[0].decorator_list for m in (init, stop)):
+            continue
+        body = stop[0].body
+        if ast.get_docstring(stop[0]) is not None:
+            body = body[1:]
+        if not body:
+            continue
+        for stmt in init[0].body:
+            if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], ast.Attribute)
+                    and ast.unparse(stmt.targets[0].value) == "self"):
+                continue
+            field = ast.unparse(stmt.targets[0])
+            call = stmt.value
+            if not (isinstance(call, ast.Call) and ast.unparse(call.func) == "asyncio.create_task"
+                    and len(call.args) == 1 and not call.keywords and cancels(body[0], field)):
+                continue
+            coro = call.args[0]
+            if not (isinstance(coro, ast.Call) and isinstance(coro.func, ast.Attribute)
+                    and ast.unparse(coro.func.value) == "self" and not coro.args and not coro.keywords):
+                continue
+            target = methods(cls, coro.func.attr)
+            if len(target) != 1 or not isinstance(target[0], ast.AsyncFunctionDef) or target[0].decorator_list:
+                continue
+            if any(isinstance(node, ast.Attribute) and not isinstance(node.ctx, ast.Load)
+                   and node is not stmt.targets[0] and ast.unparse(node) == field
+                   for member in cls.body for node in ast.walk(member)
+                   if not (isinstance(member, ast.FunctionDef) and member.name == "__init__")):
+                continue
+            yield call
+
+
 def _joined_tasks(tree):
     """An immediately awaited call cannot outlive the handler as detached work."""
     for node in ast.walk(tree):
@@ -345,7 +398,7 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
                     and re.split(r"[\\/]", program.value)[-1].lower() in {"taskkill", "taskkill.exe", "kill", "pkill"}):
                 if (call.lineno, call.col_offset) not in covered:
                     raise BlockedOperation(file, call.lineno, operation="process_control")
-        joined = set(_joined_tasks(tree))
+        joined = set(_joined_tasks(tree)) | set(_lifecycle_tasks(tree))
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):
                 symbol = ast.unparse(node.func)

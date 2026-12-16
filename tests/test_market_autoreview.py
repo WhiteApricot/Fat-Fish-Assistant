@@ -89,3 +89,24 @@ class AutoReview(unittest.IsolatedAsyncioTestCase):
                 await self.f.install()
         item, = plugin_review.reviews(self.f.root)
         self.assertIn("persona_write", item["issues"][0])
+
+    async def test_stored_task_cancelled_at_shutdown_is_local(self):
+        source = """
+class Extension:
+    async def initialize(self):
+        self.job = asyncio.create_task(self.refresh())
+    async def refresh(self):
+        await self.persist()
+    async def terminate(self):
+        if self.job:
+            self.job.cancel()
+"""
+        with patch.object(plugin_review, "analyze_decision") as analyze:
+            self.f.code.write_text(source)
+            await self.f.install()
+            analyze.assert_not_awaited()
+        for replacement in ("self.other.cancel()", "return", "self.job = None"):
+            self.f.code.write_text(source.replace("self.job.cancel()", replacement))
+            self.assertEqual(market.inspect_package(self.f.package)["review"][0]["capability"], "create_task")
+        self.f.code.write_text(source.replace("self.persist()", "self.context.send_message(target, message)"))
+        self.assertEqual(market.inspect_package(self.f.package)["review"][0]["capability"], "send_message")
