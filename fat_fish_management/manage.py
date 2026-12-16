@@ -185,6 +185,12 @@ def _activate_locked(instance,release,fail=False,crash=False, *, convert_memory=
         raise ValueError('Convert the stopped instance memory settings before activating this release')
     journal=instance/'private/upgrade-journal.json'
     if journal.exists():raise ValueError('Interrupted upgrade requires recovery')
+    if Path(previous["release"]).resolve() != release.resolve():
+        from fat_fish_management.plugin_review import required_reviews
+        missing = required_reviews(instance, release)
+        if missing:
+            raise ValueError("目标发行版本尚未复核以下市场插件，请完成复核或停机隔离后再升级。"
+                             + "、".join(missing))
     suffix=secrets.token_hex(6)
     stage=instance/('.plugin-stage-'+suffix)
     previous_plugins=instance/('.plugin-rollback-'+suffix)

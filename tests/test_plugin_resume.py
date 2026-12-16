@@ -62,6 +62,15 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(market.inventory(self.root))
         self.assertIsNone(self.manager.plugin)
 
+    async def test_same_installed_digest_can_resume_after_new_review(self):
+        import json
+        market.save(self.root, {"demo": self.row})
+        request = json.loads(self.queue().read_bytes())
+        self.assertEqual(resume._verify(self.root, request)[1], self.proposal)
+        market.save(self.root, {})
+        with self.assertRaises(ValueError):
+            resume._verify(self.root, request)
+
     async def test_revoked_before_consume(self):
         request = self.queue()
         market.plugin_overlay.approval_path(self.root, self.row).unlink()

@@ -75,7 +75,7 @@ def _verify(instance, request):
     plugin_overlay.require_review(instance, plugin_review._as_row(proposal))
     package, source = _cache(instance, proposal)
     current = inventory(instance).get(request["name"], {}).get("sha256")
-    if (source != request["source"] or request["previous"] != current or current == request["digest"]
+    if (source != request["source"] or request["previous"] != current
             or request["expires"] < time.time() or not (proposal["review"] or proposal["aliases"])):
         raise ValueError("续装请求已失效")
     return package, proposal

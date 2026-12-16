@@ -115,7 +115,9 @@ def complete(instance, change):
     else:
         records.pop(name, None)
     from fat_fish_management.plugin_review import clear_tools
-    clear_tools(instance, name)
+    if (not change["candidate"] or not change.get("previous")
+            or change["candidate"]["sha256"] != change["previous"]["sha256"]):
+        clear_tools(instance, name)
     save(instance, records)
     (instance / "private/plugin-journal.json").unlink()
 

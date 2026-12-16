@@ -129,6 +129,24 @@ def clear_tools(instance, name):
         atomic_json(_tools_file(instance), grants)
 
 
+def required_reviews(instance, release):
+    """Check target approvals without changing the running release or its receipts."""
+    target = hashlib.sha256((release / "payload-manifest.json").read_bytes()).hexdigest()
+    missing = []
+    for name, row in inventory(instance).items():
+        if not (row.get("review") or row.get("aliases")):
+            continue
+        proposal = {**overlay.draft(instance, row), "release": target}
+        path = overlay.approval_path(instance, row)
+        try:
+            if not path.is_symlink() and json.loads(path.read_bytes()) == proposal:
+                continue
+        except (OSError, ValueError, RecursionError):
+            pass
+        missing.append(name)
+    return sorted(missing)
+
+
 def reviews(instance):
     result = []
     records = inventory(instance)
@@ -144,7 +162,7 @@ def reviews(instance):
             if data["proposal"] != p or path != _path(instance, name):
                 continue
             if records.get(name, {}).get("sha256") == p["sha256"]:
-                analyses[name] = data["analysis"]
+                analyses[name] = data
                 continue
             try:
                 overlay.require_review(instance, _as_row(p))
@@ -160,7 +178,20 @@ def reviews(instance):
         except (OSError, TypeError, KeyError, ValueError):
             continue
     for name, row in records.items():
-        item = _record(overlay.draft(instance, row), "installed", analyses.get(name, ""))
+        proposal = overlay.draft(instance, row)
+        try:
+            overlay.require_review(instance, row)
+        except (OSError, ValueError, RecursionError):
+            data = analyses.get(name, {})
+            fresh = data.get("proposal") == proposal and verified_plan(data)
+            note = (data["analysis"] if fresh else "插件文件仍在，但当前版本缺少有效批准。请从市场重新发起安装并复核。")
+            item = _record(proposal, "pending", note)
+            item.update(can_analyze=fresh, can_approve=fresh, can_revoke=True)
+            if fresh and automatic_names(data):
+                item["requires_alias_verification"] = False
+            result.append(item)
+            continue
+        item = _record(proposal, "installed", analyses.get(name, {}).get("analysis", ""))
         item.update(tools=row.get("tools", []), owner_tools=granted.get(name) == row["sha256"])
         result.append(item)
     return result

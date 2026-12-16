@@ -109,3 +109,32 @@ class DesktopReview(unittest.TestCase):
         (self.root / "private/RUNNING").write_text("1")
         with patch("fat_fish_management.manage.process", return_value=None), self.assertRaises(ValueError):
             review.action(self.root, "plugin-revoke", "demo", old["sha256"])
+
+
+    def test_upgrade_checks_target_before_switch_and_reports_missing_review(self):
+        from fat_fish_management import manage
+        row = self.request()
+        review.action(self.root, "plugin-approve", "demo", row["sha256"])
+        market.save(self.root, {"demo": row})
+        target = self.root / "target"
+        target.mkdir()
+        (target / "payload-manifest.json").write_text("[1]")
+        (target / "release.json").write_text('{"schema":1}')
+        self.assertEqual(review.required_reviews(self.root, self.root / "release"), [])
+        self.assertEqual(review.required_reviews(self.root, target), ["demo"])
+        before = (self.root / "instance.json").read_bytes()
+        with patch.object(manage, "verify_release"), patch.object(manage, "release_uses_living_memory", return_value=False):
+            with self.assertRaisesRegex(ValueError, "demo"):
+                manage.activate(self.root, target)
+        self.assertEqual(before, (self.root / "instance.json").read_bytes())
+        self.assertFalse((self.root / "private/upgrade-journal.json").exists())
+        (self.root / "release/payload-manifest.json").write_text("[1]")
+        item, = review.reviews(self.root)
+        self.assertEqual(item["status"], "pending")
+        self.assertFalse(item["can_approve"])
+        self.assertFalse(item["can_analyze"])
+        self.assertTrue(item["can_revoke"])
+        review.remember(self.root, row)
+        item, = review.reviews(self.root)
+        self.assertTrue(item["can_approve"])
+        self.assertEqual(item["status"], "pending")

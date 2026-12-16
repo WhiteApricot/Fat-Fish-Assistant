@@ -34,7 +34,7 @@ def is_current(event):
     return bool(bound and bound[0] is event and bound[1] is event.get_extra("_ffa_platform_authorize"))
 
 
-def load_grants(path, room, owner_private=False):
+def load_grants(path, room, owner_private=False, *, admission=None, command_text=""):
     if room.provider.platform not in {"qq", "lark"}:
         return {}
     try:
@@ -66,12 +66,20 @@ def load_grants(path, room, owner_private=False):
     required = {"platform": room.provider.platform, "instance": room.provider.instance,
                 "bot": room.bot, "kind": room.kind.value, "peer": room.peer, "thread": room.thread}
     result = {}
+    # Only expose the native identity query on this exact command turn.
+    if (admission is not None and command_text.strip() == "/sid"
+            and "builtin_commands" not in plugins):
+        result["builtin_commands"] = {**required, "commands": ["sid"]}
     for name, receipt in market.items():
         digest = receipt.get("sha256") if isinstance(receipt, dict) else None
         if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
             return {}
         if name not in plugins and name not in BASELINE and name and name != "*":
             result[name] = {**required, "commands": True, "plugin_sha256": digest}
+            # The role describes this authenticated sender, never the plugin itself.
+            # Explicit per-room records below keep their original restrictions.
+            if admission is not None and PermissionService.is_global_admin(admission):
+                result[name]["admin"] = True
             if tool_grants.get(name) == digest and isinstance(receipt.get("tools"), list):
                 result[name]["tools"] = receipt["tools"]
     for name, rows in plugins.items():
@@ -144,7 +152,13 @@ def filter_matches(event, plugin, matcher, config):
 
 def prefer_specific_commands(event, handlers, stars, command_type):
     """Within a plugin a multiword command takes precedence over its parent."""
-    if not event.get_extra("_ffa_native_command_fallback"):
+    fallback = event.get_extra("_ffa_native_command_fallback")
+    if event.get_extra("_ffa_platform_admission") is not None:
+        # A renamed admin command must not inherit the identity query's exception.
+        handlers = [h for h in handlers if stars[h.handler_module_path].name != "builtin_commands"
+                    or (fallback and h.handler_module_path == "astrbot.builtin_stars.builtin_commands.main"
+                        and h.handler_name == "sid" and event.message_str.strip().removeprefix("/") == "sid")]
+    if not fallback:
         return handlers
     text = " ".join(event.message_str.strip().split())
     selected = []

@@ -102,6 +102,17 @@ class Market(unittest.IsolatedAsyncioTestCase):
     async def install(self):
         return await simulate_native(self.manager, staged=self.package)
 
+    async def test_same_package_keeps_owner_tools_until_content_changes(self):
+        from fat_fish_management import plugin_review
+        await self.install()
+        digest = market.inventory(self.root)["demo"]["sha256"]
+        market.atomic_json(plugin_review._tools_file(self.root), {"demo": digest})
+        await self.install()
+        self.assertEqual(plugin_review._granted(self.root), {"demo": digest})
+        self.code.write_text("version = 2")
+        await self.install()
+        self.assertEqual(plugin_review._granted(self.root), {})
+
     async def test_update_restart_uninstall_reinstall(self):
         await self.install()
         self.manager.config.write_text("user")

@@ -2878,7 +2878,8 @@ class PlatformGateway:
 
         # Bind the scope once, never the permissions. Every check must see revocations.
         def current_grants():
-            return load_grants(grant_path, message.conversation, owner_private=private_owner)
+            return load_grants(grant_path, message.conversation, owner_private=private_owner,
+                               admission=admission, command_text=message.text)
 
         original_grants = await asyncio.to_thread(current_grants)
         active = await active_plugins(self.context, event, original_grants)

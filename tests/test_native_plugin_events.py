@@ -67,6 +67,45 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
         self.rows.clear()
         self.assertFalse(command_allowed(self.event, "example"))
 
+    def test_market_inherits_only_verified_global_roles(self):
+        with TemporaryDirectory() as d:
+            path = Path(d) / "grants.json"
+            digest = "a" * 64
+            path.with_name("plugin-inventory.json").write_text(json.dumps(
+                {"schema": 1, "plugins": {"example": {"sha256": digest}}}))
+            for role in (Role.OWNER, Role.ADMIN, Role.MEMBER, Role.VISITOR):
+                admission = replace(self.admission, role=role, room_moderator=True)
+                self.data["_ffa_platform_admission"] = admission
+                self.rows = load_grants(path, self.room, admission=admission)
+                checker = Mock()
+                checker.filter.side_effect = lambda event, _: event.role == "admin"
+                self.assertEqual(filter_matches(self.event, "example", checker, {}),
+                                 role in (Role.OWNER, Role.ADMIN))
+                self.assertEqual(self.event.role, "member")
+                self.assertNotIn("tools", self.rows["example"])
+            path.write_text(json.dumps({"plugins": {"example": [
+                dict(self.scope, admin=False, commands=True, plugin_sha256=digest)]}}))
+            self.assertFalse(load_grants(path, self.room, admission=self.admission)["example"]["admin"])
+
+    def test_sid_only_exposes_original_builtin(self):
+        from fat_fish.permissions.native_plugins import prefer_specific_commands
+        with TemporaryDirectory() as d:
+            path = Path(d) / "grants.json"
+            for text in ("sid", "/sid extra", "/admin", "/help"):
+                self.assertNotIn("builtin_commands", load_grants(
+                    path, self.room, admission=self.admission, command_text=text))
+            self.rows = load_grants(path, self.room, admission=self.admission, command_text="/sid")
+            self.data.update(_ffa_reply_is_command=True, _ffa_native_command_fallback=True)
+            self.event.message_str = "sid"
+            self.assertTrue(command_allowed(self.event, "builtin_commands"))
+            module = "astrbot.builtin_stars.builtin_commands.main"
+            handlers = [SimpleNamespace(handler_module_path=module, handler_name=name, event_filters=[])
+                        for name in ("sid", "admin")]
+            stars = {module: SimpleNamespace(name="builtin_commands")}
+            self.assertEqual(prefer_specific_commands(self.event, handlers, stars, Mock), handlers[:1])
+            self.data["_ffa_native_command_fallback"] = False
+            self.assertFalse(prefer_specific_commands(self.event, handlers, stars, Mock))
+
     async def test_admin_role_is_per_handler_and_does_not_leak_across_yield(self):
         checker = Mock()
         checker.filter.side_effect = lambda event, _: event.role == "admin"
@@ -186,6 +225,19 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(self.data.pop("_ffa_native_command_missing"))
             self.assertNotIn("activated_handlers", self.data)
             event.stop_event.reset_mock()
+            star_handlers_registry.get_handlers_by_event_type.return_value = [handler]
+            built = "astrbot.builtin_stars.builtin_commands.main"
+            star_map[built] = SimpleNamespace(name="builtin_commands")
+            self.rows["builtin_commands"] = {"commands": ["sid"]}
+            sid = CommandFilter("sid")
+            sid.handler_params = {}
+            info = SimpleNamespace(handler_module_path=built, handler_name="sid",
+                                   handler_full_name=built+".sid", event_filters=[sid])
+            star_handlers_registry.get_handlers_by_event_type.return_value = [info]
+            event.message_str = "/sid"
+            await stage.process(event)
+            self.assertEqual(self.data.pop("activated_handlers"), [info])
+            self.rows.pop("builtin_commands")
             star_handlers_registry.get_handlers_by_event_type.return_value = [handler]
             self.data.pop("_ffa_native_command_fallback")
             event.message_str = "/probe"
