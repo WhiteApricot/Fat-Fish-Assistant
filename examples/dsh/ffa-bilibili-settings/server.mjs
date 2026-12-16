@@ -220,7 +220,7 @@ export function healthView(probe, snapshot) {
   ]};
 }
 
-const pluginActions = new Set(["plugin-reviews", "plugin-analyze", "plugin-approve", "plugin-revoke", "plugin-tools-on", "plugin-tools-global", "plugin-tools-off"]);
+const pluginActions = new Set(["plugin-reviews", "plugin-adapt", "plugin-draft-allow", "plugin-draft-deny", "plugin-analyze", "plugin-approve", "plugin-revoke", "plugin-tools-on", "plugin-tools-global", "plugin-tools-off"]);
 const reviewsInProgress = new Set();
 
 function reviewTarget(name, digest) {
@@ -243,13 +243,15 @@ function publicReview(item) {
       || (item.tool_scope !== undefined && !["off","owner","global"].includes(item.tool_scope))
       || (item.review_level !== undefined && !["notice","confirm","blocked"].includes(item.review_level))
       || typeof item.can_analyze !== "boolean"
+      || (item.source_id!==undefined&&!reviewTarget(item.plugin,item.source_id))
+      || (item.draft_only!==undefined&&typeof item.draft_only!=="boolean")
       || typeof item.requires_alias_verification !== "boolean"
       || typeof item.can_approve !== "boolean" || typeof item.can_revoke !== "boolean") {
     throw new Error("Invalid plugin review");
   }
   const {plugin, sha256, status, issues, analysis, permissions, adaptations, can_approve, can_revoke, can_analyze, requires_alias_verification} = item;
   return {plugin, sha256, status, issues, analysis, permissions, adaptations, can_approve, can_revoke, can_analyze, requires_alias_verification,
-    display_name:item.display_name, author:item.author, capabilities:item.capabilities, suggestion:item.suggestion, warnings:item.warnings,
+    source_id:item.source_id, draft_only:item.draft_only, display_name:item.display_name, author:item.author, capabilities:item.capabilities, suggestion:item.suggestion, warnings:item.warnings,
     review_level:item.review_level, tool_scope:item.tool_scope, tool_sha256:item.tool_sha256,
     tools:item.tools ?? [], owner_tools:item.owner_tools ?? false};
 }
@@ -259,9 +261,10 @@ async function pluginAction(dir, body, res) {
   const {action, values} = body;
   const listing = action === "plugin-reviews";
   const verified = action === "plugin-approve" && values[2] === "alias-verified";
-  const catalog = (action==="plugin-tools-on" || action==="plugin-tools-global")
+  const sourceAction=["plugin-adapt","plugin-draft-allow","plugin-draft-deny"].includes(action);
+  const catalog = (sourceAction || action==="plugin-tools-on" || action==="plugin-tools-global")
     && reviewTarget(values[0], values[2]);
-  if (!pluginActions.has(action) || (listing ? values.length !== 0
+  if ((sourceAction&&!catalog)||!pluginActions.has(action) || (listing ? values.length !== 0
       : values.length !== (verified || catalog ? 3 : 2) || !reviewTarget(values[0], values[1]))) {
     return respond(res, 400, {ok:false, error:"插件标识、操作或包摘要无效，请刷新审核列表。"});
   }
@@ -274,10 +277,10 @@ async function pluginAction(dir, body, res) {
     const {python, argv} = await hostCommand(dir, action);
     if (!listing) argv.push("--plugin", values[0], "--sha256", values[1]);
     if (verified) argv.push("--alias-verified");
-    if (catalog) argv.push("--tool-sha256", values[2]);
+    if (catalog) argv.push(sourceAction?"--source-id":"--tool-sha256", values[2]);
     const {error, stdout} = await new Promise(resolve =>
       execFile(python, ["-X", "utf8", ...argv],
-        {windowsHide:true, timeout:action === "plugin-analyze" ? 110000 : 30000, maxBuffer:2 * 1024 * 1024},
+        {windowsHide:true, timeout:sourceAction?200000:action === "plugin-analyze" ? 110000 : 30000, maxBuffer:2 * 1024 * 1024},
         (error, stdout) => resolve({error, stdout})));
     const result = JSON.parse(stdout);
     if (result?.ok === false && typeof result.message === "string" && result.message) {

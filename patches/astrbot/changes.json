@@ -634,7 +634,7 @@
   {
     "path": "astrbot/dashboard/services/plugin_service.py",
     "before": "705f201812ce7d5bcb81ec1f53fbec55f27e7b61bf0cba2687f0e32a87ec5663",
-    "after": "b55a81144370974dd2ad2c57eb80dd0e4646c6e393696bb963028d29810912f6",
+    "after": "710f28fd9d4eb2337555e6b9d5f4b2b531432e04f5c434a6705429d7428d745f",
     "edits": [
       {
         "start": 183,
@@ -656,6 +656,60 @@
         "new": [
           "        # Modified by FFA: keep the desktop login bridge out of dashboard navigation.\n",
           "        pages = [] if plugin.name == \"fat_fish_core\" else await serialize_pages(plugin)\n"
+        ]
+      },
+      {
+        "start": 1793,
+        "end": 1794,
+        "old": [
+          "    async def update_plugin(self, data: object) -> tuple[None, str]:\n"
+        ],
+        "new": [
+          "    async def update_plugin(self, data: object) -> tuple[dict | None, str]:\n"
+        ]
+      },
+      {
+        "start": 1802,
+        "end": 1803,
+        "old": [
+          "        await self.plugin_manager.update_plugin(\n"
+        ],
+        "new": [
+          "        receipt = await self.plugin_manager.update_plugin(\n"
+        ]
+      },
+      {
+        "start": 1812,
+        "end": 1813,
+        "old": [
+          "        return None, \"更新成功。\"\n"
+        ],
+        "new": [
+          "        notice = receipt.get(\"ffa_notice\") if isinstance(receipt, dict) else None\n",
+          "        return ({\"ffa_notice\": notice} if notice else None), \"更新成功。\"\n"
+        ]
+      },
+      {
+        "start": 1833,
+        "end": 1834,
+        "old": [
+          "                    await self.plugin_manager.update_plugin(\n"
+        ],
+        "new": [
+          "                    receipt = await self.plugin_manager.update_plugin(\n"
+        ]
+      },
+      {
+        "start": 1843,
+        "end": 1844,
+        "old": [
+          "                    return {\"name\": name, \"status\": \"ok\", \"message\": \"更新成功\"}\n"
+        ],
+        "new": [
+          "                    result = {\"name\": name, \"status\": \"ok\", \"message\": \"更新成功\"}\n",
+          "                    if isinstance(receipt, dict) and receipt.get(\"ffa_notice\"):\n",
+          "                        result[\"ffa_notice\"] = receipt[\"ffa_notice\"]\n",
+          "                    return result\n"
         ]
       }
     ]

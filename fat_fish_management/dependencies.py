@@ -294,24 +294,39 @@ def patch_market_notice(dashboard):
     # Keep native success, refresh and readme handling. The notice also works
     # when upgrading from the earlier dashboard without success warnings.
     old_success = "ra({name:e.data.name,repo:e.data.repo||null}),await ct()},Vl="
-    new_success = old_success.replace("await ct()", 'await ct(),e.data.ffa_notice&&(Je.value=!1,N.title="已安装，请留意",N.show=!0,Se(3,e.data.ffa_notice,15000))')
-    edits.append((old_success, new_success))
-    # The previous sealed release may be reused as the dashboard source.
+    prior_success = old_success.replace("await ct()", 'await ct(),e.data.ffa_notice&&(Je.value=!1,N.title="已安装，请留意",N.show=!0,Se(3,e.data.ffa_notice,15000))')
+    new_success = prior_success.replace("ffa_notice,15000", "ffa_notice,-1")
+    base_edits = len(edits)
+    edits.extend([
+        (old_success, new_success),
+        ('ao={class:"text-h4 font-weight-bold"}',
+         'ao={class:"text-body-1",style:{"white-space":"pre-wrap","overflow-wrap":"anywhere","max-height":"42vh","overflow-y":"auto"}}'),
+        ('Object.assign(A,n.data),Se(1,n.data.message),setTimeout',
+         'Object.assign(A,n.data),n.data.data?.ffa_notice?(N.title="已更新，请留意",Se(3,n.data.data.ffa_notice,-1)):Se(1,n.data.message),setTimeout'),
+        ('if(L.length===0)Se(1,i("messages.updateAllSuccess"));else{',
+         'const notices=(v.data.data?.results||[]).filter(x=>x.status==="ok"&&x.ffa_notice)'
+         '.map(x=>x.name+"\\n"+x.ffa_notice).join("\\n\\n");'
+         'if(L.length===0)notices?(N.title="批量更新完成，请留意",Se(3,notices,-1)):Se(1,i("messages.updateAllSuccess"));else{'),
+        ('Se(2,`${q}\n${ne}`,-1)', 'Se(2,`${q}\n${ne}`+(notices?"\\n\\n已更新的插件还有以下变化\\n"+notices:""),-1)'),
+    ])
+    # Previous sealed releases are accepted only as complete, known variants.
     previous = updated.replace("肥鱼助手", "FFA ").replace("DeepSeek Harness", "DSH")
-    raw = source.replace(previous.encode(), updated.encode())
+    raw = source.replace(previous.encode(), updated.encode()).replace(prior_success.encode(), old_success.encode())
     for old, new in reversed(edits):
         raw = raw.replace(new.encode(), old.encode())
     if hashlib.sha256(raw).hexdigest() != "8638b7064938f92fe21f8b1d55166c79ec82a6dae9e26e4ce2c2208816cdb2ef":
         raise ValueError("Unrecognized AstrBot extension page")
     result = raw
-    for old, new in edits:
+    for index, (old, new) in enumerate(edits):
+        if index == base_edits:
+            prior = result
         if result.count(old.encode()) != 1:
             raise ValueError("Unexpected dashboard notice selector")
         result = result.replace(old.encode(), new.encode())
     if source == result:
         return
-    prior = result.replace(new_success.encode(), old_success.encode())
-    if source not in (raw, prior, prior.replace(updated.encode(), previous.encode())):
+    if source not in (raw, prior, prior.replace(updated.encode(), previous.encode()),
+                      prior.replace(old_success.encode(), prior_success.encode())):
         raise ValueError("Incomplete dashboard notice patch")
     asset.write_bytes(result)
 

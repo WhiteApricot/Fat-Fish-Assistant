@@ -72,6 +72,22 @@ class StorageTest(unittest.TestCase):
         output.write_bytes(b"unfinished")
         self.assertEqual(fingerprint(self.plugin), self.row["files"])
 
+    def test_old_dynamic_receipt_remains_scoped_after_upgrade(self):
+        from fat_fish_management.plugin_source_adapter import digest
+        source = PAINT.replace("'sample.png'", "f'old_{uid}.png'").replace(
+            "return temp", "img.save(os.path.join(os.path.dirname(self.source), 'new_{}.png'.format(uid)))")
+        (self.plugin / "paint.py").write_text(source)
+        files = fingerprint(self.plugin)
+        code = 'def matches(name): return name.startswith("old_") and name.endswith(".png")'
+        self.row.update(files=files, sha256=checksum(files), route_code=code,
+                        route_digest=digest(code), managed_storage={})
+        apply(self.root, self.plugin, self.row, self.main)
+        join = self.paint.os.path.join
+        self.assertEqual(Path(join(self.plugin, "old_1.png")), self.out / "old_1.png")
+        self.assertEqual(Path(join(self.plugin, "new_1.png")), self.plugin / "new_1.png")
+        with self.assertRaises(ValueError):
+            apply(self.root, self.plugin, {**self.row, "route_digest": "x"}, self.main)
+
     def test_reject_invalid_evidence(self):
         for source in (PAINT.replace("sample.png", "../escape.png"), PAINT.replace("sample.png", "font.py"),
                        PAINT.replace("sample.png", "template.jpg"), PAINT.replace("'sample.png'", "dynamic"),

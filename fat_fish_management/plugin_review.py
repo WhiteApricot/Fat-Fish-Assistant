@@ -9,13 +9,13 @@ from fat_fish_management import plugin_features as features, plugin_overlay as o
 from fat_fish_management.lifecycle_lock import exclusive
 from fat_fish_management.plugin_inventory import atomic_json, inventory, identifier
 
-ADJUSTMENTS = {"command_conflict": "command_alias", "stale_receipt": "respect_native_name",
+ADJUSTMENTS = {"source_data": "data_bindings", "command_conflict": "command_alias", "stale_receipt": "respect_native_name",
                "managed_storage": "data_directory", "managed_service": "service_guard"}
 
 
 def needs_consent(p):
     """Consent is for a behavior change, not a capability count or model opinion."""
-    return (p.get("adjustment") == "managed_service"
+    return (p.get("adjustment") in ("managed_service", "source_data")
             or bool(p.get("aliases") and not numbered(p)))
 
 
@@ -40,6 +40,9 @@ def automatic_names(data):
 
 def verified_plan(data):
     reason = data["proposal"].get("adjustment")
+    if reason == "source_data":
+        from fat_fish_management.plugin_data_plan import verified
+        return verified(data)
     plan = data.get("adapter_plan") or {}
     return not reason or (reason in ADJUSTMENTS and plan.get("decision") == "adapt"
                           and plan.get("patches") == [ADJUSTMENTS[reason]])
@@ -49,6 +52,8 @@ SERVICE_NOTICE = ("独立面板仅供本机使用。端口被占用时跳过面�
                   "如需使用独立面板，请设置空闲端口并重载插件。")
 
 CHECKS = {
+    "platform_adapter": "新增可选的消息平台类型，需要配置后才能使用",
+    "data_bindings": "使用记录会写进插件安装目录，重启时可能无法加载",
     "persona_write": "可能创建、更改或删除人格，请核对学习范围与自动应用设置",
     "service_guard": "独立面板可能关闭占用端口的应用，需要限制其启动行为",
     "data_directory": "插件会在安装目录生成临时图片",
@@ -76,13 +81,18 @@ def installation_notice(row, warnings=()):
     """Describe confirmed changes first. Never include model prose or file paths."""
     notes = [f"/{old} 仍按原来的方式使用，新插件的同名指令改为 /{new}。"
              for old, new in sorted(row["aliases"].items())]
-    if row.get("route_digest"):
-        notes.append("DeepSeek Harness 已根据插件的图片保存代码编写并验证文件名识别规则，原插件文件保持不变。")
+    if row.get("data_bindings"):
+        notes.append("已按你批准的方案把插件生成的文件改存到该插件的数据目录，原安装包保持不变。")
+    if row.get("route_digest") and not row.get("route_local"):
+        notes.append("DeepSeek Harness 已为这个版本生成临时图片保存规则。")
     notes.extend(warnings[:2])
     if len(warnings) > 2:
         notes.append(f"另有 {len(warnings)-2} 项提醒，请在 DeepSeek Harness 的市场插件审核中查看。")
     keys = {entry["capability"] for entry in row["review"]}
+    if row.get("data_bindings"):
+        keys.discard("data_bindings")
     impacts = (
+        ({"platform_adapter"}, "新增可选消息平台，安装不会自动连接。请在配置前核对账号、消息范围和平台权限。"),
         ({"data_directory"}, "临时图片改存到插件自己的数据目录。"),
         ({"respect_native_name"}, "保留你在 AstrBot 中设置的指令名称。"),
         ({"service_guard"}, SERVICE_NOTICE),
@@ -108,7 +118,7 @@ def installation_notice(row, warnings=()):
         keys.discard("add_llm_tools")
     if keys:
         notes.append("还检测到其他操作，请在市场插件审核中查看详情。")
-    return "".join(notes)
+    return "\n".join(notes)
 
 
 def _path(instance, name):
@@ -145,7 +155,11 @@ def _record(p, status, analysis="", suggestion=""):
     issues = [f"{CHECKS.get(k, '依赖包敏感调用' if k.startswith('dependency_') else '额外调用')} ({k} × {n})" for k, n in sorted(checks.items())]
     changes = [f"{a} → {b}" for a, b in sorted(p["aliases"].items())]
     if p.get("route_digest"):
-        changes.append("DeepSeek Harness 已为这个版本编写图片保存规则，更新插件时将重新检查。")
+        changes.append("临时图片保存在插件数据目录，更新时重新核对文件名。")
+    if p.get("data_bindings"):
+        changes.append("插件会把使用记录写进安装目录，重启后可能加载失败。将这些记录改存到插件自己的数据目录，原插件源码不变。")
+        if status == "pending":
+            changes.append("批准后会把 main.py 中相关的文件路径声明交给 DeepSeek Harness 使用模型编写适配代码。不会发送聊天、配置或记录内容。读写测试通过后自动安装，失败则继续暂停。")
     if p.get("adjustment") == "managed_storage":
         changes.append("生成的临时图片将保存在这个插件自己的数据目录中。指令和图片内容不变。")
     elif p.get("adjustment") == "stale_receipt":
@@ -274,7 +288,11 @@ def reviews(instance):
             item = _record(p, status, data["analysis"], data.get("suggestion"))
             if automatic_names(data):
                 item["requires_alias_verification"] = False
-            if not verified_plan(data):
+            if p.get("data_bindings") and status == "pending":
+                from fat_fish_management.plugin_data_plan import identity
+                item.update(source_id=identity(p), can_analyze=False, can_revoke=True,
+                            requires_alias_verification=False)
+            elif not verified_plan(data):
                 item.update(can_approve=False, review_level="blocked", analysis="尚未取得兼容方案，请在市场重新发起安装。")
             result.append(item)
         except (OSError, TypeError, KeyError, ValueError):
@@ -291,6 +309,10 @@ def reviews(instance):
             item.update(can_analyze=fresh, can_approve=fresh, can_revoke=True)
             if not fresh:
                 item["review_level"] = "blocked"
+            if data.get("proposal") == proposal and proposal.get("data_bindings"):
+                from fat_fish_management.plugin_data_plan import identity
+                item.update(source_id=identity(proposal), can_analyze=False, can_approve=True,
+                            review_level="confirm", can_revoke=False, requires_alias_verification=False)
             if fresh and automatic_names(data):
                 item["requires_alias_verification"] = False
             result.append(item)
@@ -308,6 +330,8 @@ def reviews(instance):
     from fat_fish_management.plugin_labels import enrich_labels
     enrich_labels(instance, records, result)
     _enrich(instance, records, result, pending)
+    from fat_fish_management.plugin_adapter_draft import requests
+    result.extend(requests(instance))
     return result
 
 
@@ -414,13 +438,19 @@ async def advise(instance, p):
     return (await analyze_decision(instance, p))["summary"]
 
 
-def action(instance, command, name, digest, alias_verified=False, tool_sha256=None):
+def action(instance, command, name, digest, alias_verified=False, tool_sha256=None, *, source_id=None):
     from fat_fish_management import plugin_transaction
     if command == "plugin-reviews":
         return {"reviews": reviews(instance)}
     identifier(name)
     if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
         raise ValueError("缺少有效的插件摘要")
+    if command in {"plugin-draft-allow", "plugin-draft-deny"}:
+        from fat_fish_management.plugin_adapter_draft import decide
+        return decide(instance, name, digest, source_id, command == "plugin-draft-allow")
+    if command == "plugin-adapt":
+        from fat_fish_management.plugin_data_plan import authorize
+        return authorize(instance, name, digest, source_id)
     if command in {"plugin-tools-on", "plugin-tools-global", "plugin-tools-off"}:
         with exclusive(instance, ".plugin-lock"):
             row = inventory(instance).get(name)
@@ -489,6 +519,8 @@ def action(instance, command, name, digest, alias_verified=False, tool_sha256=No
             return {"ok": True, "message": "分析完成，未更改任何插件或权限。"}
         if command != "plugin-approve":
             raise ValueError("操作无效")
+        if p.get("data_bindings"):
+            raise ValueError("需要在 DeepSeek Harness 中单独批准源码适配")
         if not verified_plan(data):
             raise ValueError("请在市场重新发起安装，先完成适配方案检查")
         evidence = None

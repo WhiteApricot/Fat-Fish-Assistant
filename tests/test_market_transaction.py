@@ -123,9 +123,10 @@ def render(uid):
         with patch("fat_fish.external_platform.dsh_launcher.configured_dsh", return_value=fake):
             await self.install()
             await self.install()
-            fake._complete.assert_awaited_once()
+            fake._complete.assert_not_awaited()
         row = inventory(self.root)["demo"]
-        self.assertEqual(row["route_code"], code)
+        from fat_fish_management.plugin_source_adapter import compile_route
+        compile_route(row["route_code"], [("report_", ".png")])
         target = self.manager.plugin_store_path / "demo"
         module = ModuleType("data.plugins.demo.main")
         module.__file__ = str(target / "main.py")

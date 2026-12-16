@@ -1,3 +1,4 @@
+import ast
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 from fat_fish_management.plugin_adapter_draft import write_draft
 from fat_fish_management.plugin_inventory import checksum, fingerprint
 from fat_fish_management.plugin_overlay import UnavailablePlan
-from fat_fish_management.plugin_source_adapter import compile_route, prepare
+from fat_fish_management.plugin_source_adapter import compile_route, digest, evidence, prepare
 
 
 class SourceAdapter(unittest.IsolatedAsyncioTestCase):
@@ -58,14 +59,36 @@ class SourceAdapter(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await self.draft(["main.py"])
 
-    async def test_unavailable_or_unsafe_is_not_an_approval(self):
+    async def test_local_rules_are_deterministic(self):
         files = fingerprint(self.package)
-        row = dict(files=files, sha256=checksum(files), pending_patterns={"main.py": [("pic_", ".png")]})
-        for reply in ("def matches(name): return True", "not a function", None):
-            self.worker._complete.return_value = reply
-            with self.assertRaises(UnavailablePlan):
-                await prepare(self.root, self.package, row)
-            self.assertNotIn("route_digest", row)
+        pairs = [("pic_", ".png"), ("plot-", "_small.jpg")]
+        rows = []
+        for values in (pairs, pairs[::-1]):
+            row = dict(files=files, sha256=checksum(files), pending_patterns={"main.py": values})
+            await prepare(self.root, self.package, row)
+            self.assertTrue(row["route_local"])
+            self.assertEqual(row["route_digest"], digest(row["route_code"]))
+            self.assertEqual(set(compile_route(row["route_code"], pairs)), set(pairs))
+            rows.append(row)
+        self.assertEqual(*rows)
+        self.worker._complete.assert_not_called()
+
+    async def test_changed_package_does_not_commit_rule(self):
+        row = dict(files=fingerprint(self.package), pending_patterns={"main.py": [("pic_", ".png")]})
+        self.main.write_text("pass")
+        with self.assertRaises(UnavailablePlan):
+            await prepare(self.root, self.package, row)
+        self.assertNotIn("route_digest", row)
+
+    def test_only_single_field_names(self):
+        for expr in ('"pic_" + uid + ".png"', '"pic_" + str(uid) + ".png"', '"pic_{}.png".format(uid)'):
+            node = ast.parse(f"os.path.join(root, {expr})", mode="eval").body
+            self.assertEqual(evidence(node), ("pic_", ".png"))
+            self.assertIsNone(evidence(node, legacy=True))
+        for expr in ('"pic_" + get_id() + ".png"', '"pic_{}.png".format(uid, group)',
+                     'f"pic_{uid}_{group}.png"', 'f"../pic_{uid}.png"', 'f"pic_{uid}.py"',
+                     '1 + x + 3', '"pic_{uid}.png".format(uid)'):
+            self.assertIsNone(evidence(ast.parse(f"os.path.join(root, {expr})", mode="eval").body))
 
     def test_no_program_or_broader_rule(self):
         valid = 'def matches(name): return name.startswith("pic_") and name.endswith(".png")'

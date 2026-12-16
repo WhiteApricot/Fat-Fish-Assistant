@@ -51,7 +51,7 @@ def _roots(tree, main, key, files):
                     yield cls, f"os.path.dirname({target})"
 
 
-def _outputs(scope, root, dynamic):
+def _outputs(scope, root, dynamic, legacy):
     for fn in scope.body:
         if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
@@ -74,13 +74,13 @@ def _outputs(scope, root, dynamic):
             elif (dynamic is not None and isinstance(path, ast.Call) and path.args
                   and ast.unparse(path.args[0]) == root):
                 from fat_fish_management.plugin_source_adapter import evidence
-                pair = evidence(path)
+                pair = evidence(path, legacy=legacy)
                 if pair:
                     dynamic.add(pair)
 
 
-def detect(directory, files, *, patterns=None):
-    """Recognize only literal image output names absent from the signed package."""
+def detect(directory, files, *, patterns=None, legacy=False):
+    """Find fixed local image outputs and optional proven dynamic patterns."""
     directory = Path(directory)
     if "main.py" not in files or directory.is_symlink() or directory.is_junction():
         return None
@@ -110,7 +110,7 @@ def detect(directory, files, *, patterns=None):
         scopes = [(tree, _ROOT), *((c, _ROOT) for c in tree.body if isinstance(c, ast.ClassDef))]
         scopes.extend(_roots(tree, trees["main.py"], key, files))
         dynamic = set() if patterns is not None else None
-        names = {name for scope, root in scopes for name in _outputs(scope, root, dynamic)
+        names = {name for scope, root in scopes for name in _outputs(scope, root, dynamic, legacy)
                  if name.casefold() not in occupied}
         if dynamic:
             patterns[key] = sorted(dynamic)
@@ -188,7 +188,7 @@ def apply(instance, directory, row, module):
     files = fingerprint(directory)
     patterns = {} if row.get("route_code") else None
     if (files != row.get("files") or checksum(files) != row.get("sha256")
-            or (detect(directory, files, patterns=patterns) or {}) != expected):
+            or (detect(directory, files, patterns=patterns, legacy=not row.get("route_local")) or {}) != expected):
         raise ValueError("插件图片适配证据与安装包不符")
     if patterns is not None:
         from fat_fish_management.plugin_source_adapter import compile_route, digest

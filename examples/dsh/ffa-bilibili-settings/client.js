@@ -414,7 +414,12 @@ window.__ModuleLoader__.load({
           setSaving({item,scope});
           if (scope!=="off"&&item.tool_sha256) values.push(item.tool_sha256);
         }
-        if (action==="plugin-approve"&&!canApprove(item)) return;
+        if (action==="plugin-approve"&&(!canApprove(item)||item.source_id)) return;
+        const sourceAction=["plugin-adapt","plugin-draft-allow","plugin-draft-deny"].includes(action);
+        if (sourceAction) {
+          if (!canApprove(item)||!item.source_id) return;
+          values.push(item.source_id);
+        }
         if (action==="plugin-approve" && item.requires_alias_verification) {
           if (!commandChanges(item) || !verified[item.plugin+item.sha256]) return;
           values.push("alias-verified");
@@ -424,7 +429,7 @@ window.__ModuleLoader__.load({
         try {
           if (item) {
             try {
-              const result=await api(endpoint,{section:"host",action,values},action==="plugin-analyze"?115000:35000);
+              const result=await api(endpoint,{section:"host",action,values},sourceAction?205000:action==="plugin-analyze"?115000:35000);
               setReceipt(display(result.message));
             } catch (err) {
               if (!action.startsWith("plugin-tools-")) throw err;
@@ -450,6 +455,7 @@ window.__ModuleLoader__.load({
             h("p",{className:"fb-muted"},empty));
       }
       function commandChanges(item) {
+        if (item.draft_only) return [];
         const changes=item.adaptations.filter(line=>line.includes(" → "));
         if (!item.requires_alias_verification&&!changes.length) return [];
         if (item.requires_alias_verification&&changes.length!==item.adaptations.length) return null;
@@ -474,6 +480,7 @@ window.__ModuleLoader__.load({
           item.tool_scope!==undefined?h("p",null,"选择全局后，其他用户也可在已获准的会话中触发工具。原有白名单、会话和插件权限仍然有效。"):null);
       }
       function plan(item,pairs) {
+        if (item.draft_only) return lines("只申请生成草稿",item.adaptations,"");
         if (!pairs) return h("p",{className:"fb-note",role:"alert"},"无法核对指令改名方案，请刷新审核列表后再决定。");
         const changes=item.adaptations.filter(line=>!line.includes(" → "));
         const adjustment=changes.length?lines(canApprove(item)?"安装后哪些功能会改变":"系统如何处理",changes,""):null;
@@ -501,12 +508,14 @@ window.__ModuleLoader__.load({
           add_job:"可以定时执行操作，请核对执行时间。",
           create_task:"可以在后台运行。",
           service_guard:"独立面板可能与电脑上的其他程序争用同一端口。",
+          data_bindings:"插件要在安装目录保存使用记录，可能影响下次启动。",
+          platform_adapter:"新增一个可选的消息平台，安装时不会自动连接。",
           data_directory:"插件原本会把临时图片放在安装目录。",
           respect_native_name:"沿用你在 AstrBot 中设置的指令名。",
           get_handlers_by_event_type:"可以查看哪些插件正在处理消息。",
           local_set_provider:"可能切换当前使用的模型服务。",
           local_send_message:"可调用插件内部的消息发送功能。",
-          add_llm_tools:"可以添加供模型调用的工具，使用前还需单独授权。",
+          add_llm_tools:"可添加模型工具。新安装时已核验的工具默认在获准会话中可用。",
           native_dependency:"需要额外安装系统组件，请确认来源可信。"
         };
         // Older cores only expose the capability in the diagnostic suffix.
@@ -539,7 +548,7 @@ window.__ModuleLoader__.load({
           blocked?h("p",{role:"alert"},analysis||"暂时无法安装，请查看检查详情。"):null,
           retry?h("p",null,"无需手动批准，请返回 AstrBot 市场重新安装。"):null,
           canApprove(item)&&item.review_level==="confirm"?
-            h("p",null,"请确认是否接受上述调整。批准后自动继续安装，暂不批准则保留现状。"):null,
+            h("p",null,item.draft_only?"批准后只生成草稿，插件不会安装。":item.source_id?"批准仅适用于当前版本和上面列出的调整。验证通过后自动继续安装。":"请确认是否接受上述调整。批准后自动继续安装，暂不批准则保留现状。"):null,
           warnings(item),
           effects(item),
           steps.length&&(canApprove(item)||blocked||!pending)?details:null,
@@ -548,12 +557,12 @@ window.__ModuleLoader__.load({
             steps.length&&pending&&!canApprove(item)&&!blocked?details:null,
             lines("代码中出现的位置数，与实际执行次数无关",item.issues,"未发现需要列出的调用。"),
             lines("权限范围",item.permissions,"未列出额外权限。"),
-            h("p",null,"分析会对照肥鱼助手和已安装插件的功能。常规分析不发送源码。现有方案无法处理动态图片名时，DeepSeek Harness 会根据去掉变量名的图片保存代码编写适配规则。不会发送配置或聊天内容。")));
+            h("p",null,"分析会对照肥鱼助手和已安装插件的功能。常规分析和本机图片目录调整不发送源码。需要新方案时会先列出发送范围，只有你批准后才会交给模型处理。")));
       }
       const states={pending:"待审核",approved:"已批准，请刷新查看安装结果",installed:"已安装"};
-      return h(Card,{title:"市场插件审核",hint:"普通功能和指令自动改名仅作提醒。需要改变插件行为时，请先查看调整方案。",
+      return h(Card,{title:"市场插件审核",hint:"已有方案带来的用法变化会直接提醒。需要编写新方案时，先由你确认。",
         action:h("button",{type:"button",className:"fb-btn",disabled:busy,onClick:()=>run()},"刷新审核列表")},
-        busy?h("p",{className:"fb-note",role:"status"},active==="plugin-analyze"?
+        busy?h("p",{className:"fb-note",role:"status"},["plugin-adapt","plugin-draft-allow"].includes(active)?"正在按你批准的范围编写并检查方案，请稍候。":active==="plugin-analyze"?
           "DeepSeek Harness 正在分析，请等待约 90 秒。":active==="plugin-reviews"?"正在读取审核列表…":"正在提交并核对审核结果…"):null,
         receipt?h("p",{className:"fb-note",role:"status"},receipt):null,
         error?h("p",{className:"fb-note",role:"alert"},display(error)):null,
@@ -583,9 +592,10 @@ window.__ModuleLoader__.load({
               item.can_analyze?h("button",{type:"button",className:"fb-btn",disabled:!allow,
                 onClick:()=>run("plugin-analyze",item)},"用 DeepSeek Harness 分析"):null,
               can_approve?h("button",{type:"button",className:"fb-btn fb-primary",
-                disabled:!allow||!pairs||(aliases&&!verified[plugin+sha256]),onClick:()=>run("plugin-approve",item)},"批准此插件包"):null,
+                disabled:!allow||!pairs||(aliases&&!verified[plugin+sha256]),onClick:()=>run(item.draft_only?"plugin-draft-allow":item.source_id?"plugin-adapt":"plugin-approve",item)},
+                item.draft_only?"允许发送列出的源码并生成草稿":item.source_id?"批准适配并安装":"批准此插件包"):null,
               can_revoke?h("button",{type:"button",className:"fb-btn",disabled:!allow,
-                onClick:()=>run("plugin-revoke",item)},status==="installed"?"撤销并隔离插件":"撤销批准"):null));
+                onClick:()=>run(item.draft_only?"plugin-draft-deny":"plugin-revoke",item)},status==="installed"?"撤销并隔离插件":item.source_id?"拒绝本次申请":"撤销批准"):null));
         }));
     }
 

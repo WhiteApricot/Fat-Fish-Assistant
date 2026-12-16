@@ -235,7 +235,7 @@ def _refresh_login(instance):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("plugin-tools-on", "plugin-tools-global", "plugin-tools-off", "plugin-reviews", "plugin-analyze", "plugin-approve", "plugin-revoke", "mode-daily", "mode-developer", "start", "restart", "stop", "astrbot", "snowluma", "snowluma-credential", "snowluma-start", "health"))
+    parser.add_argument("action", choices=("plugin-tools-on", "plugin-tools-global", "plugin-tools-off", "plugin-reviews", "plugin-adapt", "plugin-draft-allow", "plugin-draft-deny", "plugin-analyze", "plugin-approve", "plugin-revoke", "mode-daily", "mode-developer", "start", "restart", "stop", "astrbot", "snowluma", "snowluma-credential", "snowluma-start", "health"))
     parser.add_argument("--instance", required=True, type=Path)
     parser.add_argument("--snowluma-port", type=int, default=5099)
     parser.add_argument("--snowluma-root", type=Path)
@@ -243,6 +243,7 @@ def main():
     parser.add_argument("--platform", action="append", default=[], choices=("qq", "lark", "bilibili"))
     parser.add_argument("--plugin")
     parser.add_argument("--sha256")
+    parser.add_argument("--source-id")
     parser.add_argument("--tool-sha256")
     parser.add_argument("--alias-verified", action="store_true")
     parser.add_argument("--refresh-login", action="store_true", help=argparse.SUPPRESS)
@@ -258,7 +259,7 @@ def main():
     if args.action.startswith("plugin-"):
         from fat_fish_management.plugin_review import action
         try:
-            payload = action(instance, args.action, args.plugin, args.sha256, args.alias_verified, args.tool_sha256)
+            payload = action(instance, args.action, args.plugin, args.sha256, args.alias_verified, args.tool_sha256, source_id=args.source_id)
         except Exception:
             payload = {"ok": False, "message": "复核未完成，请检查运行状态、版本摘要和核验记录。"
                        if args.action != "plugin-analyze" else "DeepSeek Harness 分析未完成，请检查模型服务和当前提案。"}

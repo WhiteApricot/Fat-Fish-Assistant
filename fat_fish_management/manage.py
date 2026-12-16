@@ -317,7 +317,7 @@ if __name__=='__main__':
     p.add_argument('--plugin')
     p.add_argument('--sha256')
     p.add_argument('--evidence',type=Path)
-    p.add_argument('--source-file', action='append', help='Send this package-relative Python file to DeepSeek Harness')
+    p.add_argument('--source-file', action='append', help='Request desktop approval for this package-relative Python file')
     p.add_argument('--problem', help='Describe the uncovered managed-only incompatibility')
     a=p.parse_args();root=a.instance.resolve()
     if a.command in {'recover-plugin','plugin-inspect','plugin-draft','plugin-approve','plugin-revoke','plugin-rollback','plugin-list','plugin-quarantine'}:
@@ -325,14 +325,12 @@ if __name__=='__main__':
         if a.command == 'plugin-list':
             print(json.dumps(market.inventory(root)))
         elif a.command == 'plugin-draft':
-            import asyncio
-            from fat_fish_management.plugin_adapter_draft import write_draft
+            from fat_fish_management.plugin_adapter_draft import request_draft
             if not (a.package and a.sha256 and a.source_file and a.problem):
                 p.error('--package, --sha256, --source-file and --problem are required')
             sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
-            with market.normalized_package(a.package, root / 'private') as staged:
-                result = asyncio.run(write_draft(root, staged, a.sha256, a.source_file, a.problem))
-            print(json.dumps({'draft': str(result) if result else None, 'activated': False}))
+            request_draft(root, a.package, a.sha256, a.source_file, a.problem)
+            print(json.dumps({'pending_desktop_review': True, 'activated': False}))
         elif a.command == 'plugin-inspect':
             if not a.package:
                 p.error('--package is required')

@@ -14,6 +14,25 @@ from fat_fish_management.dependencies import patch_market_notice
 
 
 class NoticeTest(unittest.IsolatedAsyncioTestCase):
+    def test_local_changes_are_plain_language(self):
+        from fat_fish_management.plugin_review import installation_notice
+        row = dict(aliases={"hello": "hello1"}, route_digest="1", route_local=True,
+                   review=[{"capability": "data_directory"}])
+        text = installation_notice(row)
+        self.assertIn("/hello1", text)
+        self.assertIn("\n临时图片", text)
+        self.assertNotIn("DeepSeek Harness", text)
+        row.update(data_bindings={"output": "target"}, review=[{"capability": "data_bindings"}])
+        self.assertIn("你批准", installation_notice(row))
+        self.assertNotIn("其他操作", installation_notice(row))
+
+    async def test_update_forwards_install_receipt(self):
+        notice = {"ffa_notice": "指令变化"}
+        manager = SimpleNamespace(install_plugin=AsyncMock(return_value=notice))
+        result = await market.update(manager, SimpleNamespace(name="demo", repo="repo"), "", "", "")
+        self.assertEqual(result, notice)
+        self.assertIsNone(market._expected.get())
+
     def test_unknown_dashboard_is_never_modified(self):
         with tempfile.TemporaryDirectory() as folder:
             asset = Path(folder) / "assets/ExtensionPage-D3XSZnUj.js"
@@ -67,11 +86,19 @@ class NoticeTest(unittest.IsolatedAsyncioTestCase):
             code = data[data.index("g=(e,t)=>{if(typeof e==="):data.index(",At=k({}),rl=")]
             handler = data[data.index("Ql=async e=>"):data.index(",Yl=async({source")]
             success = data[data.index("es=async(e,t)=>"):data.index(",Vl=async(e=!1)=>")]
+            update = data[data.index("gl=async()=>{const e=se.extensionName"):data.index(",Ba=()=>{if(Rt.value.length")]
+            batch = data[data.index("na=async()=>{var t,l,n,c,p;if(ue.value"):data.index(",Oa=async e=>{const t=e.activated")]
+            self.assertIn('"white-space":"pre-wrap"', data)
             script = """
 const assert=require('node:assert/strict'), N={}, Je={}, bt={}, Sa={}, i=x=>x, Ve=async()=>{};
 const timers=[], setTimeout=fn=>timers.push(fn);
 const T={}, Ue={}, Y={}, ae=Ve, Me=Ve, Ge=Ve, ra=Ve, ct=Ve;
-const """ + code + "," + handler + "," + success + """;
+const se={extensionName:"demo"},Lt=()=>({}),cl=()=>true,la=()=>{},A={},ia=Ve;
+const ue={value:false},Rt={value:[{name:"demo"}]},Z=()=>"",receipt={ffa_notice:"新指令 /hello1"};
+const results=[{name:"demo", status:"ok", ...receipt}];
+const $={update:async()=>({data:{status:"ok",data:receipt}}),
+         updateMany:async()=>({data:{status:"ok",data:{results}}})};
+const """ + ",".join((code, handler, success, update, batch)) + """;
 (async ([review,block,other])=>{
  Se(1,'previous');
  assert.equal(await Ql(review),false);
@@ -98,7 +125,26 @@ const """ + code + "," + handler + "," + success + """;
  assert.equal(N.statusCode,3);
  assert.match(N.title,/已安装/);
  assert.match(N.result,/hello1/);
- timers.shift()();
+ assert.equal(timers.length,0);
+ Yt();
+ await gl();
+ assert.equal(N.show,true);
+ assert.match(N.title,/已更新/);
+ assert.match(N.result,/hello1/);
+ await timers.shift()();
+ assert.equal(timers.length,0);
+ assert.equal(N.show,true);
+ Yt();
+ await na();
+ assert.equal(N.statusCode,3);
+ assert.match(N.result,/demo.*hello1/s);
+ assert.equal(timers.length,0);
+ Yt();
+ results.push({name:"other",status:"error",message:"failure"});
+ await na();
+ assert.equal(N.statusCode,2);
+ assert.match(N.result,/failure.*hello1/s);
+ Yt();
  assert.equal(N.show,false);
  await es({message:"普通安装成功",data:{name:"demo"}},"url");
  assert.equal(Je.value,true);

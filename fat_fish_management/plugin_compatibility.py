@@ -30,6 +30,8 @@ class BlockedOperation(ValueError):
             reason = "写入宿主注册表"
         elif operation is None:
             reason = "访问宿主控制台并含写入操作，不能修改随包界面"
+        elif operation == "platform_declaration":
+            reason = "无法确认此插件只声明未启用的新平台，可能直接启动服务或修改现有连接"
         elif operation == "process_control":
             reason = "检测到结束系统进程的调用，可能导致其他应用退出"
         elif operation == "direct_delivery":
@@ -315,10 +317,12 @@ def verify_dependencies(row):
 
 
 class NativeConflict(ValueError):
-    public_message = ("肥鱼助手暂停安装。重名的指令或别名格式较复杂，无法自动添加数字后缀。"
+    public_message = ("肥鱼助手暂停安装：重名的指令或别名格式较复杂，无法自动添加数字后缀。"
                       "请先在 AstrBot 指令管理中调整重名的指令或别名，再重新安装。")
 
-    def __init__(self):
+    def __init__(self, reason=None):
+        if reason:
+            self.public_message = "肥鱼助手已阻止安装：" + reason + "。"
         super().__init__(self.public_message)
 
 
@@ -387,8 +391,100 @@ def _numbered_aliases(commands, collisions, occupied):
     return mapping
 
 
+def _platform_declarations(tree, file, *, dependency=False):
+    """Only recognize top-level, inactive declarations using the native decorator."""
+    decorator = "register_platform_adapter"
+    imports = [(n, a) for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)
+               for a in n.names if a.name == decorator]
+    if not imports:
+        return {}
+    nodes = list(ast.walk(tree))
+
+    def reject(node):
+        raise BlockedOperation(file, node.lineno, operation="platform_declaration")
+
+    origin, symbol = imports[0]
+    if (dependency or len(imports) != 1 or origin not in tree.body or origin.level
+            or origin.module not in {"astrbot.api.platform", "astrbot.core.platform.register"}):
+        reject(origin)
+    alias = symbol.asname or decorator
+    bases = [(n, a) for n in tree.body if isinstance(n, ast.ImportFrom) and not n.level
+             and n.module in {"astrbot.api.platform", "astrbot.core.platform"}
+             for a in n.names if a.name == "Platform"]
+    if len(bases) != 1:
+        reject(origin)
+    base_import, base_symbol = bases[0]
+    base = base_symbol.asname or "Platform"
+    protected = {alias, base}
+    out = {}
+    for cls in tree.body:
+        if not isinstance(cls, ast.ClassDef):
+            continue
+        for call in cls.decorator_list:
+            if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == alias):
+                continue
+            if (min(cls.lineno, call.lineno) <= max(origin.lineno, base_import.lineno)
+                    or len(cls.decorator_list) != 1 or len(cls.bases) != 1 or cls.keywords
+                    or not isinstance(cls.bases[0], ast.Name) or cls.bases[0].id != base
+                    or any(k.arg is None for k in call.keywords)):
+                reject(call)
+            try:
+                args = [ast.literal_eval(a) for a in call.args]
+                kwargs = {k.arg: ast.literal_eval(k.value) for k in call.keywords}
+            except (ValueError, TypeError, RecursionError):
+                reject(call)
+            name = args[0] if args else kwargs.get("adapter_name")
+            cfg = args[2] if len(args) >= 3 else kwargs.get("default_config_tmpl")
+            if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", name)
+                    or (args and "adapter_name" in kwargs) or (len(args) >= 3 and "default_config_tmpl" in kwargs)
+                    or (cfg is not None and (not isinstance(cfg, dict) or cfg.get("enable", False) is not False
+                        or any(cfg.get(k, name) != name for k in ("id", "type"))))):
+                reject(call)
+            out[call] = (name, cls.name)
+    uses = {call.func for call in out}
+    if not out or alias == base:
+        reject(origin)
+    for n in nodes:
+        if isinstance(n, ast.alias) and n not in {symbol, base_symbol}:
+            if n.name == "*" or (n.asname or n.name.split(".")[0]) in protected:
+                reject(n)
+        if isinstance(n, ast.Name) and ((n.id == alias and n not in uses)
+                or (n.id == base and not isinstance(n.ctx, ast.Load))):
+            reject(n)
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler)) and n.name in protected:
+            reject(n)
+    return out
+
+
+def _check_platform_names(name, declarations, occupied, plugins, installed):
+    if not declarations:
+        # Unloading a shorter directory prefix would deregister an existing adapter.
+        if any(other != name and other.casefold().startswith(name.casefold())
+               and row.get("platform_adapters") for other, row in installed.items()):
+            raise NativeConflict("插件目录前缀重叠，停用时可能误移除平台")
+        return
+
+    def valid(values):
+        return isinstance(values, (set, frozenset, list, tuple)) and all(
+            isinstance(v, str) and v.strip() for v in values)
+
+    if not valid(occupied) or not valid(plugins):
+        raise NativeConflict("无法确认平台配置和已安装插件，请在运行中的实例复核")
+    reserved = {x.casefold() for x in occupied}
+    for row in installed.values():
+        reserved.update(x.casefold() for x in row.get("platform_adapters", ()))
+    names = {v.casefold() for v in declarations}
+    if len(names) != len(declarations) or names & reserved:
+        raise NativeConflict("新平台名称与现有配置或已注册平台重名")
+    # AstrBot 4.29.3 unregisters adapters by module prefix on unload.
+    for other in set(plugins).union(installed):
+        if other != name and (name.casefold().startswith(other.casefold())
+                              or other.casefold().startswith(name.casefold())):
+            raise NativeConflict("插件目录前缀重叠，停用时可能误移除平台")
+
+
 def inspect_package(directory, source="", installed=None, *, wheelhouse=None, download=False,
-                    reserved=()):
+                    reserved=(), platform_names=None, plugin_names=None):
     import yaml
     from packaging.specifiers import SpecifierSet
     files = fingerprint(directory, staged=True)
@@ -407,6 +503,8 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
     from fat_fish_management.plugin_wheels import DIRECTORY, NATIVE_SUFFIXES, stage
     if (directory / DIRECTORY).exists():
         raise ValueError("插件包含保留的依赖目录")
+    input_digest = checksum(files)
+    data_bindings = {}
     lock, selected = dependencies(directory / "requirements.txt", wheelhouse, download=download)
     owned = (installed or {}).get(name, {}).get("modules", [])
     verified_files = set()
@@ -428,12 +526,19 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
     services = {}
     standalone = set()
     declared_aliases = set()
+    adapters = []
+    active_platform = None
+    platform_classes = set()
+    constructors = set()
     for file in sorted(files):
         if Path(file).suffix != ".py" or "tests" in Path(file).parts or Path(file).name.startswith("test_"):
             continue
         tree = ast.parse((directory / file).read_bytes(), filename=file)
         if not set(Path(file).parts) & {DIRECTORY, "test", ".venv", "venv"}:
             signals.observe(tree)
+        if file == "main.py":
+            from fat_fish_management.plugin_data_plan import bindings
+            data_bindings = bindings(tree, files)
         groups = {fn.name for fn in ast.walk(tree) if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
                   for decorator in fn.decorator_list if isinstance(decorator, ast.Call)
                   and ast.unparse(decorator.func).split(".")[-1] in {"command_group", "group"}}
@@ -460,13 +565,30 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
                     and re.split(r"[\\/]", program.value)[-1].lower() in {"taskkill", "taskkill.exe", "kill", "pkill"}):
                 if (call.lineno, call.col_offset) not in covered:
                     raise BlockedOperation(file, call.lineno, operation="process_control")
+        declarations = _platform_declarations(tree, file, dependency=file in verified_files)
         switches = set(_session_switches(tree)) if any(
             isinstance(n, ast.Attribute) and n.attr == "set_provider" for n in ast.walk(tree)) else set()
         joined = set(_joined_tasks(tree)) | set(_lifecycle_tasks(tree))
         for node in ast.walk(tree):
+            if file not in verified_files:
+                member = (node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name)
+                          else node.name if isinstance(node, ast.alias) else None)
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    member = node.value
+                if member in {"platform_registry", "platform_cls_map", "platform_insts", "platform_manager",
+                              "unregister_platform_adapters_by_module", "start_server", "serve", "bind", "listen"}:
+                    active_platform = (file, node.lineno)
             if isinstance(node, ast.Call):
                 symbol = ast.unparse(node.func)
                 key = symbol.split(".")[-1]
+                if file not in verified_files:
+                    constructors.add(key)
+                if node in declarations:
+                    adapter_name, cls_name = declarations[node]
+                    platform_classes.add(cls_name)
+                    adapters.append(adapter_name)
+                    review.append({"file": file, "line": node.lineno, "capability": "platform_adapter"})
+                    continue
                 if (file not in verified_files and key in {"create_persona", "update_persona", "delete_persona"}
                         and "persona_manager" in symbol.split(".")[:-1]):
                     review.append({"file": file, "line": node.lineno, "capability": "persona_write"})
@@ -553,6 +675,11 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
         if other.casefold() == name.casefold() or routes.intersection(row["routes"]):
             raise ValueError(f"与 {other} 的标识或路由冲突，请保留一个版本")
         occupied.update(_roots(other, row, reserved))
+    if constructors.intersection(platform_classes):
+        raise NativeConflict("插件主动创建平台连接，需要独立核验")
+    if active_platform and adapters:
+        raise BlockedOperation(*active_platform, operation="platform_declaration")
+    _check_platform_names(name, adapters, platform_names, plugin_names, installed or {})
     commands.update(declared_aliases)
     aliases, adjustment = _command_plan(name, standalone | declared_aliases,
                                          installed or {}, reserved, occupied | commands)
@@ -573,7 +700,14 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
             raise ValueError("需要同时调整多项行为，请先在独立环境验证")
         adjustment = "managed_storage"
         review.append({"file": "", "line": 0, "capability": "data_directory"})
-    return {**({"adjustment": adjustment} if adjustment else {}),
+    if data_bindings:
+        if services:
+            raise NativeConflict("数据文件与独立面板需要组合验证，请先在隔离环境中核对")
+        adjustment = "source_data"
+        review.append({"file": "main.py", "line": 0, "capability": "data_bindings"})
+    return {**({"platform_adapters": sorted(adapters)} if adapters else {}),
+            **({"data_bindings": data_bindings, "input_digest": input_digest} if data_bindings else {}),
+            **({"adjustment": adjustment} if adjustment else {}),
             **({"managed_services": services, "adapter": "service_guard"} if services else {}),
             **({"managed_storage": outputs or {}, "adapter": "data_directory"} if outputs or patterns else {}),
             **({"pending_patterns": patterns} if patterns else {}),

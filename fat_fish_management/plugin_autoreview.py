@@ -60,6 +60,15 @@ async def review_install(instance, manager, row, package, source, expected):
     plan = None
     numbered = review.numbered(proposal)
     local = numbered and proposal["adjustment"] == "command_conflict"
+    if proposal.get("data_bindings"):
+        # Source assistance requires an explicit, version-bound desktop decision.
+        await asyncio.to_thread(cache, instance, package, proposal, source, expected)
+        record = review._request(instance, row["name"], row["sha256"])
+        atomic_json(review._path(instance, row["name"]), {
+            **record, "numbered": numbered,
+            "analysis": "尚未发送源码，也未安装。需要先确认数据保存方案。",
+        })
+        raise pending
     if local:
         plan = {"decision": "adapt", "patches": ["command_alias"],
                 "summary": "原有指令保持不变，新插件的重名指令已加数字后缀。"}

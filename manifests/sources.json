@@ -12,7 +12,7 @@
     "license_source": "https://github.com/AstrBotDevs/AstrBot/blob/f61a7f42696da6df25dc7a249ec9b8d54ed9da18/LICENSE",
     "strip_prefix": "AstrBot-f61a7f42696da6df25dc7a249ec9b8d54ed9da18/",
     "patches": "patches/astrbot/changes.json",
-    "patch_sha256": "d139de8f565528a7784b99827d3bf0c57986cab4e8d9aaa71ee154586d3e0a70"
+    "patch_sha256": "bbb71e1c9103889ab9da9ce57540a68c5761ecf59f71c9e08a9c09b7293af8bd"
   },
   {
     "name": "astrbot_plugin_continuous_message",

@@ -12,7 +12,9 @@ from fat_fish_management.plugin_inventory import atomic_json, identifier, invent
 def draft(instance, row):
     release = Path(json.loads((instance / "instance.json").read_bytes())["release"])
     release_hash = hashlib.sha256((release / "payload-manifest.json").read_bytes()).hexdigest()
-    return {**({"route_digest": row["route_digest"]} if row.get("route_digest") else {}),
+    return {**({"data_bindings": row["data_bindings"], "input_digest": row["input_digest"]}
+               if row.get("data_bindings") else {}),
+            **({"route_digest": row["route_digest"]} if row.get("route_digest") else {}),
             **({"managed_services": row["managed_services"]} if row.get("managed_services") else {}),
             **({"adjustment": row["adjustment"]} if row.get("adjustment") else {}),
             "schema": 1, "plugin": identifier(row["name"]), "sha256": row["sha256"],
@@ -70,7 +72,9 @@ class PendingReview(ValueError):
     def __init__(self, row):
         from fat_fish_management.plugin_review import SERVICE_NOTICE
 
-        if row.get("adjustment") == "managed_service":
+        if row.get("data_bindings"):
+            reason = "插件会把使用记录写入安装目录，重启时可能加载失败。需先授权生成单独的数据保存方案。"
+        elif row.get("adjustment") == "managed_service":
             reason = "为了避免关闭电脑上正在运行的程序，" + SERVICE_NOTICE
         elif row.get("aliases"):
             reason = "有指令与现有功能重名，请核对更改后的用法。"
@@ -78,7 +82,8 @@ class PendingReview(ValueError):
             reason = "请查看这个版本的安装说明。"
         self.public_message = (f"肥鱼助手暂停安装：{reason}请在 DeepSeek Harness → 肥鱼助手设置 → 聊天 → "
                                "市场插件审核中确认。批准后自动继续安装。")
-        super().__init__(self.public_message + " 也可使用 plugin-inspect 和 plugin-approve。")
+        cli = "" if row.get("data_bindings") else " 也可使用 plugin-inspect 和 plugin-approve。"
+        super().__init__(self.public_message + cli)
 
 
 def request_review(instance, row):
@@ -138,6 +143,10 @@ def aliases(instance, name, module=None):
             row = pending["candidate"]
     if row is None:
         row = inventory(instance).get(name)
+    if row and row.get("data_bindings"):
+        from fat_fish_management import plugin_data_plan
+        require_review(instance, row)
+        plugin_data_plan.apply(instance, name, row, module)
     if row and row.get("adapter") == "data_directory":
         from fat_fish_management.plugin_storage_adapter import apply
         require_review(instance, row)

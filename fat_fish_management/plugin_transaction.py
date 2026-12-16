@@ -182,7 +182,7 @@ async def update(manager, plugin, proxy, download_url, repo_url):
     # Its install_plugin supports replacements and first stages the same archive.
     token = _expected.set((asyncio.current_task(), plugin.name))
     try:
-        await manager.install_plugin(repo_url or plugin.repo, proxy=proxy, download_url=download_url)
+        return await manager.install_plugin(repo_url or plugin.repo, proxy=proxy, download_url=download_url)
     finally:
         _expected.reset(token)
 
@@ -204,6 +204,31 @@ def _reserved_names(manager):
                 else:
                     names.record_child(owner, rule._original_command_name, rule.parent_command_names)
     return names
+
+
+def _platform_snapshot(manager):
+    """Reserve native, configured (including disabled) and already loaded adapters."""
+    if not hasattr(manager, "_load_plugin_metadata"):
+        return None, None
+    try:
+        from astrbot.core.platform import register
+        platforms = manager.config["platform"]
+        if not isinstance(platforms, list):
+            return None, None
+        directory = Path(register.__file__).parent / "sources"
+        names = {p.name for p in directory.iterdir() if p.is_dir()}
+        if not names:
+            return None, None
+        names.update({"qq_official", "qq_official_webhook", "webchat"})
+        names.update(register.platform_cls_map)
+        for item in platforms:
+            names.add(item["type"])
+            if item.get("id"):
+                names.add(item["id"])
+        plugins = {p.name for p in Path(manager.plugin_store_path).iterdir() if p.is_dir()}
+        return names, plugins
+    except (AttributeError, ImportError, KeyError, OSError, TypeError):
+        return None, None
 
 
 def installation(native):
@@ -253,11 +278,13 @@ async def transaction(manager, *, staged=None, source="", expected=None, remove=
             raise ValueError("只有卸载操作可删除插件数据")
         else:
             reserved = _reserved_names(manager)
+            platform_names, plugin_names = _platform_snapshot(manager)
 
             def preflight():
                 directory = staging.enter_context(normalized_package(Path(staged), instance / "private"))
                 return directory, inspect_package(
-                    directory, source, records, reserved=reserved, wheelhouse=instance / "private/plugin-wheels", download=True,
+                    directory, source, records, reserved=reserved, platform_names=platform_names,
+                    plugin_names=plugin_names, wheelhouse=instance / "private/plugin-wheels", download=True,
                 )
 
             worker = asyncio.create_task(asyncio.to_thread(preflight))
@@ -269,7 +296,6 @@ async def transaction(manager, *, staged=None, source="", expected=None, remove=
                 raise
             name = candidate["name"]
             from fat_fish_management import plugin_resume
-            plugin_resume.validate_resume(instance, candidate)
             if expected is not None and expected != name:
                 raise ValueError("更新包标识与原插件不符")
         if candidate and hasattr(manager, "_load_plugin_metadata"):
@@ -286,7 +312,11 @@ async def transaction(manager, *, staged=None, source="", expected=None, remove=
             if candidate.get("pending_patterns"):
                 from fat_fish_management import plugin_source_adapter
                 await plugin_source_adapter.prepare(instance, directory, candidate, records.get(name))
+            plugin_resume.validate_resume(instance, candidate)
             await review_install(instance, manager, candidate, Path(staged), source, expected)
+            if candidate.get("data_bindings"):
+                from fat_fish_management.plugin_data_plan import attach
+                attach(instance, candidate, records.get(name))
             if receipt is not None:
                 from fat_fish_management.plugin_review import installation_notice
                 from fat_fish_management.plugin_features import interactions, profiles, warnings

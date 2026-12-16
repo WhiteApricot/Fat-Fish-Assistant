@@ -78,3 +78,75 @@ async def write_draft(instance, directory, expected, keys, problem):
                                      prefix=expected + "-", suffix=".py.txt", delete=False) as out:
         out.write(code + "\n")
     return Path(out.name)
+
+
+def _ticket(instance, request):
+    from fat_fish_management.plugin_data_plan import identity
+    return instance / "private" / ("adapter-request-" + identity(request) + ".json")
+
+
+def request_draft(instance, package, expected, keys, problem):
+    from fat_fish_management.plugin_inventory import identifier, atomic_json
+    from fat_fish_management.plugin_normalize import normalized_package
+    import yaml
+    if not problem or not problem.strip() or len(problem) > 800 or not problem.isprintable():
+        raise ValueError("请简述需要解决的问题，不要包含私密信息")
+    with normalized_package(package, instance / "private") as staged:
+        read_sources(staged, expected, keys)
+        names = [n for n in ("metadata.yaml", "metadata.yml") if (staged / n).is_file()]
+        if len(names) != 1:
+            raise ValueError("请核对插件元数据")
+        meta = yaml.safe_load((staged / names[0]).read_bytes())
+        name = identifier(meta["name"])
+        title = meta.get("display_name")
+        if not isinstance(title, str) or not title.isprintable() or not title or len(title) > 100:
+            title = re.sub("^astrbot[-_]plugin[-_]", "", name).replace("_", " ")
+    data = dict(name=name, title=title, package=str(package.resolve()), expected=expected,
+                files=keys, problem=problem)
+    ticket = _ticket(instance, data)
+    atomic_json(ticket, data)
+    return ticket
+
+
+def _read(instance, path):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 65536:
+        raise ValueError("申请不存在")
+    data = json.loads(path.read_bytes())
+    if path != _ticket(instance, data):
+        raise ValueError("申请已变化")
+    return data
+
+
+def requests(instance):
+    from fat_fish_management.plugin_data_plan import identity
+    for path in (instance / "private").glob("adapter-request-*.json"):
+        try:
+            data = _read(instance, path)
+            key = identity(data)
+            yield dict(plugin=data["name"], display_name=data["title"], sha256=key,
+                       source_id=key, draft_only=True, status="pending", review_level="confirm",
+                       issues=[], analysis="", permissions=[], can_revoke=True,
+                       can_approve=True, can_analyze=False, requires_alias_verification=False,
+                       adaptations=["维护者请求编写适配草稿。问题说明如下。", data["problem"],
+                                    "批准后，以下文件全文和问题说明会交给 DeepSeek Harness 配置的模型。请先核对其中没有私密信息。",
+                                    *data["files"], "只保存草稿，不执行代码，不安装插件。"])
+        except (ValueError, TypeError, KeyError, RecursionError, OSError):
+            continue
+
+
+def decide(instance, name, digest, token, allow):
+    from fat_fish_management.plugin_normalize import normalized_package
+    from fat_fish_management.lifecycle_lock import exclusive
+    path = instance / "private" / ("adapter-request-" + digest + ".json")
+    with exclusive(instance, ".adapter-draft-lock"):
+        data = _read(instance, path)
+        if name != data["name"] or token != digest:
+            raise ValueError("请刷新申请")
+        if not allow:
+            path.unlink()
+            return {"ok": True, "message": "申请已拒绝，未发送源码。"}
+        with normalized_package(Path(data["package"]), instance / "private") as staged:
+            result = asyncio.run(write_draft(instance, staged, data["expected"], data["files"], data["problem"]))
+        path.unlink()
+        return {"ok": True, "message": ("已保存草稿，未安装或运行。" if result else
+                                        "未发现需要新适配的问题，未生成草稿。")}

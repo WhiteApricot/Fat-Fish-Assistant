@@ -134,6 +134,12 @@ for (const [index, folder] of reviewSources.entries()) {
       if (action==="plugin-analyze") assert.ok(calls.at(-1).options.timeout>90000);
     }
     const catalog="3".repeat(64);
+    for (const action of ["plugin-adapt","plugin-draft-allow","plugin-draft-deny"]) {
+      assert.equal((await call(action,[item.plugin,digest])).code,400);
+      assert.equal((await call(action,[item.plugin,digest,"bad"])).code,400);
+      await call(action,[item.plugin,digest,catalog]);
+      assert.deepEqual(calls.at(-1).argv.slice(-2),["--source-id",catalog]);
+    }
     for (const action of ["plugin-tools-on","plugin-tools-global"]) {
       await call(action,[item.plugin,digest,catalog]);
       assert.deepEqual(calls.at(-1).argv.slice(-2),["--tool-sha256",catalog]);

@@ -1,4 +1,4 @@
-"""Source-assisted adapters for computed image paths in immutable plugins.
+"""Deterministic local adapters for computed image paths in immutable plugins.
 
 Interpret only a total Python string predicate. No imports, eval, filesystem
 access or host objects are available to generated functions.
@@ -12,20 +12,38 @@ from fat_fish_management.plugin_inventory import fingerprint
 from fat_fish_management.plugin_overlay import UnavailablePlan
 
 
-def evidence(path):
+def evidence(path, *, legacy=False):
     """Return only a proven output expression, never the enclosing user code."""
     if not (isinstance(path, ast.Call) and ast.unparse(path.func) == "os.path.join"
             and len(path.args) == 2 and not path.keywords):
         return
     expr = path.args[1]
-    if not isinstance(expr, ast.JoinedStr) or len(expr.values) != 3:
+    if isinstance(expr, ast.JoinedStr) and len(expr.values) == 3:
+        left, field, right = expr.values
+        if not (isinstance(field, ast.FormattedValue) and field.conversion == -1
+                and field.format_spec is None):
+            return
+        field = field.value
+    elif (not legacy and isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add)
+          and isinstance(expr.left, ast.BinOp) and isinstance(expr.left.op, ast.Add)):
+        left, field, right = expr.left.left, expr.left.right, expr.right
+        if (isinstance(field, ast.Call) and isinstance(field.func, ast.Name)
+                and field.func.id == "str" and len(field.args) == 1 and not field.keywords):
+            field = field.args[0]
+    elif (not legacy and isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute)
+          and expr.func.attr == "format" and isinstance(expr.func.value, ast.Constant)
+          and isinstance(expr.func.value.value, str) and len(expr.args) == 1 and not expr.keywords):
+        prefix, sep, suffix = expr.func.value.value.partition("{}")
+        if not sep:
+            return
+        left, field, right = ast.Constant(prefix), expr.args[0], ast.Constant(suffix)
+    else:
         return
-    left, field, right = expr.values
     if not (isinstance(left, ast.Constant) and isinstance(right, ast.Constant)
+            and isinstance(left.value, str) and isinstance(right.value, str)
             and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,23}[-_]", left.value)
             and re.fullmatch(r"[A-Za-z0-9_-]{0,20}\.(?:png|jpg|jpeg|webp|gif)", right.value)
-            and isinstance(field, ast.FormattedValue) and isinstance(field.value, ast.Name)
-            and field.conversion == -1 and field.format_spec is None):
+            and isinstance(field, ast.Name)):
         return
     return left.value, right.value
 
@@ -55,7 +73,10 @@ def _clauses(node):
 def compile_route(code, pairs):
     if not isinstance(code, str) or len(code) > 3000:
         raise ValueError("invalid adapter")
-    tree = ast.parse(code)
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, RecursionError) as exc:
+        raise ValueError("invalid adapter syntax") from exc
     if len(tree.body) != 1 or not isinstance(tree.body[0], ast.FunctionDef):
         raise ValueError("invalid function")
     fn = tree.body[0]
@@ -69,51 +90,23 @@ def compile_route(code, pairs):
     return rules
 
 
-async def generate(instance, directory, row, patterns):
-    from fat_fish.external_platform.dsh_launcher import configured_dsh, SessionScope
-
-    async def current():
-        return await asyncio.to_thread(fingerprint, directory) == row["files"]
-
-    pairs = sorted({pair for values in patterns.values() for pair in values})
-    snippets = [f'image.save(os.path.join(os.path.dirname(__file__), f"{a}{{value}}{b}"))'
-                for a, b in pairs]
-    prompt = (
-        "为安装目录只读的 AstrBot 插件写一个独立 Python 适配函数，识别需要转到数据目录的临时图片名。"
-        "以下是从插件源码提取并匿名化的输出语句，变量名已替换。仅返回 Python 源码，不要 Markdown，不要调用工具。"
-        "签名 def matches(name):，函数体只写一条 return。每种文件名使用 name.startswith(完整固定前缀) "
-        "and name.endswith(完整固定后缀)，不同条件组用 or 连接。宿主另行验证路径和资源。\n"
-        + "\n".join(snippets)
-    )
-    try:
-        if len(pairs) > 12 or not await current():
-            raise UnavailablePlan()
-        worker = configured_dsh(scratch_root=instance / "private")
-        scope = SessionScope("market", "local", "source-adapter", row["sha256"])
-        if worker is None:
-            raise UnavailablePlan()
-        code = await asyncio.wait_for(worker._complete(scope, prompt, current), timeout=80)
-        if not isinstance(code, str) or not await current():
-            raise UnavailablePlan()
-        code = code.strip().removeprefix("```python").removesuffix("```").strip()
-        compile_route(code, pairs)
-        return code
-    except Exception as exc:
-        raise UnavailablePlan() from exc
-
-
 def digest(code):
     return hashlib.sha256(code.encode("utf-8")).hexdigest()
 
 
-
 async def prepare(instance, directory, row, installed=None):
-    patterns = row["pending_patterns"]
-    if (installed and installed.get("sha256") == row["sha256"] and installed.get("route_code")
-            and installed.get("route_digest") == digest(installed["route_code"])):
-        code = installed["route_code"]
-        compile_route(code, [p for pairs in patterns.values() for p in pairs])
-    else:
-        code = await generate(instance, directory, row, patterns)
-    row.update(route_code=code, route_digest=digest(code))
+    """Use the existing receipt format without sending any source to a model."""
+    if await asyncio.to_thread(fingerprint, directory) != row["files"]:
+        raise UnavailablePlan()
+    pairs = sorted({pair for values in row["pending_patterns"].values() for pair in values})
+    if not pairs:
+        raise UnavailablePlan()
+    code = "def matches(name):\n    return " + " or ".join(
+        f"(name.startswith({prefix!r}) and name.endswith({suffix!r}))"
+        for prefix, suffix in pairs
+    )
+    if len(code) > 3000:
+        raise UnavailablePlan()
+    compile_route(code, pairs)
+    row.update(route_code=code, route_digest=digest(code), route_local=True)
     del row["pending_patterns"]
