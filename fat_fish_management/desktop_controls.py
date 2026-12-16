@@ -191,6 +191,48 @@ def enroll_snowluma(instance, port):
     print("SnowLuma 控制台密码已通过 Windows 加密保存。")
 
 
+def _refresh_login(instance):
+    """Ask locally only when the saved credential failed. Never collect it in DSH."""
+    from fat_fish_management.dashboard_login import (
+        DashboardLoginRequired, DashboardTwoFactorRequired, login_url, update_password,
+    )
+    dashboard = json.loads((instance / "data/cmd_config.json").read_text(encoding="utf-8-sig"))["dashboard"]
+    port = int(dashboard["port"])
+    if dashboard.get("host") != "127.0.0.1" or not 1 <= port <= 65535:
+        raise ValueError("Local dashboard required")
+    manual = f"http://127.0.0.1:{port}/"
+    try:
+        import tkinter as tk
+        from tkinter import simpledialog, messagebox
+    except ImportError:
+        return manual
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        return manual
+    root.withdraw()
+    root.attributes("-topmost", True)
+    try:
+        password = simpledialog.askstring(
+            "肥鱼助手 · 更新 AstrBot 自动登录",
+            f"本机 AstrBot（端口 {port}）保存的登录信息已失效。\n"
+            f"请输入当前密码，账号为 {dashboard.get('username', 'astrbot')}。\n"
+            "验证成功后由 Windows 加密保存。取消可改为网页登录。",
+            parent=root, show="*")
+        if not password:
+            return manual
+        try:
+            result = update_password(instance, password)
+        except DashboardLoginRequired:
+            messagebox.showwarning("肥鱼助手", "密码未通过验证，未替换原凭据。请在网页中登录。", parent=root)
+            return manual
+        if isinstance(result, DashboardTwoFactorRequired):
+            return result.url
+        return login_url(instance, result)
+    finally:
+        root.destroy()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=("plugin-tools-on", "plugin-tools-global", "plugin-tools-off", "plugin-reviews", "plugin-analyze", "plugin-approve", "plugin-revoke", "mode-daily", "mode-developer", "start", "restart", "stop", "astrbot", "snowluma", "snowluma-credential", "snowluma-start", "health"))
@@ -203,6 +245,7 @@ def main():
     parser.add_argument("--sha256")
     parser.add_argument("--tool-sha256")
     parser.add_argument("--alias-verified", action="store_true")
+    parser.add_argument("--refresh-login", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     sys.path[:0] = [str(root), str(root / "src")]
@@ -284,11 +327,20 @@ def main():
         return
     if process(instance) is None:
         raise RuntimeError("Start AstrBot before opening the dashboard")
+    if args.refresh_login:
+        open_loopback(_refresh_login(instance))
+        return
     try:
         url = login_url(instance)
     except DashboardTwoFactorRequired as challenge:
         url = challenge.url
     except DashboardLoginRequired:
+        if os.name == "nt":
+            subprocess.Popen([sys.executable, "-B", "-X", "utf8", sys.argv[0], "astrbot",
+                              "--instance", str(instance), "--refresh-login"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             creationflags=subprocess.CREATE_NO_WINDOW)
+            return
         port = int(json.loads((instance / "data/cmd_config.json").read_text(encoding="utf-8-sig"))["dashboard"]["port"])
         url = f"http://127.0.0.1:{port}/"
     open_loopback(url)
