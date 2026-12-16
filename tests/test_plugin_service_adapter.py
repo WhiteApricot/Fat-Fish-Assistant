@@ -73,6 +73,28 @@ class ServiceAdapter(unittest.IsolatedAsyncioTestCase):
     def load(self):
         return importlib.import_module(self.name + ".private_ui")
 
+    async def test_concurrent_start_and_retry_after_cancel(self):
+        adapter.prepare(self.instance, self.name, self.row)
+        service = self.load().Service(50101)
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def probe(port):
+            entered.set()
+            await release.wait()
+            await asyncio.sleep(0)
+            return True
+
+        service.free = probe
+        task = asyncio.create_task(service.begin())
+        await asyncio.wait_for(entered.wait(), 2)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        release.set()
+        await asyncio.gather(service.begin(), service.begin())
+        self.assertEqual(self.loaded, [{"host": "127.0.0.1", "port": 50101}])
+
     async def test_port_busy_then_free_and_reload(self):
         initial = list(sys.meta_path)
         adapter.prepare(self.instance, self.name, self.row)

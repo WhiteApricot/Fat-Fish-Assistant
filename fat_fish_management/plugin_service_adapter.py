@@ -104,7 +104,19 @@ def _transform(tree):
         'import logging\nlogging.getLogger(__name__).warning("端口已占用，跳过独立面板启动")\nreturn'
     ).body
     cleanup.body = [ast.Return(value=None)]
-    start.body.insert(0, ast.parse('self.host = "127.0.0.1"').body[0])
+    # Concurrent lifecycle callbacks can both pass the port probe before
+    # either worker binds. Claim this instance before the first await.
+    guard = ast.parse(
+        'if getattr(self, "_ffa_service_starting", False):\n'
+        '    return\n'
+        'self._ffa_service_starting = True\n'
+        'try:\n'
+        '    self.host = "127.0.0.1"\n'
+        'finally:\n'
+        '    self._ffa_service_starting = False'
+    ).body
+    guard[-1].body.extend(start.body)
+    start.body = guard
     host.value = ast.Constant(value="127.0.0.1")
     worker.body[:0] = ast.parse(
         'if threading.current_thread() is threading.main_thread():\n'
