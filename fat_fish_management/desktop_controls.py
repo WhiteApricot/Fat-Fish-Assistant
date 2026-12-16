@@ -21,7 +21,7 @@ def open_loopback(url):
     if address.scheme != "http" or address.hostname != "127.0.0.1" or address.username is not None:
         raise ValueError("Local management page required")
     if os.name == "nt":
-        os.startfile("microsoft-edge:" + url)
+        os.startfile(url)
     else:
         import webbrowser
 
@@ -125,18 +125,39 @@ def desktop_health(instance, requested_port, installation):
                          "unexpected_http_service": "degraded"}.get(snow, "unknown")}
 
 
+def _http_browser():
+    """Resolve the same Windows HTTP association used by ShellExecute."""
+    import ctypes
+    from ctypes import wintypes
+
+    query = ctypes.WinDLL("shlwapi").AssocQueryStringW
+    query.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.LPCWSTR,
+                      wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    query.restype = ctypes.c_long
+    result = ctypes.create_unicode_buffer(32768)
+    size = wintypes.DWORD(len(result))
+    # ASSOCF_IS_PROTOCOL, ASSOCSTR_EXECUTABLE
+    if query(0x1000, 2, "http", "open", result, ctypes.byref(size)) != 0:
+        return None
+    executable = Path(result.value)
+    return str(executable) if executable.is_absolute() and executable.is_file() else None
+
+
 def open_snowluma(instance, port):
     url = f"http://127.0.0.1:{port}/"
     credential = instance / "private/snowluma-console.dpapi"
+    open_loopback(url)
     if os.name != "nt" or not credential.is_file():
-        open_loopback(url)
+        return
+    browser = _http_browser()
+    if not browser:
         return
     from fat_fish.core.local_credentials import _crypt
 
     password = _crypt(credential.read_bytes(), True).decode("utf-8")
     script = Path(__file__).with_name("snowluma_autofill.ps1")
-    command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-File", str(script), "-Port", str(port)]
-    open_loopback(url)
+    command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-File", str(script),
+               "-Port", str(port), "-BrowserPath", browser]
     try:
         subprocess.run(command, input=password, encoding="utf-8", stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, timeout=14, creationflags=subprocess.CREATE_NO_WINDOW)

@@ -1,4 +1,4 @@
-﻿param([ValidateRange(1,65535)][int]$Port)
+﻿param([ValidateRange(1,65535)][int]$Port, [Parameter(Mandatory)][string]$BrowserPath)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 $secret = [Console]::In.ReadToEnd()
@@ -13,7 +13,7 @@ $base = [uri]("http://127.0.0.1:$Port/")
 try {
  for ($attempt=0; $attempt -lt 18; $attempt++) {
   $windows = $root.FindAll($scope::Children,$any) | Where-Object {
-   $_.Current.Name -match 'SnowLuma' -and (Get-Process -Id $_.Current.ProcessId -ErrorAction SilentlyContinue).ProcessName -eq 'msedge'
+   $_.Current.Name -match 'SnowLuma' -and (Get-Process -Id $_.Current.ProcessId -ErrorAction SilentlyContinue).Path -eq $BrowserPath
   }
   foreach ($window in $windows) {
    $docs = $window.FindAll($scope::Descendants,$any) | Where-Object {
@@ -26,7 +26,11 @@ try {
      $uri = [uri]$address
      if (-not $uri.IsAbsoluteUri -or $uri.Scheme -ne 'http' -or $uri.Host -ne '127.0.0.1' -or
          $uri.Port -ne $base.Port -or $uri.UserInfo) { continue }
+     if ($doc.Current.ProcessId -ne $window.Current.ProcessId) { continue }
      $items = $doc.FindAll($scope::Descendants,$any)
+     if ($items | Where-Object {
+      $_.Current.Name -match '^(登出|退出登录|Log out|Sign out)$'
+     }) { exit 0 }
      $fields = @($items | Where-Object {
       $_.Current.ControlType -eq $control::Edit -and $_.Current.IsPassword -and $_.Current.IsEnabled -and -not $_.Current.IsOffscreen
      })
