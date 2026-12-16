@@ -1210,12 +1210,13 @@ class PlatformGateway:
         if (message.conversation.kind is not ChatKind.GROUP
                 or not runtime.permissions.can_manage_group_settings(admission)):
             return "当前账号无权设置本群的回复方式。"
+        hint = "可用 /groupmode mention 或 /groupmode smart 切换。"
         if len(words) == 1:
             labels = {"mention": "@触发", "smart": "智能插话", "open": "直接响应"}
-            return f"本群使用{labels.get(admission.mode, '当前已登记的回复方式')}。可用 /groupmode @触发 或 /groupmode 智能插话切换。"
+            return f"本群使用{labels.get(admission.mode, '当前已登记的回复方式')}。{hint}"
         modes = GROUP_MODES
         if len(words) != 2 or words[1] not in modes:
-            return "格式：/groupmode @触发|智能插话"
+            return hint
         trust_revision = None if admission.room_moderator else admission.trusted_room_revision
         changed = await asyncio.to_thread(runtime.identities.change_room_mode, message.sender, message.conversation,
                                           modes[words[1]], trust_revision=trust_revision,

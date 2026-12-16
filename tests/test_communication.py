@@ -2383,6 +2383,21 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已有变化", (await self.event(admin, "/undo whitelist")).sent[0])
         self.assertEqual(self.ids.rooms_for_admin(owner), ["123"])
 
+    async def test_group_mode_suggests_canonical_commands_and_accepts_aliases(self):
+        owner = Account(QQ, "31")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        room = Conversation(QQ, "900", ChatKind.GROUP, "701", "701")
+        self.ids.set_room(owner, room, "mention")
+        for command in ("/groupmode", "/groupmode help", "/groupmode invalid"):
+            reply = await self.event(owner, command, group=room.peer, mentions=(room.bot,))
+            self.assertIn("/groupmode mention", reply.sent[0])
+            self.assertIn("/groupmode smart", reply.sent[0])
+            self.assertNotIn("/groupmode @触发", reply.sent[0])
+            self.assertNotIn("/groupmode 智能插话", reply.sent[0])
+        for alias, mode in (("智能插话", "smart"), ("@触发", "mention")):
+            await self.event(owner, f"/groupmode {alias}", group=room.peer, mentions=(room.bot,))
+            self.assertEqual(mode, self.runtime.permissions.conversation(owner, room).mode)
+
     async def test_trusted_qq_group_controls_stay_in_scope_and_revoked_confirmation_cannot_reuse_a_new_grant(self):
         owner, admin, member = (Account(QQ, subject) for subject in ("31", "32", "33"))
         self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))

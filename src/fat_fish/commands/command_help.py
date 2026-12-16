@@ -165,7 +165,11 @@ def platform_help(private, admission, args, *, reminders, registry, global_featu
                     ("moderator-remove [账号]", "直接撤销本群 Bot 管理员，也可 @成员"),
                 )
         if group_settings:
-            menus["groupmode"] = (("", "查看本群回复模式"), ("[mention|smart]", "选择 @触发或智能插话，可用 /undo groupmode 撤销"))
+            menus["groupmode"] = (
+                ("", "查看本群回复模式，切换后可用 /undo groupmode 撤销"),
+                ("mention", "仅在被 @ 时回复"),
+                ("smart", "允许智能插话"),
+            )
             menus["groupsettings"] = (("", "查看插话冷却"), ("cooldown [秒数]", "设置 30 至 1800 秒的插话冷却"))
         if moderator:
             menus["role"] += (("list", "查看本群管理权限"),)
