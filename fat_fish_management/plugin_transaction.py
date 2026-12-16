@@ -104,7 +104,7 @@ def prepare(instance, name, candidate, *, native=False, delete_data=False):
     return change
 
 
-def complete(instance, change):
+def complete(instance, change, *, manager=None):
     records = inventory(instance)
     name = change["name"]
     if change["candidate"]:
@@ -118,6 +118,11 @@ def complete(instance, change):
     if (not change["candidate"] or not change.get("previous")
             or change["candidate"]["sha256"] != change["previous"]["sha256"]):
         clear_tools(instance, name)
+        # Only a successful new market install can establish an initial scope.
+        # Recovery, rollback and upgrades must never create a new grant.
+        if manager is not None and change["candidate"] and not change.get("previous"):
+            from fat_fish_management.plugin_resume import grant_initial_tools
+            grant_initial_tools(instance, manager, row)
     save(instance, records)
     (instance / "private/plugin-journal.json").unlink()
 
@@ -279,7 +284,10 @@ async def transaction(manager, *, staged=None, source="", expected=None, remove=
             await review_install(instance, manager, candidate, Path(staged), source, expected)
             if receipt is not None:
                 from fat_fish_management.plugin_review import installation_notice
-                message = installation_notice(candidate)
+                from fat_fish_management.plugin_features import interactions, profiles, warnings
+                installed = await asyncio.to_thread(profiles, instance, records)
+                matches = interactions(name, candidate.get("features"), installed)
+                message = installation_notice(candidate, warnings(matches))
                 if message:
                     receipt["ffa_notice"] = message
         change = prepare(instance, name, candidate, native=True, delete_data=delete_data)
@@ -296,7 +304,7 @@ async def transaction(manager, *, staged=None, source="", expected=None, remove=
                     raise ValueError("插件注册失败或启停状态不符")
             elif (instance / "data/plugins" / name).exists():
                 raise ValueError("原生卸载未移除插件目录")
-            complete(instance, change)
+            complete(instance, change, manager=manager)
         except BaseException:
             if removal:
                 await removal.restore_preferences()

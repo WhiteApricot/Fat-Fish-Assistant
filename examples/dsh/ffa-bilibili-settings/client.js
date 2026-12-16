@@ -470,7 +470,7 @@ window.__ModuleLoader__.load({
           label("工具使用范围",pick(choices,scope,value=>{
             if (allow&&Object.hasOwn(actions,value)) return run(actions[value],item);
           },{disabled:!allow})),
-          h("p",{className:"fb-muted",role:"status"},pending?"正在保存…":"选择后自动保存，无需重启。调用工具时，插件可能收到聊天内容。"),
+          h("p",{className:"fb-muted",role:"status"},pending?"正在保存…":"选择后自动保存。新装插件的已核验工具默认全局可用，调用时可能收到聊天内容。"),
           item.tool_scope!==undefined?h("p",null,"选择全局后，其他用户也可在已获准的会话中触发工具。原有白名单、会话和插件权限仍然有效。"):null);
       }
       function plan(item,pairs) {
@@ -519,6 +519,15 @@ window.__ModuleLoader__.load({
         }
         return notes.size?lines("插件功能提醒",[...notes],""):null;
       }
+      function warnings(item) {
+        const notes=item.warnings||[];
+        if (!notes.length) return null;
+        return h("div",{className:"fb-review-block"},
+          lines("与现有功能一起使用时，请留意",notes.slice(0,2),""),
+          notes.length>2?h("details",null,h("summary",null,"另有 "+(notes.length-2)+" 项提醒"),
+            h("ul",{className:"fb-list"},...notes.slice(2).map((note,i)=>h("li",{key:i},note)))):null,
+          h("p",{className:"fb-muted"},"根据插件提供的功能判断，是否同时生效取决于实际设置。这些提醒不影响安装。"));
+      }
       function explanation(item) {
         const analysis=display(item.analysis);
         const steps=display(item.suggestion||"").split(/(?<=[。！？])|；/).map(s=>s.trim()).filter(Boolean);
@@ -531,14 +540,15 @@ window.__ModuleLoader__.load({
           retry?h("p",null,"无需手动批准，请返回 AstrBot 市场重新安装。"):null,
           canApprove(item)&&item.review_level==="confirm"?
             h("p",null,"请确认是否接受上述调整。批准后自动继续安装，暂不批准则保留现状。"):null,
+          warnings(item),
           effects(item),
-          steps.length&&(canApprove(item)||blocked)?details:null,
+          steps.length&&(canApprove(item)||blocked||!pending)?details:null,
           h("details",{className:"fb-muted"},h("summary",null,"检查详情"),
             !blocked&&analysis?h("p",null,analysis):null,
-            steps.length&&!canApprove(item)&&!blocked?details:null,
+            steps.length&&pending&&!canApprove(item)&&!blocked?details:null,
             lines("代码中出现的位置数，与实际执行次数无关",item.issues,"未发现需要列出的调用。"),
             lines("权限范围",item.permissions,"未列出额外权限。"),
-            h("p",null,"分析只使用功能和冲突信息。插件源码、配置和聊天内容不会发送给 DeepSeek Harness。")));
+            h("p",null,"分析会对照肥鱼助手和已安装插件的功能。插件源码、配置和聊天内容不会发送给 DeepSeek Harness。")));
       }
       const states={pending:"待审核",approved:"已批准，请刷新查看安装结果",installed:"已安装"};
       return h(Card,{title:"市场插件审核",hint:"普通功能和指令自动改名仅作提醒。需要改变插件行为时，请先查看调整方案。",
@@ -557,7 +567,7 @@ window.__ModuleLoader__.load({
             ({notice:"可重试安装",confirm:"等待确认",blocked:"暂时无法安装"})[item.review_level]:states[status];
           return h("details",{key:plugin+sha256,className:"fb-review",open:status==="pending"},
             h("summary",null,h("bdi",null,item.display_name||plugin.replace(/^astrbot[_-](?:plugin[_-])?/i,"").replace(/[_-]+/g," ")||"未命名插件"),
-              item.author?h("span",{className:"fb-muted"}," · ",h("bdi",null,item.author)):null," · ",state),
+              item.author?h("span",{className:"fb-muted"}," · ",h("bdi",null,item.author)):null," · ",state,item.warnings?.length?" · 有使用提醒":null),
             item.review_level==="blocked"?null:plan(item,pairs),
             explanation(item),
             toolPanel(item,allow),

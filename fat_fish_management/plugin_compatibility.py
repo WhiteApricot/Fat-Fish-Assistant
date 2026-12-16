@@ -408,6 +408,10 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
     # Updating a plugin must not force its own alias to move to the next number.
     occupied = ({cmd for owner, names in reserved.items() if owner != name for cmd in names}
                 if isinstance(reserved, dict) else set(reserved))
+    from fat_fish_management.plugin_features import Signals
+    signals = Signals()
+    if "_conf_schema.json" in files:
+        signals.schema((directory / "_conf_schema.json").read_bytes())
     services = {}
     standalone = set()
     declared_aliases = set()
@@ -415,6 +419,8 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
         if Path(file).suffix != ".py" or "tests" in Path(file).parts or Path(file).name.startswith("test_"):
             continue
         tree = ast.parse((directory / file).read_bytes(), filename=file)
+        if not set(Path(file).parts) & {DIRECTORY, "test", ".venv", "venv"}:
+            signals.observe(tree)
         fallbacks = set(_registry_fallbacks(tree)) | set(_local_tool_lists(tree))
         _check_dashboard_writes(tree, file)
         covered = set()
@@ -549,6 +555,7 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
     return {**({"adjustment": adjustment} if adjustment else {}),
             **({"managed_services": services, "adapter": "service_guard"} if services else {}),
             **({"managed_storage": outputs, "adapter": "data_directory"} if outputs else {}),
+            "features": signals.result(), "dynamic_tools": "add_llm_tools" in signals.calls,
             "tools": sorted(tools), "review": review, "aliases": aliases, "name": name, "version": str(meta["version"]), "host": HOST, "source": source_key(source),
             "files": files, "sha256": checksum(files), "dependencies": lock, "commands": sorted(commands),
             "wheels": wheels, "modules": modules, "routes": sorted(routes), "trial": "not_run"}

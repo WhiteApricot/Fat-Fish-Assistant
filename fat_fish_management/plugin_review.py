@@ -5,7 +5,7 @@ import hashlib
 import json
 import re
 
-from fat_fish_management import plugin_overlay as overlay
+from fat_fish_management import plugin_features as features, plugin_overlay as overlay
 from fat_fish_management.lifecycle_lock import exclusive
 from fat_fish_management.plugin_inventory import atomic_json, inventory, identifier
 
@@ -72,10 +72,13 @@ CHECKS = {
 }
 
 
-def installation_notice(row):
+def installation_notice(row, warnings=()):
     """Describe confirmed changes first. Never include model prose or file paths."""
     notes = [f"/{old} 仍按原来的方式使用，新插件的同名指令改为 /{new}。"
              for old, new in sorted(row["aliases"].items())]
+    notes.extend(warnings[:2])
+    if len(warnings) > 2:
+        notes.append(f"另有 {len(warnings)-2} 项提醒，请在 DeepSeek Harness 的市场插件审核中查看。")
     keys = {entry["capability"] for entry in row["review"]}
     impacts = (
         ({"data_directory"}, "临时图片改存到插件自己的数据目录。"),
@@ -98,8 +101,8 @@ def installation_notice(row):
         if keys & group:
             notes.append(text)
             keys -= group
-    if row.get("tools") or "add_llm_tools" in keys:
-        notes.append("模型工具的使用范围可在 DeepSeek Harness 中设置。")
+    if row.get("tools") or row.get("dynamic_tools") or "add_llm_tools" in keys:
+        notes.append("新安装时已核验的工具默认向获准的会话开放，可在 DeepSeek Harness 缩小范围。")
         keys.discard("add_llm_tools")
     if keys:
         notes.append("还检测到其他操作，请在市场插件审核中查看详情。")
@@ -116,7 +119,7 @@ def remember(instance, row):
     path = _path(instance, row["name"])
     if path.exists() and json.loads(path.read_bytes()).get("proposal") == proposal:
         return
-    atomic_json(path, {"proposal": proposal, "analysis": ""})
+    atomic_json(path, {"proposal": proposal, "analysis": "", "features": features.categories(row.get("features"))})
 
 
 def _as_row(proposal):
@@ -148,7 +151,7 @@ def _record(p, status, analysis="", suggestion=""):
     return dict(plugin=p["plugin"], sha256=p["sha256"], status=status, issues=issues,
                 review_level=review_level(p),
                 capabilities=sorted(checks), suggestion=suggestion if _valid_text(suggestion) else "",
-                analysis=analysis, permissions=["复核不增加会话、管理员、工具或外发授权"],
+                analysis=analysis, permissions=["分析不会修改权限。新装插件的已核验工具默认向已获准的会话开放，管理员和主动外发权限保持不变。"],
                 adaptations=changes, requires_alias_verification=bool(p["aliases"]),
                 can_analyze=status != "installed", can_approve=status == "pending",
                 can_revoke=status in ("approved", "installed"))
@@ -193,12 +196,57 @@ def required_reviews(instance, release):
     return sorted(missing)
 
 
+def _advice(instance, name):
+    path = _path(instance, name)
+    return path.with_name(path.name.replace("market-request-", "market-advice-"))
+
+
+def _matches(instance, proposal, records):
+    name = proposal["plugin"]
+    profiles = features.profiles(instance, records)
+    if records.get(name, {}).get("sha256") == proposal["sha256"]:
+        keys = profiles.get(name)
+    else:
+        keys = _request(instance, name, proposal["sha256"]).get("features")
+    return features.interactions(name, keys, profiles)
+
+
+def _enrich(instance, records, items, pending):
+    profiles = features.profiles(instance, records)
+    labels = {item["plugin"]: item["display_name"] for item in items if item["status"] == "installed"}
+    for item in items:
+        if item["review_level"] == "blocked":
+            continue
+        name = item["plugin"]
+        if item["status"] == "installed":
+            keys = profiles.get(name)
+        else:
+            keys = pending.get((name, item["sha256"]))
+        matches = features.interactions(name, keys, profiles)
+        item["warnings"] = features.warnings(matches, labels)
+        if item["status"] != "installed" or not matches:
+            continue
+        item["can_analyze"] = True
+        path = _advice(instance, name)
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            advice = json.loads(path.read_bytes())
+            if (advice["proposal"] == overlay.draft(instance, records[name])
+                    and advice["context"] == features.signature(matches)):
+                result = _parse_decision(json.dumps(advice["result"], ensure_ascii=False))
+                item.update(analysis=result["summary"], suggestion=result.get("suggestion", ""))
+        except (OSError, KeyError, TypeError, ValueError, RecursionError):
+            continue
+
+
 def reviews(instance):
     from fat_fish.permissions.plugin_tools import read_catalog, tool_list, tool_scope
 
     result = []
     records = inventory(instance)
     analyses = {}
+    pending = {}
     granted = _granted(instance)
     runtime = read_catalog(instance / "private")
     for path in sorted((instance / "private").glob("market-request-*.json")):
@@ -218,6 +266,7 @@ def reviews(instance):
                 status = "approved"
             except ValueError:
                 status = "pending"
+            pending[name, p["sha256"]] = data.get("features")
             item = _record(p, status, data["analysis"], data.get("suggestion"))
             if automatic_names(data):
                 item["requires_alias_verification"] = False
@@ -254,6 +303,7 @@ def reviews(instance):
         result.append(item)
     from fat_fish_management.plugin_labels import enrich_labels
     enrich_labels(instance, records, result)
+    _enrich(instance, records, result, pending)
     return result
 
 
@@ -288,11 +338,14 @@ def _parse_decision(text):
     return value
 
 
-async def analyze_decision(instance, p):
-    """Assess capabilities alone. Never grant permissions or execute model output."""
+async def analyze_decision(instance, p, *, installed=False, context=None):
+    """Compare redacted capability evidence. Never use model output as permission."""
     from fat_fish.external_platform.dsh_launcher import configured_dsh, SessionScope
 
     async def current():
+        if installed:
+            row = inventory(instance).get(p["plugin"])
+            return bool(row and overlay.draft(instance, row) == p)
         return _request(instance, p["plugin"], p["sha256"])["proposal"] == p
 
     if not await current():
@@ -308,6 +361,10 @@ async def analyze_decision(instance, p):
     }
     facts = {"代码中出现的能力": {key: meanings.get(key, CHECKS.get(key, "未知")) for key in sorted(capabilities)},
              "命令冲突数": len(p["aliases"])}
+    if context is None:
+        context = await asyncio.to_thread(_matches, instance, p, inventory(instance))
+    if context:
+        facts["功能交叉检查"] = features.facts(context)
     if p.get("adjustment") == "managed_storage":
         facts["已验证的适配范围"] = "只将生成的临时图片放进插件自己的数据目录，未新增其他读写或外发权限"
     elif p.get("adjustment") == "stale_receipt":
@@ -320,6 +377,10 @@ async def analyze_decision(instance, p):
         facts["指令处理"] = "重名已用数字后缀解决，原有指令和权限不变。"
     prompt = (
         "你负责独立评估 AstrBot 插件的安装风险。只根据末尾的代码检查判断。"
+        "功能交叉检查来自事件、代码调用和配置项名称。已安装不等于已启用，功能相似不等于已冲突。"
+        "用普通人的说法解释哪些功能可能同时生效、能看到什么现象、怎样选择保留哪一处。"
+        "优先指出记忆不同步、聊天副本、外部接收方、独立电脑权限等容易忽略的影响。"
+        "只将功能重叠列为提醒，不要据此要求审批、关闭服务或删除数据。"
         "禁止推断实际消息数量或发生频率。只讨论资料中出现的能力。"
         "只返回一个 JSON 对象，包含 decision、summary 和 suggestion。decision 取 allow、manual 或 deny。"
         "summary 用一两句中文向普通用户说明确定的能力和影响，指出哪些情况仍不清楚，不超过120字。"
@@ -338,7 +399,7 @@ async def analyze_decision(instance, p):
         raise ValueError("审核内容已变化，请重新检查")
     if needs_consent(p):
         return {**result, "decision": "manual" if result["decision"] == "allow" else result["decision"]}
-    if (p["aliases"] and not numbered(p)) or not capabilities or "other" in capabilities:
+    if (p["aliases"] and not numbered(p)) or (not capabilities and not context) or "other" in capabilities:
         reason = ("有指令重名，请先核对原来的指令和新名称。" if p["aliases"]
                   else "现有检查信息不足，请先核对插件会执行的操作。")
         return {**result, "decision": "manual", "summary": reason + result["summary"]}
@@ -378,6 +439,23 @@ def action(instance, command, name, digest, alias_verified=False, tool_sha256=No
                 return {"ok": True, "message": "已为获准的 QQ 和飞书会话启用工具。会话限制和原生权限仍然生效。"}
             return {"ok": True, "message": "仅为主人私聊启用已核验版本的工具，原生会话开关仍然生效。"}
     if command == "plugin-analyze":
+        records = inventory(instance)
+        installed = records.get(name)
+        if installed and installed["sha256"] == digest:
+            # An installed package can be inspected even if it never required approval.
+            # Keep advice separate from any pending update or signed approval.
+            overlay.require_review(instance, installed)
+            proposal = overlay.draft(instance, installed)
+            context = _matches(instance, proposal, records)
+            result = asyncio.run(analyze_decision(instance, proposal, installed=True, context=context))
+            with exclusive(instance, ".plugin-lock"):
+                latest = inventory(instance)
+                if latest != records:
+                    raise ValueError("已安装插件发生变化，请重新分析")
+                overlay.require_review(instance, installed)
+                atomic_json(_advice(instance, name), dict(proposal=proposal,
+                            context=features.signature(context), result=result))
+            return {"ok": True, "message": "已对照当前插件分析，未更改任何设置。"}
         original = _request(instance, name, digest)
         recommendation = asyncio.run(analyze_decision(instance, original["proposal"]))
     if command == "plugin-revoke":

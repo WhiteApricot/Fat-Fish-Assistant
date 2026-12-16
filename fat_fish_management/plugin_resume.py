@@ -145,6 +145,33 @@ async def consume(manager):
         atomic_json(path.with_suffix(".result"), ok)
 
 
+def grant_initial_tools(instance, manager, row):
+    """Snapshot the initial tools under the install lock, before publishing the receipt."""
+    from fat_fish.permissions.plugin_tools import read_catalog, runtime_tools, tool_list
+
+    name = row["name"]
+    getter = getattr(manager.context, "get_llm_tool_manager", None)
+    registered = []
+    if getter:
+        from astrbot.core.star.star_handler import star_map
+        registered = runtime_tools(getter(), star_map).get(name, [])
+    private = instance / "private"
+    runtime = read_catalog(private)
+    previous = runtime.pop(name, None)
+    if set(registered) - set(row.get("tools", [])):
+        runtime[name] = {"sha256": row["sha256"], "tools": registered}
+    if previous != runtime.get(name):
+        atomic_json(private / "plugin-runtime-tools.json", runtime)
+    tools, catalog = tool_list(name, row, runtime)
+    if not tools:
+        return
+    record = {"scope": "global", "sha256": row["sha256"]}
+    if catalog:
+        record["catalog"] = catalog
+    grants = plugin_review._granted(instance)
+    atomic_json(plugin_review._tools_file(instance), {**grants, name: record})
+
+
 def _publish_tools(instance, registered):
     """Persist discovery only. An observed change always requires a fresh grant."""
     from fat_fish.permissions.plugin_tools import read_catalog

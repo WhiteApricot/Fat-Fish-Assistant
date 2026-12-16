@@ -102,6 +102,47 @@ class Market(unittest.IsolatedAsyncioTestCase):
     async def install(self):
         return await simulate_native(self.manager, staged=self.package)
 
+    async def test_new_tool_defaults_global_but_never_reopens_on_update_or_explicit_off(self):
+        from fat_fish_management import plugin_review as review
+        self.code.write_text("@llm_tool(name='forecast')\ndef forecast(): pass")
+        await self.install()
+        item, = review.reviews(self.root)
+        self.assertEqual(item["tool_scope"], "global")
+        review.action(self.root, "plugin-tools-on", "demo", item["sha256"])
+        await self.install()
+        self.assertEqual(review.reviews(self.root)[0]["tool_scope"], "owner")
+        review.action(self.root, "plugin-tools-off", "demo", item["sha256"])
+        await self.install()
+        self.assertEqual(review.reviews(self.root)[0]["tool_scope"], "off")
+        self.code.write_text(self.code.read_text() + "\nversion = 2")
+        await self.install()
+        self.assertEqual(review.reviews(self.root)[0]["tool_scope"], "off")
+
+    async def test_initial_live_catalog_is_bound_once_and_only_to_verified_tools(self):
+        from astrbot.core.star.star_handler import star_map
+        from fat_fish_management import plugin_review as review
+        from fat_fish_management.plugin_resume import _publish_tools
+
+        module = "data.plugins.demo.main"
+        def tool(name, source):
+            def handler():
+                pass
+            handler.__module__ = source
+            return SimpleNamespace(handler_module_path=module, name=name, handler=handler,
+                                   is_background_task=False)
+
+        tools = [tool("forecast", module), tool("foreign", "data.plugins.other.main"),
+                 tool("ffa_internal", module)]
+        self.manager.context.get_llm_tool_manager = lambda: SimpleNamespace(func_list=tools)
+        with patch.dict(star_map, {module: SimpleNamespace(name="demo", activated=True)}):
+            await self.install()
+        item, = review.reviews(self.root)
+        self.assertEqual(item["tool_scope"], "global")
+        self.assertEqual(item["tools"], ["forecast"])
+        self.assertEqual(review._granted(self.root)["demo"]["catalog"], item["tool_sha256"])
+        _publish_tools(self.root, {"demo": ["forecast", "other"]})
+        self.assertEqual(review.reviews(self.root)[0]["tool_scope"], "off")
+
     async def test_same_package_keeps_owner_tools_until_content_changes(self):
         from fat_fish_management import plugin_review
         await self.install()

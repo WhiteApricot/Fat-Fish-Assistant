@@ -27,8 +27,9 @@ def approval_path(instance, row):
 
 
 def forget(instance, name):
-    from fat_fish_management.plugin_review import _path
+    from fat_fish_management.plugin_review import _advice, _path
     _path(instance, name).unlink(missing_ok=True)
+    _advice(instance, name).unlink(missing_ok=True)
     for path in (instance / "private").glob(f"plugin-review-{identifier(name)}-*.json"):
         path.unlink()
 

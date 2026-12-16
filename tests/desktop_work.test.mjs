@@ -148,12 +148,13 @@ for (const [index, folder] of reviewSources.entries()) {
     const installed=(await call("plugin-reviews")).reviews[0];
     assert.deepEqual([...installed.tools],["weather"]);
     assert.equal(installed.owner_tools,true);
-    output={reviews:[{...item,tool_scope:"global",review_level:"notice",tool_sha256:catalog}]};
+    output={reviews:[{...item,tool_scope:"global",review_level:"notice",warnings:["两套记忆可能重复记录"],tool_sha256:catalog}]};
     const notice=(await call("plugin-reviews")).reviews[0];
     assert.equal(notice.tool_scope,"global");
+    assert.deepEqual([...notice.warnings],["两套记忆可能重复记录"]);
     assert.equal(notice.tool_sha256,catalog);
     assert.equal(notice.review_level,"notice");
-    for (const invalid of [{tool_sha256:"bad"},{tool_scope:"all"},{review_level:false},{display_name:1},{author:[]},{suggestion:{}},{capabilities:[null]},{tools:[false]},{tools:"weather"},{owner_tools:"false"}]) {
+    for (const invalid of [{warnings:[false]},{tool_sha256:"bad"},{tool_scope:"all"},{review_level:false},{display_name:1},{author:[]},{suggestion:{}},{capabilities:[null]},{tools:[false]},{tools:"weather"},{owner_tools:"false"}]) {
       output={reviews:[{...item,...invalid}]};
       assert.equal((await call("plugin-reviews")).code,503);
     }
@@ -262,6 +263,9 @@ for (const [index, folder] of reviewSources.entries()) {
     await refresh();
     assert.match(copy(),/自动改为 \/hello1.*安装后哪些功能会改变.*独立面板只允许本机访问.*请确认是否接受上述调整/);
     assert.equal(draw().button("批准此插件包").disabled,false);
+    row={...row,warnings:["两套记忆可能重复记录","请检查插件收件人","请检查群聊范围"]};
+    await refresh();
+    assert.match(copy(),/有使用提醒.*两套记忆可能重复记录.*另有 1 项提醒/);
     const save=()=>draw().button("保存工具范围");
     const pickScope=()=>draw().nodes.find(n=>n.tag==="select").props;
     assert.equal(save(),undefined);
