@@ -63,6 +63,11 @@ async def review_install(instance, manager, row, package, source, expected):
     if local:
         plan = {"decision": "adapt", "patches": ["command_alias"],
                 "summary": "原有指令保持不变，新插件的重名指令已加数字后缀。"}
+    elif proposal.get("adjustment") in ("managed_storage", "stale_receipt"):
+        # These fixed, previously validated plans preserve user-visible behavior.
+        patch = review.ADJUSTMENTS[proposal["adjustment"]]
+        plan = {"decision": "adapt", "patches": [patch],
+                "summary": "临时图片存入插件数据目录。" if patch == "data_directory" else "保留现有指令名。"}
     elif proposal.get("adjustment"):
         try:
             plan = await _select_patch(instance, proposal)
@@ -70,23 +75,24 @@ async def review_install(instance, manager, row, package, source, expected):
             log.warning("No verified compatibility plan")
         if plan is None:
             raise overlay.UnavailablePlan()
-    try:
-        if local and not proposal["review"]:
-            result = {"decision": "allow", "summary": "已在本机解决指令重名。"}
-        else:
+    level = review.review_level(proposal)
+    if level == "blocked":
+        raise overlay.UnavailablePlan()
+    # The model can advise about the impact, but cannot add permissions,
+    # veto ordinary capabilities or waive an actual change in behavior.
+    allowed = level == "notice"
+    if allowed:
+        result = {"summary": "保留插件原有功能。"}
+    else:
+        try:
             result = await asyncio.wait_for(review.analyze_decision(instance, proposal), timeout=80)
-    except Exception as exc:
-        log.warning("Market review unavailable (%s)", type(exc).__name__)
-        result = {"decision": "manual", "summary": "这次自动审核没有完成，请核对下方权限后再决定是否安装。"}
+        except Exception as exc:
+            log.warning("Market advice unavailable (%s)", type(exc).__name__)
+            result = {"summary": "暂时没有补充建议，请根据下面列出的变化决定是否安装。"}
     record = review._request(instance, row["name"], row["sha256"])
     if record["proposal"] != proposal:
         raise ValueError("审核内容已变化")
-    decision = result["decision"]
-    allowed = (decision == "allow" and (not proposal["aliases"] or numbered)
-               and not review.needs_consent(proposal)
-               and (local or bool(proposal["review"]))
-               and all(item["capability"] in review.CHECKS for item in proposal["review"]))
-    label = "自动审核通过" if allowed else ("建议暂缓安装" if decision == "deny" else "需要确认")
+    label = "自动审核通过" if allowed else "需要确认"
     atomic_json(review._path(instance, row["name"]), {
         **record, "numbered": numbered, **({"adapter_plan": plan} if plan else {}),
         "analysis": f"{label}。{result['summary']}" + (plan["summary"] if plan else ""),

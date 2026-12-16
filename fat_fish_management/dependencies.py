@@ -291,6 +291,11 @@ def patch_market_notice(dashboard):
     for prop, value in [("color", "warning"), ("icon", "mdi-shield-alert-outline")]:
         prefix = prop + ":a(ue).statusCode===1?"
         edits.append((prefix, prop + ':a(ue).statusCode===3?"' + value + '":a(ue).statusCode===1?'))
+    # Keep native success, refresh and readme handling. The notice also works
+    # when upgrading from the earlier dashboard without success warnings.
+    old_success = "ra({name:e.data.name,repo:e.data.repo||null}),await ct()},Vl="
+    new_success = old_success.replace("await ct()", 'await ct(),e.data.ffa_notice&&(Je.value=!1,N.title="已安装，请留意",N.show=!0,Se(3,e.data.ffa_notice,15000))')
+    edits.append((old_success, new_success))
     # The previous sealed release may be reused as the dashboard source.
     previous = updated.replace("肥鱼助手", "FFA ").replace("DeepSeek Harness", "DSH")
     raw = source.replace(previous.encode(), updated.encode())
@@ -305,7 +310,8 @@ def patch_market_notice(dashboard):
         result = result.replace(old.encode(), new.encode())
     if source == result:
         return
-    if source != raw and source != result.replace(updated.encode(), previous.encode()):
+    prior = result.replace(new_success.encode(), old_success.encode())
+    if source not in (raw, prior, prior.replace(updated.encode(), previous.encode())):
         raise ValueError("Incomplete dashboard notice patch")
     asset.write_bytes(result)
 

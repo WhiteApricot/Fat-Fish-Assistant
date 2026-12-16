@@ -205,14 +205,18 @@ def installation(native):
         task = asyncio.current_task()
         origin, expected = _origin.get(), _expected.get()
         preflight = True
+        receipt = {}
         try:
             async with transaction(
-                manager, staged=plugin_path,
+                manager, staged=plugin_path, receipt=receipt,
                 source=origin[1] if origin and origin[0] is task else "",
                 expected=expected[1] if expected and expected[0] is task else None,
             ) as directory:
                 preflight = False
-                return await native(manager, str(directory), ignore_version_check=ignore_version_check)
+                info = await native(manager, str(directory), ignore_version_check=ignore_version_check)
+            if isinstance(info, dict) and receipt:
+                return {**info, **receipt}
+            return info
         except (BlockedOperation, InvalidMetadata, NativeConflict, plugin_overlay.PendingReview, plugin_overlay.UnavailablePlan) as exc:
             # The dashboard intentionally hides generic exceptions. Keep non-dashboard
             # installations independent of its optional imports and return only typed notices.
@@ -224,7 +228,7 @@ def installation(native):
 
 
 @asynccontextmanager
-async def transaction(manager, *, staged=None, source="", expected=None, remove=False,
+async def transaction(manager, *, staged=None, source="", expected=None, remove=False, receipt=None,
                       delete_config=False, delete_data=False):
     instance = live_root(manager)
     with exclusive(instance, ".plugin-lock"), ExitStack() as staging:
@@ -273,6 +277,11 @@ async def transaction(manager, *, staged=None, source="", expected=None, remove=
         if candidate:
             from fat_fish_management.plugin_autoreview import review_install
             await review_install(instance, manager, candidate, Path(staged), source, expected)
+            if receipt is not None:
+                from fat_fish_management.plugin_review import installation_notice
+                message = installation_notice(candidate)
+                if message:
+                    receipt["ffa_notice"] = message
         change = prepare(instance, name, candidate, native=True, delete_data=delete_data)
         if removal:
             removal.backup = instance / (".plugin-history-" + change["token"])

@@ -32,6 +32,8 @@ class BlockedOperation(ValueError):
             reason = "访问宿主控制台并含写入操作，不能修改随包界面"
         elif operation == "process_control":
             reason = "检测到结束系统进程的调用，可能导致其他应用退出"
+        elif operation == "direct_delivery":
+            reason = "插件直接向 QQ 指定会话发送消息，可能绕过肥鱼助手的收件人检查。请改用支持会话授权的版本"
         elif operation == "set_event_loop":
             reason = "调用了 set_event_loop，需要核对它运行的线程及对事件循环的影响"
         elif operation in RISK:
@@ -176,6 +178,44 @@ def _joined_tasks(tree):
             call = node.value
             if ast.unparse(call.func) in {"asyncio.create_task", "loop.create_task"} and call.args:
                 yield call
+
+
+def _session_switches(tree):
+    """Recognize the native provider API only for the handler's current session."""
+    from collections import Counter
+
+    for fn in ast.walk(tree):
+        if not isinstance(fn, ast.AsyncFunctionDef) or not fn.decorator_list:
+            continue
+        args = fn.args.posonlyargs + fn.args.args
+        if len(args) < 2:
+            continue
+        sender = args[1].arg
+        origin = sender + ".unified_msg_origin"
+        assignments = Counter(n.id for n in ast.walk(fn)
+                              if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)))
+        if assignments[sender]:
+            continue
+        refs = {origin}
+        for stmt in fn.body:
+            if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], ast.Name) and ast.unparse(stmt.value) == origin):
+                name = stmt.targets[0].id
+                if assignments[name] == 1:
+                    refs.add(name)
+            stack = [stmt]
+            while stack:
+                node = stack.pop()
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+                    continue
+                if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                        and node.func.attr == "set_provider"
+                        and ast.unparse(node.func) == "self.context.provider_manager.set_provider"
+                        and len(node.args) == 2 and not any(isinstance(a, ast.Starred) for a in node.args)
+                        and len(node.keywords) == 1 and node.keywords[0].arg == "umo"
+                        and ast.unparse(node.keywords[0].value) in refs):
+                    yield node
+                stack.extend(ast.iter_child_nodes(node))
 
 
 def _local_method(directory, files, file, tree, symbol):
@@ -398,6 +438,8 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
                     and re.split(r"[\\/]", program.value)[-1].lower() in {"taskkill", "taskkill.exe", "kill", "pkill"}):
                 if (call.lineno, call.col_offset) not in covered:
                     raise BlockedOperation(file, call.lineno, operation="process_control")
+        switches = set(_session_switches(tree)) if any(
+            isinstance(n, ast.Attribute) and n.attr == "set_provider" for n in ast.walk(tree)) else set()
         joined = set(_joined_tasks(tree)) | set(_lifecycle_tasks(tree))
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):
@@ -406,9 +448,17 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
                 if (file not in verified_files and key in {"create_persona", "update_persona", "delete_persona"}
                         and "persona_manager" in symbol.split(".")[:-1]):
                     review.append({"file": file, "line": node.lineno, "capability": "persona_write"})
+                if node in switches and file not in verified_files:
+                    review.append({"file": file, "line": node.lineno, "capability": "session_provider"})
+                    continue
                 action = None
                 if key == "call_action" and node.args and isinstance(node.args[0], ast.Constant):
                     action = node.args[0].value
+                if action in ("send_group_msg", "send_private_msg", "send_msg"):
+                    raise BlockedOperation(file, node.lineno, operation="direct_delivery")
+                if key in ("set_group_card", "set_qq_profile") or action in ("set_group_card", "set_qq_profile"):
+                    review.append({"file": file, "line": node.lineno, "capability": action or key})
+                    continue
                 if key == "set_event_loop" and (node.lineno, node.col_offset) in covered:
                     continue
                 if node in joined or node in fallbacks or (symbol == "platform.system" and not node.args and not node.keywords):

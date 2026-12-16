@@ -96,6 +96,76 @@ class DesktopReview(unittest.TestCase):
         review.action(self.root, "plugin-tools-off", "demo", row["sha256"])
         self.assertNotIn("tools", load_grants(path, room, True)["demo"])
 
+    def test_global_tools_follow_admission_without_elevating_roles(self):
+        from fat_fish.permissions.native_plugins import load_grants
+        from fat_fish.communication.model import Conversation, ChatKind, ProviderId
+
+        self.code.write_text("@llm_tool(name='forecast')\ndef forecast(): pass")
+        row = market.inspect_package(self.package)
+        market.save(self.root, {"demo": row})
+        digest = row["sha256"]
+        path = self.root / "private/ffa-native-plugins.json"
+        rooms = [Conversation(ProviderId(platform, "test"), "bot", kind, "7", "7")
+                 for platform in ("qq", "lark") for kind in (ChatKind.PRIVATE, ChatKind.GROUP)]
+
+        def scope():
+            return review.reviews(self.root)[0]["tool_scope"]
+
+        self.assertEqual(scope(), "off")
+        with self.assertRaises(ValueError):
+            review.action(self.root, "plugin-tools-global", "demo", "0" * 64)
+        review.action(self.root, "plugin-tools-global", "demo", digest)
+        self.assertEqual(scope(), "global")
+        for room in rooms:
+            grant = load_grants(path, room)["demo"]
+            self.assertEqual(grant["tools"], ["forecast"])
+            self.assertNotIn("admin", grant)
+            self.assertNotIn("participate", grant)
+        review.atomic_json(path, {"plugins": {"demo": []}})
+        self.assertNotIn("demo", load_grants(path, rooms[0]))
+        path.unlink()
+        market.save(self.root, {"demo": dict(row, sha256="0" * 64)})
+        self.assertEqual(scope(), "off")
+        self.assertNotIn("tools", load_grants(path, rooms[0], True)["demo"])
+        market.save(self.root, {"demo": row})
+        review.action(self.root, "plugin-tools-on", "demo", digest)
+        self.assertEqual(scope(), "owner")
+        for room in rooms:
+            self.assertNotIn("tools", load_grants(path, room)["demo"])
+        review.action(self.root, "plugin-tools-global", "demo", digest)
+        review.action(self.root, "plugin-tools-off", "demo", digest)
+        self.assertEqual(scope(), "off")
+        self.assertNotIn("tools", load_grants(path, rooms[0], True)["demo"])
+
+    def test_runtime_tool_consent_bound_to_exact_list(self):
+        from fat_fish_management.plugin_resume import _publish_tools
+        from fat_fish.permissions.native_plugins import load_grants
+        from fat_fish.communication.model import Conversation, ChatKind, ProviderId
+
+        self.code.write_text("version = 3")
+        row = market.inspect_package(self.package)
+        market.save(self.root, {"demo": row})
+        path = self.root / "private/ffa-native-plugins.json"
+        room = Conversation(ProviderId("lark", "test"), "bot", ChatKind.PRIVATE, "7", "7")
+        _publish_tools(self.root, {"demo": ["sample"]})
+        item, = review.reviews(self.root)
+        self.assertEqual(item["tools"], ["sample"])
+        self.assertNotIn("tools", load_grants(path, room, True)["demo"])
+        with self.assertRaises(ValueError):
+            review.action(self.root, "plugin-tools-on", "demo", row["sha256"])
+        for mode in ("on", "global"):
+            review.action(self.root, "plugin-tools-" + mode, "demo", row["sha256"],
+                          tool_sha256=item["tool_sha256"])
+            self.assertEqual(load_grants(path, room, True)["demo"]["tools"], ["sample"])
+            self.assertEqual("tools" in load_grants(path, room)["demo"], mode == "global")
+        _publish_tools(self.root, {"demo": ["sample", "second"]})
+        self.assertNotIn("tools", load_grants(path, room, True)["demo"])
+        with self.assertRaises(ValueError):
+            review.action(self.root, "plugin-tools-global", "demo", row["sha256"],
+                          tool_sha256=item["tool_sha256"])
+        _publish_tools(self.root, {"demo": ["sample"]})
+        self.assertEqual(review.reviews(self.root)[0]["tool_scope"], "off")
+
     def test_alias_and_revoke(self):
         row = self.request(True)
         digest = row["sha256"]

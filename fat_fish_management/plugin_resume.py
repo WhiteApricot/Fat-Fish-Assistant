@@ -145,7 +145,28 @@ async def consume(manager):
         atomic_json(path.with_suffix(".result"), ok)
 
 
+def _publish_tools(instance, registered):
+    """Persist discovery only. An observed change always requires a fresh grant."""
+    from fat_fish.permissions.plugin_tools import read_catalog
+    from fat_fish_management.lifecycle_lock import exclusive
+
+    with exclusive(instance, ".plugin-lock"):
+        previous = read_catalog(instance / "private")
+        updated = {}
+        for name, row in inventory(instance).items():
+            names = registered.get(name, [])
+            if set(names) - set(row.get("tools", [])):
+                updated[name] = {"sha256": row["sha256"], "tools": names}
+        if previous == updated:
+            return
+        for name in previous.keys() | updated.keys():
+            if previous.get(name) != updated.get(name):
+                plugin_review.clear_tools(instance, name)
+        atomic_json(instance / "private/plugin-runtime-tools.json", updated)
+
+
 async def _listen(ref):
+    previous = None
     while True:
         await asyncio.sleep(0.5)
         manager = ref()
@@ -153,6 +174,13 @@ async def _listen(ref):
             return
         try:
             await consume(manager)
+            if not manager._pm_lock.locked():
+                from astrbot.core.star.star_handler import star_map
+                from fat_fish.permissions.plugin_tools import runtime_tools
+                current = runtime_tools(manager.context.get_llm_tool_manager(), star_map)
+                if current != previous:
+                    await asyncio.to_thread(_publish_tools, plugin_transaction.live_root(manager), current)
+                    previous = current
         except Exception as exc:
             _log.warning("Market approval handoff failed (%s)", type(exc).__name__)
         finally:

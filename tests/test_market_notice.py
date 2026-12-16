@@ -66,10 +66,12 @@ class NoticeTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(data, asset.read_text(encoding="utf8"))
             code = data[data.index("g=(e,t)=>{if(typeof e==="):data.index(",At=k({}),rl=")]
             handler = data[data.index("Ql=async e=>"):data.index(",Yl=async({source")]
+            success = data[data.index("es=async(e,t)=>"):data.index(",Vl=async(e=!1)=>")]
             script = """
 const assert=require('node:assert/strict'), N={}, Je={}, bt={}, Sa={}, i=x=>x, Ve=async()=>{};
 const timers=[], setTimeout=fn=>timers.push(fn);
-const """ + code + "," + handler + """;
+const T={}, Ue={}, Y={}, ae=Ve, Me=Ve, Ge=Ve, ra=Ve, ct=Ve;
+const """ + code + "," + handler + "," + success + """;
 (async ([review,block,other])=>{
  Se(1,'previous');
  assert.equal(await Ql(review),false);
@@ -91,6 +93,17 @@ const """ + code + "," + handler + """;
  assert.equal(N.show,false);
  assert.equal(Je.value,true);
  assert.equal(bt.value,other.message);
+ await es({message:"安装成功",data:{name:"demo",ffa_notice:"原指令不变，新插件使用 /hello1。"}},"url");
+ assert.equal(N.show,true);
+ assert.equal(N.statusCode,3);
+ assert.match(N.title,/已安装/);
+ assert.match(N.result,/hello1/);
+ timers.shift()();
+ assert.equal(N.show,false);
+ await es({message:"普通安装成功",data:{name:"demo"}},"url");
+ assert.equal(Je.value,true);
+ assert.equal(bt.value,"普通安装成功");
+ assert.equal(N.show,false);
 })(JSON.parse(process.argv[1])).catch(e=>{console.error(e);process.exitCode=1});
 """
             subprocess.run(["node", "-e", script, json.dumps(messages)], check=True, timeout=15)

@@ -45,6 +45,31 @@ class Compatibility(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "requirements.txt"):
                 inspect_package(self.plugin)
 
+    def test_provider_change_is_limited_to_current_message(self):
+        body = ("@filter.on_llm_request()\n"
+                "async def choose(self,event,req):\n"
+                "    session = event.unified_msg_origin\n"
+                "    await self.context.provider_manager.set_provider(name, kind, umo=session)")
+        for arg in ("session", "event.unified_msg_origin"):
+            self.main.write_text(body.replace("umo=session", "umo="+arg))
+            self.assertEqual(inspect_package(self.plugin)["review"][0]["capability"], "session_provider")
+        for unsafe in (body.replace(", umo=session", ""), body.replace("umo=session", "umo=other"),
+                       body.replace("    await", "    session = None\n    await"),
+                       body.replace("    await", "    async def nested():\n        await"),
+                       body.replace("event.unified_msg_origin", "None")):
+            with self.subTest(unsafe=unsafe), self.assertRaises(ValueError):
+                self.main.write_text(unsafe)
+                inspect_package(self.plugin)
+
+    def test_profile_updates_warn_and_direct_delivery_stays_restricted(self):
+        self.main.write_text("bot.call_action('set_group_card', group_id=gid)\nbot.set_qq_profile(nickname=name)")
+        self.assertEqual({v["capability"] for v in inspect_package(self.plugin)["review"]},
+                         {"set_group_card", "set_qq_profile"})
+        for action in ("send_group_msg", "send_private_msg", "send_msg"):
+            self.main.write_text(f"bot.call_action({action!r}, message=data)")
+            with self.assertRaisesRegex(ValueError, "收件人检查"):
+                inspect_package(self.plugin)
+
     def test_risky_calls_and_commands(self):
         for code in ("bot.call_action(unknown)", "star_map[name] = p", "bot.send_group_msg()"):
             self.main.write_text(code)

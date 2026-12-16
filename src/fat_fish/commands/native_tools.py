@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 from fat_fish.commands.agent_tool import bind_native_tool, external_material
 from fat_fish.permissions.native_plugins import as_handler, is_current
+from fat_fish.permissions.plugin_tools import runtime_tools
 
 
 @dataclass
@@ -30,9 +31,14 @@ def eligible_turn(event):
                 or management and management.explicit_reminder)
 
 
-def _listed(grants, plugin, name):
-    tools = grants.get(plugin, {}).get("tools")
-    return isinstance(tools, list) and name in tools
+def _listed(grants, plugin, name, manager, registry):
+    row = grants.get(plugin, {})
+    tools = row.get("tools")
+    if not isinstance(tools, list) or name not in tools:
+        return False
+    if row.get("runtime_catalog"):
+        return runtime_tools(manager, registry).get(plugin) == tools
+    return True
 
 
 def _current(event, authorize, origin, grants, manager, raw, handler, plugin, registry):
@@ -44,7 +50,7 @@ def _current(event, authorize, origin, grants, manager, raw, handler, plugin, re
             and registry.get(raw.handler_module_path) is plugin and plugin.activated
             and (selected is None or plugin.name in selected)
             and manager.get_func(raw.name) is raw and raw.active and raw.handler is handler
-            and _listed(grants(), plugin.name, raw.name))
+            and _listed(grants(), plugin.name, raw.name, manager, registry))
 
 
 async def begin_request(context, event, request):
@@ -74,7 +80,7 @@ async def begin_request(context, event, request):
                 or getattr(candidate, "_wrapped", candidate) is not raw):
             continue
         plugin = star_map.get(raw.handler_module_path)
-        if not plugin or not plugin.activated or not _listed(access, plugin.name, name):
+        if not plugin or not plugin.activated or not _listed(access, plugin.name, name, manager, star_map):
             continue
         tool = guarded.get_tool(name)
         if getattr(tool, "_wrapped", None) is not raw:

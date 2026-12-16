@@ -14,32 +14,31 @@ class AutoReview(unittest.IsolatedAsyncioTestCase):
         f.manager._pm_lock = asyncio.Lock()
         f.code.write_text("asyncio.create_task(job())")
 
-    async def test_reviewed_once_then_native_install(self):
-        with patch.object(plugin_review, "analyze_decision", return_value={
-                "decision": "allow", "summary": "后台刷新", "suggestion": "检查停用后是否停止刷新"}) as analyze:
+    async def test_capabilities_are_notice_only_without_model_dependency(self):
+        self.f.code.write_text("self.context.send_message(target, msg)\nasyncio.create_task(job())")
+        with patch.object(plugin_review, "analyze_decision", side_effect=asyncio.TimeoutError()) as analyze:
+            receipt = {}
+            await fixtures.simulate_native(self.f.manager, staged=self.f.package, receipt=receipt)
             await self.f.install()
-            await self.f.install()
-            analyze.assert_awaited_once()
+            analyze.assert_not_awaited()
         row, = plugin_review.reviews(self.f.root)
-        self.assertEqual(row["status"], "installed")
-        self.assertIn("自动审核通过", row["analysis"])
-        self.assertEqual(row["suggestion"], "检查停用后是否停止刷新")
-        self.assertEqual(row["capabilities"], ["create_task"])
+        self.assertEqual((row["status"], row["review_level"]), ("installed", "notice"))
+        self.assertEqual(row["capabilities"], ["create_task", "send_message"])
+        self.assertIn("发送消息", receipt["ffa_notice"])
+        self.assertNotIn("send_message", receipt["ffa_notice"])
+        self.assertFalse((self.f.root / "private/market-staged").exists())
 
-    async def test_manual_and_timeout_cache_only(self):
-        for result in ["manual", "deny", asyncio.TimeoutError()]:
-            with patch.object(plugin_review, "analyze_decision") as analyze:
-                if isinstance(result, str):
-                    analyze.return_value = {"decision": result, "summary": "请核对"}
-                else:
-                    analyze.side_effect = result
-                with self.assertRaises(plugin_overlay.PendingReview):
-                    await self.f.install()
-            row, = plugin_review.reviews(self.f.root)
-            self.assertEqual(row["status"], "pending")
-            self.assertFalse(market.inventory(self.f.root))
-            folder = self.f.root / "private/market-staged" / row["sha256"]
-            self.assertTrue((folder / "package/main.py").is_file())
+    async def test_complex_change_requires_consent_even_when_analysis_times_out(self):
+        from test_plugin_service_adapter import SOURCE
+        self.f.code.write_text(SOURCE)
+        with patch("fat_fish_management.plugin_autoreview._select_patch", return_value={
+                "decision":"adapt", "patches":["service_guard"], "summary":"仅本机"}), \
+             patch.object(plugin_review, "analyze_decision", side_effect=asyncio.TimeoutError()):
+            with self.assertRaises(plugin_overlay.PendingReview):
+                await self.f.install()
+        row, = plugin_review.reviews(self.f.root)
+        self.assertEqual((row["status"], row["review_level"]), ("pending", "confirm"))
+        self.assertTrue((self.f.root / "private/market-staged" / row["sha256"] / "package/main.py").exists())
 
     async def test_direct_and_blocked_skip_dsh(self):
         with patch.object(plugin_review, "analyze_decision") as analyze:
@@ -59,13 +58,11 @@ class AutoReview(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(market.inventory(self.f.root)["demo"]["aliases"], {"hello": "hello1"})
             analyze.assert_not_awaited()
             self.f.code.write_text(self.f.code.read_text() + "\nasyncio.create_task(job())")
-            analyze.return_value = {"decision": "manual", "summary": "需要核对"}
-            with self.assertRaises(plugin_overlay.PendingReview):
-                await self.f.install()
-            pending, = (r for r in plugin_review.reviews(self.f.root) if r["status"] == "pending")
-            self.assertFalse(pending["requires_alias_verification"])
-            self.assertTrue(pending["can_approve"])
-            analyze.assert_awaited_once()
+            receipt = {}
+            await fixtures.simulate_native(self.f.manager, staged=self.f.package, receipt=receipt)
+            self.assertIn("/hello1", receipt["ffa_notice"])
+            self.assertIn("后台", receipt["ffa_notice"])
+            analyze.assert_not_awaited()
             plan.assert_not_awaited()
 
     async def test_service_requires_verified_plan_and_consent(self):
@@ -84,13 +81,13 @@ class AutoReview(unittest.IsolatedAsyncioTestCase):
             self.assertIn("端口", row["adaptations"][0])
             self.assertFalse(market.inventory(self.f.root))
 
-    async def test_persona_writes_require_human_even_if_model_allows(self):
+    async def test_persona_capability_alone_is_a_warning(self):
         self.f.code.write_text("self.persona_manager.update_persona(user, profile)")
-        with patch.object(plugin_review, "analyze_decision", return_value={"decision":"allow", "summary":"允许"}):
-            with self.assertRaises(plugin_overlay.PendingReview):
-                await self.f.install()
+        receipt = {}
+        await fixtures.simulate_native(self.f.manager, staged=self.f.package, receipt=receipt)
         item, = plugin_review.reviews(self.f.root)
-        self.assertIn("persona_write", item["issues"][0])
+        self.assertEqual(item["review_level"], "notice")
+        self.assertIn("人格", receipt["ffa_notice"])
 
     async def test_stored_task_cancelled_at_shutdown_is_local(self):
         source = """

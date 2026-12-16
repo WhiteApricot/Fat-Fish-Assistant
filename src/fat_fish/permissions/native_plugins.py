@@ -8,6 +8,7 @@ import json
 from contextlib import contextmanager
 from contextvars import ContextVar
 
+from fat_fish.permissions.plugin_tools import read_catalog, tool_list, tool_scope
 from fat_fish.permissions.service import PermissionService
 
 
@@ -47,10 +48,12 @@ def load_grants(path, room, owner_private=False, *, admission=None, command_text
         return {}
     market = inventory["plugins"]
     tool_grants = {}
-    if owner_private and room.kind.value == "private" and market:
+    runtime = {}
+    if market:
         try:
             data = json.loads(path.with_name("plugin-owner-tools.json").read_bytes())
             if isinstance(data, dict):
+                runtime = read_catalog(path.parent)
                 tool_grants = data
         except (OSError, ValueError, RecursionError):
             pass
@@ -80,8 +83,13 @@ def load_grants(path, room, owner_private=False, *, admission=None, command_text
             # Explicit per-room records below keep their original restrictions.
             if admission is not None and PermissionService.is_global_admin(admission):
                 result[name]["admin"] = True
-            if tool_grants.get(name) == digest and isinstance(receipt.get("tools"), list):
-                result[name]["tools"] = receipt["tools"]
+            tools, catalog = tool_list(name, receipt, runtime)
+            scope = tool_scope(tool_grants.get(name), digest, catalog)
+            allowed = scope == "global" or (scope == "owner" and owner_private and room.kind.value == "private")
+            if allowed and isinstance(tools, list):
+                result[name]["tools"] = tools
+                if catalog:
+                    result[name]["runtime_catalog"] = catalog
     for name, rows in plugins.items():
         if not name or name == "*" or not isinstance(rows, list):
             continue

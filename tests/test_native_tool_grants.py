@@ -101,6 +101,56 @@ class PluginToolTests(unittest.IsolatedAsyncioTestCase):
             await finalize_request(self.event, self.req)
             self.assertIsNone(self.req.func_tool)
 
+    async def test_global_tool_downgrade_invalidates_group_binding(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        import json
+        from fat_fish.communication.model import Conversation, ChatKind, ProviderId
+        from fat_fish.permissions.native_plugins import load_grants
+
+        room = Conversation(ProviderId("qq", "test"), "bot", ChatKind.GROUP, "7", "7")
+        digest = "a" * 64
+        with TemporaryDirectory() as folder, origin(self.event, self.allowed):
+            path = Path(folder) / "ffa-native-plugins.json"
+            path.with_name("plugin-inventory.json").write_text(json.dumps({"schema": 1, "plugins": {
+                "sample_plugin": {"sha256": digest, "tools": ["sample"]}}}))
+            tools = path.with_name("plugin-owner-tools.json")
+            tools.write_text(json.dumps({"sample_plugin": {"scope": "global", "sha256": digest}}))
+            self.event.set_extra("_ffa_native_grants", lambda: load_grants(path, room))
+            await begin_request(self.context, self.event, self.req)
+            check = self.event.get_extra("_ffa_native_tools")["sample"][1]
+            self.assertTrue(check())
+            tools.write_text(json.dumps({"sample_plugin": digest}))
+            self.assertFalse(check())
+            await finalize_request(self.event, self.req)
+            self.assertIsNone(self.req.func_tool)
+
+    async def test_runtime_catalog_rejects_ambiguous_origins_and_live_changes(self):
+        from fat_fish.permissions.plugin_tools import runtime_tools
+        module = "data.plugins.sample_plugin.main"
+        self.raw.handler_module_path = module
+        self.raw.handler.__module__ = "data.plugins.foreign.main"
+        registry = {module: self.plugin}
+        self.assertFalse(runtime_tools(self.manager, registry))
+        self.raw.handler.__module__ = "data.plugins.sample_plugin.feature"
+        self.assertEqual(runtime_tools(self.manager, registry), {"sample_plugin": ["sample"]})
+        self.manager.func_list.append(object())
+        self.assertEqual(runtime_tools(self.manager, registry), {"sample_plugin": ["sample"]})
+        self.manager.func_list.pop()
+        self.manager.func_list.append(copy(self.raw))
+        self.assertFalse(runtime_tools(self.manager, registry))
+        self.manager.func_list.pop()
+        self.access["sample_plugin"]["runtime_catalog"] = "approved"
+        from astrbot.core.star.star_handler import star_map
+        with patch.dict(star_map, registry), origin(self.event, self.allowed):
+            await begin_request(self.context, self.event, self.req)
+            check = self.event.get_extra("_ffa_native_tools")["sample"][1]
+            self.assertTrue(check())
+            extra = copy(self.raw)
+            extra.name = "new_runtime_tool"
+            self.manager.func_list.append(extra)
+            self.assertFalse(check())
+
     async def test_real_dispatch_permissions_and_revoke(self):
         import inspect
         from astrbot.core import astr_main_agent

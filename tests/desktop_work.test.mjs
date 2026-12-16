@@ -126,13 +126,20 @@ for (const [index, folder] of reviewSources.entries()) {
     ]) assert.equal((await call(action,values)).code,400);
     assert.equal(calls.length,1);
     output={ok:true,message:"已完成"};
-    for (const action of ["plugin-analyze","plugin-approve","plugin-revoke","plugin-tools-on","plugin-tools-off"]) {
+    for (const action of ["plugin-analyze","plugin-approve","plugin-revoke","plugin-tools-on","plugin-tools-global","plugin-tools-off"]) {
       const response=await call(action,[item.plugin,digest]);
       assert.equal(response.message,"已完成");
       assert.deepEqual(calls.at(-1).argv.slice(3),[action,"--plugin",item.plugin,"--sha256",digest]);
       assert.equal(calls.at(-1).options.windowsHide,true);
       if (action==="plugin-analyze") assert.ok(calls.at(-1).options.timeout>90000);
     }
+    const catalog="3".repeat(64);
+    for (const action of ["plugin-tools-on","plugin-tools-global"]) {
+      await call(action,[item.plugin,digest,catalog]);
+      assert.deepEqual(calls.at(-1).argv.slice(-2),["--tool-sha256",catalog]);
+      assert.equal((await call(action,[item.plugin,digest,"--debug"])).code,400);
+    }
+    assert.equal((await call("plugin-tools-off",[item.plugin,digest,catalog])).code,400);
     await call("plugin-approve",[item.plugin,digest,"alias-verified"]);
     assert.equal(calls.at(-1).argv.at(-1),"--alias-verified");
     output={ok:false,message:"请先关闭核心"};
@@ -141,7 +148,12 @@ for (const [index, folder] of reviewSources.entries()) {
     const installed=(await call("plugin-reviews")).reviews[0];
     assert.deepEqual([...installed.tools],["weather"]);
     assert.equal(installed.owner_tools,true);
-    for (const invalid of [{display_name:1},{author:[]},{suggestion:{}},{capabilities:[null]},{tools:[false]},{tools:"weather"},{owner_tools:"false"}]) {
+    output={reviews:[{...item,tool_scope:"global",review_level:"notice",tool_sha256:catalog}]};
+    const notice=(await call("plugin-reviews")).reviews[0];
+    assert.equal(notice.tool_scope,"global");
+    assert.equal(notice.tool_sha256,catalog);
+    assert.equal(notice.review_level,"notice");
+    for (const invalid of [{tool_sha256:"bad"},{tool_scope:"all"},{review_level:false},{display_name:1},{author:[]},{suggestion:{}},{capabilities:[null]},{tools:[false]},{tools:"weather"},{owner_tools:"false"}]) {
       output={reviews:[{...item,...invalid}]};
       assert.equal((await call("plugin-reviews")).code,503);
     }
@@ -156,7 +168,10 @@ for (const [index, folder] of reviewSources.entries()) {
       can_revoke:true,requires_alias_verification:false,analysis:"旧包分析",issues:[],adaptations:[]};
     const renderPanel = runInNewContext(client.slice(client.indexOf("function PluginReviews("),client.indexOf("function ChatPanel("))
       + ";PluginReviews", {
-      h, Card:"card", display, endpoint:"settings", useEffect(){}, useRef:()=>({current:false}),
+      h, Card:"card", display,
+      label:(title,node)=>h("label",null,title,node),
+      pick:(choices,value,change,props)=>h("select",{...props,value,change},...choices.map(([k,v])=>h("option",{value:k},v))),
+      endpoint:"settings", useEffect(){}, useRef:()=>({current:false}),
       useState(initial) {
         const i=cursor++;
         if (!(i in state)) state[i]=initial;
@@ -190,8 +205,8 @@ for (const [index, folder] of reviewSources.entries()) {
       assert.ok(draw().nodes.some(n=>n.children.includes(detail)));
     const text=n=>typeof n==="string"?n:(n?.children||[]).map(text).join("");
     const copy=()=>text(draw().tree);
-    for (const phrase of ["指令重名","/hello 已经在用。新插件的这条指令改为 /demo_hello",
-                          "/查询 已经在用。新插件的这条指令改为 /demo_查询","批准后自动继续安装","没做过这些检查请勿勾选"])
+    for (const phrase of ["指令重名","/hello 已经在用。新插件的这条指令自动改为 /demo_hello",
+                          "/查询 已经在用。新插件的这条指令自动改为 /demo_查询","批准后自动继续安装","没做过这些检查请勿勾选"])
       assert.ok(copy().includes(phrase),phrase);
     assert.ok(!copy().includes(digest) && !copy().includes(item.plugin) && !copy().includes("SHA-256"));
     const cards=draw().nodes.filter(n=>n.tag==="details"&&n.props.className==="fb-review");
@@ -222,46 +237,95 @@ for (const [index, folder] of reviewSources.entries()) {
     row={...item,requires_alias_verification:false,adaptations:[]};
     await refresh();
     assert.match(copy(),/无需更改插件/);
-    row={...row,capabilities:["get_msg","get_forward_msg","send_message","create_task"],
+    row={...row,capabilities:["get_msg","get_forward_msg","send_message","create_task","session_provider","set_group_card","set_qq_profile","direct_delivery"],
          suggestion:"先限定测试群。",issues:["读取转发内容 (get_forward_msg × 1)"]};
     await refresh();
     assert.match(copy(),/可以读取历史消息和合并转发/);
+    assert.match(copy(),/切换当前会话使用的模型.*修改群名片.*修改 QQ 账号资料.*通过聊天平台直接发送消息/);
     assert.match(copy(),/不会自动执行.*先限定测试群/);
     assert.ok(draw().nodes.some(n=>n.tag==="details"&&!n.props.open&&text(n).includes("get_forward_msg")));
     assert.doesNotMatch(copy(),/插件会转发|发送一条/);
     assert.doesNotMatch(copy(),/原插件继续发送|指令确实重名/);
     await draw().button("批准此插件包").onClick();
     assert.deepEqual(calls.at(-2).values,[item.plugin,digest]);
+    row={...row,review_level:"notice",adaptations:["hello → hello1"]};
+    await refresh();
+    assert.match(copy(),/无需手动批准/);
+    assert.match(copy(),/插件功能提醒/);
+    assert.doesNotMatch(copy(),/需要你确认的影响/);
+    assert.equal(draw().button("批准此插件包"),undefined);
+    row={...row,review_level:"blocked",analysis:"依赖不兼容"};
+    await refresh();
+    assert.ok(draw().nodes.some(n=>n.props?.role==="alert"&&n.children.includes("依赖不兼容")));
+    assert.equal(draw().button("批准此插件包"),undefined);
+    row={...row,review_level:"confirm",adaptations:["hello → hello1","独立面板只允许本机访问。"],analysis:"独立面板需调整"};
+    await refresh();
+    assert.match(copy(),/自动改为 \/hello1.*安装后哪些功能会改变.*独立面板只允许本机访问.*请确认是否接受上述调整/);
+    assert.equal(draw().button("批准此插件包").disabled,false);
+    const save=()=>draw().button("保存工具范围");
+    const pickScope=()=>draw().nodes.find(n=>n.tag==="select").props;
+    const consent=()=>draw().nodes.find(n=>n.tag==="input").props.onChange({target:{checked:true}});
+    assert.equal(save(),undefined);
+    row={...row,tools:["weather","calendar"],owner_tools:false};
+    await refresh();
+    assert.equal(save(),undefined);
     row={...row,status:"installed",can_analyze:false,can_approve:false,can_revoke:true};
     await refresh();
     assert.equal(draw().button("用 DeepSeek Harness 分析"),undefined);
-    const enable="仅主人私聊启用这些工具", revoke="撤回工具权限";
-    assert.equal(draw().button(enable),undefined);
-    row={...row,tools:["weather","calendar"],owner_tools:false,status:"pending"};
-    await refresh();
-    assert.equal(draw().button(enable),undefined);
-    row={...row,status:"installed"};
-    await refresh();
     for (const tool of row.tools) assert.ok(draw().nodes.some(n=>n.children.includes(tool)));
-    assert.equal(draw().button(enable).disabled,true);
+    assert.equal(pickScope().value,"off");
+    assert.doesNotMatch(copy(),/全局（已获准/);
+    pickScope().change("owner");
+    assert.equal(save().disabled,true);
     const before=calls.length;
-    await draw().button(enable).onClick();
+    await save().onClick();
     assert.equal(calls.length,before);
-    const consent=()=>draw().nodes.find(n=>n.tag==="input").props.onChange({target:{checked:true}});
     consent();
-    assert.equal(draw().button(enable).disabled,false);
+    assert.equal(save().disabled,false);
     await refresh();
-    assert.equal(draw().button(enable).disabled,true);
+    assert.equal(pickScope().value,"off");
+    pickScope().change("owner");
+    assert.equal(save().disabled,true);
     consent();
     row={...row,owner_tools:true};
-    await draw().button(enable).onClick();
+    await save().onClick();
     assert.deepEqual(calls.at(-2),{section:"host",action:"plugin-tools-on",values:[item.plugin,digest]});
-    assert.equal(draw().button(enable),undefined);
-    assert.equal(draw().button(revoke).disabled,false);
-    row={...row,owner_tools:false};
-    await draw().button(revoke).onClick();
+    assert.equal(pickScope().value,"owner");
+    const currentCatalog="7".repeat(64);
+    row={...row,tool_scope:"owner",tool_sha256:"6".repeat(64)};
+    await refresh();
+    pickScope().change("global");
+    consent();
+    assert.equal(save().disabled,false);
+    row.tool_sha256=currentCatalog;
+    assert.equal(save().disabled,true);
+    assert.equal(pickScope().value,"owner");
+    assert.ok(!copy().includes(currentCatalog));
+    pickScope().change("global");
+    assert.match(copy(),/白名单、会话和插件权限仍然有效/);
+    assert.equal(save().disabled,true);
+    consent();
+    pickScope().change("off");
+    pickScope().change("global");
+    assert.equal(save().disabled,true);
+    consent();
+    row={...row,tool_scope:"global",owner_tools:false};
+    await save().onClick();
+    assert.deepEqual(calls.at(-2),{section:"host",action:"plugin-tools-global",values:[item.plugin,digest,currentCatalog]});
+    assert.equal(pickScope().value,"global");
+    assert.equal(save().disabled,true);
+    pickScope().change("owner");
+    assert.equal(save().disabled,false);
+    row={...row,tool_scope:"owner"};
+    await save().onClick();
+    assert.deepEqual(calls.at(-2),{section:"host",action:"plugin-tools-on",values:[item.plugin,digest,currentCatalog]});
+    pickScope().change("off");
+    assert.equal(save().disabled,false);
+    row={...row,tool_scope:"off"};
+    await save().onClick();
     assert.deepEqual(calls.at(-2),{section:"host",action:"plugin-tools-off",values:[item.plugin,digest]});
-    assert.equal(draw().button(enable).disabled,true);
+    assert.equal(pickScope().value,"off");
+    assert.equal(save().disabled,true);
     denied=true;
     await draw().button("撤销并隔离插件").onClick();
     assert.equal(calls.at(-1).action,"plugin-revoke");

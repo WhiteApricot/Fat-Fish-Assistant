@@ -40,7 +40,7 @@ class DecisionTest(unittest.IsolatedAsyncioTestCase):
         response = {"decision": "allow", "summary": "可读取合并转发", "suggestion": "试" * 300}
         self.worker._complete.return_value = json.dumps(response)
         result = await review.analyze_decision(self.root, p)
-        self.assertEqual(result, {**response, "decision": "manual"})
+        self.assertEqual(result, response)
         prompt = self.worker._complete.await_args.args[1]
         self.assertIn("不能由此推断插件会向外转发", prompt)
         self.assertIn("禁止推断实际消息数量", prompt)

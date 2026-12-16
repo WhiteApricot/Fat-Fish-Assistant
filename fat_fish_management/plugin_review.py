@@ -14,8 +14,15 @@ ADJUSTMENTS = {"command_conflict": "command_alias", "stale_receipt": "respect_na
 
 
 def needs_consent(p):
+    """Consent is for a behavior change, not a capability count or model opinion."""
     return (p.get("adjustment") == "managed_service"
-            or any(item["capability"] == "persona_write" for item in p["review"]))
+            or bool(p.get("aliases") and not numbered(p)))
+
+
+def review_level(p):
+    if p.get("adjustment") and p["adjustment"] not in ADJUSTMENTS:
+        return "blocked"
+    return "confirm" if needs_consent(p) else "notice"
 
 
 def numbered(p):
@@ -51,8 +58,11 @@ CHECKS = {
     "send_message": "消息发送，核对目标与授权",
     "send_poke": "主动互动，核对接收者",
     "get_handlers_by_event_type": "读取宿主事件处理器",
+    "set_group_card": "可以修改群名片",
+    "set_qq_profile": "可以修改 QQ 账号资料",
     "get_group_member_info": "读取群成员资料",
     "get_group_msg_history": "读取群历史消息，核对范围、保存位置与删除方式",
+    "session_provider": "切换当前会话的模型",
     "local_set_provider": "插件内部切换配置，核对是否影响宿主",
     "local_send_message": "插件内部消息接口，核对接收方、外发数据和凭据",
     "add_llm_tools": "动态注册模型工具，检查工具名称和权限，默认不授权",
@@ -60,6 +70,40 @@ CHECKS = {
     "get_forward_msg": "读取转发内容",
     "native_dependency": "第三方原生依赖，需核对来源和运行平台",
 }
+
+
+def installation_notice(row):
+    """Describe confirmed changes first. Never include model prose or file paths."""
+    notes = [f"/{old} 仍按原来的方式使用，新插件的同名指令改为 /{new}。"
+             for old, new in sorted(row["aliases"].items())]
+    keys = {entry["capability"] for entry in row["review"]}
+    impacts = (
+        ({"data_directory"}, "临时图片改存到插件自己的数据目录。"),
+        ({"respect_native_name"}, "保留你在 AstrBot 中设置的指令名称。"),
+        ({"service_guard"}, SERVICE_NOTICE),
+        ({"persona_write"}, "插件可以修改或删除人格，请检查自动应用设置。"),
+        ({"get_msg", "get_forward_msg", "get_group_msg_history"}, "插件可以读取消息内容。"),
+        ({"set_group_card"}, "插件可以修改群名片。"),
+        ({"set_qq_profile"}, "插件可以修改 QQ 账号资料。"),
+        ({"get_group_member_info"}, "插件可以查看群成员资料。"),
+        ({"send_message", "local_send_message"}, "插件可以发送消息。定时或跨会话推送仍受收件人授权限制。"),
+        ({"send_poke"}, "插件可以发起戳一戳。"),
+        ({"add_job", "create_task"}, "插件可以在后台运行。"),
+        ({"native_dependency"}, "插件包含需要在本机运行的额外组件。"),
+        ({"session_provider"}, "插件可以切换当前会话使用的模型。"),
+        ({"local_set_provider"}, "请留意插件是否改变模型设置。"),
+        ({"get_handlers_by_event_type"}, "插件可以查看消息由哪些插件处理。"),
+    )
+    for group, text in impacts:
+        if keys & group:
+            notes.append(text)
+            keys -= group
+    if row.get("tools") or "add_llm_tools" in keys:
+        notes.append("模型工具的使用范围可在 DeepSeek Harness 中设置。")
+        keys.discard("add_llm_tools")
+    if keys:
+        notes.append("还检测到其他操作，请在市场插件审核中查看详情。")
+    return "".join(notes)
 
 
 def _path(instance, name):
@@ -102,6 +146,7 @@ def _record(p, status, analysis="", suggestion=""):
     elif p.get("adjustment") == "managed_service":
         changes.append(SERVICE_NOTICE)
     return dict(plugin=p["plugin"], sha256=p["sha256"], status=status, issues=issues,
+                review_level=review_level(p),
                 capabilities=sorted(checks), suggestion=suggestion if _valid_text(suggestion) else "",
                 analysis=analysis, permissions=["复核不增加会话、管理员、工具或外发授权"],
                 adaptations=changes, requires_alias_verification=bool(p["aliases"]),
@@ -149,10 +194,13 @@ def required_reviews(instance, release):
 
 
 def reviews(instance):
+    from fat_fish.permissions.plugin_tools import read_catalog, tool_list, tool_scope
+
     result = []
     records = inventory(instance)
     analyses = {}
     granted = _granted(instance)
+    runtime = read_catalog(instance / "private")
     for path in sorted((instance / "private").glob("market-request-*.json")):
         try:
             if path.is_symlink():
@@ -174,7 +222,7 @@ def reviews(instance):
             if automatic_names(data):
                 item["requires_alias_verification"] = False
             if not verified_plan(data):
-                item.update(can_approve=False, analysis="尚未取得兼容方案，请在市场重新发起安装。")
+                item.update(can_approve=False, review_level="blocked", analysis="尚未取得兼容方案，请在市场重新发起安装。")
             result.append(item)
         except (OSError, TypeError, KeyError, ValueError):
             continue
@@ -188,6 +236,8 @@ def reviews(instance):
             note = (data["analysis"] if fresh else "插件文件仍在，但当前版本缺少有效批准。请从市场重新发起安装并复核。")
             item = _record(proposal, "pending", note, data.get("suggestion") if fresh else "")
             item.update(can_analyze=fresh, can_approve=fresh, can_revoke=True)
+            if not fresh:
+                item["review_level"] = "blocked"
             if fresh and automatic_names(data):
                 item["requires_alias_verification"] = False
             result.append(item)
@@ -196,7 +246,11 @@ def reviews(instance):
         if data.get("proposal") != proposal:
             data = {}
         item = _record(proposal, "installed", data.get("analysis", ""), data.get("suggestion"))
-        item.update(tools=row.get("tools", []), owner_tools=granted.get(name) == row["sha256"])
+        tools, catalog = tool_list(name, row, runtime)
+        scope = tool_scope(granted.get(name), row["sha256"], catalog) if tools else "off"
+        item.update(tools=tools, owner_tools=scope != "off", tool_scope=scope)
+        if catalog:
+            item["tool_sha256"] = catalog
         result.append(item)
     from fat_fish_management.plugin_labels import enrich_labels
     enrich_labels(instance, records, result)
@@ -272,8 +326,8 @@ async def analyze_decision(instance, p):
         "suggestion 用不超过300字中文提出具体可行的解决办法和验证步骤，可提出新的适配思路。"
         "区分可立即采取的操作和需要开发的建议。不要虚构已有设置或承诺建议已生效。"
         "不要使用技术术语、代码、网址、换行或 Markdown。不要执行操作、调用工具或声称测试过、已安装或绝对安全。"
-        "allow 表示已有信息显示风险低，可在现有权限内继续安装，不得将未列出的功能写入结论。"
-        "manual 表示风险需要用户判断，例如可能读取私聊、主动发消息且范围不清、存在未知调用或信息不足。"
+        "allow 表示没有发现会改变功能的兼容问题，可按现有权限安装，不得将未列出的功能写入结论。"
+        "manual 只用于需要用户接受的实际功能变化，如独立面板只能本机访问。读取、发送、定时任务、修改人格等插件自身功能只提醒影响，不推断为安装冲突。"
         "deny 仅用于明确存在严重风险的情形。不要把能力本身当作恶意证据。"
         "已解决的重名无需再确认。只评估剩下的调用和影响，不要将没有冲突当作安全依据。"
         "资料：" + json.dumps(facts, ensure_ascii=False)
@@ -295,23 +349,33 @@ async def advise(instance, p):
     return (await analyze_decision(instance, p))["summary"]
 
 
-def action(instance, command, name, digest, alias_verified=False):
+def action(instance, command, name, digest, alias_verified=False, tool_sha256=None):
     from fat_fish_management import plugin_transaction
     if command == "plugin-reviews":
         return {"reviews": reviews(instance)}
     identifier(name)
     if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
         raise ValueError("缺少有效的插件摘要")
-    if command in {"plugin-tools-on", "plugin-tools-off"}:
+    if command in {"plugin-tools-on", "plugin-tools-global", "plugin-tools-off"}:
         with exclusive(instance, ".plugin-lock"):
             row = inventory(instance).get(name)
-            if not row or row["sha256"] != digest or not row.get("tools"):
+            if not row or row["sha256"] != digest:
                 raise ValueError("插件版本不符或未声明工具")
             if command == "plugin-tools-off":
                 clear_tools(instance, name)
-                return {"ok": True, "message": "已撤回主人私聊的额外工具授权。"}
+                return {"ok": True, "message": "已关闭这个插件的额外工具授权。"}
             overlay.require_review(instance, row)
-            atomic_json(_tools_file(instance), {**_granted(instance), name: digest})
+            from fat_fish.permissions.plugin_tools import read_catalog, tool_list
+            tools, catalog = tool_list(name, row, read_catalog(instance / "private"))
+            if not tools or catalog != tool_sha256:
+                raise ValueError("工具清单已变化，请刷新后重新确认")
+            shared = command == "plugin-tools-global"
+            record = {"scope": "global", "sha256": digest} if shared else digest
+            if catalog:
+                record = {"scope": "global" if shared else "owner", "sha256": digest, "catalog": catalog}
+            atomic_json(_tools_file(instance), {**_granted(instance), name: record})
+            if shared:
+                return {"ok": True, "message": "已为获准的 QQ 和飞书会话启用工具。会话限制和原生权限仍然生效。"}
             return {"ok": True, "message": "仅为主人私聊启用已核验版本的工具，原生会话开关仍然生效。"}
     if command == "plugin-analyze":
         original = _request(instance, name, digest)

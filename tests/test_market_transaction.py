@@ -113,6 +113,18 @@ class Market(unittest.IsolatedAsyncioTestCase):
         await self.install()
         self.assertEqual(plugin_review._granted(self.root), {})
 
+    async def test_global_grant_survives_identical_reinstall_only(self):
+        from fat_fish_management import plugin_review
+        await self.install()
+        digest = market.inventory(self.root)["demo"]["sha256"]
+        entries = {"demo": {"scope": "global", "sha256": digest}}
+        market.atomic_json(plugin_review._tools_file(self.root), entries)
+        await self.install()
+        self.assertEqual(plugin_review._granted(self.root), entries)
+        self.code.write_text("version = 3")
+        await self.install()
+        self.assertEqual(plugin_review._granted(self.root), {})
+
     async def test_update_restart_uninstall_reinstall(self):
         await self.install()
         self.manager.config.write_text("user")
@@ -285,9 +297,9 @@ class Market(unittest.IsolatedAsyncioTestCase):
                 await install(self.manager, self.package)
             pending, = reviews(self.root)
             self.assertEqual(pending["status"], "pending")
-            self.assertIn(pending["sha256"][:12], error.exception.public_message)
+            self.assertNotIn(pending["sha256"][:12], error.exception.public_message)
             self.assertIn("市场插件审核", error.exception.public_message)
-            self.assertIn("异步任务", error.exception.public_message)
+            self.assertNotIn("异步任务", error.exception.public_message)
             self.assertNotIn("不能通过", error.exception.public_message)
             native.assert_not_awaited()
             self.assertFalse(market.inventory(self.root))

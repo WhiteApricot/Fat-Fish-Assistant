@@ -46,7 +46,7 @@ class PackageNormalization(unittest.TestCase):
     def test_unsafe_or_reserved_names_still_rejected(self):
         for name in ("fat fish core", "fat_fish_core", "../bad", "a/b", "class"):
             self.meta.write_text(f"name: {name}\nversion: 1")
-            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "标识"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "插件元数据中的名称无效或与受保护组件重名"):
                 inspect_offline(self.root, self.source)
 
     def test_native_files_and_standalone_bytecode_still_rejected(self):
