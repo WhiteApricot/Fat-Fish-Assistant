@@ -482,15 +482,15 @@ window.__ModuleLoader__.load({
       }
       function explanation(item) {
         const analysis=display(item.analysis);
-        const current=!!item.suggestion || item.can_approve===false && item.status==="pending";
+        const steps=display(item.suggestion||"").split(/(?<=[。！？])|；/).map(s=>s.trim()).filter(Boolean);
+        const warning=analysis.startsWith("建议暂缓安装")?"DeepSeek Harness 建议暂缓安装，请先查看检查详情。":
+          item.status==="pending"&&!item.can_approve?analysis:"";
         return h("div",null,
+          warning?h("p",{role:"alert"},warning):null,
           effects(item),
-          current&&analysis?h("p",{className:"fb-note"},analysis):null,
-          !current&&analysis.startsWith("建议暂缓安装")?h("p",{role:"alert"},"DeepSeek Harness 建议暂缓安装，请先查看检查详情。"):null,
-          item.suggestion?h("div",{className:"fb-review-block"},h("strong",null,"DeepSeek Harness 的建议（不会自动执行）"),
-            h("p",null,display(item.suggestion))):null,
+          steps.length?lines("DeepSeek Harness 的建议（不会自动执行）",steps,""):null,
           h("details",{className:"fb-muted"},h("summary",null,"检查详情"),
-            !current&&analysis?h("p",null,analysis):null,
+            analysis&&analysis!==warning?h("p",null,analysis):null,
             lines("代码中出现的位置数，与实际执行次数无关",item.issues,"未发现需要列出的调用。"),
             lines("权限范围",item.permissions,"未列出额外权限。"),
             h("p",null,"分析只使用功能和冲突信息。插件源码、配置和聊天内容不会发送给 DeepSeek Harness。")));
