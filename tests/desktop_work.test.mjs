@@ -255,7 +255,25 @@ for (const [index, folder] of reviewSources.entries()) {
     assert.doesNotMatch(copy(),/原插件继续发送|指令确实重名/);
     await draw().button("批准此插件包").onClick();
     assert.deepEqual(calls.at(-2).values,[item.plugin,digest]);
-    row={...row,review_level:"notice",adaptations:["hello → hello1"]};
+    const priorRow=row;
+    const token="f".repeat(64);
+    row={...row,review_level:"confirm",source_id:token,can_analyze:false,can_revoke:true,
+      requires_alias_verification:false,adaptations:["批准后仅发送 main.py 中的路径声明。"]};
+    await refresh();
+    assert.ok(!draw().button("批准此插件包"));
+    assert.ok(!copy().includes(token));
+    assert.match(copy(),/仅发送 main.py/);
+    await draw().button("批准适配并安装").onClick();
+    assert.deepEqual(calls.at(-2),{section:"host",action:"plugin-adapt",values:[item.plugin,digest,token]});
+    row={...row,draft_only:true,adaptations:["只发送选中的源码文件","main.py"]};
+    await refresh();
+    assert.ok(!draw().button("批准适配并安装"));
+    assert.match(copy(),/批准后只生成草稿/);
+    await draw().button("拒绝本次申请").onClick();
+    assert.equal(calls.at(-2).action,"plugin-draft-deny");
+    await draw().button("允许发送列出的源码并生成草稿").onClick();
+    assert.equal(calls.at(-2).action,"plugin-draft-allow");
+    row={...priorRow,review_level:"notice",adaptations:["hello → hello1"]};
     await refresh();
     assert.match(copy(),/无需手动批准/);
     assert.match(copy(),/插件功能提醒/);
