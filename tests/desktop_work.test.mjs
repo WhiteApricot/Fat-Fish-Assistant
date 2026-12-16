@@ -123,14 +123,16 @@ for (const [index, folder] of reviewSources.entries()) {
       ["plugin-reviews",["extra"]],["plugin-approve",["--instance",digest]],
       ["plugin-revoke",[item.plugin,digest,"alias-verified"]],["plugin-approve",[item.plugin,"wrong"]],
       ["plugin-analyze",["../folder",digest]],["plugin-install",[item.plugin,digest]],
+      ["plugin-dialog-on",[item.plugin,digest,"extra"]],["plugin-dialog-off",[item.plugin]],
     ]) assert.equal((await call(action,values)).code,400);
     assert.equal(calls.length,1);
     output={ok:true,message:"已完成"};
-    for (const action of ["plugin-analyze","plugin-approve","plugin-revoke","plugin-tools-on","plugin-tools-global","plugin-tools-off"]) {
+    for (const action of ["plugin-analyze","plugin-approve","plugin-revoke","plugin-dialog-on","plugin-dialog-off","plugin-tools-on","plugin-tools-global","plugin-tools-off"]) {
       const response=await call(action,[item.plugin,digest]);
       assert.equal(response.message,"已完成");
       assert.deepEqual(calls.at(-1).argv.slice(3),[action,"--plugin",item.plugin,"--sha256",digest]);
       assert.equal(calls.at(-1).options.windowsHide,true);
+      if (action==="plugin-dialog-on") assert.ok(calls.at(-1).options.timeout>=200000);
       if (action==="plugin-analyze") assert.ok(calls.at(-1).options.timeout>90000);
     }
     const catalog="3".repeat(64);
@@ -150,17 +152,19 @@ for (const [index, folder] of reviewSources.entries()) {
     assert.equal(calls.at(-1).argv.at(-1),"--alias-verified");
     output={ok:false,message:"请先关闭核心"};
     assert.equal((await call("plugin-revoke",[item.plugin,digest])).error,"请先关闭核心");
-    output={reviews:[{...item,status:"installed",tools:["weather"],owner_tools:true}]};
+    output={reviews:[{...item,status:"installed",tools:["weather"],owner_tools:true,link_dialog_available:true,link_dialog_enabled:false}]};
     const installed=(await call("plugin-reviews")).reviews[0];
     assert.deepEqual([...installed.tools],["weather"]);
     assert.equal(installed.owner_tools,true);
+    assert.equal(installed.link_dialog_available,true);
+    assert.equal(installed.link_dialog_enabled,false);
     output={reviews:[{...item,tool_scope:"global",review_level:"notice",warnings:["两套记忆可能重复记录"],tool_sha256:catalog}]};
     const notice=(await call("plugin-reviews")).reviews[0];
     assert.equal(notice.tool_scope,"global");
     assert.deepEqual([...notice.warnings],["两套记忆可能重复记录"]);
     assert.equal(notice.tool_sha256,catalog);
     assert.equal(notice.review_level,"notice");
-    for (const invalid of [{warnings:[false]},{tool_sha256:"bad"},{tool_scope:"all"},{review_level:false},{display_name:1},{author:[]},{suggestion:{}},{capabilities:[null]},{tools:[false]},{tools:"weather"},{owner_tools:"false"}]) {
+    for (const invalid of [{link_dialog_available:"yes"},{link_dialog_enabled:1},{warnings:[false]},{tool_sha256:"bad"},{tool_scope:"all"},{review_level:false},{display_name:1},{author:[]},{suggestion:{}},{capabilities:[null]},{tools:[false]},{tools:"weather"},{owner_tools:"false"}]) {
       output={reviews:[{...item,...invalid}]};
       assert.equal((await call("plugin-reviews")).code,503);
     }
@@ -340,6 +344,22 @@ for (const [index, folder] of reviewSources.entries()) {
     await pickScope().change("off");
     assert.deepEqual(calls.at(-2),{section:"host",action:"plugin-tools-off",values:[item.plugin,digest]});
     assert.equal(pickScope().value,"off");
+    assert.equal(draw().button("批准并开启智能分流"),undefined);
+    row={...row,link_dialog_available:true,link_dialog_enabled:false,status:"pending"};
+    await refresh();
+    assert.equal(draw().button("批准并开启智能分流"),undefined);
+    row={...row,status:"installed"};
+    await refresh();
+    assert.match(copy(),/单独发送链接.*肥鱼助手回答.*手动输入插件指令/);
+    assert.match(copy(),/函数名、装饰器类型和行为标签.*不会发送源码正文或聊天记录/);
+    row={...row,link_dialog_enabled:true};
+    await draw().button("批准并开启智能分流").onClick();
+    assert.deepEqual(calls.at(-2),{section:"host",action:"plugin-dialog-on",values:[item.plugin,digest]});
+    assert.equal(draw().button("批准并开启智能分流"),undefined);
+    row={...row,link_dialog_enabled:false};
+    await draw().button("撤销智能分流").onClick();
+    assert.deepEqual(calls.at(-2),{section:"host",action:"plugin-dialog-off",values:[item.plugin,digest]});
+    assert.equal(draw().button("撤销智能分流"),undefined);
     denied=true;
     await draw().button("撤销并隔离插件").onClick();
     assert.equal(calls.at(-1).action,"plugin-revoke");

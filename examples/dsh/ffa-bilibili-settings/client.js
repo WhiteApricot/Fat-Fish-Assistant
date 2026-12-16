@@ -407,6 +407,10 @@ window.__ModuleLoader__.load({
       async function run(action="plugin-reviews", item=null) {
         if (lock.current) return;
         const values=item ? [item.plugin,item.sha256] : [];
+        if (action==="plugin-dialog-on"||action==="plugin-dialog-off") {
+          if (operating||item?.status!=="installed"||item.link_dialog_available!==true
+              ||(item.link_dialog_enabled===true)===(action==="plugin-dialog-on")) return;
+        }
         if (action.startsWith("plugin-tools-")) {
           const scope=Object.keys(actions).find(key=>actions[key]===action);
           if (!scope||!item||scope===currentScope(item)||item.status!=="installed"||!item.tools?.length
@@ -429,7 +433,7 @@ window.__ModuleLoader__.load({
         try {
           if (item) {
             try {
-              const result=await api(endpoint,{section:"host",action,values},sourceAction?205000:action==="plugin-analyze"?115000:35000);
+              const result=await api(endpoint,{section:"host",action,values},sourceAction||action==="plugin-dialog-on"?205000:action==="plugin-analyze"?115000:35000);
               setReceipt(display(result.message));
             } catch (err) {
               if (!action.startsWith("plugin-tools-")) throw err;
@@ -464,6 +468,19 @@ window.__ModuleLoader__.load({
       }
       function canApprove(item) {
         return item.status==="pending"&&item.can_approve&&(!item.review_level||item.review_level==="confirm");
+      }
+      function dialogPanel(item,allow) {
+        if (item.status!=="installed"||item.link_dialog_available!==true) return null;
+        const enabled=item.link_dialog_enabled===true;
+        return h("div",{className:"fb-review-block"},
+          h("strong",null,enabled?"链接智能分流已开启":"可选功能 · 链接智能分流"),
+          h("p",null,"开启后，单独发送链接仍由这个插件处理。带着问题发送链接时，由肥鱼助手回答。手动输入插件指令仍然有效。"),
+          h("p",{className:"fb-muted"},enabled?
+            "撤销后恢复插件原来的链接处理方式，插件会继续运行。":
+            "批准后，DeepSeek Harness 会读取插件自动解析链接的函数名、装饰器类型和行为标签，生成分流规则。不会发送源码正文或聊天记录。"),
+          h("button",{type:"button",className:"fb-btn",disabled:!allow,
+            onClick:()=>run(enabled?"plugin-dialog-off":"plugin-dialog-on",item)},
+          enabled?"撤销智能分流":"批准并开启智能分流"));
       }
       function toolPanel(item,allow) {
         if (item.status!=="installed"||!item.tools?.length) return null;
@@ -562,7 +579,7 @@ window.__ModuleLoader__.load({
       const states={pending:"待审核",approved:"已批准，请刷新查看安装结果",installed:"已安装"};
       return h(Card,{title:"市场插件审核",hint:"已有方案带来的用法变化会直接提醒。需要编写新方案时，先由你确认。",
         action:h("button",{type:"button",className:"fb-btn",disabled:busy,onClick:()=>run()},"刷新审核列表")},
-        busy?h("p",{className:"fb-note",role:"status"},["plugin-adapt","plugin-draft-allow"].includes(active)?"正在按你批准的范围编写并检查方案，请稍候。":active==="plugin-analyze"?
+        busy?h("p",{className:"fb-note",role:"status"},["plugin-adapt","plugin-draft-allow","plugin-dialog-on"].includes(active)?"正在按你批准的范围编写并检查方案，请稍候。":active==="plugin-analyze"?
           "DeepSeek Harness 正在分析，请等待约 90 秒。":active==="plugin-reviews"?"正在读取审核列表…":"正在提交并核对审核结果…"):null,
         receipt?h("p",{className:"fb-note",role:"status"},receipt):null,
         error?h("p",{className:"fb-note",role:"alert"},display(error)):null,
@@ -579,6 +596,7 @@ window.__ModuleLoader__.load({
               item.author?h("span",{className:"fb-muted"}," · ",h("bdi",null,item.author)):null," · ",state,item.warnings?.length?" · 有使用提醒":null),
             item.review_level==="blocked"?null:plan(item,pairs),
             explanation(item),
+            dialogPanel(item,allow),
             toolPanel(item,allow),
             status==="installed"&&can_revoke?h("p",{className:"fb-note"},
               "先在上方关闭核心。撤销会隔离已安装的插件并保留插件数据，完成后可重新启动核心。"):null,

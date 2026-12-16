@@ -231,6 +231,8 @@ def interactions(name, features, installed):
 
 def warnings(matches, labels=None):
     notes = []
+    if "intercept" in matches and "bili" in matches:
+        notes.append("提问时如果附上视频链接，可能只收到视频卡片。可在安装后开启智能分流，或关闭插件的自动解析。")
     for key in sorted(matches, key=lambda k: k not in {"external", "memory", "sessions", "delegate", "screen"}):
         peers = matches[key]
         if not peers and key in PEER_ONLY:

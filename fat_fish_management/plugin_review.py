@@ -244,6 +244,10 @@ def _enrich(instance, records, items, pending):
         item["warnings"] = features.warnings(matches, labels)
         if item["status"] != "installed" or not matches:
             continue
+        from fat_fish_management import plugin_dialog
+        if plugin_dialog.candidates(instance, records[name]):
+            item.update(link_dialog_available=True,
+                        link_dialog_enabled=bool(plugin_dialog.active_handlers(instance, records[name])))
         item["can_analyze"] = True
         path = _advice(instance, name)
         try:
@@ -448,6 +452,9 @@ def action(instance, command, name, digest, alias_verified=False, tool_sha256=No
     if command in {"plugin-draft-allow", "plugin-draft-deny"}:
         from fat_fish_management.plugin_adapter_draft import decide
         return decide(instance, name, digest, source_id, command == "plugin-draft-allow")
+    if command in {"plugin-dialog-on", "plugin-dialog-off"}:
+        from fat_fish_management.plugin_dialog import configure
+        return configure(instance, name, digest, command == "plugin-dialog-on")
     if command == "plugin-adapt":
         from fat_fish_management.plugin_data_plan import authorize
         return authorize(instance, name, digest, source_id)

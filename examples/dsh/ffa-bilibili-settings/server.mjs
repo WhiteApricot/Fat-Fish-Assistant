@@ -220,7 +220,7 @@ export function healthView(probe, snapshot) {
   ]};
 }
 
-const pluginActions = new Set(["plugin-reviews", "plugin-adapt", "plugin-draft-allow", "plugin-draft-deny", "plugin-analyze", "plugin-approve", "plugin-revoke", "plugin-tools-on", "plugin-tools-global", "plugin-tools-off"]);
+const pluginActions = new Set(["plugin-reviews", "plugin-dialog-on", "plugin-dialog-off", "plugin-adapt", "plugin-draft-allow", "plugin-draft-deny", "plugin-analyze", "plugin-approve", "plugin-revoke", "plugin-tools-on", "plugin-tools-global", "plugin-tools-off"]);
 const reviewsInProgress = new Set();
 
 function reviewTarget(name, digest) {
@@ -238,6 +238,8 @@ function publicReview(item) {
       || !["issues", "permissions", "adaptations"].every(key =>
         Array.isArray(item[key]) && item[key].every(line => typeof line === "string"))
       || (item.tools !== undefined && (!Array.isArray(item.tools) || !item.tools.every(name => typeof name === "string" && name.trim())))
+      || (item.link_dialog_available !== undefined && typeof item.link_dialog_available !== "boolean")
+      || (item.link_dialog_enabled !== undefined && typeof item.link_dialog_enabled !== "boolean")
       || (item.owner_tools !== undefined && typeof item.owner_tools !== "boolean")
       || (item.tool_sha256 !== undefined && !reviewTarget(item.plugin,item.tool_sha256))
       || (item.tool_scope !== undefined && !["off","owner","global"].includes(item.tool_scope))
@@ -253,6 +255,7 @@ function publicReview(item) {
   return {plugin, sha256, status, issues, analysis, permissions, adaptations, can_approve, can_revoke, can_analyze, requires_alias_verification,
     source_id:item.source_id, draft_only:item.draft_only, display_name:item.display_name, author:item.author, capabilities:item.capabilities, suggestion:item.suggestion, warnings:item.warnings,
     review_level:item.review_level, tool_scope:item.tool_scope, tool_sha256:item.tool_sha256,
+    link_dialog_available:item.link_dialog_available, link_dialog_enabled:item.link_dialog_enabled,
     tools:item.tools ?? [], owner_tools:item.owner_tools ?? false};
 }
 
@@ -280,7 +283,7 @@ async function pluginAction(dir, body, res) {
     if (catalog) argv.push(sourceAction?"--source-id":"--tool-sha256", values[2]);
     const {error, stdout} = await new Promise(resolve =>
       execFile(python, ["-X", "utf8", ...argv],
-        {windowsHide:true, timeout:sourceAction?200000:action === "plugin-analyze" ? 110000 : 30000, maxBuffer:2 * 1024 * 1024},
+        {windowsHide:true, timeout:sourceAction||action==="plugin-dialog-on"?200000:action === "plugin-analyze" ? 110000 : 30000, maxBuffer:2 * 1024 * 1024},
         (error, stdout) => resolve({error, stdout})));
     const result = JSON.parse(stdout);
     if (result?.ok === false && typeof result.message === "string" && result.message) {

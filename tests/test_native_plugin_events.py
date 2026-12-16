@@ -87,6 +87,58 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
                 dict(self.scope, admin=False, commands=True, plugin_sha256=digest)]}}))
             self.assertFalse(load_grants(path, self.room, admission=self.admission)["example"]["admin"])
 
+    def test_link_dialog_filters_only_approved_automatic_handler(self):
+        from fat_fish.permissions.native_plugins import prefer_specific_commands
+        self.plugin["link_dialog"] = frozenset({"preview"})
+        stars = {k: SimpleNamespace(name=k) for k in self.rows}
+        handlers = [SimpleNamespace(handler_module_path=module, handler_name=name, event_filters=filters)
+                    for module, name, filters in (
+                        ("example", "preview", [object(), object()]),
+                        ("example", "other", []),
+                        ("other", "preview", []),
+                        ("example", "preview", [Mock()]),
+                        ("example", "preview", [SimpleNamespace(get_complete_command_names=lambda: [])]))]
+
+        def chosen(text, **fields):
+            self.event.message_str = text
+            self.data["_ffa_message_event"] = SimpleNamespace(text=text, **fields)
+            return prefer_specific_commands(self.event, handlers, stars, Mock)
+
+        for text in ("https://example.org", "【标题】 https://b23.tv/abc", "《分享》\nhttps://example.org",
+                     "https://a.test/1 https://b.test/2", "/preview https://a.test/ text", "just text"):
+            self.assertEqual(chosen(text), handlers)
+        for text in ("https://a.test/ 看看", "观点如何？https://b23.tv/abc", "what? HTTPS://example.org"):
+            self.assertEqual(chosen(text), handlers[1:])
+        self.assertEqual(chosen(text, media=(object(),)), handlers)
+        for key in ("_ffa_reply_is_command", "_ffa_material"):
+            self.data[key] = True
+            self.assertEqual(chosen(text), handlers)
+            del self.data[key]
+        self.plugin.pop("link_dialog")
+        self.assertEqual(chosen(text), handlers)
+
+    def test_link_dialog_needs_approved_inventory_entry(self):
+        with TemporaryDirectory() as d:
+            root = Path(d)
+            path = root / "private/grants.json"
+            path.parent.mkdir()
+            digest = "a" * 64
+            row = {"sha256": digest, "features": ["intercept"]}
+            path.with_name("plugin-inventory.json").write_text(json.dumps({
+                "schema": 1, "plugins": {"example": row, "plain": {"sha256": digest}}}))
+            text = "review https://example.org"
+            with patch("fat_fish_management.plugin_dialog.active_handlers", return_value=frozenset({"preview"})) as read:
+                load_grants(path, self.room, command_text="hello")
+                read.assert_not_called()
+                grant = load_grants(path, self.room, command_text=text)
+                read.assert_called_once_with(root, row)
+                self.assertNotIn("link_dialog", grant["plain"])
+                self.assertEqual(grant["example"]["link_dialog"], frozenset({"preview"}))
+                read.return_value = frozenset()
+                path.write_text(json.dumps({"plugins": {"example": [dict(
+                    self.plugin, plugin_sha256=digest, link_dialog=["preview"])]}}))
+                self.assertNotIn("link_dialog", load_grants(path, self.room, command_text=text)["example"])
+
     def test_sid_only_exposes_original_builtin(self):
         from fat_fish.permissions.native_plugins import prefer_specific_commands
         with TemporaryDirectory() as d:

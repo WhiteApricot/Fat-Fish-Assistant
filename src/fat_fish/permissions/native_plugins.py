@@ -5,6 +5,7 @@ account and conversation, independently of the host's own plugin_set.
 """
 import asyncio
 import json
+import re
 from contextlib import contextmanager
 from contextvars import ContextVar
 
@@ -104,6 +105,19 @@ def load_grants(path, room, owner_private=False, *, admission=None, command_text
         elif "plugin_sha256" in row:
             continue
         result[name] = row
+    # The grant file cannot itself authorize handler suppression. Only a
+    # separately verified decision for this installed package can do that.
+    for name, grant in result.items():
+        grant.pop("link_dialog", None)
+        receipt = market.get(name)
+        if not receipt or "intercept" not in (receipt.get("features") or ()):
+            continue
+        if command_text and not _link_with_body(command_text):
+            continue
+        from fat_fish_management.plugin_dialog import active_handlers
+        handlers = active_handlers(path.parent.parent, receipt)
+        if handlers:
+            grant["link_dialog"] = handlers
     return result
 
 
@@ -158,10 +172,39 @@ def filter_matches(event, plugin, matcher, config):
         return matcher.filter(event, config)
 
 
+_URL = re.compile(r"https?://[^\s<>【】《》，。！？、；]+", re.I)
+_TITLE = re.compile(r"(?:【[^【】]+】|《[^《》]+》|\[[^\[\]]+\])")
+
+
+def _link_with_body(text):
+    """Use message structure only. Keep bare links and bracketed share titles."""
+    if not text or "://" not in text or text.lstrip().startswith("/"):
+        return False
+    body, count = _URL.subn(" ", text)
+    return count > 0 and any(c.isalnum() for c in _TITLE.sub(" ", body))
+
+
+def _dialog_handlers(event):
+    if event.get_extra("_ffa_reply_is_command") or event.get_extra("_ffa_material"):
+        return {}
+    message = event.get_extra("_ffa_message_event")
+    if getattr(message, "media", ()) or not _link_with_body(getattr(message, "text", event.message_str)):
+        return {}
+    return {name: grant["link_dialog"] for name, grant in grants(event).items()
+            if grant.get("link_dialog")}
+
+
 def prefer_specific_commands(event, handlers, stars, command_type):
     """Within a plugin a multiword command takes precedence over its parent."""
     fallback = event.get_extra("_ffa_native_command_fallback")
     if event.get_extra("_ffa_platform_admission") is not None:
+        if not fallback and (skip := _dialog_handlers(event)):
+            # Filter by the registered handler before running any of its
+            # matchers. A plugin can still serve other hooks and commands.
+            handlers = [h for h in handlers
+                        if h.handler_name not in skip.get(stars[h.handler_module_path].name, ())
+                        or any(isinstance(f, command_type) or hasattr(f, "get_complete_command_names")
+                               for f in h.event_filters)]
         # A renamed admin command must not inherit the identity query's exception.
         handlers = [h for h in handlers if stars[h.handler_module_path].name != "builtin_commands"
                     or (fallback and h.handler_module_path == "astrbot.builtin_stars.builtin_commands.main"

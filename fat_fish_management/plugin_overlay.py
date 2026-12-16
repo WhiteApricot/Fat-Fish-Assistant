@@ -33,6 +33,8 @@ def forget(instance, name):
     from fat_fish_management.plugin_review import _advice, _path
     _path(instance, name).unlink(missing_ok=True)
     _advice(instance, name).unlink(missing_ok=True)
+    from fat_fish_management.plugin_dialog import path_for
+    path_for(instance, name).unlink(missing_ok=True)
     for path in (instance / "private").glob(f"plugin-review-{identifier(name)}-*.json"):
         path.unlink()
 
