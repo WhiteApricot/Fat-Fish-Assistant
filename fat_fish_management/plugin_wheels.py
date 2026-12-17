@@ -12,7 +12,17 @@ import stat
 from zipfile import ZipFile
 
 DIRECTORY = "_ffa_wheels"
-NATIVE_SUFFIXES = {".pyd", ".dll"} if sys.platform == "win32" else {".so", ".dylib"}
+NATIVE_SUFFIXES = {".pyd", ".dll", ".exe"} if sys.platform == "win32" else {".so", ".dylib"}
+
+
+def _check_helper(payload, platform):
+    # Only package-local PE helpers. Never install a launcher into PATH.
+    machine = {"win_amd64": 0x8664, "win_arm64": 0xAA64, "win32": 0x14C}.get(platform)
+    offset = int.from_bytes(payload[60:64], "little")
+    if (not machine or not payload.startswith(b"MZ") or offset < 64
+            or payload[offset:offset + 4] != b"PE\0\0"
+            or int.from_bytes(payload[offset + 4:offset + 6], "little") != machine):
+        raise ValueError("wheel 辅助程序与本机平台不匹配")
 
 
 def _stdlib(req):
@@ -153,7 +163,16 @@ def _wheel_record(archive, path, key):
     if len(headers) != 1 or headers[0].file_size > 65536:
         raise ValueError("缺少有效的本机 wheel 标记")
     info = BytesParser().parsebytes(archive.read(headers[0]))
-    if not any(parse_tag(tag).intersection(supported) for tag in info.get_all("Tag", [])):
+    declared = {t for value in info.get_all("Tag", []) for t in parse_tag(value)}
+    # A platform-specific bundle may ship a portable Python wrapper and
+    # a standalone helper. Only the platform may narrow, never Python or ABI.
+    if not declared.intersection(supported) and not (
+        declared and all(t.platform == "any" and t.abi == "none" for t in declared)
+        and any(t.abi == "none" and t.platform != "any" and
+                any(d.interpreter == t.interpreter for d in declared) for t in supported)
+        and not any(Path(n).suffix.lower() in {".pyd", ".so", ".dll", ".dylib"}
+                    for n in archive.namelist())
+    ):
         raise ValueError("wheel 内部平台标记不匹配")
     record = headers[0].filename.removesuffix("WHEEL") + "RECORD"
     if record not in archive.namelist() or archive.getinfo(record).file_size > 4 * 1024 * 1024:
@@ -201,8 +220,11 @@ def stage(directory, selected, owned, *, verified_files=None):
                     name.startswith(root + "/data/share/man/")
                     or name.startswith(root + "/scripts/") and suffix == ".py"))
                 if (size > 256 * 1024 * 1024 or root.endswith(".data") and not ancillary
-                        or suffix in {".pth", ".pyc", ".exe", ".bat", ".cmd"}):
+                        or suffix in {".pth", ".pyc", ".bat", ".cmd"}):
                     raise ValueError("wheel 需要额外安装步骤或超出大小限制")
+                if suffix == ".exe" and (not native or sys.platform != "win32"
+                                         or "/" not in name or not root.isidentifier()):
+                    raise ValueError("wheel 辅助程序须位于本机包内")
                 if suffix in {".pyd", ".dll", ".so", ".dylib"} and (not native or suffix not in NATIVE_SUFFIXES):
                     raise ValueError("原生扩展需要与本机平台匹配的 wheel")
                 # Some meson wheels contain an empty marker named after the archive.
@@ -231,6 +253,9 @@ def stage(directory, selected, owned, *, verified_files=None):
                         raise ValueError("本机 wheel 文件与 RECORD 摘要不符")
                     if verified_files is not None:
                         verified_files.add(DIRECTORY + "/" + name)
+                if suffix == ".exe":
+                    from packaging.tags import platform_tags
+                    _check_helper(payload, next(platform_tags()))
                 target = directory / DIRECTORY / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with target.open("xb") as stream:

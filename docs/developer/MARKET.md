@@ -77,6 +77,8 @@ AstrBot 4.29.3 负责仓库下载、ZIP 解包、元数据读取、版本检查�
 - 在运行中的原生管理器里调用 AstrBot 的 plan_missing_requirements_install。复用宿主版本，另行核对额外依赖、版本冲突和模块来源。只在明确标注的测试段或测试框架条目中排除测试依赖。
 - 优先使用实例 private/plugin-wheels 缓存。普通安装缺少依赖时通过当前解释器的 [pip download](../../fat_fish_management/plugin_download.py) 从 PyPI 获取兼容的 wheel。缺失的传递依赖也逐项核对，禁止源码构建、任意外链和覆盖核心包。设置 PIP_NO_INDEX=1 可关闭下载。plugin-inspect 及 plugin-approve 始终离线。
 - 原生安装器默认写入共享 Python 环境或桌面共享目录。肥鱼助手把通过检查的依赖放在插件目录内的 _ffa_wheels，依赖摘要进入收据。Python 进程仍然共享。依赖中的原生扩展须通过平台、ABI、文件路径和 RECORD 完整性检查，并经管理员单独复核。插件自带的二进制文件不享受此例外。超出限制的依赖、版本冲突和缺少 pip 的运行环境仍需人工处理。暂不支持任意私有镜像、系统库、浏览器安装及跨插件同名模块的不同版本。
+- 已校验依赖通过 sys.modules[__name__] 注册自身或切换自身模块类型时，按延迟导入处理。市场安装时，改写其他模块及动态移除、登记共享模块仍进入共享状态影响确认。离线检查对其他模块的改写仍会阻止。
+- 当 wheel 内部声明跨平台、文件名限定本机平台时，仅允许解释器匹配、ABI 为 none 且不含原生扩展的包。Windows 包内独立辅助程序还要核对 PE 架构和 RECORD 摘要，保留在依赖包内，不写入 PATH，不在校验期间启动。纯通用包、根目录和安装脚本目录仍不能附带可执行程序。
 - [静态检查](../../fat_fish_management/plugin_compatibility.py)识别部分能力和注册表写入，动态调用可能漏检。受管审核和别名处理见[本机提案](../../fat_fish_management/plugin_overlay.py)。
 
 回归参考 [事务](../../tests/test_market_transaction.py)、[依赖](../../tests/test_plugin_download.py)、[规范化](../../tests/test_plugin_normalize.py)和[行为](../../tests/test_plugin_behavior.py)测试。

@@ -95,6 +95,20 @@ class NativeWheels(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "写入宿主注册表"):
             inspect_package(self.plugin, wheelhouse=self.root)
 
+    def test_dependency_lazy_imports_and_shared_registry_are_distinct(self):
+        self.wheel(additional={"ffa_probe/helper.py": b"""import sys
+sys.modules[__name__].__class__ = Lazy
+sys.modules[__name__] = Lazy(__name__)
+sys.modules[key] = module
+sys.modules.pop(key, None)
+@cli.command("install")
+def install(): pass
+"""})
+        row = inspect_package(self.plugin, wheelhouse=self.root, market_review=True)
+        self.assertNotIn("install", row["commands"])
+        self.assertEqual(sorted(item["line"] for item in row["review"]
+                                if item["capability"] == "registry_change"), [4, 5])
+
     def test_no_native_payload_in_pure_wheel_or_mismatching_record(self):
         for i, options in enumerate([
             {"filename_tag": "py3-none-any"}, {"header_tag": "py3-none-any"}, {"corrupt": True},
@@ -105,3 +119,23 @@ class NativeWheels(unittest.TestCase):
                 path = self.wheel(**options)
                 with self.assertRaises(ValueError):
                     stage(self.root / str(i), {"ffa-native-probe": path}, ())
+
+    def test_portable_wrapper_can_narrow_platform_only(self):
+        from packaging.tags import platform_tags
+        tag = "py3-none-" + next(platform_tags())
+        path = self.wheel(filename_tag=tag, header_tag="py3-none-any", module="probe/helper.py")
+        stage(self.plugin, {"ffa-native-probe": path}, ())
+        for header, module in [("py3-none-any", self.module), ("py2-none-any", "probe/helper.py"),
+                               ("py3-none-any", "probe/bad.exe")]:
+            with self.subTest(header=header, module=module):
+                path = self.wheel(filename_tag=tag, header_tag=header, module=module)
+                with self.assertRaises(ValueError):
+                    stage(self.root / "bad", {"ffa-native-probe": path}, ())
+
+    def test_bundled_helper_machine(self):
+        from fat_fish_management.plugin_wheels import _check_helper
+        payload = b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0\x64\x86"
+        _check_helper(payload, "win_amd64")
+        for platform in ["win_arm64", "win32", "unknown"]:
+            with self.assertRaises(ValueError):
+                _check_helper(payload, platform)

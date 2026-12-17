@@ -15,6 +15,17 @@ RISK = {"exec", "eval", "system", "Popen", "create_subprocess_shell", "run_until
 REGISTRIES = {"star_registry", "star_map", "star_handlers_registry", "sys.modules", "llm_tools"}
 
 
+def _module_slot(target):
+    """Return the exact sys.modules slot, including lazy module class changes."""
+    if isinstance(target, ast.Attribute) and target.attr == "__class__":
+        target = target.value
+    if (isinstance(target, ast.Subscript) and isinstance(target.value, ast.Attribute)
+            and target.value.attr == "modules" and isinstance(target.value.value, ast.Name)
+            and target.value.value.id == "sys"):
+        return target.slice
+    return None
+
+
 class InvalidMetadata(ValueError):
     public_message = ("肥鱼助手已阻止安装：插件元数据中的名称无效或与受保护组件重名。"
                       "请联系作者修正 metadata.yaml 的 name 后重试，无需前往 DeepSeek Harness 审核。")
@@ -693,7 +704,9 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
                     if effect:
                         review.append({"file": file, "line": node.lineno, "capability": effect})
                         continue
-                if interactive and registry_call:
+                if registry_call and (interactive or (
+                        market_review and file in verified_files
+                        and symbol in {"sys.modules.pop", "sys.modules.setdefault"})):
                     review.append({"file": file, "line": node.lineno, "capability": "registry_change"})
                     continue
                 if key in RISK or registry_call:
@@ -705,7 +718,7 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
                             and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", arg.value)
                             and not arg.value.startswith("ffa_")):
                         tools.add(arg.value)
-                if key in ("command", "command_group"):
+                if file not in verified_files and key in ("command", "command_group"):
                     if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id in groups:
                         continue
                     options = {kw.arg: kw.value for kw in node.keywords}
@@ -734,6 +747,13 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
                 if node in fallbacks:
                     continue
                 for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                    slot = _module_slot(target) if file in verified_files else None
+                    if slot is not None and isinstance(node, ast.Assign):
+                        if isinstance(slot, ast.Name) and slot.id == "__name__":
+                            continue
+                        if market_review:
+                            review.append({"file": file, "line": node.lineno, "capability": "registry_change"})
+                            continue
                     if interactive and isinstance(target, ast.Attribute) and target.attr in {"call_action", "send_message"}:
                         review.append({"file": file, "line": node.lineno, "capability": "platform_hook"})
                     if any((isinstance(part, ast.Name) and part.id in REGISTRIES)
