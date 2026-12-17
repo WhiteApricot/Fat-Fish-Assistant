@@ -15,7 +15,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    # Allow for variable Windows filesystem latency during the full SQLite suite.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 30 || 10 }}
     env:
       PYTHONPATH: src
       PYTHONUTF8: '1'
