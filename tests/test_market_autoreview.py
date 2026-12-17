@@ -40,9 +40,9 @@ class AutoReview(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((row["status"], row["review_level"]), ("pending", "confirm"))
         self.assertTrue((self.f.root / "private/market-staged" / row["sha256"] / "package/main.py").exists())
 
-    async def test_direct_and_blocked_skip_dsh(self):
+    async def test_direct_and_invalid_platform_declaration_skip_dsh(self):
         with patch.object(plugin_review, "analyze_decision") as analyze:
-            self.f.code.write_text("subprocess.run(['taskkill', target])")
+            self.f.code.write_text("from astrbot.api.platform import register_platform_adapter")
             with self.assertRaises(market.BlockedOperation):
                 await self.f.install()
             self.f.code.write_text("pass")

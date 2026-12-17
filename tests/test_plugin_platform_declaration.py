@@ -30,6 +30,14 @@ class PlatformDeclaration(unittest.TestCase):
         self.assertEqual(row["platform_adapters"], ["demo"])
         self.assertEqual(row["review"], [{"file": "main.py", "line": 3, "capability": "platform_adapter"}])
 
+    def test_market_active_platform_requires_consent_and_unique_identity(self):
+        for code in ("Demo()", "service.listen()"):
+            with self.subTest(code=code):
+                row = self.inspect(SAMPLE + code, market_review=True)
+                self.assertEqual(row["review"], [{"file": "main.py", "line": 3, "capability": "platform_control"}])
+                with self.assertRaisesRegex(ValueError, "重名"):
+                    self.inspect(SAMPLE + code, market_review=True, platform_names={"demo"})
+
     def test_core_alias(self):
         row = self.inspect(SAMPLE.replace("from astrbot.api.platform import register_platform_adapter, Platform",
             "from astrbot.core.platform.register import register_platform_adapter as register\n"

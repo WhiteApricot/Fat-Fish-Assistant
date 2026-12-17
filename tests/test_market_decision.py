@@ -60,6 +60,41 @@ class DecisionTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["decision"], "manual")
             self.assertNotIn("marker", self.worker._complete.await_args.args[1])
 
+    async def test_guidance_describes_the_decision_without_granting_it(self):
+        p = self.proposal("clear_tools", "create_task", "send_message")
+        self.worker._complete.return_value = json.dumps({
+            "decision": "allow", "summary": "聊天时可能无法查天气", "finding": "尚未发现实际失败。",
+            "approval": "批准后会原样安装，工具选择不会自动恢复。",
+            "suggestion": "安装后请再问一次天气，看看能否调用工具。"})
+        answer = await review.analyze_decision(self.root, p)
+        self.assertEqual(answer["decision"], "manual")
+        self.assertEqual(review._guidance(answer)["impact_summary"], "聊天时可能无法查天气。尚未发现实际失败。")
+        prompt = self.worker._complete.await_args.args[1]
+        self.assertIn("清空模型", prompt)
+        self.assertNotIn("send_message", prompt)
+        self.assertNotIn("create_task", prompt)
+        self.assertFalse(review._guidance({**answer, "summary": "核对宿主注册表"}))
+        self.assertFalse(review._guidance({**answer, "approval": ""}))
+        self.assertFalse(review.overlay.approval_path(self.root, review._as_row(p)).exists())
+
+    async def test_registry_evidence_is_bound_to_package_and_anonymous(self):
+        from fat_fish_management.plugin_evidence import module_evidence
+        from fat_fish_management.plugin_inventory import checksum, fingerprint
+        package = self.root / "evidence"
+        package.mkdir()
+        (package / "main.py").write_text("import sys\nsys.modules[key] = value\nfrom hidden_component import f")
+        helper = package / "hidden_component.py"
+        helper.write_text("raise AssertionError")
+        p = {"sha256": checksum(fingerprint(package)), "plugin": "demo",
+             "review": [{"capability": "registry_change", "file": "main.py", "line": 2}]}
+        with patch("fat_fish_management.plugin_evidence.inventory",
+                   return_value={"other": {"files": {"hidden_component.py": ""}}}):
+            detail = module_evidence(self.root, p, package)
+            self.assertEqual(detail["其中与其他插件同名的数量"], 1)
+            self.assertNotIn("hidden_component", str(detail))
+            helper.write_text("changed")
+            self.assertIsNone(module_evidence(self.root, p, package))
+
     async def test_broken_or_ambiguous_response_never_allows(self):
         p = self.proposal("create_task")
         for invalid in (None, "", False, "{}", "[]", "allow", "检查后台任务",

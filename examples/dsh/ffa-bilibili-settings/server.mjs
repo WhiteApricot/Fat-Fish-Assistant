@@ -244,7 +244,9 @@ function publicReview(item) {
   if (!item || !reviewTarget(item.plugin, item.sha256)
       || !["pending", "approved", "installed"].includes(item.status)
       || typeof item.analysis !== "string"
-      || ["display_name","author","suggestion"].some(k=>item[k]!==undefined && typeof item[k]!=="string")
+      || ["display_name","author","suggestion","impact_summary","approval_summary"].some(k=>item[k]!==undefined && typeof item[k]!=="string")
+      || ["guided_advice","risk_override","high_risk"].some(k=>item[k]!==undefined && typeof item[k]!=="boolean")
+      || (item.risk_notes!==undefined && (!Array.isArray(item.risk_notes)||item.risk_notes.some(k=>typeof k!=="string")))
       || (item.warnings!==undefined && (!Array.isArray(item.warnings)||item.warnings.some(k=>typeof k!=="string")))
       || (item.capabilities!==undefined && (!Array.isArray(item.capabilities)||item.capabilities.some(k=>typeof k!=="string")))
       || !["issues", "permissions", "adaptations"].every(key =>
@@ -266,6 +268,8 @@ function publicReview(item) {
   const {plugin, sha256, status, issues, analysis, permissions, adaptations, can_approve, can_revoke, can_analyze, requires_alias_verification} = item;
   return {plugin, sha256, status, issues, analysis, permissions, adaptations, can_approve, can_revoke, can_analyze, requires_alias_verification,
     feedback:publicFeedback(item.feedback,item.plugin), source_id:item.source_id, draft_only:item.draft_only, display_name:item.display_name, author:item.author, capabilities:item.capabilities, suggestion:item.suggestion, warnings:item.warnings,
+    guided_advice:item.guided_advice, impact_summary:item.impact_summary, approval_summary:item.approval_summary,
+    risk_notes:item.risk_notes, risk_override:item.risk_override, high_risk:item.high_risk,
     review_level:item.review_level, tool_scope:item.tool_scope, tool_sha256:item.tool_sha256,
     link_dialog_available:item.link_dialog_available, link_dialog_enabled:item.link_dialog_enabled,
     tools:item.tools ?? [], owner_tools:item.owner_tools ?? false};

@@ -197,6 +197,10 @@ for (const [index, folder] of reviewSources.entries()) {
       assert.equal((await call(action,[item.plugin,digest,"--debug"])).code,400);
     }
     assert.equal((await call("plugin-tools-off",[item.plugin,digest,catalog])).code,400);
+    await call("plugin-approve",[item.plugin,digest,"accept-risk"]);
+    assert.equal(calls.at(-1).argv.at(-1),"--accept-risk");
+    await call("plugin-approve",[item.plugin,digest,"alias-verified-risk"]);
+    assert.deepEqual(calls.at(-1).argv.slice(-2),["--accept-risk","--alias-verified"]);
     await call("plugin-approve",[item.plugin,digest,"alias-verified"]);
     assert.equal(calls.at(-1).argv.at(-1),"--alias-verified");
     output={ok:false,message:"请先关闭核心"};
@@ -213,7 +217,11 @@ for (const [index, folder] of reviewSources.entries()) {
     assert.deepEqual([...notice.warnings],["两套记忆可能重复记录"]);
     assert.equal(notice.tool_sha256,catalog);
     assert.equal(notice.review_level,"notice");
-    for (const invalid of [{link_dialog_available:"yes"},{link_dialog_enabled:1},{warnings:[false]},{tool_sha256:"bad"},{tool_scope:"all"},{review_level:false},{display_name:1},{author:[]},{suggestion:{}},{capabilities:[null]},{tools:[false]},{tools:"weather"},{owner_tools:"false"}]) {
+    const advice={guided_advice:true,impact_summary:"可能影响聊天。",approval_summary:"继续安装。",risk_notes:["聊天"],risk_override:true};
+    output={reviews:[{...item,...advice}]};
+    const reviewed=(await call("plugin-reviews")).reviews[0];
+    for (const key of Object.keys(advice)) assert.deepEqual(JSON.parse(JSON.stringify(reviewed[key])),advice[key]);
+    for (const invalid of [{guided_advice:1},{impact_summary:{}},{approval_summary:false},{risk_notes:[3]},{risk_override:"yes"},{link_dialog_available:"yes"},{link_dialog_enabled:1},{warnings:[false]},{tool_sha256:"bad"},{tool_scope:"all"},{review_level:false},{display_name:1},{author:[]},{suggestion:{}},{capabilities:[null]},{tools:[false]},{tools:"weather"},{owner_tools:"false"}]) {
       output={reviews:[{...item,...invalid}]};
       assert.equal((await call("plugin-reviews")).code,503);
     }
@@ -308,6 +316,30 @@ for (const [index, folder] of reviewSources.entries()) {
     assert.doesNotMatch(copy(),/原插件继续发送|指令确实重名/);
     await draw().button("批准此插件包").onClick();
     assert.deepEqual(calls.at(-2).values,[item.plugin,digest]);
+    const mainCopy=()=>text(draw().nodes.find(n=>n.tag==="details"&&n.props.className==="fb-review")).split("检查详情")[0];
+    assert.doesNotMatch(mainCopy(),/先限定测试群/);
+    const original=row;
+    row={...row,review_level:"confirm",risk_override:true,risk_notes:["共享模块"],guided_advice:true,
+      impact_summary:"群聊提醒可能收不到。",approval_summary:"安装后会启用新的群聊提醒。"};
+    await refresh();
+    assert.match(mainCopy(),/哪些功能可能受影响.*群聊提醒可能收不到.*批准后会发生什么.*启用新的群聊提醒.*暂不批准.*不会安装.*不会自动执行.*先限定测试群/);
+    assert.doesNotMatch(mainCopy(),/共享模块|无需更改插件|请确认是否接受上述调整/);
+    row={...row,high_risk:true};
+    await refresh();
+    assert.match(mainCopy(),/已拒绝自动安装.*自行承担/);
+    denied="plugin-approve";
+    await draw().button("我已了解风险，仍要安装").onClick();
+    assert.deepEqual(calls.at(-2),{section:"host",action:"plugin-approve",values:[item.plugin,digest,"accept-risk"]});
+    assert.equal(calls.at(-1).action,"plugin-reviews");
+    assert.match(copy(),/包已变化.*已重新读取当前状态/);
+    assert.equal(draw().button("我已了解风险，仍要安装").disabled,false);
+    denied=false;
+    assert.equal(copy().split("先限定测试群").length,2);
+    row={...row,guided_advice:false};
+    await refresh();
+    assert.match(mainCopy(),/共享模块.*批准后自动继续安装/);
+    assert.doesNotMatch(mainCopy(),/先限定测试群|启用新的群聊提醒/);
+    row=original;
     const priorRow=row;
     const token="f".repeat(64);
     row={...row,review_level:"confirm",source_id:token,can_analyze:false,can_revoke:true,
@@ -468,9 +500,17 @@ for (const [index, folder] of reviewSources.entries()) {
     await refresh();
     denied=true;
     await draw().button("撤销并隔离插件").onClick();
-    assert.equal(calls.at(-1).action,"plugin-revoke");
-    assert.ok(draw().nodes.some(n=>n.props?.role==="alert"&&n.children[0]==="包已变化"));
-    assert.equal(draw().button("撤销并隔离插件"),undefined);
+    assert.equal(calls.at(-2).action,"plugin-revoke");
+    assert.equal(calls.at(-1).action,"plugin-reviews");
+    assert.match(copy(),/包已变化.*上次的审核列表/);
+    assert.equal(draw().button("撤销并隔离插件").disabled,true);
+    const staleCount=calls.length;
+    await draw().button("撤销并隔离插件").onClick();
+    assert.equal(calls.length,staleCount);
+    denied=false;
+    await refresh();
+    assert.equal(draw().button("撤销并隔离插件").disabled,false);
+    assert.doesNotMatch(copy(),/上次的审核列表/);
   });
 }
 

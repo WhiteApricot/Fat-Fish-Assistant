@@ -107,7 +107,7 @@ async def review_install(instance, manager, row, package, source, expected, *,
         result = {"summary": review.SERVICE_NOTICE}
     else:
         try:
-            result = await asyncio.wait_for(review.analyze_decision(instance, proposal), timeout=80)
+            result = await asyncio.wait_for(review.analyze_decision(instance, proposal, package=package), timeout=80)
         except Exception as exc:
             log.warning("Market advice unavailable (%s)", type(exc).__name__)
             result = {"summary": ("补充分析暂时不可用，请留意下方的兼容提示。" if allowed else
@@ -119,6 +119,7 @@ async def review_install(instance, manager, row, package, source, expected, *,
     atomic_json(review._path(instance, row["name"]), {
         **record, "numbered": numbered, **({"adapter_plan": plan} if plan else {}),
         "analysis": f"{label}。{result['summary']}" + (plan["summary"] if plan else ""),
+        "guidance": result if review._guidance(result) else {},
         "suggestion": result.get("suggestion", ""),
     })
     await asyncio.to_thread(_propose_issue, instance, row, proposal, directory, help_warnings)

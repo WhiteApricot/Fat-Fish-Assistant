@@ -410,9 +410,11 @@ window.__ModuleLoader__.load({
       const actions={off:"plugin-tools-off",owner:"plugin-tools-on",global:"plugin-tools-global"};
       const currentScope=item=>item.tool_scope??(item.owner_tools?"owner":"off");
       const lock=useRef(false);
+      const [outdated,setOutdated]=useState(false);
       const busy=!!active;
+      const canAct=!busy&&!outdated&&!operating;
       async function run(action="plugin-reviews", item=null) {
-        if (lock.current) return;
+        if (lock.current||(outdated&&action!=="plugin-reviews")) return;
         const values=item ? [item.plugin,item.sha256] : [];
         const feedback=action.startsWith("plugin-feedback");
         if (feedback) {
@@ -452,6 +454,7 @@ window.__ModuleLoader__.load({
         } else if (action==="plugin-approve"&&item.risk_override) values.push("accept-risk");
         lock.current=true;
         setActive(action); setError(""); setReceipt(""); setVerified({});
+        let failure="";
         try {
           if (item||feedback) {
             try {
@@ -459,16 +462,18 @@ window.__ModuleLoader__.load({
               setReceipt(display(result.message));
               if (action==="plugin-feedback") setProblem("");
             } catch (err) {
-              if (!action.startsWith("plugin-tools-")) throw err;
-              setError("工具范围未能确认保存，已重新读取当前设置。"+err.message);
+              failure=err.message;
             }
           }
           const data=await api(endpoint,{section:"host",action:"plugin-reviews",values:[]},35000);
           if (!Array.isArray(data.reviews)) throw new Error("审核列表不可用，请更新本机设置插件。");
           setReviews(data.reviews);
+          setOutdated(false);
+          if (failure) setError(failure+" 已重新读取当前状态。");
         } catch (err) {
-          setReviews(null);
-          setError(action.startsWith("plugin-tools-")?"无法核对当前工具范围，请刷新后再试。"+err.message:err.message);
+          setOutdated(true);
+          const reason=failure&&failure!==err.message?failure+" "+err.message:err.message;
+          setError(reason+(reviews?.length?" 正在显示上次的审核列表，请刷新后再操作。":" 暂时无法读取审核列表，请刷新重试。"));
         } finally {
           setSaving(null);
           lock.current=false;
@@ -499,7 +504,7 @@ window.__ModuleLoader__.load({
       function feedbackPanel(item) {
         const report=item.feedback;
         if (!report) return null;
-        const disabled=busy||operating;
+        const disabled=!canAct;
         const {status,summary,impact,files,tests}=report;
         const ready=status==="proposal";
         const source=status==="source";
@@ -525,7 +530,7 @@ window.__ModuleLoader__.load({
       }
       function feedbackForm() {
         if (!targets.length) return null;
-        const disabled=busy||operating;
+        const disabled=!canAct;
         const selected=targets.find(item=>issueKey(item)===targetKey);
         const stale=!!targetKey&&!selected;
         const pending=["active","proposal","source"].includes(selected?.feedback?.status);
@@ -580,7 +585,7 @@ window.__ModuleLoader__.load({
         if (!pairs) return h("p",{className:"fb-note",role:"alert"},"无法核对指令改名方案，请刷新审核列表后再决定。");
         const changes=item.adaptations.filter(line=>!line.includes(" → "));
         const adjustment=changes.length?lines(canApprove(item)?"安装后哪些功能会改变":"系统如何处理",changes,""):null;
-        if (!pairs.length&&item.risk_notes?.length) return adjustment;
+        if (!pairs.length&&(item.risk_notes?.length||item.guided_advice)) return adjustment;
         if (!pairs.length) return adjustment||h("p",null,"无需更改插件。原有指令和权限保持不变。");
         return h("div",{className:"fb-review-block"},
           h("strong",null,"指令重名，原来的用法不变"),
@@ -637,28 +642,42 @@ window.__ModuleLoader__.load({
             h("ul",{className:"fb-list"},...notes.slice(2).map((note,i)=>h("li",{key:i},note)))):null,
           h("p",{className:"fb-muted"},"根据插件提供的功能判断，是否同时生效取决于实际设置。这些提醒不影响安装。"));
       }
-      function explanation(item) {
+      function explanation(item,pairs) {
         const analysis=display(item.analysis);
-        const steps=display(item.suggestion||"").split(/(?<=[。！？])|；/).map(s=>s.trim()).filter(Boolean);
         const pending=item.status==="pending";
         const retry=pending&&item.review_level==="notice";
-        const blocked=pending&&(item.review_level==="blocked"||(!retry&&!canApprove(item)));
-        const details=lines("DeepSeek Harness 的建议（不会自动执行）",steps,"");
+        const approve=canApprove(item);
+        const blocked=pending&&!retry&&!approve;
+        const guided=item.guided_advice===true&&approve&&!item.draft_only&&pairs
+          &&item.impact_summary?.trim()&&item.approval_summary?.trim();
+        const steps=display(item.suggestion||"").split(/(?<=[。！？])|；/).map(s=>s.trim()).filter(Boolean);
+        const advice=steps.length?lines("DeepSeek Harness 的建议（不会自动执行）",steps,""):null;
+        const notes=item.risk_notes||[];
+        const risk=notes.length?lines("使用这个插件时请注意",notes,""):null;
         return h("div",null,
           blocked?h("p",{role:"alert"},analysis||"暂时无法安装，请查看检查详情。"):null,
           retry?h("p",null,"无需手动批准，请返回 AstrBot 市场重新安装。"):null,
-          item.risk_notes?.length?h("div",{className:"fb-review-block",role:pending?"alert":undefined},
-            lines(item.risk_override?"风险较高，建议暂不安装":"使用这个插件时请注意",item.risk_notes,""),
-            pending&&item.risk_override?h("p",null,"插件使用本机账号已有的权限。接受风险后将自动安装此版本。停用插件无法撤回已发出的消息或恢复已删除的数据。"):null,
-            pending&&analysis?h("p",null,analysis):null):null,
-          canApprove(item)&&item.review_level==="confirm"&&!item.risk_override?
-            h("p",null,item.draft_only?"批准后只生成草稿，插件不会安装。":item.source_id?"批准仅适用于当前版本和上面列出的调整。验证通过后自动继续安装。":"请确认是否接受上述调整。批准后自动继续安装，暂不批准则保留现状。"):null,
+          approve&&item.high_risk?h("div",{role:"alert",className:"fb-review-block"},
+            h("strong",null,"L4 · 已拒绝自动安装，建议不要安装"),
+            risk,
+            h("p",null,"如果仍要安装，请自行承担插件造成的影响。肥鱼助手无法保证原有功能正常，也不能保证停用插件后能恢复。")):null,
+          guided?h("div",{className:"fb-review-block"},
+            h("strong",null,"哪些功能可能受影响"),
+            h("p",null,display(item.impact_summary)),
+            h("strong",null,"批准后会发生什么"),
+            h("p",null,display(item.approval_summary)),
+            h("p",{className:"fb-muted"},"暂不批准时，不会安装这个版本。现有功能保持原样。")):item.high_risk?null:risk,
+          item.review_level==="blocked"?null:plan(item,pairs),
+          approve&&item.risk_override?h("p",{role:"alert"},"插件会使用本机账号已有的权限。停用插件无法撤回已发出的消息或恢复已删除的数据。"):null,
+          approve&&!guided?h("p",null,item.draft_only?"批准后只生成草稿，插件不会安装。":item.source_id?
+            "批准仅适用于当前版本和上面列出的调整。验证通过后自动继续安装。":
+            "请确认是否接受上述调整。批准后自动继续安装，暂不批准则保留现状。"):null,
+          guided?advice:null,
           warnings(item),
           effects(item),
-          steps.length&&(canApprove(item)||blocked||!pending)?details:null,
           h("details",{className:"fb-muted"},h("summary",null,"检查详情"),
-            !blocked&&analysis?h("p",null,analysis):null,
-            steps.length&&pending&&!canApprove(item)&&!blocked?details:null,
+            guided?risk:advice,
+            !blocked&&analysis&&analysis!==item.impact_summary&&analysis!==item.approval_summary?h("p",null,analysis):null,
             lines("代码中出现的位置数，与实际执行次数无关",item.issues,"未发现需要列出的调用。"),
             lines("权限范围",item.permissions,"未列出额外权限。"),
             h("p",null,"分析会对照肥鱼助手和已安装插件的功能。常规分析和本机图片目录调整不发送源码。需要新方案时会自动检查相关源码片段。改变插件行为的适配需要你确认。")));
@@ -673,24 +692,21 @@ window.__ModuleLoader__.load({
         reviews?.length===0?h("p",{className:"fb-muted"},"暂无需要审核的插件。"):null,
         feedbackForm(),
         ...(reviews||[]).map(feedbackPanel),
-        ...(reviews||[]).map(item=>dialogPanel(item,!busy&&!operating)),
+        ...(reviews||[]).map(item=>dialogPanel(item,canAct)),
         ...(reviews||[]).map(item=>{
           const {plugin,sha256,status,can_revoke,requires_alias_verification:aliases}=item;
           const can_approve=canApprove(item);
           const pairs=commandChanges(item);
-          const allow=!busy&&!operating;
-          const state=status==="pending"&&item.review_level?
+          const allow=canAct;
+          const state=status==="pending"&&item.high_risk?"已拒绝自动安装":status==="pending"&&item.review_level?
             ({notice:"可重试安装",confirm:"等待确认",blocked:"暂时无法安装"})[item.review_level]:states[status];
           return h("details",{key:plugin+sha256,className:"fb-review",open:status==="pending"},
             h("summary",null,h("bdi",null,item.display_name||plugin.replace(/^astrbot[_-](?:plugin[_-])?/i,"").replace(/[_-]+/g," ")||"未命名插件"),
               item.author?h("span",{className:"fb-muted"}," · ",h("bdi",null,item.author)):null," · ",state,item.warnings?.length?" · 有使用提醒":null),
-            item.review_level==="blocked"?null:plan(item,pairs),
-            explanation(item),
+            explanation(item,pairs),
             toolPanel(item,allow),
             status==="installed"&&can_revoke?h("p",{className:"fb-note"},
               "先在上方关闭核心。撤销会隔离已安装的插件并保留插件数据，完成后可重新启动核心。"):null,
-            can_approve&&!item.review_level?h("p",{className:"fb-muted"},
-              "批准后自动继续安装。暂不批准，现有插件照常使用。"):null,
             aliases&&pairs&&can_approve?h("label",{className:"fb-review-check"},
               h("input",{type:"checkbox",disabled:!allow,checked:!!verified[plugin+sha256],
                 onChange:e=>setVerified({...verified,[plugin+sha256]:e.target.checked})}),

@@ -233,6 +233,26 @@ def _refresh_login(instance):
         root.destroy()
 
 
+def _approval_error(exc):
+    # Only return known, user-facing reasons. Never echo raw paths or credentials.
+    if isinstance(exc, PermissionError):
+        return "无法写入批准记录。请检查实例目录的写入权限和文件占用情况。"
+    if isinstance(exc, RuntimeError) and str(exc) == "Instance is owned by another writer or maintenance operation":
+        return "另一个操作正在更新插件，请等它结束后刷新审核列表，再试一次。"
+    if isinstance(exc, ValueError):
+        messages = {
+            "请先查看本版本的风险说明，再明确选择接受风险并安装。":
+                "没有收到本次风险确认。请重新打开 DeepSeek Harness，刷新后选择「我已了解风险，仍要安装」。",
+            "插件或发行版本已改变，请重新安装以生成新请求": "插件或核心已更新，请回市场重新点安装。",
+            "复核请求已失效": "这条申请已失效，请刷新列表并核对是否已安装。",
+            "请在市场重新发起安装，先完成适配方案检查": "当前版本还缺少可用方案，请回市场重新点安装。",
+            "命令别名须先完成复现、设置、隔离、组合与权限核验": "请先核对重名指令的改名方案并勾选确认。",
+        }
+        if str(exc) in messages:
+            return messages[str(exc)]
+    return "未能确认安装结果。请先核对已安装插件和审核列表，再决定是否重试。"
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=("plugin-feedback", "plugin-feedback-source", "plugin-feedback-apply", "plugin-feedback-dismiss", "plugin-dialog-on", "plugin-dialog-off", "plugin-tools-on", "plugin-tools-global", "plugin-tools-off", "plugin-reviews", "plugin-adapt", "plugin-draft-allow", "plugin-draft-deny", "plugin-analyze", "plugin-approve", "plugin-revoke", "mode-daily", "mode-developer", "start", "restart", "stop", "astrbot", "snowluma", "snowluma-credential", "snowluma-start", "health"))
@@ -266,9 +286,11 @@ def main():
                 payload = submit(instance, args.plugin or "", args.sha256 or "", problem)
             else:
                 payload = action(instance, args.action, args.plugin, args.sha256, args.alias_verified, args.tool_sha256, source_id=args.source_id, accept_risk=args.accept_risk)
-        except Exception:
+        except Exception as exc:
             payload = {"ok": False, "message": "复核未完成，请检查运行状态、版本摘要和核验记录。"
                        if args.action != "plugin-analyze" else "DeepSeek Harness 分析未完成，请检查模型服务和当前提案。"}
+            if args.action == "plugin-approve":
+                payload["message"] = _approval_error(exc)
             if args.action.startswith("plugin-feedback"):
                 payload["message"] = "本次排查未完成。请检查问题中是否包含敏感信息、插件是否更新或模型是否可用。没有启用新方案。"
             if args.action == "plugin-dialog-on":

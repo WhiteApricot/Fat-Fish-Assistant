@@ -345,7 +345,7 @@ def render(uid):
         self.assertEqual(market.inventory(self.root), {})
 
 
-    async def test_dashboard_distinguishes_non_approvable_operation_from_pending_review(self):
+    async def test_dashboard_reports_high_risk_without_disclosing_source(self):
         import sys
         from unittest.mock import AsyncMock
         from fat_fish_management.plugin_review import reviews
@@ -365,12 +365,14 @@ def render(uid):
             with self.assertRaises(PluginServiceError) as error:
                 await install(self.manager, self.package, ignore_version_check=True)
             notice = error.exception.public_message
-            self.assertIn("webui/server.py:60", notice)
             self.assertIn("结束系统进程", notice)
-            self.assertIn("不能通过 DeepSeek Harness 批准", notice)
+            self.assertIn("建议不要安装", notice)
+            self.assertIn("市场插件审核", notice)
             self.assertNotIn("secret_token", notice)
             self.assertNotIn(str(self.root), notice)
-            self.assertEqual(reviews(self.root), [])
+            high, = reviews(self.root)
+            self.assertTrue(high["risk_override"])
+            self.assertEqual(high["status"], "pending")
             source.write_text("asyncio.create_task(job())")
             with self.assertRaises(PluginServiceError) as error:
                 await install(self.manager, self.package)

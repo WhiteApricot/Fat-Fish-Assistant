@@ -84,8 +84,8 @@ def _registry_fallbacks(tree):
                     yield stmt
 
 
-def _check_dashboard_writes(tree, file):
-    """Reject likely changes to the sealed dashboard even before initial import."""
+def _dashboard_writes(tree):
+    """Flag possible dashboard changes without skipping the rest of preflight."""
     accessors = {"resolve_dashboard_dist", "get_bundled_dashboard_dist_path"}
     uses_dashboard = any(
         isinstance(n, ast.alias) and n.name in accessors
@@ -99,7 +99,7 @@ def _check_dashboard_writes(tree, file):
             continue
         op = ast.unparse(n.func).split(".")[-1]
         if op in {"write_text", "write_bytes", "unlink", "rmtree", "move", "rename"}:
-            raise BlockedOperation(file, n.lineno)
+            yield n.lineno
 
 
 def _local_tool_lists(tree):
@@ -581,7 +581,10 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
                   for decorator in fn.decorator_list if isinstance(decorator, ast.Call)
                   and ast.unparse(decorator.func).split(".")[-1] in {"command_group", "group"}}
         fallbacks = set(_registry_fallbacks(tree)) | set(_local_tool_lists(tree))
-        _check_dashboard_writes(tree, file)
+        for line in _dashboard_writes(tree):
+            if not market_review:
+                raise BlockedOperation(file, line)
+            review.append({"file": file, "line": line, "capability": "dashboard_write"})
         covered = set()
         if file not in verified_files:
             from fat_fish_management.plugin_service_adapter import detect as detect_service
@@ -602,7 +605,9 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
             if (isinstance(program, ast.Constant) and isinstance(program.value, str)
                     and re.split(r"[\\/]", program.value)[-1].lower() in {"taskkill", "taskkill.exe", "kill", "pkill"}):
                 if (call.lineno, call.col_offset) not in covered:
-                    raise BlockedOperation(file, call.lineno, operation="process_control")
+                    if not market_review:
+                        raise BlockedOperation(file, call.lineno, operation="process_control")
+                    review.append({"file": file, "line": call.lineno, "capability": "process_control"})
         interactive = market_review and file not in verified_files
         if interactive:
             direct = set(effects.host_writes(tree))
@@ -771,10 +776,16 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
         if other.casefold() == name.casefold() or routes.intersection(row["routes"]):
             raise ValueError(f"与 {other} 的标识或路由冲突，请保留一个版本")
         occupied.update(_roots(other, row, reserved))
-    if constructors.intersection(platform_classes):
-        raise NativeConflict("插件主动创建平台连接，需要独立核验")
-    if active_platform and adapters:
-        raise BlockedOperation(*active_platform, operation="platform_declaration")
+    if constructors.intersection(platform_classes) or (active_platform and adapters):
+        if not market_review:
+            if constructors.intersection(platform_classes):
+                raise NativeConflict("插件主动创建平台连接，需要独立核验")
+            raise BlockedOperation(*active_platform, operation="platform_declaration")
+        # Preserve identity and collision checks. Do not advertise inactive
+        # adapters when the package can start one outside dashboard settings.
+        for item in review:
+            if item["capability"] == "platform_adapter":
+                item["capability"] = "platform_control"
     _check_platform_names(name, adapters, platform_names, plugin_names, installed or {})
     commands.update(declared_aliases)
     aliases, adjustment = _command_plan(name, standalone | declared_aliases,

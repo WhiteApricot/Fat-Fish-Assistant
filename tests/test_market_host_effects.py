@@ -81,6 +81,9 @@ async def hook(self, event, request):
 
     def test_distinct_effects_and_gated_handlers(self):
         for code, expected in [
+            ("subprocess.run(['taskkill', target])", {"process_control"}),
+            ("from astrbot.core.dashboard_assets import resolve_dashboard_dist\nfile.write_text(x)", {"dashboard_write"}),
+            ("subprocess.run(['taskkill', target])\nstar_handlers_registry.clear()", {"process_control", "registry_change"}),
             ("@filter.command('demo')\nasync def f(e): e.stop_event()", set()),
             ("@filter.event_message_type(ALL)\nasync def f(e):\n if e.message_str: e.stop_event()", set()),
             ("@filter.event_message_type(ALL)\nasync def f(e): e.stop_event()", {"stop_all"}),
@@ -96,6 +99,30 @@ async def hook(self, event, request):
                 row = inspect_package(self.f.package, market_review=True)
                 self.assertEqual({i["capability"] for i in row["review"]}, expected)
                 self.assertEqual(review.needs_consent(row), bool(expected))
+
+    async def test_l4_deny_stays_pending_until_explicit_consent_for_exact_package(self):
+        self.advice.return_value = {"decision": "deny", "summary": "可能结束运行中的程序，建议不要安装。"}
+        self.f.code.write_text("subprocess.run(['taskkill', target])")
+        with self.assertRaisesRegex(plugin_overlay.PendingReview, "建议不要安装"):
+            await self.f.install()
+        item, = review.reviews(self.f.root)
+        self.assertTrue(item["risk_override"])
+        self.assertTrue(item["high_risk"])
+        self.assertEqual(item["capabilities"], ["process_control"])
+        args = (self.f.root, "plugin-approve", "demo", item["sha256"])
+        with self.assertRaisesRegex(ValueError, "风险"):
+            review.action(*args)
+        self.assertFalse(inventory(self.f.root))
+        with patch.object(plugin_resume, "result", lambda path: path.exists()):
+            self.assertTrue(review.action(*args, accept_risk=True)["message"])
+        await self.f.install()
+        self.assertEqual(inventory(self.f.root)["demo"]["sha256"], item["sha256"])
+        self.f.code.write_text("subprocess.run(['taskkill', other])")
+        with self.assertRaises(plugin_overlay.PendingReview):
+            await self.f.install()
+        with self.assertRaises(ValueError):
+            review.action(*args, accept_risk=True)
+        self.assertEqual(inventory(self.f.root)["demo"]["sha256"], item["sha256"])
 
     async def test_link_parser_offers_proven_route_while_preserving_default(self):
         self.f.code.write_text("""
