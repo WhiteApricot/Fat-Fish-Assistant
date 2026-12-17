@@ -978,7 +978,7 @@
       const value=persona ?? state?.persona ?? "";
       return h("div",{className:"fb-stack"},
         tab==="overview"&&panel&&!panel.capabilities?.lifecycle?h("p",{className:"fb-note"},"当前实例没有配置启停入口。"):
-        tab==="overview"&&!panel?.systemd?h(Card,{title:"核心服务",kind:"control"},
+        tab==="overview"&&(!panel?.systemd||panel.capabilities?.platforms)?h(Card,{title:"核心服务",kind:"control"},
           h("p",{className:"fb-service-status",role:"status"},
             lifecycle?.state==="running"?"正在处理服务操作…":
               lifecycle?.detail==="dashboard_port"?"AstrBot 管理端口不可绑定，请检查本机端口设置。":
@@ -986,6 +986,7 @@
               lifecycle?.detail==="snow_login"&&!qqReady?"肥鱼助手已运行，请在 SnowLuma 管理页连接 QQ。":
               lifecycle?.detailMessage&&!snowReady?lifecycle.detailMessage:
               snowOffline?"QQ 尚未连接，请检查 SnowLuma 设置。":
+              panel?.awaitingOwner?"核心已运行，正在等待主人身份核验。":
               values?.chat?(ownerReady?"肥鱼助手已运行，主人私聊可用。":"肥鱼助手已运行，正在等待主人私聊。"):
               "肥鱼助手尚未就绪或已关闭。"),
           lifecycle?.memoryMessage ? h("p",{className:"fb-muted",role:"status"},lifecycle.memoryMessage) : null,
@@ -1003,7 +1004,7 @@
               h("button",{key,type:"button",className:"fb-btn",disabled:operating,onClick:async()=>{
                 if(await host("start",[key]))setSelected([key]);
               }},"仅启动 "+title)))):null,
-          h("div",{className:"fb-console"},
+          !panel?.systemd&&h("div",{className:"fb-console"},
             ...[["astrbot","打开 AstrBot 设置"],["snowluma","打开 SnowLuma 设置"]]
               .map(([action,title])=>h("button",{key:action,type:"button",className:"fb-btn",disabled:operating,
                 onClick:()=>host(action)},title)))):tab==="overview"?h(Card,{title:"核心服务",hint:"仅控制已登记的 Linux 用户服务。"},
@@ -1379,7 +1380,7 @@
       },[]);
       const panel=data?.panel;
       const [,title,description]=groups.flatMap(g=>g[1]).find(item=>item[0]===tab);
-      const live=!!data?.state?.settings&&!error;
+      const live=!!data?.state?.status&&!error;
       const icon=path=>h("svg",{"aria-hidden":true,viewBox:"0 0 24 24",fill:"none",stroke:"currentColor",strokeWidth:1.7,strokeLinecap:"round",strokeLinejoin:"round"},h("path",{d:path}));
       return h("div",{className:"fb-page","data-embedded":!window.fishPanel,"data-theme":theme==="auto"?(dark?"dark":"light"):theme,style:window.fishPanel?{"--fb-height":"100vh"}:{}},
         h("style",null,styles+panelStyle),
@@ -1545,8 +1546,12 @@
           setPending({section:"host",action,values,usageMode:mode});
           setError("");setReceipt("");
           try {
+            if (action==="start" && data?.panel?.systemd && data?.state &&
+                JSON.stringify([...values].sort())!==JSON.stringify([...(data.platforms?.enabled||[])].sort())) {
+              setError("请点击「重启所选」以应用新的平台选择。"); return false;
+            }
             if (["stop","restart"].includes(action) && !window.confirm((action==="stop"?"关闭":"重启")+"「"+instanceName(data?.panel?.alias)+"」将中断聊天连接。可从运行总览重新启动，确定继续？")) return false;
-            const requestAction=!data?.panel?.systemd&&["start","restart"].includes(action)?action+"-selected":action;
+            const requestAction=(!data?.panel?.systemd||data.panel.capabilities?.platforms)&&["start","restart"].includes(action)?action+"-selected":action;
             const result=await api(endpoint,{section:"host",action:requestAction,values});
             if (mode) {
               if (request.current) await request.current.catch(()=>null);

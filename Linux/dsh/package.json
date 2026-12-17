@@ -1,0 +1,6 @@
+{
+  "name": "fat-fish-linux-sdk",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {"@deepseek-ai/dsh":"0.2.2-rc.5"}
+}

@@ -438,3 +438,70 @@ test("DSH personal receipts require the original page nonce",async t=>{
   fs.unlinkSync(path.join(directory,"request.json"));
   assert.equal((await request(undefined,{section:"chat",action:"web-on",values:[]})).code,202);
 });
+
+test("Linux controls keep owner data and desktop consoles locked",async t=>{
+  const python=execFileSync("python",["-c","import sys; print(sys.executable)"],{encoding:"utf8",windowsHide:true}).trim();
+  const tmp=fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()),"fish-desktop-"));
+  const directory=path.join(tmp,"private","ffa-dsh-bili-settings");
+  const controls=path.join(tmp,"desktop_controls.py");
+  const state=path.join(directory,"state.json");
+  fs.mkdirSync(directory,{recursive:true});
+  fs.writeFileSync(controls,`
+from pathlib import Path
+import json, sys
+instance = Path(sys.argv[sys.argv.index("--instance")+1])
+assert instance == Path(__file__).parent
+assert sys.argv[sys.argv.index("--systemd-unit")+1] == "fat-fish-core@test.service"
+if sys.argv[1]=="health":
+    print(json.dumps({"pid": None, "platforms":{"configured":["lark"],"enabled":[]},
+                      "maintenance":{"editable":False}}))
+elif sys.argv[1]=="plugin-reviews":
+    print(json.dumps({"reviews":[]}))
+elif sys.argv[1]=="start":
+    assert sys.argv[-3:]==["--platform","lark","--select-platforms"]
+else:
+    raise ValueError("Unexpected action")
+`);
+  const worker=new Worker(`
+    const {workerData:w,parentPort}=require("node:worker_threads");
+    import(w.module).then(({panel})=>{
+      const service=panel(w.config,{admin:w.admin,run:async()=>({stdout:"active"})});
+      (${listenLocal})(service,port=>parentPort.postMessage(port));
+    });
+  `,{eval:true,workerData:{module:new URL("../panel/server.mjs",import.meta.url).href,
+    config:{directory,alias,unit,controls,python},admin}});
+  t.after(async()=>{
+    await worker.terminate();
+    fs.rmSync(tmp,{force:true,recursive:true});
+  });
+  const [port]=await once(worker,"message");
+  const origin="http://127.0.0.1:"+port;
+  const headers={origin,"content-type":"application/json"};
+  const login=await fetch(origin+"/login",{method:"POST",headers,body:JSON.stringify({password:admin})});
+  headers.cookie=login.headers.get("set-cookie").split(";")[0];
+  const get=()=>fetch(origin+api,{headers}).then(r=>r.json());
+  fs.writeFileSync(state,JSON.stringify({status:{owner:"请先核验主人身份。"}}));
+  let response=await get();
+  const post=body=>fetch(origin+api,{method:"POST",headers:{...headers,"x-ffa-id":id(),
+    "x-ffa-instance":encodeURIComponent(alias),"if-match":response.panel.revision},body:JSON.stringify(body)});
+  assert.equal(response.panel.awaitingOwner,true);
+  assert.equal(response.panel.capabilities.settings,false);
+  assert.equal(response.panel.capabilities.desktop,false);
+  assert.equal(response.panel.capabilities.plugins,true);
+  for (const key of ["snowluma","snowluma-start","astrbot"])
+    assert.equal((await post(host(key))).status,403);
+  assert.equal((await post(change)).status,409);
+  assert.deepEqual((await (await post(host("plugin-reviews"))).json()).reviews,[]);
+  for (let i=0;i<100&&!response.platforms;i++) {
+    await new Promise(resolve=>setTimeout(resolve,40));response=await get();
+  }
+  assert.deepEqual(response.platforms.configured,["lark"]);
+  assert.equal(response.maintenance.editable,false);
+  assert.equal((await post({...host("start-selected"),values:["lark"]})).status,200);
+  for (let i=0;i<100;i++) {
+    response=await get();
+    if (response.lifecycle.state==="done") return;
+    await new Promise(resolve=>setTimeout(resolve,40));
+  }
+  assert.fail("Selected Linux launch did not complete");
+});

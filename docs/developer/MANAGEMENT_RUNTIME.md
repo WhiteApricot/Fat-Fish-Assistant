@@ -62,7 +62,7 @@ Core 通过原子重命名领取到 `processing.json`，查找当前可用的主
 - `POST /login` 接收 JSON 字段 `password`，成功写入 HttpOnly、SameSite=Strict 会话 Cookie。`POST /logout` 注销。只读角色仅可查健康概要与全局功能开关。修改要求管理角色。认证不授予平台会话身份。
 - `GET /ffa-bilibili/api/settings` 返回共享状态。独立模式附带 `panel`，包括别名、角色、宿主类型、能力、设置修订号、快照时间与近期操作。超过 25 秒的核心快照不能用于提交设置。离线时核对宿主，避免把面板可达当成核心在线。
 - 同路径 POST 使用 `{section,action,values}`。独立客户端附带 `X-FFA-Instance`（按 encodeURIComponent 编码）、`X-FFA-ID`（32 位小写十六进制）和 `If-Match`（读取到的修订号）。`host` 单独校验，其他动作通过 [动作表](../../panel/actions.json)和 [SettingsRequest](../../src/fat_fish/external_platform/dsh_bili_settings.py) 校验。异步提交后按 ID 核对 `result` 与新的设置快照，`GET /operations/<id>` 查询记录。冲突或未决结果先重新读取，避免用新 ID 自动重试。
-- Linux 服务控制仅对已部署的用户级 systemd 单元生效。配置 `unit` 为 `fat-fish-core.service` 或 `fat-fish-core@<实例>.service`，实例名只用小写英文字母、数字、下划线或连字符。只执行 `systemctl --user --no-ask-password` 的状态、启动、关闭和重启。面板自身独立运行。该模式不提供 Windows 控制台、插件宿主或选平台启动，也不会自动安装单元。
+- Linux 服务控制仅对已部署的用户级 systemd 单元生效。配置 `unit` 为 `fat-fish-core.service` 或 `fat-fish-core@<实例>.service`，实例名只用小写英文字母、数字、下划线或连字符。只执行 `systemctl --user --no-ask-password` 的状态、启动、关闭和重启。面板自身独立运行。仅配置 unit 时限于服务控制。通过 [Linux 安装脚本](../../Linux/README.md)绑定受管 Python 和控制程序后，管理员可以查看资源、选择平台、审核插件和执行停机维护。运行中更改平台需明确重启。宿主不调用 Windows 控制台。尚未绑定主人的实例仅发布运行状态与功能摘要，聊天偏好和记忆保持锁定。
 
 ### 两端一致性与离线维护
 

@@ -113,8 +113,12 @@ async function hostCommand(directory, action, values = null) {
   const files = await Promise.all([fs.promises.stat(python), fs.promises.stat(controls)]);
   if (!files.every(file => file.isFile())) throw new Error("Unconfigured local controls");
   const instance = path.dirname(path.dirname(directory));
-  const argv = ["-B", controls, action, "--instance", instance, "--snowluma-port", String(port)];
-  if (["snowluma", "snowluma-start", "health", "start", "restart"].includes(action) && typeof snowlumaRoot === "string" && path.isAbsolute(snowlumaRoot)) {
+  const argv = ["-B", controls, action, "--instance", instance];
+  if (pinned?.unit) {
+    argv.unshift("-I");
+    argv.push("--systemd-unit", pinned.unit);
+  } else argv.push("--snowluma-port", String(port));
+  if (!pinned?.unit && ["snowluma", "snowluma-start", "health", "start", "restart"].includes(action) && typeof snowlumaRoot === "string" && path.isAbsolute(snowlumaRoot)) {
     argv.push("--snowluma-root", snowlumaRoot);
   }
   if (values !== null) {
@@ -482,7 +486,7 @@ export default {
               maintenance: probe?.data?.maintenance ?? null,
               result: result?.section!=="memory" || (privateReceipt && privateReceipt.dir===dir &&
                 privateReceipt.id===result.id && privateReceipt.owner===receiptOwner(req)) ? result : null });
-            if (!pinned?.unit) setImmediate(()=>{ void refreshHostHealth(dir, req.headers['x-ffa-refresh-health'] === '1'); });
+            if (!pinned?.unit || (pinned.python && pinned.controls)) setImmediate(()=>{ void refreshHostHealth(dir, req.headers['x-ffa-refresh-health'] === '1'); });
             return;
           }
           const chunks = [];

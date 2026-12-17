@@ -107,7 +107,7 @@ def start_broker(path, key):
     return service
 
 
-def sandbox_proxy():
+def sandbox_proxy(descriptors=None, patch="/ffa-dsh-readonly.yml"):
     class LocalModel(BaseHTTPRequestHandler):
         def log_message(self, *_args):
             pass
@@ -124,9 +124,15 @@ def sandbox_proxy():
             try:
                 self.connection.settimeout(25)
                 data = self.rfile.read(int(length))
-                with closing(socket.socket(socket.AF_UNIX)) as relay:
+                if descriptors is not None and not descriptors:
+                    self.send_error(429)
+                    return
+                endpoint_socket = (socket.socket(socket.AF_UNIX) if descriptors is None
+                                   else socket.socket(fileno=descriptors.pop(0)))
+                with closing(endpoint_socket) as relay:
                     relay.settimeout(25)
-                    relay.connect("/ffa-model.sock")
+                    if descriptors is None:
+                        relay.connect("/ffa-model.sock")
                     relay.sendall(data)
                     relay.shutdown(socket.SHUT_WR)
                     with relay.makefile("rb") as response:
@@ -144,7 +150,7 @@ def sandbox_proxy():
 
     server = HTTPServer(("127.0.0.1", PORT), LocalModel)
     Thread(target=server.serve_forever, daemon=True).start()
-    argv = [DSH, "--profile", "sdk-minimal", "--patch", "/ffa-dsh-readonly.yml"]
+    argv = [DSH, "--profile", "sdk-minimal", "--patch", patch]
     # The namespace contains only a task-local socket. The real API key is never mounted or inherited.
     os.environ.update(DEEPSEEK_API_KEY="isolated-proxy-placeholder", DEEPSEEK_BASE_URL=f"http://127.0.0.1:{PORT}")
     return subprocess.run(argv, check=False).returncode

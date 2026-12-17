@@ -86,7 +86,7 @@ class PendingReview(ValueError):
             reason = "有指令与现有功能重名，请核对更改后的用法。"
         else:
             reason = "请查看这个版本的安装说明。"
-        self.public_message = (f"肥鱼助手暂停安装：{reason}请在 DeepSeek Harness → 肥鱼助手 → 插件中心 → "
+        self.public_message = (f"肥鱼助手暂停安装：{reason}请在肥鱼助手管理面板 → 插件中心 → "
                                "市场插件审核中确认。批准后自动继续安装。")
         super().__init__(self.public_message + " 也可使用 plugin-inspect 和 plugin-approve。")
 

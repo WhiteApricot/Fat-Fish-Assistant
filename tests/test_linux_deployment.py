@@ -19,6 +19,38 @@ from fat_fish_management import linux_run, run_chat
 
 
 class LinuxDeploymentTest(unittest.TestCase):
+    def test_candidate_build_does_not_initialize_or_activate_over_an_instance(self):
+        from fat_fish_management import linux_install
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            instance = root / "instance"
+            instance.mkdir()
+            pointer = instance / "instance.json"
+            pointer.write_bytes(b"original")
+            argv = ["linux_install", "--offline", "--instance", str(instance), "--release", str(root / "next"),
+                    "--venv", str(root / "venv"), "--cache", str(root / "cache"),
+                    "--reuse-release", str(root / "previous")]
+            with (patch.object(sys, "argv", argv),
+                  patch.object(linux_install, "verify_linux_core_host"),
+                  patch.object(linux_install, "build_release") as build,
+                  patch.object(linux_install, "verify_release") as verify,
+                  patch.object(linux_install, "install_environment") as environment,
+                  patch.object(linux_install.subprocess, "run") as initialize,
+                  patch("argparse.ArgumentParser.error", side_effect=SystemExit(2))):
+                with self.assertRaises(SystemExit):
+                    linux_install.main()
+                build.assert_not_called()
+                environment.assert_not_called()
+                argv.append("--build-only")
+                linux_install.main()
+                self.assertEqual(build.call_args.kwargs["reuse"], root / "previous")
+                self.assertTrue(build.call_args.kwargs["offline"])
+                verify.assert_called_once_with(root / "next")
+                self.assertEqual(environment.call_args.kwargs["profile"], "linux-core")
+                initialize.assert_not_called()
+            self.assertEqual(pointer.read_bytes(), b"original")
+
     def test_linux_service_launches_the_worker_with_managed_recovery(self):
         with (TemporaryDirectory() as tmp,
               patch.object(sys, "argv", ["linux_run", "--instance", tmp, "--unit", "ffa.service"]),

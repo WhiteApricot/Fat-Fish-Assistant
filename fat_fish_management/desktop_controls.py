@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import shutil
@@ -81,7 +82,7 @@ def ensure_snowluma(requested_port, installation):
     return port
 
 
-def desktop_health(instance, requested_port, installation):
+def desktop_health(instance, requested_port, installation, *, systemd=None):
     """Read process and connection evidence without changing service state."""
     from fat_fish_management import snowluma
     from fat_fish_management.connection_health import read_connection
@@ -99,7 +100,7 @@ def desktop_health(instance, requested_port, installation):
         recorded = snowluma.launcher_record(installation).get("port")
         if type(recorded) is int and 1024 <= recorded <= 65535:
             port = recorded
-    snow = snowluma.webui_state(port)
+    snow = None if systemd else snowluma.webui_state(port)
     dashboard = False
     if writer is not None:
         try:
@@ -113,7 +114,10 @@ def desktop_health(instance, requested_port, installation):
     runtime_environment(instance, env)
     profile = Path(env.get("FFA_BILI_WHALE_PROFILE_DIR") or ".")
     ffmpeg = shutil.which("ffmpeg", path=str(instance / "bin") + os.pathsep + env.get("PATH", ""))
-    return {"maintenance": desktop_maintenance.status(instance), "pid": writer.pid if writer else None, "dashboard": dashboard,
+    maintenance = desktop_maintenance.status(instance)
+    if systemd and maintenance and _unit_state(systemd) != "inactive":
+        maintenance.update(editable=False, rollback=False, upgrade=False)
+    return {"maintenance": maintenance, "pid": writer.pid if writer else None, "dashboard": dashboard,
             "usage_mode": read_mode(instance / "private"),
             "plugin_review": review_summary(instance),
             "memory_status": core["memory_status"], "core_ready": core["core_ready"],
@@ -243,7 +247,7 @@ def _approval_error(exc):
     if isinstance(exc, ValueError):
         messages = {
             "请先查看本版本的风险说明，再明确选择接受风险并安装。":
-                "没有收到本次风险确认。请重新打开 DeepSeek Harness，刷新后选择「我已了解风险，仍要安装」。",
+                "没有收到本次风险确认。请在插件中心刷新后选择「我已了解风险，仍要安装」。",
             "插件或发行版本已改变，请重新安装以生成新请求": "插件或核心已更新，请回市场重新点安装。",
             "复核请求已失效": "这条申请已失效，请刷新列表并核对是否已安装。",
             "请在市场重新发起安装，先完成适配方案检查": "当前版本还缺少可用方案，请回市场重新点安装。",
@@ -254,10 +258,58 @@ def _approval_error(exc):
     return "未能确认安装结果。请先核对已安装插件和审核列表，再决定是否重试。"
 
 
+def _systemctl(unit, *options):
+    if not re.fullmatch(r"fat-fish-core(?:@[a-z0-9_-]+)?\.service", unit):
+        raise ValueError("Invalid service name")
+    result = subprocess.run(["/usr/bin/systemctl", "--user", "--no-ask-password", *options, unit],
+                            capture_output=True, text=True, timeout=100)
+    if result.returncode:
+        raise RuntimeError("Cannot manage user service")
+    return result.stdout.strip()
+
+
+def _unit_state(unit):
+    return _systemctl(unit, "show", "--property=ActiveState", "--value")
+
+
+def select_service_platforms(instance, unit, action, desired):
+    """Never start the Linux worker directly or mutate a running instance."""
+    from fat_fish_management.desktop_platforms import read_selection, save_selection
+    from fat_fish_management.lifecycle_lock import exclusive
+    from fat_fish_management.manage import process
+
+    if action not in {"start", "restart"}:
+        raise ValueError("Invalid service action")
+    with exclusive(instance, ".desktop-platform-lock"):
+        native, environment, status = read_selection(instance)
+        if len(set(desired)) != len(desired) or not set(desired) <= set(status["configured"]):
+            raise ValueError("Invalid platform selection")
+        changed = set(desired) != set(status["enabled"])
+        state = _unit_state(unit)
+        if state not in {"active", "inactive"}:
+            raise RuntimeError("Service not settled")
+        if state == "active" and changed and action == "start":
+            raise RuntimeError("Use restart to change running platforms")
+        if state == "active" and action == "restart":
+            _systemctl(unit, "stop")
+        if changed:
+            with exclusive(instance, ".start-lock"), exclusive(instance):
+                if (_unit_state(unit) != "inactive" or process(instance)
+                        or any((instance / "private" / name).exists() for name in
+                               ("RUNNING", "DIRTY", "upgrade-journal.json", "MIGRATED-OUT.json"))):
+                    raise RuntimeError("Clean shutdown required")
+                native, environment, current = read_selection(instance)
+                if current != status:
+                    raise RuntimeError("Platform selection changed")
+                save_selection(instance, native, environment, desired, current["configured"])
+        _systemctl(unit, "start")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=(*desktop_maintenance.ACTIONS, "plugin-feedback", "plugin-feedback-source", "plugin-feedback-apply", "plugin-feedback-dismiss", "plugin-dialog-on", "plugin-dialog-off", "plugin-tools-on", "plugin-tools-global", "plugin-tools-off", "plugin-reviews", "plugin-adapt", "plugin-draft-allow", "plugin-draft-deny", "plugin-analyze", "plugin-approve", "plugin-reject", "plugin-revoke", "mode-daily", "mode-developer", "start", "restart", "stop", "astrbot", "snowluma", "snowluma-credential", "snowluma-start", "health"))
     parser.add_argument("--instance", required=True, type=Path)
+    parser.add_argument("--systemd-unit")
     parser.add_argument("--snowluma-port", type=int, default=5099)
     parser.add_argument("--snowluma-root", type=Path)
     parser.add_argument("--select-platforms", action="store_true")
@@ -280,8 +332,25 @@ def main():
 
     instance = args.instance.resolve(strict=True)
     require_verified_instance(instance)
+    unit = args.systemd_unit
+    if unit is not None:
+        if not sys.platform.startswith("linux") or not re.fullmatch(r"fat-fish-core(?:@[a-z0-9_-]+)?\.service", unit):
+            raise ValueError("Invalid Linux service")
+        if args.action in {"astrbot", "snowluma", "snowluma-start", "snowluma-credential", "stop"}:
+            raise ValueError("Unsupported user service operation")
+        if args.action in {"start", "restart"}:
+            if not args.select_platforms:
+                raise ValueError("Missing platform selection")
+            select_service_platforms(instance, unit, args.action, args.platform)
+            return
     if args.action in desktop_maintenance.ACTIONS:
+        if unit and _unit_state(unit) != "inactive":
+            raise RuntimeError("Stop the core before maintenance")
         message = desktop_maintenance.apply(instance, args.action, args.revision, args.selection)
+        if unit and args.action in {"release-upgrade", "release-rollback"}:
+            from Linux import admin
+            if instance == admin.INSTANCE:
+                admin.sync_current()
         print(json.dumps({"ok": True, "message": message}))
         return
     if args.action.startswith("plugin-"):
@@ -309,7 +378,7 @@ def main():
         set_mode(instance / "private", args.action.split("-", 1)[1])
         return
     if args.action == "health":
-        print(json.dumps(desktop_health(instance, args.snowluma_port, args.snowluma_root)))
+        print(json.dumps(desktop_health(instance, args.snowluma_port, args.snowluma_root, systemd=unit)))
         return
     if args.action in {"start", "restart", "stop"}:
         from fat_fish_management.connection_health import read_connection

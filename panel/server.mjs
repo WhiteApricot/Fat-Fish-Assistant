@@ -29,7 +29,7 @@ export function unitArgs(action,unit) {
   return ["--user","--no-ask-password",action,unit];
 }
 async function systemd(action,unit) {
-  return promisify(execFile)("/usr/bin/systemctl",unitArgs(action,unit),{timeout:30000});
+  return promisify(execFile)("/usr/bin/systemctl",unitArgs(action,unit),{timeout:100000});
 }
 async function payload(req) {
   const chunks=[];
@@ -67,6 +67,7 @@ export function panel(config,{admin,viewer,now=Date.now,run=systemd}) {
       path.basename(directory)!=="ffa-dsh-bili-settings" || path.basename(path.dirname(directory))!=="private" ||
       path.relative(directory,fs.realpathSync.native(directory))!=="") throw Error("实例配置无效。");
   if (unit!==undefined) unitArgs("is-active",unit);
+  const bridge=!!(config.python && config.controls);
   configureStandalone(config);
   let route;
   plugin.apply({effect(){},webServer:{register(value){route=value;}}});
@@ -181,10 +182,10 @@ export function panel(config,{admin,viewer,now=Date.now,run=systemd}) {
           log(actor,action,receipt.applied===false || !receipt.ok?"rejected":"applied",{id,fingerprint});
         }
         const canManage=role==="admin";
-        const desktop=!!(!unit && config.python && config.controls);
-        data.panel={alias,role,source:"mailbox",
+        const desktop=bridge && !unit;
+        data.panel={alias,role,source:"mailbox",awaitingOwner:canManage && !!data.state?.status?.owner && !data.state?.settings,
           capabilities:{settings:canManage && !!data.state?.settings,lifecycle:canManage && (!!unit || desktop),
-            desktop:canManage && desktop,plugins:canManage && desktop},
+            desktop:canManage && desktop,plugins:canManage && bridge,platforms:canManage && bridge,maintenance:canManage && bridge},
           host:unit?"Linux":process.platform==="win32"?"Windows":"Linux",
           version:sourceVersion,revision:revision(data.state),sampled:stat?.mtimeMs,systemd:!!unit,
           history:[...recent.values()].slice(-12).reverse().map(publicEntry)};
@@ -210,7 +211,7 @@ export function panel(config,{admin,viewer,now=Date.now,run=systemd}) {
         fail(400,"请重新选择实例。");
       const action=body.section+"."+body.action;
       if (listing) {
-        if (unit || !config.python || !config.controls) fail(403,"此宿主不支持桌面操作。");
+        if (!bridge) fail(403,"此宿主未配置插件管理。");
         if (!sessions.has(token) || session.until<=now()) fail(401,"请重新登录。");
         const {code,data}=await forward(body);
         return send(code,data);
@@ -229,13 +230,16 @@ export function panel(config,{admin,viewer,now=Date.now,run=systemd}) {
       try {
         const state=await currentState();
         if (req.headers["if-match"]!==revision(state)) fail(409,"设置已更改，请刷新后核对。");
-        if (body.section!=="host" && !state?.settings) fail(409,"核心离线或快照过期。");
+        if (body.section!=="host" && !state?.settings) fail(409,state?.status?.owner?"请先在聊天平台核验主人身份。":"核心离线或快照过期。");
         if (!unit && body.section==="host" && (!config.python || !config.controls)) fail(403,"尚未配置桌面控制。");
-        if (unit && body.section==="host" && (!["start","stop","restart"].includes(body.action)||body.values.length))
+        const service=unit && body.section==="host" && ["start","stop","restart"].includes(body.action);
+        if (service && body.values.length) fail(400,"服务操作无需附加参数。");
+        if (unit && body.section==="host" && !service &&
+            (!bridge || ["astrbot","snowluma","snowluma-start"].includes(body.action)))
           fail(403,"此宿主不支持桌面操作。");
         if (!sessions.has(token) || session.until<=now()) fail(401,"请重新登录。");
         log(role,action,"pending",operation);
-        if (unit && body.section==="host") {
+        if (service) {
           await run(body.action,unit);
           log(role,action,"completed",operation);
           return send(200,{ok:true,id,message:"服务操作完成，请核对最新状态。"});

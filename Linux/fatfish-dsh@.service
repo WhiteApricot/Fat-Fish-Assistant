@@ -1,0 +1,30 @@
+[Unit]
+Description=Ephemeral read-only DeepSeek Harness SDK
+[Service]
+ExecStart=/usr/bin/python3 -IS /usr/local/libexec/fatfish-dsh/isolated-dsh.py --worker
+StandardInput=socket
+StandardOutput=socket
+StandardError=null
+DynamicUser=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+TemporaryFileSystem=/run:ro
+PrivateNetwork=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+InaccessiblePaths=/var/lib/fat-fish-assistant /opt/fat-fish-assistant /var/cache/fat-fish-assistant
+UMask=0077
+MemoryMax=640M
+TasksMax=64
+CPUQuota=100%
+RuntimeMaxSec=100
+TimeoutStopSec=3

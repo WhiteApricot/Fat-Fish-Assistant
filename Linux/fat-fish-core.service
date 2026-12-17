@@ -1,0 +1,30 @@
+[Unit]
+Description=肥鱼助手核心
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=exec
+WorkingDirectory=/var/lib/fat-fish-assistant/instance
+Environment=PATH=/opt/fat-fish-assistant/runtime/venv/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONPATH=/opt/fat-fish-assistant/source
+Environment=PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
+Environment=LD_LIBRARY_PATH=/opt/fat-fish-assistant/runtime/sqlite/lib
+EnvironmentFile=-/var/lib/fat-fish-assistant/runtime.env
+UMask=0077
+ExecStart=/opt/fat-fish-assistant/runtime/venv/bin/python -B -m fat_fish_management.linux_run --unit %n --instance /var/lib/fat-fish-assistant/instance
+ExecStop=/bin/bash /opt/fat-fish-assistant/source/Linux/stop-core.sh
+TimeoutStopSec=90
+KillMode=control-group
+Restart=on-failure
+RestartSec=8
+Delegate=cpu memory pids
+DelegateSubgroup=ffa-host
+CPUQuota=200%
+MemoryHigh=3G
+MemoryMax=3400M
+TasksMax=384
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

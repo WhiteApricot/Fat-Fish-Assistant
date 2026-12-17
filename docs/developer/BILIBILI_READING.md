@@ -91,6 +91,8 @@ Windows 受管实例从锁定的 `imageio-ffmpeg` Windows wheel 安装 `bin/ffmp
 
 ### 媒体运行环境与外部视觉服务
 
+静态 FFmpeg 支持[无特权离线采样](../../Linux/MEDIA.md)，使用 Landlock 和 seccomp 限制可访问的文件与系统调用。可执行合成样本检查验证媒体解码和隔离效果。
+
 Linux 需要 systemd 工具子组，以及通过校验的 FFA_BILI_MEDIA_LAUNCHER 和 FFA_BILI_MEDIA_FFMPEG 绝对路径，分别提供同名 _SHA256 变量。受管实例的 bin/ffmpeg 可用于后者。启动器示例 examples/config/ffa-bili-ffmpeg-bwrap.sh 必须具有执行权限，它在无网络命名空间中只接触实例临时媒体工作区及 FFmpeg 依赖，工具无法访问 Bot 凭据。
 
 媒体切片不进入普通聊天或内容卡提交路径。配置 `FFA_BILI_ENABLE_EXTERNAL_ASR=1` 和专用 `FFA_BILI_ASR_KEY` 后，主人可通过 `/bili transcribe <已读短单分P视频任务 ID> allow-upload` 明确同意一次 DeepSeek ASR 传输。

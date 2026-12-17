@@ -1,0 +1,16 @@
+[Unit]
+Description=Local BGE embedding service
+Before=fat-fish-core.service
+[Service]
+WorkingDirectory=/opt/fat-fish-assistant/runtime/embedding
+Environment=LD_LIBRARY_PATH=/opt/fat-fish-assistant/runtime/embedding
+ExecStart=/opt/fat-fish-assistant/runtime/embedding/llama-server -m bge-small-zh-v1.5-f16.gguf --embedding --pooling cls --host 127.0.0.1 --port 6203 --threads 1 --threads-batch 1 --parallel 1 --batch-size 512 --ubatch-size 512 --ctx-size 512 --sleep-idle-seconds 20 --api-key-file /var/lib/fat-fish-assistant/instance/private/local-embedding-key.txt --alias feiyu-bge-small-zh
+NoNewPrivileges=yes
+UMask=0077
+Restart=on-failure
+RestartSec=10
+MemoryMax=768M
+CPUQuota=100%
+TasksMax=60
+[Install]
+WantedBy=default.target

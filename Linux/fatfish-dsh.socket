@@ -1,0 +1,11 @@
+[Unit]
+Description=Local isolated DeepSeek Harness transport
+[Socket]
+ListenStream=/run/fatfish-dsh.sock
+SocketUser=root
+SocketGroup=fatfish
+SocketMode=0660
+Accept=yes
+MaxConnections=2
+[Install]
+WantedBy=sockets.target
