@@ -49,8 +49,10 @@ test("systemd controls only allow a fixed user service without a shell",()=>{
 });
 
 test("management and mailbox in an isolated instance",async t=>{
-  const tmp=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),"fish-panel-"));
-  const directory=path.join(tmp,"private","ffa-dsh-bili-settings");
+  const tmp=fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()),"fish-panel-"));
+  // Preserve the instance path but exercise user-supplied Windows drive casing.
+  const base=process.platform==="win32"?tmp.replace(/^[A-Z]:/,drive=>drive.toLowerCase()):tmp;
+  const directory=path.join(base,"private","ffa-dsh-bili-settings");
   fs.mkdirSync(directory,{recursive:true});
   const file=name=>path.join(directory,name+".json");
   const put=(name,value)=>fs.writeFileSync(file(name),JSON.stringify(value));
@@ -219,7 +221,7 @@ test("management and mailbox in an isolated instance",async t=>{
 
 test("desktop adapter checks the owning process and keeps the panel alive after stop",async t=>{
   const python=execFileSync("python",["-c","import sys; print(sys.executable)"],{encoding:"utf8",windowsHide:true}).trim();
-  const tmp=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),"fish-desktop-"));
+  const tmp=fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()),"fish-desktop-"));
   const directory=path.join(tmp,"private","ffa-dsh-bili-settings");
   const controls=path.join(tmp,"desktop_controls.py");
   const state=path.join(directory,"state.json");
@@ -369,7 +371,7 @@ test("one DSH section renders the shared management navigation and owner setting
 });
 
 test("DSH personal receipts require the original page nonce",async t=>{
-  const tmp=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),"fish-private-"));
+  const tmp=fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()),"fish-private-"));
   const directory=path.join(tmp,"private","ffa-dsh-bili-settings");
   fs.mkdirSync(directory,{recursive:true});
   const plugin=(await import("../examples/dsh/ffa-bilibili-settings/server.mjs?private-test")).default;

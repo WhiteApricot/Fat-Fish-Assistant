@@ -21,7 +21,7 @@ async function localDirectory() {
     throw new Error('尚未配置肥鱼助手的设置目录。');
   }
   const stat = await fs.promises.lstat(value);
-  if (!stat.isDirectory() || stat.isSymbolicLink() || await fs.promises.realpath(value) !== path.normalize(value)) {
+  if (!stat.isDirectory() || stat.isSymbolicLink() || path.relative(value, await fs.promises.realpath(value)) !== '') {
     throw new Error('请为肥鱼助手选择本机上的设置目录。');
   }
   return value;

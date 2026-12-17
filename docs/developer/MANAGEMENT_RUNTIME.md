@@ -94,3 +94,5 @@ Core 通过原子重命名领取到 `processing.json`，查找当前可用的主
 发布前可执行 `python -m fat_fish_management.audit_release --repo <仓库目录> --output <本地报告路径>` 检查当前工作区、暂存区及本地 Git 历史中的凭据格式、私有路径和运行载荷。已有的私有值清单可通过 `--secrets-file` 从本机单独提供。报告记录文件路径和命中类别，保存在本地。
 
 安装过可选依赖且已关闭依赖这些组件的适配器和文档工具后，可执行 `python -m fat_fish_management.rollback_optional_dependencies --root <安装目录> --confirm-optional-features-disabled`。该命令在安装锁内停止实例，移除已验证的可选依赖扩展，核对 Core 必需依赖，并将安装记录切回 Core 配置。随后使用常规入口启动。应用发布版本回退使用 `ffa.py rollback`。
+
+设置目录通过原生真实路径核对。按各平台路径规则比较，Windows 接受盘符或目录名大小写差异。目录结构和符号链接检查保持有效。

@@ -65,7 +65,7 @@ export function panel(config,{admin,viewer,now=Date.now,run=systemd}) {
     throw Error("请为管理和只读账户分别配置至少 14 位的不同口令。");
   if (typeof alias!=="string" || !/^[\p{L}\d _-]{1,32}$/u.test(alias??"") || !path.isAbsolute(directory) ||
       path.basename(directory)!=="ffa-dsh-bili-settings" || path.basename(path.dirname(directory))!=="private" ||
-      fs.realpathSync(directory)!==path.normalize(directory)) throw Error("实例配置无效。");
+      path.relative(directory,fs.realpathSync.native(directory))!=="") throw Error("实例配置无效。");
   if (unit!==undefined) unitArgs("is-active",unit);
   configureStandalone(config);
   let route;
