@@ -42,7 +42,7 @@ class ProactiveIssues(unittest.IsolatedAsyncioTestCase):
             status="proposal", summary="只修正提示文字中的旧指令。",
             impact="把提示里的旧指令改成新指令，其他回复不变。",
             handler="reply", phase="output",
-            code='def adapt(text):\n    return text.replace("/hello", "/hello1")',
+            code='def adapt(text):\n    return text.replace("/hello ", "/hello1 ")',
             tests=[{"input": "请使用 /hello 查看结果", "expected": "请使用 /hello1 查看结果"},
                    {"input": "其他说明", "expected": "其他说明"}])
         self.worker._complete.return_value = json.dumps(proposal)
@@ -61,6 +61,37 @@ class ProactiveIssues(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(active["handler"], "reply")
         feedback.decide(self.f.root, "demo", digest, feedback.state(self.f.root, row)["id"], "dismiss")
         self.assertIsNone(feedback.active_adapter(self.f.root, row))
+
+    async def test_multiple_help_locations_are_reported_separately(self):
+        self.f.code.write_text(self.f.code.read_text() + (
+            "@filter.command('lobby')\n"
+            "async def lobby(event):\n"
+            "    yield event.plain_result('使用 /hello 进入大厅')\n"))
+        self.worker._complete.return_value = json.dumps(dict(
+            status="proposal", summary="更正提示。", impact="仅改提示文字。",
+            handler="reply", phase="output",
+            code='def adapt(text):\n    return text.replace("/hello ", "/hello1 ")',
+            tests=[{"input": "/hello action", "expected": "/hello1 action"},
+                   {"input": "其他说明", "expected": "其他说明"}]))
+        await self.install_with_alias()
+        row = market.inventory(self.f.root)["demo"]
+        impact = feedback.state(self.f.root, row)["impact"]
+        self.assertIn("另有 1 个入口", impact)
+        self.assertIn("/hello 改为 /hello1", impact)
+
+    async def test_self_consistent_examples_cannot_replace_real_reply(self):
+        wrong = dict(
+            status="proposal", summary="更正提示。", impact="改提示文字。",
+            handler="reply", phase="output",
+            code='def adapt(text):\n    return text.replace("/other ", "/other1 ")',
+            tests=[{"input": "/other action", "expected": "/other1 action"},
+                   {"input": "其他说明", "expected": "其他说明"}])
+        self.worker._complete.return_value = json.dumps(wrong)
+        await self.install_with_alias()
+        row = market.inventory(self.f.root)["demo"]
+        self.assertEqual(feedback.state(self.f.root, row)["status"], "source")
+        self.assertIsNone(feedback.active_adapter(self.f.root, row))
+        self.assertEqual(self.worker._complete.await_count, 2)
 
     async def test_model_assertion_does_not_replace_isolated_verification(self):
         bad = dict(

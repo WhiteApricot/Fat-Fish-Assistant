@@ -156,17 +156,42 @@ def aliases(instance, name, module=None):
     return {}
 
 
+def _refresh_group(group, group_type, command_type):
+    # AstrBot stores a copy of the full parent paths on every leaf.
+    parents = group.get_complete_command_names()
+    for child in group.sub_command_filters:
+        if type(child) is group_type:
+            child._cmpl_cmd_names = None
+            _refresh_group(child, group_type, command_type)
+        elif type(child) is command_type:
+            child.parent_command_names = list(parents)
+            child._cmpl_cmd_names = None
+
+
 def apply_aliases(handler, mapping, command_type):
     for event_filter in handler.event_filters:
-        if type(event_filter) is not command_type or any(getattr(event_filter, "parent_command_names", ())):
+        if type(event_filter) is command_type:
+            if any(getattr(event_filter, "parent_command_names", ())):
+                continue
+            field = "command_name"
+        elif hasattr(event_filter, "sub_command_filters"):
+            from astrbot.core.star.filter.command_group import CommandGroupFilter
+
+            if type(event_filter) is not CommandGroupFilter or event_filter.parent_group is not None:
+                continue
+            field = "group_name"
+        else:
             continue
-        old = event_filter.command_name
+        old = getattr(event_filter, field)
         if old in mapping or mapping.keys() & set(event_filter.alias):
             event_filter._ffa_original_names = {
                 mapping[key]: key for key in (old, *event_filter.alias) if key in mapping
             }
-            event_filter.command_name = mapping.get(old, old)
+            new = mapping.get(old, old)
+            setattr(event_filter, field, new)
             # Decorator arguments can be shared across handlers. Do not mutate
             # the plugin's original set or propagate changes to other filters.
-            event_filter.alias = {mapping.get(a, a) for a in event_filter.alias} - {event_filter.command_name}
+            event_filter.alias = {mapping.get(a, a) for a in event_filter.alias} - {new}
             event_filter._cmpl_cmd_names = None
+            if field == "group_name":
+                _refresh_group(event_filter, type(event_filter), command_type)

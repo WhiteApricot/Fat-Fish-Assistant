@@ -220,6 +220,32 @@ def _session_switches(tree):
                 stack.extend(ast.iter_child_nodes(node))
 
 
+def _native_senders(tree):
+    """Recognize direct imports of AstrBot's Context forwarding API, including aliases."""
+    candidates = {item.asname or item.name for node in tree.body
+                  if isinstance(node, ast.ImportFrom) and not node.level and node.module == "astrbot.api.star"
+                  for item in node.names if item.name == "StarTools"}
+    if not candidates:
+        return set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for item in node.names:
+                if item.name == "*":
+                    return set()
+                if not (isinstance(node, ast.ImportFrom) and not node.level
+                        and node.module == "astrbot.api.star" and item.name == "StarTools"):
+                    candidates.discard(item.asname or item.name.split(".")[0])
+        elif isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            candidates.discard(node.id)
+        elif isinstance(node, ast.arg):
+            candidates.discard(node.arg)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler)):
+            candidates.discard(node.name)
+        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store) and node.attr == "send_message":
+            candidates.discard(ast.unparse(node.value))
+    return {name + ".send_message" for name in candidates}
+
+
 def _local_method(directory, files, file, tree, symbol):
     """Distinguish relative plugin helpers from host calls. Still require review."""
     target, _, method = symbol.rpartition(".")
@@ -565,6 +591,7 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
                     and re.split(r"[\\/]", program.value)[-1].lower() in {"taskkill", "taskkill.exe", "kill", "pkill"}):
                 if (call.lineno, call.col_offset) not in covered:
                     raise BlockedOperation(file, call.lineno, operation="process_control")
+        native_senders = _native_senders(tree)
         declarations = _platform_declarations(tree, file, dependency=file in verified_files)
         switches = set(_session_switches(tree)) if any(
             isinstance(n, ast.Attribute) and n.attr == "set_provider" for n in ast.walk(tree)) else set()
@@ -611,11 +638,13 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
                         and _local_method(directory, files, file, tree, symbol)):
                     review.append({"file": file, "line": node.lineno, "capability": "local_" + key})
                     continue
-                if (symbol.endswith((".context.send_message", "._context.send_message", ".context.add_llm_tools"))
+                if (symbol in native_senders
+                        or symbol.endswith((".context.send_message", "._context.send_message", ".context.add_llm_tools"))
                         or symbol in {"context.send_message",
                                "asyncio.create_task", "loop.create_task", "asyncio.get_running_loop().create_task",
                                "star_handlers_registry.get_handlers_by_event_type"}
-                        or key == "add_job" or action in ("get_group_msg_history", "get_group_member_info", "get_msg", "get_forward_msg", "send_poke")):
+                        or key == "add_job" or action in ("get_group_msg_history", "get_group_member_info", "get_group_info",
+                                                        "get_group_member_list", "get_msg", "get_forward_msg", "send_poke")):
                     review.append({"file": file, "line": node.lineno, "capability": action or key})
                     continue
                 if file in verified_files and symbol == "sys.modules.copy" and not node.args and not node.keywords:
@@ -639,21 +668,23 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
                     if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id in groups:
                         continue
                     options = {kw.arg: kw.value for kw in node.keywords}
-                    standalone_filter = symbol == "command" or symbol.endswith("filter.command")
-                    arg = node.args[0] if node.args else options.get("command_name" if key == "command" else "group_name")
+                    standalone_filter = symbol == key or symbol.endswith("filter." + key)
+                    arg = node.args[0] if node.args else options.get("command_name" if key == "command" else "command_group_name")
+                    if arg is None and key == "command_group":
+                        arg = options.get("group_name")
                     if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
                         commands.add(arg.value)
                         if standalone_filter:
                             standalone.add(arg.value)
-                    alias = node.args[2] if key == "command" and len(node.args) > 2 else options.get("alias")
+                    alias = node.args[2] if len(node.args) > 2 else options.get("alias")
                     if isinstance(alias, (ast.List, ast.Set, ast.Tuple)):
                         values = {x.value for x in alias.elts
                                   if isinstance(x, ast.Constant) and isinstance(x.value, str)}
                         occupied.update(values)
-                        if key == "command_group":
-                            commands.update(values)
-                        elif standalone_filter:
+                        if standalone_filter:
                             declared_aliases.update(values)
+                        elif key == "command_group":
+                            commands.update(values)
                 if key in {"register_web_api", "register_plugin_page_api"} and node.args:
                     arg = node.args[0]
                     if isinstance(arg, ast.Constant) and isinstance(arg.value, str):

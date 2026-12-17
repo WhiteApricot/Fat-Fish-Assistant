@@ -75,6 +75,23 @@ class Compatibility(unittest.TestCase):
                 self.main.write_text(unsafe)
                 inspect_package(self.plugin)
 
+    def test_native_sender_requires_unambiguous_import(self):
+        header = "from astrbot.api.star import StarTools as Tools\n"
+        call = "Tools.send_message(target, chain)"
+        self.main.write_text(header + call)
+        self.assertEqual([v["capability"] for v in inspect_package(self.plugin)["review"]], ["send_message"])
+        for source in ("", "from third_party import Tools\n", header + "Tools = other\n",
+                       header + "def f(Tools):\n    ", header + "class Tools: pass\n"):
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                self.main.write_text(source + call)
+                inspect_package(self.plugin)
+
+    def test_known_group_queries_warn_without_allowing_dynamic_actions(self):
+        for action in ("get_group_info", "get_group_member_list"):
+            with self.subTest(action=action):
+                self.main.write_text(f"bot.call_action({action!r}, group_id=gid)")
+                self.assertEqual([v["capability"] for v in inspect_package(self.plugin)["review"]], [action])
+
     def test_profile_updates_warn_and_direct_delivery_stays_restricted(self):
         self.main.write_text("bot.call_action('set_group_card', group_id=gid)\nbot.set_qq_profile(nickname=name)")
         self.assertEqual({v["capability"] for v in inspect_package(self.plugin)["review"]},

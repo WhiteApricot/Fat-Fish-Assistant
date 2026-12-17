@@ -17,6 +17,23 @@ PLAN = dict(status="proposal", summary="标记不一致", impact="只更正结�
 
 
 class Feedback(TestCase):
+    def test_empty_config_lookup_does_not_exempt_credentials(self):
+        from fat_fish_management.plugin_diagnosis import _safe_source, safe
+        lookup = 'self.api_key = config.get("api_key", "")'
+        source = lookup + "\nif not self.api_key:\n    print('missing')"
+        self.assertEqual(_safe_source(source), source)
+        for line in ('token = "privatevalue"', 'self.api_key = config.get("api_key", "privatevalue")'):
+            with self.assertRaises(ValueError):
+                _safe_source(lookup + "\n" + line)
+        with self.assertRaises(ValueError):
+            safe(lookup)
+
+    def test_output_does_not_repeat_alias_suffix(self):
+        plan = dict(PLAN, code='def adapt(text):\n    return text.replace("/cmd", "/cmd1")',
+                    tests=[dict(input="/cmd", expected="/cmd1"), dict(input="none", expected="none")])
+        with self.assertRaises(ValueError):
+            fb._trial(plan, {"reply": {"command"}})
+
     def setUp(self):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)

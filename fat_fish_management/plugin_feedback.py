@@ -123,7 +123,7 @@ def propose_source(instance, row, problem, *, directory=None, files=None, locked
             sources, hooks = model.source_bundle(instance, row, problem)
         if not hooks:
             return None
-        data = dict(status="source",
+        data = dict(status="source", alias_audit=True,
                     summary="指令改名后，插件的帮助或回复文字仍可能显示旧指令。将自动核对相关源码片段，只检查提示文字。",
                     impact="", tests=[],
                     files=[key + "（入口文件或相关函数节选）" for key in sources],
@@ -255,6 +255,8 @@ def _trial(result, hooks):
         if not text or not all(isinstance(s, str) and len(s) <= 1000 for s in (text, expected)):
             raise ValueError("测试输入无效")
         verify_case(phase, code, hooks[handler], text, expected)
+        if phase == "output" and expected != text:
+            verify_case(phase, code, hooks[handler], expected, expected)
         changes.add(expected != text)
     if len(changes) != 2:
         raise ValueError("缺少变化或不变对照")
@@ -272,15 +274,47 @@ async def _audit(instance, row, data, previous):
 
     payload = dict(problem=data["problem"], hooks=hooks, sources=sources,
                    plugin=model.catalog(instance, {row["name"]: row})[0])
+    examples = []
+    if data.get("alias_audit"):
+        from fat_fish_management.plugin_features import alias_reply_examples
+        examples = alias_reply_examples(sources, hooks, row.get("aliases") or {})
+        if not examples:
+            return dict(status="uncertain", summary="发现旧指令，但无法核实是哪条回复。请在反馈中提供实际提示，暂未修改。",
+                        impact="", tests=[], files=data["files"])
+        payload["output_check"] = {
+            "rule": "只能修复已改名的指令提示。优先选择以下实际回复入口之一，保持其余文字和其他指令不变。",
+            "handlers": sorted({handler for handler, _, _ in examples})[:16],
+        }
     for attempt in range(2):
         try:
             result = await model.ask(instance, "source-feedback", model.AUDIT, payload, current)
             answer = _result(result, "proposal")
             if answer["status"] == "proposal":
                 adapter = _trial(result, hooks)
+                if data.get("alias_audit"):
+                    from fat_fish.permissions.plugin_adapter import verify_case
+                    handler = adapter["handler"]
+                    if adapter["phase"] != "output" or not any(h == handler for h, _, _ in examples):
+                        raise ValueError("未核实改名提示的实际回复入口")
+                    for h, original, expected in examples:
+                        if h == handler:
+                            for text in (original, expected):
+                                verify_case("output", adapter["code"], hooks[h], text, expected)
                 answer.update(problem=data["problem"], adapter=adapter, impact=_text(result["impact"]), cases=result["tests"],
                               source_hash=data["source_hash"], files=data["files"],
                               tests=[f"已用 {len(result['tests'])} 条模拟消息验证变化和不变的情况，尚未在真实聊天中运行。"])
+                if examples:
+                    remaining = len({h for h, _, _ in examples} - {adapter["handler"]})
+                    # A model may describe several fixes even though the host binds just one handler.
+                    checked = [text for h, text, _ in examples if h == adapter["handler"]]
+                    from fat_fish_management.plugin_features import command_tokens
+                    tokens = {token for text in checked for token in command_tokens(text)}
+                    pairs = [f"/{old} 改为 /{new}" for old, new in row["aliases"].items() if old in tokens]
+                    answer["summary"] = "新插件已改用新指令，但部分提示仍指向旧指令。"
+                    answer["impact"] = (f"批准后只调整一个回复入口的提示文字，已核对 {len(checked)} 条原提示。"
+                                        + "、".join(pairs) + "。指令本身和权限不变。")
+                    if remaining:
+                        answer["impact"] += f"另有 {remaining} 个入口可能仍显示旧指令，未包含在本次方案中。"
             return answer
         except (KeyError, TypeError, ValueError, SyntaxError, RecursionError):
             if attempt or not await current():

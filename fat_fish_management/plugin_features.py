@@ -226,6 +226,43 @@ def _reply_text(tree):
             yield from _output_literals(node.value)
 
 
+_COMMAND_TOKEN = re.compile(r"(?<![\w/.:])/(\w+(?:-\w+)*)(?![\w/.-])")
+
+
+def command_tokens(text):
+    return (match[1] for match in _COMMAND_TOKEN.finditer(text))
+
+
+def alias_reply_examples(sources, hooks, aliases):
+    """Ground automatic fixes in literal plain replies of known entry points."""
+    examples = []
+    for source in sources.values():
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or node.name not in hooks:
+                continue
+            # Do not attribute nested callbacks' output to the outer handler.
+            todo = list(node.body)
+            while todo:
+                part = todo.pop()
+                if isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                    continue
+                todo.extend(ast.iter_child_nodes(part))
+                if not isinstance(part, ast.Yield):
+                    continue
+                call = part.value
+                if not (isinstance(call, ast.Call) and _leaf(call) == "plain_result" and len(call.args) == 1
+                        and not call.keywords and isinstance(call.args[0], ast.Constant)):
+                    continue
+                text = call.args[0].value
+                if not isinstance(text, str) or len(text) > 1000:
+                    continue
+                expected = _COMMAND_TOKEN.sub(lambda m: "/" + aliases.get(m[1], m[1]), text)
+                if text != expected:
+                    examples.append((node.name, text, expected))
+    return examples
+
+
 def alias_help_warnings(folder, row):
     """One advisory per package. Never change help text or command routing."""
     aliases = row.get("aliases")
@@ -237,8 +274,7 @@ def alias_help_warnings(folder, row):
             continue
         try:
             for text in _reply_text(ast.parse(raw)):
-                for match in re.finditer(r"(?<![\w/.:])/(\w+(?:-\w+)*)(?![\w/.-])", text):
-                    old = match[1]
+                for old in command_tokens(text):
                     if old in aliases:
                         return [f"插件提示里可能仍写着 /{old}。使用这个插件请改发 /{aliases[old]}。"
                                 "如有疑问，可到市场插件审核页反馈。"]
