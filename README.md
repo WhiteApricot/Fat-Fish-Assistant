@@ -10,8 +10,9 @@
 
 | 想做的事 | 从这里开始 |
 | --- | --- |
-| 改聊天方式、设置提醒、了解记忆 | [聊天指令分类](docs/COMMAND_REFERENCE.md) · [长期记忆](docs/MEMORY.md) |
+| 改聊天方式、设置提醒、了解记忆 | [聊天指令分类](docs/COMMAND_REFERENCE.md) · [使用模式](docs/commands/CHAT.md#使用模式) · [长期记忆](docs/MEMORY.md) |
 | 管理群聊、调整桌面设置 | [设置与日常管理](docs/OPERATIONS.md) · [权限表](docs/PERMISSIONS.md) |
+| 安装插件、设置工具范围或反馈问题 | [安装与审核](docs/OPERATIONS.md#安装市场插件) · [问题反馈](docs/OPERATIONS.md#反馈插件问题) · [数据与隐私](docs/DATA_AND_PRIVACY.md#市场插件源码与适配) |
 | 查视频、发动态、看推荐 | [B 站指令](docs/commands/BILI.md) |
 | 从手机访问自己的电脑 | [连接 Windows 电脑](docs/WORK_WINDOWS.md) |
 | 备份换机或处理故障 | [迁移](docs/MIGRATION.md) · [排查问题](docs/TROUBLESHOOTING.md) · [数据与隐私](docs/DATA_AND_PRIVACY.md) |
