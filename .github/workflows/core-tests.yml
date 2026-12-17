@@ -44,8 +44,11 @@ jobs:
           assert not any(p.startswith(("local/", "Fat-Fish-Assistant.local/")) for p in tracked)
           with tarfile.open(fileobj=io.BytesIO(subprocess.check_output(["git", "archive", "HEAD"]))) as archive:
               names = set(archive.getnames())
-          assert {"Install-Fat-Fish-Assistant.cmd", "Migrate-Fat-Fish-Assistant.cmd",
-                  "Start-Fat-Fish-Assistant.cmd"} <= names
+          assert {"Windows/Install-Fat-Fish-Assistant.cmd", "Windows/Migrate-Fat-Fish-Assistant.cmd",
+                  "Windows/Start-Fat-Fish-Assistant.cmd", "Windows/Stop-Fat-Fish-Assistant.cmd",
+                  "Windows/Fat-Fish-Assistant.ps1"} <= names
+          assert not any("/" not in p and p.endswith((".cmd", ".ps1")) for p in names)
+          assert "Windows/instance.txt" not in names
           assert not any(p == "diagnostics" or p.startswith("diagnostics/") for p in names)
           assert not local_launchers.intersection(names)
       - name: Install offline test dependencies
@@ -62,5 +65,7 @@ jobs:
         shell: python
       - name: Run offline regressions
         run: python -m unittest discover -s tests -v
+      - name: Install locked management UI dependencies
+        run: npm ci --prefix panel --ignore-scripts --no-audit --no-fund
       - name: Run desktop settings regressions
-        run: node --test tests/dsh_recommend_settings.test.mjs tests/desktop_work.test.mjs
+        run: node --test tests/dsh_recommend_settings.test.mjs tests/desktop_work.test.mjs tests/panel.test.mjs

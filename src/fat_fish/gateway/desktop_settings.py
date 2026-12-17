@@ -9,7 +9,7 @@ from fat_fish.communication.model import Account, ChatKind, Conversation, Messag
 from fat_fish.core.identity import Role
 from fat_fish.gateway.management_event import DesktopSettingEvent
 from fat_fish.permissions.service import Admission as ChatAdmission
-from fat_fish.persona.chat_settings import LockedSetting, feature_enabled
+from fat_fish.persona.chat_settings import LockedSetting
 
 
 logger = logging.getLogger(__name__)
@@ -87,12 +87,16 @@ def desktop_bili_values(self, principal, store):
     )
     runtime = self.communication()
     owner = runtime.identities.owner_account()
+    from . import desktop_scope
     platforms = []
+    tasks = []
     for address, slot in runtime.connections.copy().items():
         if owner and address.platform in {"qq", "lark"} and slot.enabled:
+            scope, recent = desktop_scope.project(self, runtime, owner, principal, address, slot, settings)
+            tasks.extend(recent)
             platforms.append({
+                **scope,
                 "key": key(address.platform, address.instance), "label": ("QQ" if address.platform == "qq" else "飞书") + " · " + address.instance,
-                "groups": runtime.identities.rooms_for_admin(owner, provider=address)[:100],
                 "blocked": [account.subject for account in runtime.identities.accounts_with_role(address, Role.BLOCKED)][:100],
             })
     values["reply-policy"] = interaction.replies()
@@ -106,7 +110,14 @@ def desktop_bili_values(self, principal, store):
         "global": settings.get("global_features", {}).get("naturalcommand") is True,
         "owner": settings.get("naturalcommand", {}).get(principal, True) is True,
     }
+    length = settings.get("preferences", {}).get(principal)
+    values["chat"].update(
+        personal=length if length in ("简短", "标准", "详细") else "标准",
+        ownerWeb=settings.get("webresearch", {}).get(principal, True) is True,
+        ownerSources=settings.get("websearch_sources", {}).get(principal, True) is True,
+    )
     values["chat"]["work"] = desktop_work.snapshot(self)
+    values["chat"]["work"]["tasks"] = sorted(tasks, key=lambda row: row["created"], reverse=True)[:20]
     return values
 
 
@@ -129,14 +140,16 @@ def desktop_list_labels(self, runtime, values):
                         if key(addr.platform, addr.instance) == platform["key"]), None)
         slot = runtime.connections.get(address)
         resolve = getattr(getattr(slot, "provider", None), "policy_labels", None)
-        groups, accounts = tuple(platform["groups"]), tuple(platform["blocked"])
+        groups, accounts = tuple(row["id"] for row in platform["groups"]), tuple(platform["blocked"])
         names = cache.get(address, (None, None, 0, {}, {}))
         if (callable(resolve) and (groups or accounts) and address not in self._desktop_label_refresh
                 and (names[:2] != (groups, accounts) or names[2] <= time.monotonic())):
             self._desktop_label_refresh[address] = asyncio.create_task(refresh(address, resolve, groups, accounts))
         for field, ids, labels in (("groups", groups, names[3]), ("blocked", accounts, names[4])):
-            platform[field] = [{"id": ident, "name": " ".join(str(labels.get(ident, "")).split())[:80]}
-                               for ident in ids]
+            rows = platform[field] if field == "groups" else [{"id": ident} for ident in ids]
+            for row in rows:
+                row["name"] = " ".join(str(labels.get(row["id"], "")).split())[:80]
+            platform[field] = rows
 
 
 async def desktop_local_setting(self, runtime, request, account, principal, source):
@@ -152,6 +165,12 @@ async def desktop_local_setting(self, runtime, request, account, principal, sour
                 and runtime.identities.principal_id(account) == principal)
 
     command = request.command
+    if request.section == "memory":
+        from .desktop_memory import apply
+        return await apply(self, request, account, principal, still_owner)
+    if request.section in {"task", "group"}:
+        from .desktop_scope import apply
+        return await apply(self, runtime, request, principal, still_owner)
     if request.section == "platform-access":
         _, action, platform, kind, subject = command
         items = [(address, slot) for address, slot in runtime.connections.copy().items() if slot.enabled
@@ -184,18 +203,27 @@ async def desktop_local_setting(self, runtime, request, account, principal, sour
             self.chat_settings.command, SimpleNamespace(set_extra=lambda *_: None), message,
             ChatAdmission(principal, Role.OWNER, "private"), runtime.permissions, still_owner,
         )
-        if command[0] == "naturalcommand":
+        if command[0] in {"naturalcommand", "webresearch", "personal"}:
             settings = await asyncio.to_thread(self.chat_settings.read)
-            if settings.daily:
-                return LockedSetting("日常模式下自然语言指令始终开启，开发者模式的设置未更改。")
             if not await asyncio.to_thread(still_owner):
                 raise PermissionError("Desktop owner changed")
-            if command[1] == "global":
-                applied = settings.features().get("naturalcommand") is True
+            if command[0] == "naturalcommand" and settings.daily:
+                return LockedSetting("日常模式下自然语言指令始终开启，开发者模式的设置未更改。")
+            if command[0] == "personal":
+                if settings.get("preferences", {}).get(principal) != command[1]:
+                    raise ValueError("Reply length not applied")
             else:
-                applied = feature_enabled(settings, "naturalcommand", principal)
-            if applied != (command[-1] == "on"):
-                raise ValueError("Natural command preference not applied")
+                if command[1] == "global":
+                    applied = settings.features().get(command[0]) is True
+                elif command[1] == "sources":
+                    applied = settings.get("websearch_sources", {}).get(principal, True) is True
+                else:
+                    # A disabled global switch masks the private setting, even for an off request.
+                    if settings.features().get(command[0]) is not True:
+                        raise ValueError("Global feature disabled")
+                    applied = settings.get(command[0], {}).get(principal, True) is True
+                if applied != (command[-1] == "on"):
+                    raise ValueError("Chat preference not applied")
         return result
     if request.section in {"bot", "mine"}:
         kind = "bot" if request.section == "bot" else "user"
@@ -274,7 +302,7 @@ async def desktop_bili_settings(self, mailbox):
         "schedule": ("schedule",), "owner-exploration": ("schedule", "owner"),
         "daily-recommendation": ("daily-recommendation",), "recommend": ("recommend", "status"), "policy": ("policy",),
     }
-    local_sections = {"chat", "bot", "mine", "interaction", "reply-policy", "platform-access"}
+    local_sections = {"chat", "bot", "mine", "interaction", "reply-policy", "platform-access", "task", "group", "memory"}
     next_status = 0
     while not self._stopping:
         try:

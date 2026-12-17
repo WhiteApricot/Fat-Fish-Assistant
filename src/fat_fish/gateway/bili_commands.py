@@ -43,7 +43,7 @@ async def bili_command(self, runtime, message, admission, words, event):
 
         return await login_status(authorize)
     if os.getenv("FFA_BILI_RUNTIME_DISABLED") == "1":
-        return settings_reply(event, "Bilibili 未启动。可在 DeepSeek Harness 的「聊天」设置启动。",
+        return settings_reply(event, "Bilibili 未启动。可在 「肥鱼助手 → 服务控制」启动。",
                                code="platform_offline")
 
     from fat_fish.external_platform.interaction_settings import InteractionSettings
@@ -175,7 +175,7 @@ async def bili_command(self, runtime, message, admission, words, event):
             self._start_external_reads().scheduler.notify()
         return result
     if args[:1] == ("reply-watch",):
-        return "自动回复已改为按作者管理，不再设置链接或时段。请打开 DeepSeek Harness 的「Bilibili → 互动」。"
+        return "自动回复已改为按作者管理，不再设置链接或时段。请打开 DeepSeek Harness 的「肥鱼助手 → 互动策略」。"
     if args[:1] == ("reply-policy",):
         if admission.role != Role.OWNER:
             return "只有主人可以管理 B 站自动回复策略。"
@@ -202,7 +202,7 @@ async def bili_command(self, runtime, message, admission, words, event):
             if options[:1] == ("on",):
                 reason = {
                     "Allow at least five minutes per exploration": "每轮探索至少要留五分钟，请把时段拉长一点。",
-                    "No public exploration topics": "请先在「聊天」设置里加一条可以用于 B 站搜索的兴趣。",
+                    "No public exploration topics": "请先在「聊天与指令」设置里加一条可以用于 B 站搜索的兴趣。",
                 }.get(str(error), "请检查兴趣、探索时段、授权期限和送达方式。")
                 return settings_reply(event, "每日推荐还没开启。" + reason,
                                        code="invalid_recommendation_policy")
@@ -482,7 +482,7 @@ async def bili_command(self, runtime, message, admission, words, event):
             "请发送 B 站链接，直接告诉我你想看什么。\n"
             "常用命令：/bili search <关键词>、/bili explore、/bili status。\n"
             "完整指令见 /bili help。\n"
-            "探索和互动方式可在 DeepSeek Harness 的「Bilibili」设置中调整。"
+            "探索和互动方式可在 「肥鱼助手」的 Bilibili 分组中调整。"
         )
     mode = ("restricted" if args[-1] == "on" else args[-1]) if len(args) == 2 else None
 

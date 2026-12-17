@@ -12,6 +12,7 @@ import time
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fat_fish_management.desktop_platforms import runtime_environment
+from fat_fish_management import desktop_maintenance
 
 
 def open_loopback(url):
@@ -112,7 +113,7 @@ def desktop_health(instance, requested_port, installation):
     runtime_environment(instance, env)
     profile = Path(env.get("FFA_BILI_WHALE_PROFILE_DIR") or ".")
     ffmpeg = shutil.which("ffmpeg", path=str(instance / "bin") + os.pathsep + env.get("PATH", ""))
-    return {"pid": writer.pid if writer else None, "dashboard": dashboard,
+    return {"maintenance": desktop_maintenance.status(instance), "pid": writer.pid if writer else None, "dashboard": dashboard,
             "usage_mode": read_mode(instance / "private"),
             "plugin_review": review_summary(instance),
             "memory_status": core["memory_status"], "core_ready": core["core_ready"],
@@ -255,12 +256,14 @@ def _approval_error(exc):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("plugin-feedback", "plugin-feedback-source", "plugin-feedback-apply", "plugin-feedback-dismiss", "plugin-dialog-on", "plugin-dialog-off", "plugin-tools-on", "plugin-tools-global", "plugin-tools-off", "plugin-reviews", "plugin-adapt", "plugin-draft-allow", "plugin-draft-deny", "plugin-analyze", "plugin-approve", "plugin-reject", "plugin-revoke", "mode-daily", "mode-developer", "start", "restart", "stop", "astrbot", "snowluma", "snowluma-credential", "snowluma-start", "health"))
+    parser.add_argument("action", choices=(*desktop_maintenance.ACTIONS, "plugin-feedback", "plugin-feedback-source", "plugin-feedback-apply", "plugin-feedback-dismiss", "plugin-dialog-on", "plugin-dialog-off", "plugin-tools-on", "plugin-tools-global", "plugin-tools-off", "plugin-reviews", "plugin-adapt", "plugin-draft-allow", "plugin-draft-deny", "plugin-analyze", "plugin-approve", "plugin-reject", "plugin-revoke", "mode-daily", "mode-developer", "start", "restart", "stop", "astrbot", "snowluma", "snowluma-credential", "snowluma-start", "health"))
     parser.add_argument("--instance", required=True, type=Path)
     parser.add_argument("--snowluma-port", type=int, default=5099)
     parser.add_argument("--snowluma-root", type=Path)
     parser.add_argument("--select-platforms", action="store_true")
     parser.add_argument("--platform", action="append", default=[], choices=("qq", "lark", "bilibili"))
+    parser.add_argument("--revision")
+    parser.add_argument("--selection")
     parser.add_argument("--plugin")
     parser.add_argument("--sha256")
     parser.add_argument("--source-id")
@@ -277,6 +280,10 @@ def main():
 
     instance = args.instance.resolve(strict=True)
     require_verified_instance(instance)
+    if args.action in desktop_maintenance.ACTIONS:
+        message = desktop_maintenance.apply(instance, args.action, args.revision, args.selection)
+        print(json.dumps({"ok": True, "message": message}))
+        return
     if args.action.startswith("plugin-"):
         from fat_fish_management.plugin_review import action
         try:

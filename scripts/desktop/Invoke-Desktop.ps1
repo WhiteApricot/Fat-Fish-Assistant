@@ -1,4 +1,4 @@
-﻿param([ValidateSet('Install','Start','Migrate')][string]$Action,[string]$Root,[switch]$NoBrowser)
+﻿param([ValidateSet('Install','Start','Stop','Migrate')][string]$Action,[string]$Root,[switch]$NoBrowser,[switch]$ReturnAfterLaunch,[string]$Config)
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=New-Object Text.UTF8Encoding($false)
 Add-Type -AssemblyName System.Windows.Forms
@@ -54,7 +54,7 @@ function Api([string[]]$Arguments,[hashtable]$Payload){
   return RunJson $python ($forward+$Arguments) $Payload
  }
  if($null -ne $Payload){throw '请先准备受管理的 Python 环境，再输入凭据。'}
- $forward=@('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $project 'Fat-Fish-Assistant.ps1'),'-Root',$script:root,'-Json','-NonInteractive')
+ $forward=@('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $project 'Windows/Fat-Fish-Assistant.ps1'),'-Root',$script:root,'-Json','-NonInteractive')
  return RunJson 'powershell.exe' ($forward+$Arguments) $null
 }
 function Folder([string]$Description,[string]$Default){
@@ -139,7 +139,7 @@ function AssertInstalledSourceCurrent {
   $installed=Join-Path (Join-Path $active.release $tree) $relative
   if(-not (Test-Path -LiteralPath $installed -PathType Leaf) -or
      (Get-FileHash -LiteralPath $source.FullName).Hash -ne (Get-FileHash -LiteralPath $installed).Hash){
-   throw '已安装的 Bot 发布包与当前源码不同。请运行 Install-Fat-Fish-Assistant.cmd，选择 2 修复/继续中断安装，完成后再启动和复测。'
+   throw '已安装的 Bot 发布包与当前源码不同。请先核对安装版本和源码，使用匹配版本的管理脚本。'
   }
  }
 }
@@ -173,6 +173,19 @@ function Launch {
  }
 }
 try{
+ if($Action -in 'Start','Stop'){
+  if($root -and $Config){throw '请只指定一个目标，使用 -Root 或 -Config。'}
+  $binding=Join-Path $project 'Windows/instance.txt'
+  if(-not $root -and -not $Config -and (Test-Path -LiteralPath $binding)){
+   $Config=(Get-Content -LiteralPath $binding -Raw -Encoding UTF8).Trim()
+   if(-not $Config){throw '请在 Windows/instance.txt 中填写本机控制配置的完整路径。'}
+  }
+  if($Config){
+   . (Join-Path $project 'scripts/desktop/Invoke-BoundInstance.ps1')
+   Invoke-FfaBoundInstance $Config $Action
+   exit 0
+  }
+ }
  if(-not $root){if(Test-Path -LiteralPath $registry){$root=(Get-Content -Raw -Encoding UTF8 -LiteralPath $registry).Trim()}else{$root=Join-Path $env:LOCALAPPDATA 'Fat-Fish-Assistant'}}
  $logFolder=Join-Path $env:LOCALAPPDATA 'Fat-Fish-Assistant-launcher/logs'
  New-Item -ItemType Directory -Force -Path $logFolder|Out-Null
@@ -273,7 +286,14 @@ try{
   }
  }
  if(-not(Test-Path -LiteralPath (Join-Path $root '.ffa-managed.json'))){throw '未找到已注册安装，请先双击安装脚本。'}
+ if($Action -eq 'Stop'){
+  $script:stopping=$true
+  Api @('stop')|Out-Null
+  Write-Host '肥鱼助手的受管服务已停止。SnowLuma 请在官方界面单独停止。'
+  exit 0
+ }
  Launch
+ if($Action -eq 'Start' -and $ReturnAfterLaunch){exit 0}
  Write-Host '按 Ctrl+C 停止肥鱼助手的受管服务。SnowLuma 请在官方界面单独停止。'
  while($true){CheckCancel;Start-Sleep -Milliseconds 100}
 }catch [OperationCanceledException]{
@@ -285,7 +305,7 @@ try{
 }
 finally{
  ClearTransfer
- if([FatFishConsole]::CancelRequested -and $root -and (Test-Path -LiteralPath (Join-Path $root 'installation.json'))){
+ if(-not $script:stopping -and [FatFishConsole]::CancelRequested -and $root -and (Test-Path -LiteralPath (Join-Path $root 'installation.json'))){
   $script:stopping=$true
   try{Api @('stop')|Out-Null;Add-Content -LiteralPath $script:desktopLog -Value 'All managed services stopped' -Encoding UTF8;Write-Host '全部受管服务已停止。'}catch{Add-Content -LiteralPath $script:desktopLog -Value $_.Exception.Message -Encoding UTF8;Write-Host ('停止未完成：'+$_.Exception.Message+'；详细日志：'+(LogReference));$script:stopFailed=$true}
  }

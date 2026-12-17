@@ -244,6 +244,56 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
         await change("commands-off")
         self.assertEqual(snapshot()["commands"], {"global": False, "owner": True})
 
+    async def test_panel_personal_preferences_qq(self):
+        await self.check_panel_preferences(fixture.QQ)
+
+    async def test_panel_personal_preferences_lark(self):
+        await self.check_panel_preferences(self.providers[0])
+
+    async def check_panel_preferences(self, provider):
+        owner = Account(provider, "31")
+        self.ids.confirm_owner_challenge(owner, self.ids.issue_owner_challenge(owner))
+        principal = self.ids.principal_id(owner)
+        settings = self.gateway.chat_settings
+        document = settings.read()
+        document.update(global_features={"naturalcommand": False, "webresearch": False},
+                        preferences={"other": "简短"}, webresearch={"other": True})
+        settings.save(document)
+
+        async def change(action, *values, subject=principal):
+            request = SettingsRequest.parse({"id": "2" * 32, "section": "chat", "action": action,
+                                             "created_at": time.time(), "values": list(values)})
+            return await self.gateway._desktop_local_setting(self.runtime, request, owner, subject, None)
+
+        def snapshot():
+            return self.gateway._desktop_bili_values(principal, None)["chat"]
+
+        set_mode(self.gateway.path.parent, "daily")
+        self.assertIsInstance(await change("owner-commands-off"), LockedSetting)
+        set_mode(self.gateway.path.parent, "developer")
+        for action in ("owner-commands-off", "owner-web-off"):
+            with self.assertRaises(ValueError):
+                await change(action)
+        self.assertEqual(snapshot()["personal"], "标准")
+        for length in ("详细", "简短", "标准"):
+            await change("personal", length)
+            self.assertEqual(snapshot()["personal"], length)
+        with self.assertRaises(PermissionError):
+            await change("personal", "详细", subject="other")
+        self.assertEqual(settings.read()["preferences"]["other"], "简短")
+        await change("commands-on")
+        await change("web-on")
+        for flag in ("off", "on"):
+            await change("owner-commands-" + flag)
+            await change("owner-web-" + flag)
+            await change("owner-sources-" + flag)
+            snap = snapshot()
+            self.assertEqual(snap["ownerSources"], flag == "on")
+            self.assertEqual(snap["ownerWeb"], flag == "on")
+            self.assertEqual(snap["commands"], {"global": True, "owner": flag == "on"})
+            self.assertTrue(snap["features"]["webresearch"])
+            self.assertTrue(settings.read()["webresearch"]["other"])
+
     def test_explicit_preferences(self):
         path = self.gateway.chat_settings.path
         set_mode(path.parent, "daily")

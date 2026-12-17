@@ -58,3 +58,7 @@ models/
 /*.local.yml
 /*.local.toml
 /WORKFLOW.local.md
+node_modules/
+/examples/dsh/ffa-bilibili-settings/local-instance.json
+/panel/local-instance.json
+/Windows/instance.txt

@@ -278,10 +278,10 @@ for (const [index, folder] of reviewSources.entries()) {
                           "/查询 已经在用。新插件的这条指令自动改为 /demo_查询","批准后自动继续安装","没做过这些检查请勿勾选"])
       assert.ok(copy().includes(phrase),phrase);
     assert.ok(!copy().includes(digest) && !copy().includes(item.plugin) && !copy().includes("SHA-256"));
-    const cards=draw().nodes.filter(n=>n.tag==="details"&&n.props.className==="fb-review");
+    const cards=draw().nodes.filter(n=>n.tag==="details"&&n.props.className==="fb-tile");
     assert.deepEqual(cards.map(n=>n.props.key),[item.plugin+digest,item.plugin+older.sha256]);
-    assert.deepEqual(cards.map(n=>n.props.open),[true,false]);
-    assert.equal(draw().nodes.filter(n=>n.tag==="input").length,1);
+    assert.deepEqual(cards.map(n=>n.props["data-status"]),["pending","installed"]);
+    assert.equal(draw().nodes.filter(n=>n.tag==="input"&&n.props.type==="checkbox").length,1);
     assert.ok(draw().nodes.some(n=>n.children.includes(older.analysis)));
     assert.equal(draw().button("批准此插件包").disabled,true);
     assert.equal(draw().button("撤销批准"),undefined);
@@ -289,7 +289,7 @@ for (const [index, folder] of reviewSources.entries()) {
     assert.deepEqual(calls.at(-2),{section:"host",action:"plugin-analyze",values:[item.plugin,digest]});
     await draw().button("撤销并隔离插件").onClick();
     assert.deepEqual(calls.at(-2),{section:"host",action:"plugin-revoke",values:[item.plugin,older.sha256]});
-    draw().nodes.find(n=>n.tag==="input").props.onChange({target:{checked:true}});
+    draw().nodes.find(n=>n.tag==="input"&&n.props.type==="checkbox").props.onChange({target:{checked:true}});
     assert.equal(draw().button("批准此插件包").disabled,false);
     row={...item,status:"approved",can_approve:false,can_revoke:true};
     await draw().button("批准此插件包").onClick();
@@ -302,7 +302,7 @@ for (const [index, folder] of reviewSources.entries()) {
     await refresh();
     assert.match(copy(),/无法核对指令改名方案/);
     assert.equal(draw().button("批准此插件包").disabled,true);
-    assert.equal(draw().nodes.filter(n=>n.tag==="input").length,0);
+    assert.equal(draw().nodes.filter(n=>n.tag==="input"&&n.props.type==="checkbox").length,0);
     row={...item,requires_alias_verification:false,adaptations:[]};
     await refresh();
     assert.match(copy(),/无需更改插件/);
@@ -317,7 +317,7 @@ for (const [index, folder] of reviewSources.entries()) {
     assert.doesNotMatch(copy(),/原插件继续发送|指令确实重名/);
     await draw().button("批准此插件包").onClick();
     assert.deepEqual(calls.at(-2).values,[item.plugin,digest]);
-    const mainCopy=()=>text(draw().nodes.find(n=>n.tag==="details"&&n.props.className==="fb-review")).split("检查详情")[0];
+    const mainCopy=()=>text(draw().nodes.find(n=>n.tag==="details"&&n.props.className==="fb-tile")).split("检查详情")[0];
     assert.doesNotMatch(mainCopy(),/先限定测试群/);
     const original=row;
     row={...row,review_level:"confirm",risk_override:true,risk_notes:["共享模块"],guided_advice:true,
@@ -408,7 +408,7 @@ for (const [index, folder] of reviewSources.entries()) {
     for (const tool of row.tools) assert.ok(draw().nodes.some(n=>n.children.includes(tool)));
     assert.equal(pickScope().value,"off");
     assert.equal(save(),undefined);
-    assert.equal(draw().nodes.some(n=>n.tag==="input"),false);
+    assert.equal(draw().nodes.some(n=>n.tag==="input"&&n.props.type==="checkbox"),false);
     assert.doesNotMatch(copy(),/全局（已获准/);
     const before=calls.length;
     await pickScope().change("global");

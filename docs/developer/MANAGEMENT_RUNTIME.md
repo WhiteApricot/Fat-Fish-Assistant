@@ -6,7 +6,7 @@
 
 ## 入口与文件归属
 
-Windows 的安装、启动和换机 CMD 通过 `scripts/desktop/Invoke-Desktop.ps1` 收集交互输入。`Fat-Fish-Assistant.ps1` 调用 Python 管理入口 `ffa.py`。管理命令由 `fat_fish_management.controller` 解析，输出包含退出状态、进度或结构化结果。交互密钥通过 stdin 传入。
+Windows 目录的一键启停若绑定本机配置，由 scripts/desktop/Invoke-BoundInstance.ps1 调用同版本 desktop_controls，复用实例校验、平台选择和启停锁。旧安装登记的安装、启动和换机 CMD 通过 `scripts/desktop/Invoke-Desktop.ps1` 收集交互输入。`Windows/Fat-Fish-Assistant.ps1` 调用 Python 管理入口 `ffa.py`。管理命令由 `fat_fish_management.controller` 解析，输出包含退出状态、进度或结构化结果。交互密钥通过 stdin 传入。
 
 安装根目录保存组件和实例登记，每个实例分别保存 `instance.json`、发行物引用、私有配置、数据和日志。双击入口读取当前用户登记，组件进程继续由各自的管理入口检查。
 
@@ -35,6 +35,49 @@ Windows 的安装、启动和换机 CMD 通过 `scripts/desktop/Invoke-Desktop.p
 Core 通过原子重命名领取到 `processing.json`，查找当前可用的主人会话，再进入与聊天命令共用的授权和设置逻辑。结果原子写入 `result.json`，客户端用同一 ID 关联。进程中断留下 `processing.json` 时，下一次领取会报告前一请求结果不确定，客户端先读取 `state.json`。
 
 状态文件只提供设置投影和健康信息。BiliWhale 登录与平台凭据由各自的原生存储持有。 [请求实现](../../src/fat_fish/external_platform/dsh_bili_settings.py) · [桌面插件设置](../../examples/dsh/ffa-bilibili-settings/README.md)
+
+## 管理面板与宿主接口
+
+[启动说明](../OPERATIONS.md#独立管理面板) · [共享组件](../../examples/dsh/ffa-bilibili-settings/client.js) · [桌面服务](../../examples/dsh/ffa-bilibili-settings/server.mjs) · [独立服务](../../panel/server.mjs) · [浏览器适配](../../panel/boot.js)
+
+独立模式一个 Node 进程固定一个实例，启动时读取受信配置。更换实例需重启并重新登录。DSH 继续用原插件 ID `ffa-bilibili-settings`，仅注册一项「肥鱼助手」。桌面模式使用宿主的会话与本机来源检查，独立模式附加口令、会话和角色检查。两者都复用原设置通道。独立面板的操作历史只反映经该服务提交的请求。
+
+| 原桌面入口与动作 | 新页面 | 执行路径、依赖与离线行为 |
+| --- | --- | --- |
+| 聊天健康检查、刷新 | 运行总览、长期记忆 | `healthView` 对照进程与快照。主人私聊使用 `memory` 查状态、开关、搜索、更正与内容卡，按发起会话隔离结果。群记忆和删除留在原会话 |
+| 聊天启停、选择平台、仅启动单平台、打开控制台 | 运行总览 | `hostAction` 调用 `desktop_controls.py`，不依赖核心在线。打开控制台需要本机桌面 |
+| 聊天使用模式、联网、自然语言指令、全局偏好与恢复、主人私聊偏好、自主兴趣增删与学习 | 聊天与指令 | 模式切换经宿主，其余经 `chat`、`bot` 设置请求，依赖核心与主人身份 |
+| 群准入、账号封禁与移除 | 平台准入 | `platform-access` 校验平台、名单类型和主人权限 |
+| Work APP 启动、停止、重启、彩蛋总开关与分项 | 任务与设备 | `desktop_work` 检查核心、设备及进程状态，活动任务约束不变 |
+| 市场审核列表、分析、适配、草稿、批准、拒绝、撤销隔离、工具与会话范围、反馈与方案操作 | 插件中心 | `pluginAction` 复核包摘要。桌面宿主可离线查看，续装需要核心，隔离已装插件先停核心。反馈可能涉及源码，见[插件审核](../OPERATIONS.md#反馈插件问题) |
+| Bilibili 账号、扫码、凭据及依赖检查 | 账号与连接 | `biliHealthView` 返回平台状态。DSH 的 `/dsh-bili/api` 仍由 BiliWhale 提供，独立模式不代理凭据或登录 |
+| 本人兴趣开关、增删 | 兴趣偏好 | `mine` 仅修改本人主题 |
+| 自主探索、每日推荐、日总结、时区、时段、配额、渠道及授权期限 | 活动日程 | `schedule`、`daily-recommendation`、`policy` 走现有主人会话及平台验证 |
+| 模式、回复限制和指定作者 | 互动策略 | `interaction`、`reply-policy` 复用核心授权 |
+
+界面和后续变更遵循[管理界面规范](../../DESIGN.md)。
+
+### 独立服务协议
+
+- `POST /login` 接收 JSON 字段 `password`，成功写入 HttpOnly、SameSite=Strict 会话 Cookie。`POST /logout` 注销。只读角色仅可查健康概要与全局功能开关。修改要求管理角色。认证不授予平台会话身份。
+- `GET /ffa-bilibili/api/settings` 返回共享状态。独立模式附带 `panel`，包括别名、角色、宿主类型、能力、设置修订号、快照时间与近期操作。超过 25 秒的核心快照不能用于提交设置。离线时核对宿主，避免把面板可达当成核心在线。
+- 同路径 POST 使用 `{section,action,values}`。独立客户端附带 `X-FFA-Instance`（按 encodeURIComponent 编码）、`X-FFA-ID`（32 位小写十六进制）和 `If-Match`（读取到的修订号）。`host` 单独校验，其他动作通过 [动作表](../../panel/actions.json)和 [SettingsRequest](../../src/fat_fish/external_platform/dsh_bili_settings.py) 校验。异步提交后按 ID 核对 `result` 与新的设置快照，`GET /operations/<id>` 查询记录。冲突或未决结果先重新读取，避免用新 ID 自动重试。
+- Linux 服务控制仅对已部署的用户级 systemd 单元生效。配置 `unit` 为 `fat-fish-core.service` 或 `fat-fish-core@<实例>.service`，实例名只用小写英文字母、数字、下划线或连字符。只执行 `systemctl --user --no-ask-password` 的状态、启动、关闭和重启。面板自身独立运行。该模式不提供 Windows 控制台、插件宿主或选平台启动，也不会自动安装单元。
+
+### 两端一致性与离线维护
+
+- 新版 DSH 在原宿主认证之外，使用每页随机的 `X-FFA-View` 关联私有回执。写入携带上次读到的 `If-Match`。旧版无页面标识的请求保留普通动作兼容，不能发起个人记忆查询。独立服务用管理会话绑定回执。只有已核实的主人私聊作用域才能读取本人记忆，临时更正标识绑定作用域和修订。
+- `group` 与 `task` 动作要求平台绑定、主体和目标会话匹配。群操作再次核对管理权限，任务取消复用工作端控制入口。投影不返回任务原文和文件路径。
+- 宿主维护要求 `maintenance.revision`。模型引用只允许已启用且 ID 唯一的聊天提供商。宿主读取系统内存和实例卷可用量，插件数量仅表示本机目录中有入口文件的插件。日志仅返回有限窗口中的错误及警告计数。
+- 备份保存到实例同级、按实例路径派生的受保护目录。只列最近十份，恢复验证不覆盖当前实例。版本切换前重新验证备份、兼容性和目标摘要。管理员在实例私有目录预置 `release-upgrade.json`，以 `name` 指定当前发行目录的同级目录名，以 `sha256` 锁定其 `payload-manifest.json`。回滚使用已有 `previous-release.json`。不能从浏览器提交路径、上传发行包或调用任意命令。
+
+### AstrBot 接入约定
+
+现有 [插件入口](../../plugins/fat_fish_core/main.py)通过 `context.register_web_api` 注册只读 `/fat_fish_core/status`。[启动视图](../../plugins/fat_fish_core/views/launcher/launcher.js)可用于核对状态请求。以下是预留约定，当前未开放嵌入管理写操作。
+
+1. 未来由 `plugins/fat_fish_core/views/management/index.html` 承载同一组件，通过 `window.AstrBotPluginView.ready` 协商接口版本、语言、主题、实例与能力。相对地址加载静态资源，宿主适配器将 `apiGet`、`apiPost` 包装成共享请求层需要的响应。
+2. 宿主负责登录，管理服务独立核验实例范围和动作权限。不得把 AstrBot 会话、聊天主人或平台凭据直接当作管理口令。宿主不能验证管理权限、版本不兼容或缺少对应能力时只展示可核验状态和独立入口提示。
+3. 卸载时取消轮询和在途请求，移除主题监听，清除表单。切换实例须重新读取并核对操作结果。核心停机后的恢复仍通过独立面板或本机运维工具完成。
 
 ## 发布切换、备份与换机
 

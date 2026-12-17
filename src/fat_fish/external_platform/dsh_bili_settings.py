@@ -20,10 +20,17 @@ _SECTIONS = {
     "mine": {"status": (0, 0), "on": (0, 0), "off": (0, 0), "add": (1, 1), "remove": (1, 1)},
     "bot": {"status": (0, 0), "on": (0, 0), "off": (0, 0), "add": (1, 1), "remove": (1, 1),
             "learn-on": (0, 0), "learn-off": (0, 0)},
+    "memory": {"status": (0, 0), "on": (0, 0), "off": (0, 0), "search": (1, 1),
+               "cards": (1, 1), "update": (2, 2)},
+    "group": {"trust-review": (3, 3), "trust-confirm": (3, 3), "trust-cancel": (3, 3),
+              "mode": (3, 3), "cooldown": (3, 3), "web": (3, 3), "sources": (3, 3), "commands": (3, 3)},
+    "task": {"cancel": (1, 1)},
     "platform-access": {"add": (3, 3), "remove": (3, 3)},
     "chat": {"work-start": (0, 0), "work-stop": (0, 0), "work-restart": (0, 0), "effects-on": (0, 1), "effects-off": (0, 1),
              "web-on": (0, 0), "web-off": (0, 0), "commands-on": (0, 0), "commands-off": (0, 0),
-             "owner-commands-on": (0, 0),
+             "owner-commands-on": (0, 0), "owner-commands-off": (0, 0),
+             "owner-web-on": (0, 0), "owner-web-off": (0, 0),
+             "owner-sources-on": (0, 0), "owner-sources-off": (0, 0), "personal": (1, 1),
              "persona": (1, 1), "persona-reset": (0, 0)},
     "schedule": {"status": (0, 0), "off": (0, 0), "on": (4, 6)},
     "daily-recommendation": {"status": (0, 0), "off": (0, 0), "on": (8, 8)},
@@ -81,6 +88,16 @@ class SettingsRequest:
                     "bilibili_dm": "bili_dm", "bilibili_mention": "bili_mention",
                 }.get(channel, channel)
             values = [*positionals, f"tz={zone}", f"until={until}"]
+        if section == "group":
+            value = values[2]
+            if (action == "mode" and value not in {"mention", "smart"}
+                    or action == "cooldown" and (not value.isdecimal() or not 30 <= int(value) <= 1800)
+                    or action in {"trust-confirm", "trust-cancel"} and not _REQUEST.fullmatch(value)
+                    or action in {"web", "commands", "sources", "trust-review"} and value not in {"on", "off"}):
+                raise ValueError("Invalid group preference")
+        if section == "task":
+            from fat_fish.work.protocol import uuid_text
+            uuid_text(values[0])
         if section == "chat":
             if action in {"work-start", "work-stop", "work-restart"}:
                 command = ("work", action.split("-")[1])
@@ -89,8 +106,15 @@ class SettingsRequest:
                 if values and effects.switch_name(values[0]) not in effects.EFFECT_SWITCHES:
                     raise ValueError("Unknown effect")
                 command = ("work", "effects", *values, action.split("-")[1])
-            elif action == "owner-commands-on":
-                command = ("naturalcommand", "on")
+            elif action == "personal":
+                if values[0] not in {"简短", "标准", "详细"}:
+                    raise ValueError("Invalid reply length")
+                command = ("personal", values[0])
+            elif action.startswith("owner-"):
+                _, feature, enabled = action.split("-")
+                prefix = {"commands": ("naturalcommand",), "web": ("webresearch",),
+                          "sources": ("webresearch", "sources")}[feature]
+                command = (*prefix, enabled)
             elif action.startswith(("web-", "commands-")):
                 feature, enabled = action.split("-")
                 command = ("webresearch" if feature == "web" else "naturalcommand", "global", enabled)
@@ -103,7 +127,7 @@ class SettingsRequest:
                 base = ("schedule", "owner")
             else:
                 base = (section,)
-            command = base if action == "status" and section != "recommend" else (*base, action, *values)
+            command = base if action == "status" and section not in {"recommend", "memory"} else (*base, action, *values)
         return cls(ident, section, command, action)
 
 
@@ -165,6 +189,7 @@ class BiliSettingsMailbox:
 
     def finish(self, request, ok, message, *, code=None, applied=None):
         self._publish("result.json", {"id": request.request_id if request else None, "ok": ok, "message": message,
+                                     **({"section": "memory"} if request and request.section == "memory" else {}),
                                      "applied": ok if applied is None else applied,
                                      "code": code or ("applied" if ok else "rejected")})
         self.processing.unlink(missing_ok=True)

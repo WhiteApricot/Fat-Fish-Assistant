@@ -47,7 +47,7 @@ Core 与管理端使用 `tests/test_功能.py`，Worker 使用 `worker/windows-w
 
 ## 目录职责
 
-- 根目录 CMD 与 PowerShell 提供安装、日常启动、依赖配置和换机入口。管理后端在 `fat_fish_management/`。
+- Windows 目录的 CMD 与 PowerShell 提供安装、日常启动、依赖配置和换机入口。管理后端在 `fat_fish_management/`。
 - `src/` 和 `plugins/` 保存正式程序及随产品交付的插件。外部依赖及补丁分别由 `manifests/` 和 `patches/` 管理。
 - `scripts/` 提供正式入口调用的通用辅助脚本。 `tests/` 保存 CI 回归。 `diagnostics/` 保存开发者通用诊断工具，排除于发行归档。
 - 本机启动脚本、自用插件、配置、日志与验收记录保存在仓库旁的独立工作目录。提交前用 `git ls-files` 核对追踪范围。

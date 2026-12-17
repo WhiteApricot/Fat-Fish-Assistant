@@ -1,14 +1,21 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 
 const route = '/ffa-bilibili/api/settings';
 const instanceFile = new URL('./local-instance.json', import.meta.url);
+let pinned;
+export function configureStandalone(config) {
+  if (pinned) throw new Error('One instance per management process');
+  pinned = Object.freeze({...config});
+}
+async function instanceConfig() {
+  return pinned ?? JSON.parse(await fs.promises.readFile(instanceFile, 'utf8'));
+}
 
 async function localDirectory() {
-  const value = process.env.FFA_DSH_BILI_SETTINGS_DIR
-    ?? JSON.parse(await fs.promises.readFile(instanceFile, 'utf8')).directory;
+  const value = pinned?.directory ?? process.env.FFA_DSH_BILI_SETTINGS_DIR ?? (await instanceConfig()).directory;
   if (typeof value !== 'string' || !path.isAbsolute(value)
       || path.basename(value) !== 'ffa-dsh-bili-settings' || path.basename(path.dirname(value)) !== 'private') {
     throw new Error('尚未配置肥鱼助手的设置目录。');
@@ -38,11 +45,11 @@ export function browserRequestAllowed(req, connection) {
     && connection.requestRejection(req) == null;
 }
 
-async function readSafe(directory, name, maxAgeMs = Infinity) {
+export async function readSafe(directory, name, maxAgeMs = Infinity) {
   const target = path.join(directory, name);
   try {
     const stat = await fs.promises.lstat(target);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size > (name === 'state.json' ? 49152 : 16384) || Date.now() - stat.mtimeMs > maxAgeMs) return null;
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > (name === 'state.json' ? 262144 : 16384) || stat.mtimeMs > Date.now() + 5000 || Date.now() - stat.mtimeMs > maxAgeMs) return null;
     return JSON.parse(await fs.promises.readFile(target, 'utf8'));
   } catch {
     return null;
@@ -61,16 +68,21 @@ function respond(res, code, payload) {
   res.end(JSON.stringify(payload));
 }
 
-function enqueue(dir, request) {
+function enqueue(dir, request, id = randomBytes(16).toString("hex")) {
   const target = path.join(dir, 'request.json');
   if (fs.existsSync(target) || fs.existsSync(path.join(dir, 'processing.json'))) {
     return null;
   }
-  const id = randomBytes(16).toString('hex');
-  const temporary = path.join(dir, '.' + id);
+  const temporary = path.join(dir, '.' + randomBytes(16).toString('hex'));
   try {
     fs.writeFileSync(temporary, JSON.stringify({ ...request, id, created_at: Date.now() / 1000 }), { flag: 'wx', mode: 0o600 });
-    fs.renameSync(temporary, target);
+    const lock = path.join(dir, '.publishing');
+    try { fs.mkdirSync(lock); }
+    catch (error) { if (error.code === 'EEXIST') return null; throw error; }
+    try {
+      if (fs.existsSync(target) || fs.existsSync(path.join(dir, 'processing.json'))) return null;
+      fs.renameSync(temporary, target);
+    } finally { fs.rmdirSync(lock); }
   } finally {
     if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
   }
@@ -92,7 +104,7 @@ function hostResult(output) {
 }
 
 async function hostCommand(directory, action, values = null) {
-  const { python, controls, snowlumaPort = 5099, snowlumaRoot } = JSON.parse(await fs.promises.readFile(instanceFile, "utf8"));
+  const { python, controls, snowlumaPort = 5099, snowlumaRoot } = await instanceConfig();
   const port = Number(snowlumaPort);
   if (![python, controls].every(value => typeof value === "string" && path.isAbsolute(value)) ||
       path.basename(controls) !== "desktop_controls.py" || !Number.isInteger(port) || port < 1 || port > 65535) {
@@ -113,6 +125,8 @@ async function hostCommand(directory, action, values = null) {
 }
 
 let hostProbe = null;
+let successfulProbe = null;
+const settingsRevision = state => createHash("sha256").update(JSON.stringify(state?.settings ?? null)).digest("hex");
 async function refreshHostHealth(directory, explicit) {
   const now = Date.now();
   const cooldown = explicit ? 3000 : 30000;
@@ -121,10 +135,14 @@ async function refreshHostHealth(directory, explicit) {
   hostProbe = probe;
   try {
     const {python, argv} = await hostCommand(directory, "health");
-    execFile(python, argv, {windowsHide: true, timeout: 5000, maxBuffer: 4096}, (error, stdout) => {
+    execFile(python, argv, {windowsHide: true, timeout: 5000, maxBuffer: 32768}, (error, stdout) => {
       probe.running = false;
       try {
-        probe.result = {checkedAt: Date.now(), data: error ? null : JSON.parse(stdout)};
+        const data=error ? null : JSON.parse(stdout);
+        const checkedAt=Date.now();
+        if (data && typeof data==="object" && Object.hasOwn(data,"pid") && hostProbe===probe)
+          successfulProbe={directory,checkedAt};
+        probe.result={checkedAt,data};
       } catch {
         probe.result = {checkedAt: Date.now(), data: null};
       }
@@ -220,6 +238,13 @@ export function healthView(probe, snapshot) {
   ]};
 }
 
+const maintenanceActions = new Set(["model-select","segments-on","segments-off","backup-create",
+  "backup-verify","release-upgrade","release-rollback"]);
+export function supportsHostAction(action) {
+  if (maintenanceActions.has(action)) return true;
+  return pluginActions.has(action) || ["start", "restart", "stop", "start-selected", "restart-selected",
+    "mode-developer", "mode-daily", "astrbot", "snowluma", "snowluma-start"].includes(action);
+}
 const pluginActions = new Set(["plugin-reviews", "plugin-feedback", "plugin-feedback-source", "plugin-feedback-apply", "plugin-feedback-dismiss", "plugin-dialog-on", "plugin-dialog-off", "plugin-adapt", "plugin-draft-allow", "plugin-draft-deny", "plugin-analyze", "plugin-approve", "plugin-reject", "plugin-revoke", "plugin-tools-on", "plugin-tools-global", "plugin-tools-off"]);
 const reviewsInProgress = new Set();
 
@@ -338,7 +363,30 @@ async function pluginAction(dir, body, res) {
   }
 }
 
-async function hostAction(directory, requestAction, values) {
+async function maintenanceAction(directory, action, values) {
+  const target = ["model-select","backup-verify"].includes(action);
+  if (values.length !== (target ? 2 : 1) || values.some(x=>typeof x!=="string")
+      || !/^[a-f0-9]{64}$/.test(values[0])
+      || (target && !/^[a-zA-Z0-9_.:-]{1,80}$/.test(values[1]))) throw Error("Invalid maintenance selector");
+  const {python,argv}=await hostCommand(directory,action);
+  argv.push("--revision="+values[0]);
+  if (target) argv.push("--selection="+values[1]);
+  try {
+    return await new Promise((resolve,reject)=>{
+      execFile(python,["-X","utf8",...argv],{windowsHide:true,timeout:action.startsWith("release-")?0:600000,maxBuffer:8192},(error,stdout)=>{
+        if (error) return reject(error);
+        try {
+          const reply=JSON.parse(stdout);
+          if (reply.ok!==true || typeof reply.message!=="string") throw Error("Missing receipt");
+          resolve(reply.message);
+        } catch (err) { reject(err); }
+      });
+    });
+  } finally { hostProbe=null; }
+}
+
+async function hostAction(directory, requestAction, values, operationId) {
+  if (maintenanceActions.has(requestAction)) return maintenanceAction(directory,requestAction,values);
   const selected = ["start-selected", "restart-selected"].includes(requestAction);
   const action = selected ? requestAction.slice(0, -"-selected".length) : requestAction;
   if (!["mode-developer", "mode-daily", "start", "restart", "stop", "astrbot", "snowluma", "snowluma-start"].includes(action)) throw new Error("Unknown local action");
@@ -347,15 +395,15 @@ async function hostAction(directory, requestAction, values) {
       || (values.length && !selected)) throw new Error("Invalid platform selection");
   const {python, argv} = await hostCommand(directory, action, selected ? values : null);
   if (["start", "restart", "stop"].includes(action)) {
-    if (lifecycle?.state === "running") return "正在处理上一项服务操作。";
-    lifecycle = { action, state: "running" };
+    if (lifecycle?.state === "running") throw new Error("Lifecycle busy");
     const child = spawn(python, ["-X", "utf8", ...argv], { windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+    lifecycle = { action, state: "running", operationId };
     let output = "";
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", chunk => { output = (output + chunk).slice(-2048); });
-    child.on("error", () => { lifecycle = { action, state: "failed" }; hostProbe = null; });
+    child.on("error", () => { hostProbe = null; });
     child.on("close", code => {
-      lifecycle = lifecycleResult(action, code, output);
+      lifecycle = {...lifecycleResult(action, code, output),operationId};
       hostProbe = null;
     });
     return "已提交服务操作。页面会显示启动、重启或关闭结果。";
@@ -373,16 +421,47 @@ async function hostAction(directory, requestAction, values) {
 
 class SnowLumaHostError extends Error {}
 
+// A mailbox is shared by the panel and desktop. Never return a private receipt
+// to another page, session or process, including after a management restart.
+let privateReceipt, trustReview;
+function receiptOwner(req) {
+  return pinned ? req.receiptOwner : req.headers["x-ffa-view"];
+}
 export default {
   name: 'ffa-bilibili-settings',
   inject: ['webServer', 'connection'],
   apply(ctx) {
+    if (!pinned) {
+      const logo = fs.readFileSync(new URL('./FatFish.svg', import.meta.url));
+      const removeLogo = ctx.webServer.register({
+        kind: 'exact', path: '/ffa-bilibili/FatFish.svg',
+        handler(req, res) {
+          if (req.method !== 'GET' && req.method !== 'HEAD') {
+            res.writeHead(405, {Allow: 'GET, HEAD'});
+            return res.end();
+          }
+          res.writeHead(200, {'Content-Type':'image/svg+xml','X-Content-Type-Options':'nosniff',
+            'Content-Security-Policy':"default-src 'none'; sandbox"});
+          res.end(req.method === 'HEAD' ? undefined : logo);
+        },
+      });
+      ctx.effect(() => removeLogo);
+    }
     const dispose = ctx.webServer.register({
       kind: 'exact',
       path: route,
       handler: async (req, res) => {
         try {
-          if (!browserRequestAllowed(req, ctx.get?.('connection') || ctx.connection)) {
+          const connection=ctx.get?.('connection') || ctx.connection;
+          if (!pinned) {
+            // DSH's connection service authenticates desktop peers and web sessions.
+            // Loopback and the presence of a Cookie alone are insufficient.
+            const rejection=typeof connection?.requestRejection==="function"
+              ? connection.requestRejection(req) : 403;
+            if (rejection!=null) return respond(res,rejection===401?401:403,
+              {ok:false,error:"请先登录 DeepSeek Harness。"});
+          }
+          if (!browserRequestAllowed(req, connection)) {
             return respond(res, 403, { ok: false, error: '请通过本机 DeepSeek Harness 设置页访问。' });
           }
           const dir = await localDirectory();
@@ -393,13 +472,19 @@ export default {
             const probe = hostProbe?.directory === dir ? hostProbe.result : null;
             const health = healthView(probe, state?.health);
             const bili_health = biliHealthView(probe, state?.health);
+            const lastSuccess = successfulProbe?.directory === dir ? successfulProbe.checkedAt : null;
+            health.lastSuccess=lastSuccess;
+            bili_health.lastSuccess=lastSuccess;
             const settings = state && {status: state.status, features: state.features, settings: state.settings};
             respond(res, 200, { ok: true, state: settings, settings_pending: pending, lifecycle, health, bili_health,
-              pluginReview: probe?.data?.plugin_review, usageMode: probe?.data?.usage_mode, platforms: probe?.data?.platforms ?? null, result });
-            setImmediate(()=>{ void refreshHostHealth(dir, req.headers['x-ffa-refresh-health'] === '1'); });
+              lastSuccess, ...(!pinned && {revision:settingsRevision(state)}),
+              pluginReview: probe?.data?.plugin_review, usageMode: probe?.data?.usage_mode, platforms: probe?.data?.platforms ?? null,
+              maintenance: probe?.data?.maintenance ?? null,
+              result: result?.section!=="memory" || (privateReceipt && privateReceipt.dir===dir &&
+                privateReceipt.id===result.id && privateReceipt.owner===receiptOwner(req)) ? result : null });
+            if (!pinned?.unit) setImmediate(()=>{ void refreshHostHealth(dir, req.headers['x-ffa-refresh-health'] === '1'); });
             return;
           }
-          const state = await readSafe(dir, 'state.json', 25000);
           const chunks = [];
           let total = 0;
           for await (const chunk of req) {
@@ -412,16 +497,31 @@ export default {
               || typeof body.action !== 'string' || !Array.isArray(body.values)) {
             return respond(res, 400, { ok: false, error: '设置请求无效。' });
           }
+          // Compare after the complete request arrives, against the shared
+          // mailbox. Pre-panel desktop clients supplied neither header.
+          const state = await readSafe(dir, "state.json", 25000);
+          const listing = body.section==="host" && body.action==="plugin-reviews";
+          const expected = req.headers["if-match"];
+          if (!pinned && !listing && (expected!==undefined || req.headers["x-ffa-view"]!==undefined)
+              && expected!==settingsRevision(state)) {
+            return respond(res,409,{ok:false,error:"实例设置已变化，请刷新后核对。"});
+          }
           if (body.section === "host" && body.action.startsWith("plugin-")) {
             return await pluginAction(dir, body, res);
           }
-          if (body.section === "host" && body.values.length <= 3) {
+          if (body.section === "host") {
+            if (body.values.length > 3 || !supportsHostAction(body.action))
+              return respond(res, 400, {ok:false, error:"不支持此宿主操作。"});
             try {
-              return respond(res, 200, {ok: true, message: await hostAction(dir, body.action, body.values)});
+              const message=await hostAction(dir, body.action, body.values, pinned ? req.operationId : undefined);
+              return respond(res, 200, {ok:true,message,completed:maintenanceActions.has(body.action)});
             } catch (error) {
-              return respond(res, 409, {ok: false, error: error instanceof SnowLumaHostError ? error.message
+              return respond(res, 409, {ok: false, error: maintenanceActions.has(body.action) ? "操作未确认，请核对最新状态、停机标记与恢复点。" : error instanceof SnowLumaHostError ? error.message
                 : "本机操作未完成。请确认服务或桌面启动入口已配置。"});
             }
+          }
+          if (pinned && !req.acceptsState(state)) {
+            return respond(res, 409, {ok:false, error:"实例状态已变化，请刷新后核对。"});
           }
           if (!state?.status) {
             return respond(res, 409, { ok: false, error: '肥鱼助手尚未就绪，请稍后刷新。' });
@@ -429,7 +529,26 @@ export default {
           if (body.section === "daily-recommendation" && !Object.hasOwn(state.settings || {}, body.section)) {
             return respond(res, 409, { ok: false, error: '请更新肥鱼助手后再设置每日推荐。' });
           }
-          const id = enqueue(dir, { section: body.section, action: body.action, values: body.values });
+          const owner=receiptOwner(req);
+          if (body.section==="memory" && !/^[0-9a-f]{32}$/.test(owner??"")) {
+            return respond(res,403,{ok:false,error:"请重新打开设置页后再操作个人记忆。"});
+          }
+          const trust=body.section==="group" && body.action.startsWith("trust-");
+          const review=body.action==="trust-review";
+          let values=body.values;
+          if (trust) {
+            if (!/^[0-9a-f]{32}$/.test(owner??"") || values.length!==3 || !["on","off"].includes(values[2]))
+              return respond(res,403,{ok:false,error:"请重新打开设置页并核对群聊。"});
+            if (!review) {
+              if (!trustReview || trustReview.dir!==dir || trustReview.owner!==owner ||
+                  trustReview.target!==JSON.stringify(values) || Date.now()>=trustReview.until)
+                return respond(res,409,{ok:false,error:"请在发起预览的页面重新核对群聊权限。"});
+              values=[values[0],values[1],trustReview.id];
+            }
+          }
+          const id = enqueue(dir, { section: body.section, action: body.action, values }, pinned ? req.operationId : undefined);
+          if (id && trust) trustReview=review ? {dir,id,owner,target:JSON.stringify(values),until:Date.now()+90000} : null;
+          if (id && body.section==="memory") privateReceipt={dir,id,owner};
           return id ? respond(res, 202, { ok: true, id })
             : respond(res, 409, { ok: false, error: '肥鱼助手正在处理上一条设置，请稍候。' });
         } catch {

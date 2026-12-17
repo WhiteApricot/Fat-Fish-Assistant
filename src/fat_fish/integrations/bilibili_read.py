@@ -33,8 +33,8 @@ MAX_PUBLIC_SUBTITLE_PART_SECONDS = 300
 MAX_PUBLIC_SUBTITLE_TOTAL_SECONDS = 900
 MAX_PUBLIC_SUBTITLE_PARTS = 4
 BILI_READ_FAILURES = {
-    "bot_auth": "肥鱼助手的 B 站账号尚未登录或登录已失效。请在 DeepSeek Harness 的「Bilibili → 账号」登录肥鱼助手账号后重试。",
-    "bot_mismatch": "肥鱼助手当前登录的 B 站账号与设置中的账号不同。请在 DeepSeek Harness 的「Bilibili → 账号」核对。",
+    "bot_auth": "肥鱼助手的 B 站账号尚未登录或登录已失效。请在 DeepSeek Harness 的「肥鱼助手 → 账号与连接」登录肥鱼助手账号后重试。",
+    "bot_mismatch": "肥鱼助手当前登录的 B 站账号与设置中的账号不同。请在 DeepSeek Harness 的「肥鱼助手 → 账号与连接」核对。",
     "rate_limited": "B 站暂时限制了读取，请稍后重试。",
     "read_unavailable": "这次没能从 B 站拿到可用资料，请稍后重试。",
     "tool_unavailable": "这个视频暂时无法使用 B 站专用读取功能。",

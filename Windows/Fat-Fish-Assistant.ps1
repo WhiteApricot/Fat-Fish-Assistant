@@ -9,7 +9,7 @@ param(
 )
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=New-Object Text.UTF8Encoding($false)
-$projectRoot=$PSScriptRoot
+$projectRoot=Split-Path $PSScriptRoot -Parent
 . (Join-Path $projectRoot 'scripts/desktop/Invoke-ManagedProcess.ps1')
 . (Join-Path $projectRoot 'scripts/build/Test-ManagedPython.ps1')
 try{

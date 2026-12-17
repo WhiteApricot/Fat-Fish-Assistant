@@ -12,7 +12,7 @@
 | 配置权限 | [账号与权限表](PERMISSIONS.md) · [数据与隐私](DATA_AND_PRIVACY.md) |
 | 使用记忆 | [哪些内容会记住](MEMORY.md) · [启用和恢复](MEMORY_OPERATIONS.md) |
 | 使用第三方插件 | [安装、批准或拒绝](OPERATIONS.md#安装市场插件) · [工具范围](OPERATIONS.md#选择插件工具的使用范围) · [遇到问题](TROUBLESHOOTING.md#市场插件) |
-| 管理电脑 | [安装、配对和控制 Worker](WORK_WINDOWS.md) · [桌面设置](OPERATIONS.md#deepseek-harness-桌面管理) |
+| 管理电脑 | [安装、配对和控制 Worker](WORK_WINDOWS.md) · [独立管理面板](OPERATIONS.md#独立管理面板) · [桌面设置](OPERATIONS.md#deepseek-harness-桌面管理) |
 | 维护和换机 | [日常管理](OPERATIONS.md) · [加密迁移](MIGRATION.md) · [故障排查](TROUBLESHOOTING.md) |
 
 ## 开发者文档

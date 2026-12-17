@@ -45,7 +45,7 @@ $invite = Join-Path $homeDir 'setup.work-invite'
 
 ## 从 DeepSeek Harness 启动
 
-安装[桌面设置插件](../examples/dsh/ffa-bilibili-settings/README.md)后，在「设置 → 聊天 → Work APP」查看设备状态。要让设置页找到上面的安装位置，为**启动肥鱼助手的进程**设置下面两个变量。第一项指向包含 `config.json` 和 `state` 的目录，第二项指向包含 `Worker.ps1` 的程序目录。分开安装时分别填写。
+安装[桌面设置插件](../examples/dsh/ffa-bilibili-settings/README.md)后，在「设置 → 肥鱼助手 → 任务与设备」查看设备状态。要让设置页找到上面的安装位置，为**启动肥鱼助手的进程**设置下面两个变量。第一项指向包含 `config.json` 和 `state` 的目录，第二项指向包含 `Worker.ps1` 的程序目录。分开安装时分别填写。
 
 ```powershell
 $homeDir = Join-Path $env:LOCALAPPDATA 'FatFishWorker'

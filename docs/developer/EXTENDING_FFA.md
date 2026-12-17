@@ -12,7 +12,7 @@
 | Memory | 受信宿主创建 Access，存储服务接收范围、来源和授权信息。详见[记忆架构](MEMORY_ARCHITECTURE.md)。 |
 | Provider | 通过清单、实例配置和受信工厂注册，输入、发送错误和生命周期见 [Provider 契约](PROVIDER.md)。 |
 | 后台任务 | 提醒、B 站外部任务和 Agent 操作各有持久状态和执行入口。外部任务的调度、取消和重启恢复见 [外部任务运行时](BACKGROUND_RUNTIME.md)。 |
-| 实例管理 | 当前由 `ffa.py`、DeepSeek Harness 桌面设置和已有聊天命令提供入口。桌面设置复用宿主控制与 Core 的授权处理。现有调用方式见[管理运行时](MANAGEMENT_RUNTIME.md)。 |
+| 实例管理 | 当前由 `ffa.py`、[独立管理面板](../OPERATIONS.md#独立管理面板)、DeepSeek Harness 桌面设置和已有聊天命令提供入口。桌面设置复用宿主控制与 Core 的授权处理。现有调用方式见[管理运行时](MANAGEMENT_RUNTIME.md)。 |
 | Plugin、Agent | AstrBot 插件使用宿主生命周期。代码另有 `AgentRegistry` 的注册、启停、健康、观察、计划、审批、执行与对账接口。它是带授权和证据的连接器机制。跨服务扩展协议见[后续方向](../ROADMAP.md)。 |
 
 ### 接入平台

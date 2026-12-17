@@ -1,8 +1,11 @@
-window.__ModuleLoader__.load({
+(window.fishPanel || window.__ModuleLoader__).load({
   id: "ffa-bilibili-settings",
   factory: (require) => {
     const { createElement: h, useEffect, useRef, useState } = require("react");
     const endpoint = "/ffa-bilibili/api/settings";
+    const drafts=new WeakMap();
+    let revision;
+    const viewId=window.crypto?.randomUUID?.().replaceAll("-","");
     const auth = "/dsh-bili/api";
     async function api(url, body, timeout, refreshHealth=false) {
       const controller = timeout ? new AbortController() : null;
@@ -12,10 +15,18 @@ window.__ModuleLoader__.load({
           method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
         };
         if (refreshHealth) options.headers = {"X-FFA-Refresh-Health":"1"};
+        const dsh=!window.fishPanel && url===endpoint;
+        const card=dsh && body && window.document?.activeElement?.closest(".fb-card");
+        if (dsh && viewId) {
+          options.headers={...options.headers,"x-ffa-view":viewId};
+          if (body && revision) options.headers["If-Match"]=drafts.get(card)??revision;
+        }
         if (controller) options.signal = controller.signal;
-        const response = await fetch(url, options);
+        const response = await (window.fishPanel?.request || fetch)(url, options);
         const data = await response.json().catch(() => ({}));
         if (!response.ok || !data.ok) throw new Error(data.error || "接口暂不可用");
+        if (dsh && !body) revision=data.revision;
+        if (card && body.action!=="plugin-reviews") drafts.delete(card);
         return data;
       } catch (err) {
         if (controller?.signal.aborted) {
@@ -104,7 +115,7 @@ window.__ModuleLoader__.load({
       ".fb-head{margin:0 0 22px}.fb-head h2{font-size:23px;line-height:1.2;letter-spacing:normal;margin:0 0 9px}.fb-page p{margin:0}.fb-muted{color:var(--fb-muted);font-size:13px}",
       ".fb-tabs{display:flex;flex-wrap:wrap;gap:4px;border-bottom:1px solid var(--fb-line);margin-bottom:18px}.fb-page button{font:inherit}.fb-tab{background:transparent;border:0;border-radius:6px 6px 0 0;color:var(--fb-muted);padding:8px 13px;cursor:pointer}.fb-tab[aria-current=page]{color:var(--fb-text);font-weight:650;box-shadow:inset 0 -2px var(--fb-accent)}",
       ".fb-stack{display:grid;gap:18px}.fb-stack[hidden]{display:none}.fb-card{min-width:0;border:1px solid var(--fb-line);border-radius:12px;padding:18px}.fb-card h3{font-size:15px;margin:0 0 3px;font-weight:650}.fb-row,.fb-actions,.fb-fields{display:flex;flex-wrap:wrap;align-items:center;gap:9px}.fb-row{justify-content:space-between;gap:12px}.fb-actions,.fb-fields{margin-top:13px}.fb-fields{align-items:flex-end;gap:12px}.fb-field{display:grid;gap:4px;color:var(--fb-muted);font-size:12px;min-width:0}.fb-field>span{white-space:nowrap}",
-      ".fb-page :where(input,select,textarea){box-sizing:border-box;padding:6px 8px;border:1px solid var(--fb-line);border-radius:7px;background:transparent;color:var(--fb-text);font:inherit;min-height:32px}.fb-page :where(input,textarea){max-width:100%}.fb-page textarea{resize:vertical;min-height:65px;width:100%}.fb-page select{max-width:100%;cursor:pointer}.fb-page select option{color:var(--fb-text);background:var(--dsw-alias-background-primary,Canvas)}.fb-clock{display:inline-grid;grid-template-columns:4.25rem auto 4.25rem;align-items:center;gap:6px;width:max-content;max-width:100%}.fb-clock select{width:100%;min-width:0;font-variant-numeric:tabular-nums}.fb-wide{width:100%;margin-top:12px}.fb-grow{max-width:100%;flex:1 1 180px}",
+      ".fb-page :where(input,select,textarea){box-sizing:border-box;padding:6px 8px;border:1px solid var(--fb-line);border-radius:7px;background:transparent;color:var(--fb-text);font:inherit;min-height:32px}.fb-page :where(input,textarea){max-width:100%}.fb-page textarea{resize:vertical;min-height:65px;width:100%}.fb-page select{max-width:100%;cursor:pointer}.fb-page select option{color:var(--fb-text);background:var(--fb-paper)}.fb-clock{display:inline-grid;grid-template-columns:4.25rem auto 4.25rem;align-items:center;gap:6px;width:max-content;max-width:100%}.fb-clock select{width:100%;min-width:0;font-variant-numeric:tabular-nums}.fb-wide{width:100%;margin-top:12px}.fb-grow{max-width:100%;flex:1 1 180px}",
       ".fb-btn{border:1px solid var(--fb-line);border-radius:7px;background:transparent;color:var(--fb-text);padding:5px 10px;cursor:pointer}.fb-btn:hover,.fb-tab:hover{background:color-mix(in srgb,var(--fb-accent) 9%,transparent)}.fb-primary{background:var(--fb-accent);border-color:var(--fb-accent);color:var(--fb-on-accent)}.fb-primary:hover{background:color-mix(in srgb,var(--fb-accent) 91%,var(--fb-on-accent))}.fb-page :disabled{opacity:.55;cursor:default}.fb-page :focus-visible{outline:2px solid var(--fb-accent);outline-offset:2px}",
       ".fb-switch{border:0;border-radius:99px;width:38px;height:22px;padding:3px;cursor:pointer;background:color-mix(in srgb,var(--fb-muted) 45%,transparent)}.fb-switch[aria-checked=true]{background:var(--fb-accent)}.fb-knob{display:block;background:var(--fb-on-accent);width:16px;height:16px;border-radius:50%;transition:transform .15s}.fb-switch[aria-checked=true] .fb-knob{transform:translateX(16px)}",
       ".fb-state{font-size:12px;color:var(--fb-muted);white-space:nowrap}.fb-state[data-on=true]{color:var(--fb-text);font-weight:650}.fb-extra{margin-top:12px;color:var(--fb-muted);font-size:13px}.fb-extra summary{cursor:pointer}.fb-note{padding:9px 11px;border-inline-start:2px solid var(--fb-accent);background:color-mix(in srgb,var(--fb-accent) 7%,transparent);white-space:pre-line}.fb-page> .fb-note{margin:0 0 12px}.fb-card .fb-note{margin-top:12px}.fb-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}.fb-chip{overflow-wrap:anywhere;border:1px solid var(--fb-line);border-radius:99px;padding:2px 8px;font-size:13px}.fb-qr{display:block;margin-top:12px;border-radius:8px}.fb-list{padding-left:20px}",
@@ -144,8 +155,8 @@ window.__ModuleLoader__.load({
         "aria-checked":enabled,disabled,onClick:()=>change(!enabled)},h("span",{className:"fb-knob","aria-hidden":true}));
     }
 
-    function Card({title, hint, action, children}) {
-      return h("section",{className:"fb-card"},h("div",{className:"fb-row"},h("div",null,
+    function Card({title, hint, action, children,kind}) {
+      return h("section",{className:"fb-card","data-kind":kind},h("div",{className:"fb-row fb-card-head"},h("div",null,
         h("h3",null,title),hint?h("p",{className:"fb-muted"},hint):null), action),children);
     }
 
@@ -195,8 +206,8 @@ window.__ModuleLoader__.load({
       const missingTopics = exploration && interest && (!interest.enabled || !interest.topics?.length);
       const perRunConfig = exploration && Object.hasOwn(state || {}, "videos_per_run");
       const explorationHint = section==="schedule"
-        ? "请先在「设置 → 聊天」启用肥鱼助手的自主兴趣，并添加至少一个主题。"
-        : "请先在「Bilibili → 兴趣」开启「推荐给我的内容」，并添加至少一个可公开搜索的主题。";
+        ? "请先在「肥鱼助手 → 聊天与指令」启用肥鱼助手的自主兴趣，并添加至少一个主题。"
+        : "请先在「肥鱼助手 → 兴趣偏好」开启「推荐给我的内容」，并添加至少一个可公开搜索的主题。";
       const today = timeParts(Date.now(),next.zone).date;
       async function save(event) {
         event?.preventDefault(); setError("");
@@ -344,7 +355,190 @@ window.__ModuleLoader__.load({
         h("div",{className:"fb-actions"},h("button",{type:"submit",className:"fb-btn fb-primary",disabled},"保存"))));
     }
 
-    function PlatformAccess({state,busy,submit}) {
+    function TaskQueue({work,busy,submit}) {
+      const [filter,setFilter]=useState("all");
+      const [query,setQuery]=useState("");
+      const labels={pending_submit:"待提交",submitted:"已提交",queued:"排队中",running:"执行中",waiting_input:"等待输入",waiting_approval:"等待审批",
+        paused:"已暂停",cancelling:"取消中",outcome_unknown:"结果待核对",rejected:"已拒绝",succeeded:"已完成",failed:"失败",
+        cancelled:"已取消",expired:"已过期",interrupted:"已中断"};
+      const names={"device.status":"设备状态","screen.list":"屏幕列表","screen.capture":"截图","file.list":"目录列表",
+        "file.find":"查找文件","file.get":"取回文件","file.stat":"文件详情","file.put":"接收文件","script.run":"执行脚本",
+        "agent.run":"委托任务","workspace.apply":"应用工作区修改","effect.play":"播放彩蛋","project.lookup":"查找项目","agent.models":"模型列表"};
+      const completed=["rejected","succeeded","failed","cancelled","expired","interrupted"];
+      const tasks=work?.tasks;
+      const rows=(tasks||[]).filter(item=>(filter==="all"||completed.includes(item.state)===(filter==="history")) &&
+        [item.id,item.action,names[item.action],item.platform,item.platform==="qq"?"QQ":"飞书",labels[item.state]].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
+      return h(Card,{title:"工作任务",hint:"仅展示主人私聊的最近任务。附件、审批与补充输入留在原会话。"},
+        !tasks?h("p",{className:"fb-service-status"},"暂无任务连接。可在原会话使用 /work tasks 核对。"):
+        h("div",null,h("div",{className:"fb-actions"},
+          pick([["all","全部任务"],["active","进行中"],["history","历史记录"]],filter,setFilter,{"aria-label":"任务筛选"}),
+          h("input",{type:"search",className:"fb-grow","aria-label":"查找任务",placeholder:"按任务号、类型或状态查找",value:query,onChange:e=>setQuery(e.target.value)})),
+          rows.length?h("ul",{className:"fb-policy-list"},...rows.map(item=>
+            h("li",{className:"fb-policy-entry",key:item.id},
+              h("div",null,h("strong",null,(item.platform==="qq"?"QQ":"飞书")+" · "+(names[item.action]||item.action)),
+                h("small",null,item.id),h("small",null,new Date(item.created*1000).toLocaleString("zh-CN"))),
+              h("div",{className:"fb-task-state"},h("span",null,labels[item.state]||"待确认"),
+                item.canCancel?h("button",{type:"button",className:"fb-btn",disabled:busy,onClick:()=>{
+                  if (window.confirm("请求停止任务 "+item.id+"？已经执行的操作无法自动撤销。")) submit("task","cancel",[item.id]);
+                }},"请求取消"):null)))):h("p",{className:"fb-service-status"},tasks.length?"没有匹配的任务。":"暂无主人私聊任务。")));
+    }
+
+    function GroupPreferences({state,usageMode,busy,submit}) {
+      const groups=(state?.platforms||[]).flatMap(platform=>(platform.groups||[]).map(row=>{
+        const item=typeof row==="string"?{id:row}:row;
+        const title=platform.label.split(" · ",1)[0]+" · "+(item.name?item.name+" · ":"")+item.id;
+        return {...item,platform,title,key:JSON.stringify([platform.key,item.id])};
+      }));
+      const [key,setKey]=useState(groups[0]?.key||"");
+      const [draft,setDraft]=useState(null);
+      const group=groups.find(row=>row.key===key);
+      const disabled=busy||!group?.editable;
+      const change=(action,value)=>submit("group",action,[group.platform.key,group.id,value]);
+      async function trust(flag) {
+        const value=flag?"on":"off";
+        if (disabled || !await change("trust-review",value)) return;
+        const detail=flag?"设为受信任群后，群成员可修改本群设置。启用电脑共享时，成员还可请求将截图发到群里。":"取消信任后，群白名单与回复模式保持不变。";
+        const accepted=window.confirm(group.title+"\n"+detail+"\n请在 90 秒内确认。");
+        await change(accepted?"trust-confirm":"trust-cancel",value);
+      }
+      const hint=groups.length?"仅修改选中群的设置。切换群聊会丢弃未保存的冷却时间。":"请先在群白名单添加 QQ 群或飞书群。";
+      return h(Card,{title:"群聊偏好",hint},
+        groups.length>0?label("选择白名单群聊",pick([...(group?[]:[["","请选择群聊"]]),...groups.map(row=>[row.key,row.title])],
+          group?.key||"",next=>{setKey(next);setDraft(null);},{disabled:busy}),true):null,
+        !group?null:!group.editable||!group.mode?h("p",{className:"fb-note"},"当前群仅可查看。请在此平台核对主人绑定和群授权。"):
+        h("div",{className:"fb-pref"},
+          label("回复模式",pick([["mention","仅被提及时"],["smart","智能参与"],...(group.mode==="open"?[["open","开放模式"]]:[])],
+            group.mode,value=>change("mode",value),{disabled,"aria-label":"回复模式"})),
+          h("form",{className:"fb-row",onSubmit:async e=>{
+            e.preventDefault();
+            if (draft!==null && await change("cooldown",draft)) setDraft(null);
+          }},label("插话冷却（秒）",h("input",{type:"number",min:30,max:1800,required:true,step:1,disabled,
+            value:draft??group.cooldown,onChange:e=>setDraft(e.target.value)})),
+            h("button",{className:"fb-btn",disabled:disabled||draft===null},"保存冷却时间")),
+          ...[["web","允许群聊联网",!state.features?.webresearch],["sources","展示群聊检索来源",false],
+            ["commands","群聊自然语言指令",usageMode!=="developer"||!state.commands?.global]].map(([field,text,locked])=>
+            h("div",{key:field,className:"fb-row"},text,toggle(text,field==="commands"&&usageMode==="daily"||group[field]===true,
+              disabled||locked,flag=>change(field,flag?"on":"off")))),
+          usageMode==="daily"||!state.commands?.global?h("p",{className:"fb-muted"},usageMode==="daily"?
+            "日常模式下自然语言指令始终开启。":"请先在聊天设置中开启全局自然语言指令。"):null,
+          typeof group.trusted==="boolean"?h("div",{className:"fb-row"},"受信任群聊",
+            toggle("受信任群聊",group.trusted,disabled,trust)):
+            h("p",{className:"fb-muted"},"仅支持为已授权的 QQ 群设置信任。")));
+    }
+
+    function MemoryTools({busy,submit}) {
+      const [term,setTerm]=useState("");
+      const [kind,setKind]=useState("search");
+      const [answer,setAnswer]=useState("");
+      const [edit,setEdit]=useState(null);
+      const [text,setText]=useState("");
+      const clear=()=>{setAnswer("");setText("");setEdit(null);};
+      const run=(action,values=[])=>{
+        clear();
+        return submit("memory",action,values,message=>setAnswer(message));
+      };
+      return h(Card,{title:"主人私聊记忆",hint:"检索范围为本实例的主人私聊。切换页面会清空查询结果，群记忆仍在原群管理。"},
+        h("div",{className:"fb-actions"},
+          ...[["status","查看状态"],["on","开启记忆"],["off","暂停记忆"]].map(([action,name])=>
+            h("button",{type:"button",key:action,className:"fb-btn",disabled:busy,onClick:()=>run(action)},name))),
+        h("form",{className:"fb-actions",onSubmit:e=>{e.preventDefault();if(term.trim())run(kind,[term.trim()]);}},
+          pick([["search","个人记忆"],["cards","内容卡"]],kind,v=>{clear();setKind(v);},{disabled:busy,"aria-label":"检索范围"}),
+          h("input",{className:"fb-grow",type:"search","aria-label":"检索关键词",placeholder:"输入关键词",disabled:busy,
+            maxLength:150,value:term,onChange:e=>{clear();setTerm(e.target.value);}}),
+          h("button",{className:"fb-btn fb-primary",disabled:busy||!term.trim()},"检索")),
+        answer?h("div",{className:"fb-answer","aria-live":"polite"},
+          ...answer.split("\n").map((line,i)=>{
+            const row=line.match(/^([a-f0-9]{24}) · (.*?) · (.*)$/);
+            if (!row) return h("p",{key:i},line);
+            return h("div",{className:"fb-record",key:row[1]},
+              h("div",{className:"fb-row"},h("small",null,row[2]),kind==="search"?h("button",{type:"button",className:"fb-btn",disabled:busy,
+                onClick:()=>{setEdit(row[1]);setText(row[3]);}},"更正"):null),
+              edit!==row[1]?h("p",null,row[3]):h("form",{onSubmit:e=>{
+                e.preventDefault();
+                if (text.trim()&&window.confirm("将用新内容更正这条主人记忆。确定保存？")) run("update",[edit,text.trim()]);
+              }},label("更正内容",h("textarea",{maxLength:150,required:true,value:text,onChange:e=>setText(e.target.value)}),true),
+                h("div",{className:"fb-actions"},h("button",{className:"fb-btn fb-primary",disabled:busy||!text.trim()||text.length>150},"保存更正"),
+                  h("button",{type:"button",className:"fb-btn",onClick:()=>{setEdit(null);setText("");}},"取消"))));
+          }),h("button",{type:"button",className:"fb-btn",onClick:clear},"清空显示")):null);
+    }
+    function Inventory({info,review}) {
+      if (!info) return null;
+      const capacity=(available,total)=>Number.isFinite(available)&&total>0
+        ? (available/2**30).toFixed(1)+" / "+(total/2**30).toFixed(1)+" GiB":"待确认";
+      const r=info.resources;
+      return h(Card,{title:"实例资源",kind:"resources"},
+        ...[["默认模型",info.provider||"未指定"],["插件目录",info.pluginCount==null?"待确认":info.pluginCount+" 个"],
+          ["可用内存",capacity(r?.memoryAvailable,r?.memoryTotal)],["可用磁盘",capacity(r?.diskFree,r?.diskTotal)]].map(([name,value])=>
+          h("div",{className:"fb-row fb-record",key:name},name,h("strong",null,value))),
+        review?.plugin?h("p",{className:"fb-note"},"有插件待审核，请在插件中心核对。"):null);
+    }
+
+    function ConnectGuide({state,platforms,host,operating,status,desktop}) {
+      const [key,select]=useState("qq");
+      const platform={qq:"QQ",lark:"飞书",bilibili:"Bilibili"}[key];
+      const ready=status?.components?.find(row=>row.name===platform);
+      const configured=platforms?.configured?.includes(key);
+      const instructions={
+        qq:["通过 SnowLuma 登录预定的机器人 QQ，核对账号后再建立反向连接。","在 AstrBot 消息平台核对 OneBot 实例与连接地址。","在运行总览中选择 QQ，启动后核对 QQ 连接与账号状态。"],
+        lark:["在飞书开放平台创建企业自建应用，添加机器人能力。","在 AstrBot 消息平台登记飞书应用，选择 socket 长连接。在开放平台订阅 im.message.receive_v1 并发布版本。","核对飞书实例 ID 与机器人 open_id，登记到通信配置。启动飞书后检查长连接。"],
+        bilibili:["在「账号与连接」通过受信任的授权入口登录 B 站机器人。","在已有主人私聊发送 /invite bili 本人UID，用该账号私信机器人 /link 邀请码。","核对账号和互动权限，再选择需要开启的日程。"],
+      };
+      return h(Card,{title:"接入向导",hint:"先配置机器人，再在对应平台完成主人身份验证。"},
+        h("div",{className:"fb-row fb-record"},pick([["qq","QQ"],["lark","飞书"],["bilibili","Bilibili"]],key,select,{"aria-label":"接入平台"}),
+          h("span",null,configured===false?"未配置":healthLabels[ready?.status]||"待确认")),
+        h("ol",{className:"fb-list"},...instructions[key].map((text,i)=>h("li",{key:i},text))),
+        desktop&&key!=="bilibili"?h("div",{className:"fb-actions"},
+          key==="qq"?h("button",{type:"button",className:"fb-btn",disabled:operating,onClick:()=>host("snowluma")},"打开 SnowLuma 设置"):null,
+          h("button",{type:"button",className:"fb-btn",disabled:operating,onClick:()=>host("astrbot")},"打开 AstrBot 设置")):null);
+    }
+
+    function Maintenance({info,host,locked,alias,refresh}) {
+      const [model,setModel]=useState(null);
+      const [pending,setPending]=useState("");
+      if (!info) return h(Card,{title:"实例维护",hint:"等待本机控制程序报告状态。未配置宿主控制时无法进行离线维护。",
+        action:h("button",{type:"button",className:"fb-btn",onClick:refresh},"刷新状态")});
+      const disabled=!!pending||locked||!info.editable;
+      const providers=info.providers||[];
+      const selected=model??info.provider??"";
+      const run=async(action,values,question)=>{
+        if (disabled || (question&&!window.confirm("实例「"+alias+"」\n"+question))) return;
+        setPending(action);
+        try {
+          if (await host(action,[info.revision,...values])) setModel(null);
+          await refresh();
+        } finally { setPending(""); }
+      };
+      const button=(name,action,question,blocked=false,values=[])=>h("button",{type:"button",className:"fb-btn",
+        disabled:disabled||blocked,onClick:()=>run(action,values,question)},pending===action?"正在处理…":name);
+      return h("div",{className:"fb-stack"},
+        h(Card,{title:"发行版本",hint:info.release||"暂未识别当前版本",
+          action:h("button",{type:"button",className:"fb-btn",disabled:!!pending,onClick:refresh},"刷新状态")},
+          h("p",{className:"fb-service-status",role:"status"},pending?"正在执行维护操作，请等待结果。":
+            info.editable?"核心已停止，可以修改配置或验证恢复点。":"请在「运行总览」正常关闭核心，再刷新状态。"),
+          h("div",{className:"fb-actions"},
+            button("应用已登记版本","release-upgrade","将切换到预先登记的发行版本。请先验证备份，切换后需重新启动核心。",!info.upgrade),
+            button("回滚到上一版","release-rollback","将切换回上一个发行版本，实例数据不会随版本一同回退。确定继续？",!info.rollback)),
+          h("p",{className:"fb-service-status"},"切换版本需要有效恢复点及对应的发行记录。")),
+        h(Card,{title:"模型与回复",hint:"只能选择本机已启用的聊天模型。凭据由 AstrBot 管理，重新启动核心后生效。"},
+          h("div",{className:"fb-fields"},
+            label("默认模型",pick([["","请选择已启用的模型"],...providers.map(id=>[id,id])],selected,setModel,
+              {disabled:disabled||!providers.length})),
+            button("保存模型","model-select","将默认聊天模型切换为「"+selected+"」。可重新选择原模型恢复。",!providers.includes(selected)||selected===info.provider,[selected])),
+          !providers.length?h("p",{className:"fb-service-status"},"暂未发现已启用的聊天模型。"):null,
+          h("div",{className:"fb-row fb-record"},"AstrBot 原生分段回复",
+            toggle("AstrBot 原生分段回复",info.segmented===true,disabled||typeof info.segmented!=="boolean",
+              flag=>run(flag?"segments-on":"segments-off",[])))),
+        h(Card,{title:"备份与恢复验证",hint:"在本机创建停机备份。验证时恢复到隔离目录，现用实例保持不变。",
+          action:button("创建备份","backup-create","备份可能包含身份和私有数据，将保存在受保护的本机目录。确定继续？")},
+          info.snapshots?.length?h("ul",{className:"fb-policy-list"},...info.snapshots.map(row=>
+            h("li",{className:"fb-policy-entry",key:row.id},h("div",null,h("strong",null,row.id),
+              h("small",null,row.verified?"已验证":"待验证")),button("验证恢复","backup-verify","将临时恢复备份「"+row.id+"」并验证完整性，完成后清理临时副本。",false,[row.id])))):
+            h("p",{className:"fb-service-status"},"暂无本机恢复点。")),
+        h(Card,{title:"运行诊断",hint:"仅显示经过筛选的本机诊断信息。"},
+          ...(info.diagnostics?.length?info.diagnostics:["目前没有诊断记录。"]).map((line,index)=>h("p",{className:"fb-record",key:index},line))));
+    }
+
+    function PlatformAccess({state,usageMode,busy,submit}) {
       const [selected,setSelected] = useState("");
       const [id,setId] = useState("");
       const [kind,setKind] = useState("groups");
@@ -354,13 +548,22 @@ window.__ModuleLoader__.load({
       const labelName = kind==="groups" ? "群白名单" : "全局账号黑名单";
       async function change(action,identifier) {
         if (!platform || !identifier) return;
+        if (kind==="blocked" && action==="add" && !window.confirm(
+          "将账号 "+identifier+" 加入全局黑名单会影响同一身份的已绑定账号。可在此移除封禁，确定继续？")) return;
         if(await submit("platform-access",action,[platform.key,kind,identifier])) setId("");
       }
-      return h(Card,{title:"QQ 与飞书准入",hint:"群白名单管理整个平台的群准入。封禁按统一身份生效，已绑定账号也会受到影响。"},
+      return h("div",{className:"fb-stack"},
+        h(Card,{title:"主人与平台身份",hint:"仅展示平台绑定状态。验证码和邀请只在原私聊使用。"},
+          ...platforms.map(row=>h("div",{className:"fb-row fb-record",key:row.key},row.label,
+            h("strong",null,row.ownerBound?"主人已绑定":row.ownerAccounts>1?"多个绑定，请核对":"未核实绑定"))),
+          h("details",{className:"fb-extra"},h("summary",null,"如何绑定与解除账号"),
+            h("p",null,"新实例在私聊发送 /owner，按提示验证。跨平台绑定时，在保留身份的账号发送 /invite，在目标私聊发送 /link 邀请码。"),
+            h("p",null,"解除绑定时，在原账号发送 /unlink qq、/unlink lark 或 /unlink bili，核对范围后确认。"))),
+        h(Card,{title:"QQ 与飞书准入",hint:"群白名单管理整个平台的群准入。封禁按统一身份生效，已绑定账号也会受到影响。"},
         !platform?h("p",{className:"fb-note"},"聊天平台尚未就绪。"):h("div",null,
           h("div",{className:"fb-fields"},
-            label("平台",pick(platforms.map(item=>[item.key,item.label.split(" · ",1)[0]]),platform.key,setSelected,{disabled:busy})),
-            label("名单",pick([["groups","群白名单"],["blocked","账号黑名单"]],kind,setKind,{disabled:busy}))),
+            label("平台",pick(platforms.map(item=>[item.key,item.label.split(" · ",1)[0]]),platform.key,next=>{setSelected(next);setId("");},{disabled:busy})),
+            label("名单",pick([["groups","群白名单"],["blocked","账号黑名单"]],kind,next=>{setKind(next);setId("");},{disabled:busy}))),
           entries.length?h("ul",{className:"fb-policy-list","aria-label":labelName},...entries.map(item=>{
             const entry=typeof item==="string"?{id:item,name:""}:item;
             return h("li",{key:entry.id,className:"fb-policy-entry"},
@@ -369,12 +572,13 @@ window.__ModuleLoader__.load({
               h("button",{type:"button",className:"fb-btn",disabled:busy,
                 "aria-label":"移除 "+(entry.name || entry.id),onClick:()=>change("remove",entry.id)},"移除"));
           })):h("p",{className:"fb-service-status"},"名单为空。"),
-          h("form",{className:"fb-actions",onSubmit:e=>{e.preventDefault();void change("add",id.trim());}},
+          h("form",{className:"fb-actions fb-admit",onSubmit:e=>{e.preventDefault();void change("add",id.trim());}},
             h("input",{className:"fb-grow",placeholder:kind==="groups"?"群号或群 ID":"账号 ID",
-              value:id,onChange:e=>setId(e.target.value),disabled:busy,maxLength:100}),
+              "aria-label":kind==="groups"?"群号或群 ID":"账号 ID",value:id,onChange:e=>setId(e.target.value),disabled:busy,maxLength:100}),
             h("button",{className:"fb-btn",disabled:busy||!id.trim()},"添加"),
             h("button",{className:"fb-btn",type:"button",disabled:busy||!id.trim(),
-              onClick:()=>change("remove",id.trim())},"移除"))));
+              onClick:()=>change("remove",id.trim())},"移除")))),
+        h(GroupPreferences,{state,usageMode,busy,submit}));
     }
 
     const launchPlatforms=[["qq","QQ"],["lark","飞书"],["bilibili","Bilibili"]];
@@ -394,6 +598,8 @@ window.__ModuleLoader__.load({
     }
     function PluginReviews({latest, operating}) {
       const [reviews,setReviews]=useState(null);
+      const [filter,setFilter]=useState("all");
+      const [query,setQuery]=useState("");
       const [active,setActive]=useState("");
       const [error,setError]=useState("");
       const [receipt,setReceipt]=useState("");
@@ -687,30 +893,43 @@ window.__ModuleLoader__.load({
             h("p",null,"分析会对照肥鱼助手和已安装插件的功能。常规分析和本机图片目录调整不发送源码。需要新方案时会自动检查相关源码片段。改变插件行为的适配需要你确认。")));
       }
       const states={pending:"待审核",approved:"已批准，请刷新查看安装结果",installed:"已安装"};
-      return h(Card,{title:"市场插件审核",hint:"已有方案带来的用法变化会直接提醒。需要编写新方案时，先由你确认。",
+      const catalog=reviews||[];
+      const filtered=catalog.filter(item=>(filter==="all"||item.status===filter)
+        && (pluginTitle(item)+" "+item.plugin).toLowerCase().includes(query.trim().toLowerCase()));
+      return h(Card,{title:"市场插件审核",kind:"catalog",
         action:h("button",{type:"button",className:"fb-btn",disabled:busy,onClick:()=>run()},"刷新审核列表")},
         busy?h("p",{className:"fb-note",role:"status"},active.startsWith("plugin-feedback")?"正在处理插件反馈，可能需要几分钟。":["plugin-adapt","plugin-draft-allow","plugin-dialog-on"].includes(active)?"正在按你批准的范围编写并检查方案，请稍候。":active==="plugin-analyze"?
           "DeepSeek Harness 正在分析，请等待约 90 秒。":active==="plugin-reviews"?"正在读取审核列表…":"正在提交并核对审核结果…"):null,
         receipt?h("p",{className:"fb-note",role:"status"},receipt):null,
         error?h("p",{className:"fb-note",role:"alert"},display(error)):null,
-        reviews?.length===0?h("p",{className:"fb-muted"},"暂无需要审核的插件。"):null,
+        h("div",{className:"fb-catalog-bar"},
+          h("div",{className:"fb-filters"},...[["all","全部"],["pending","待审核"],["approved","已批准"],["installed","已安装"]].map(([key,name])=>
+            h("button",{key,type:"button","aria-pressed":filter===key,onClick:()=>setFilter(key)},name,
+              h("span",null,catalog.filter(item=>key==="all"||item.status===key).length)))),
+          h("input",{type:"search","aria-label":"搜索插件",placeholder:"搜索插件或作者",value:query,onChange:e=>setQuery(e.target.value)})),
+        reviews&&!filtered.length?h("div",{className:"fb-empty"},
+          h("strong",null,catalog.length?"没有匹配的插件":"暂无需要审核的插件"),
+          h("p",{className:"fb-muted"},catalog.length?"更换筛选条件或搜索词。":"从 AstrBot 市场申请安装后，可在这里检查权限和使用提醒。")):null,
         feedbackForm(),
-        ...(reviews||[]).map(feedbackPanel),
-        ...(reviews||[]).map(item=>dialogPanel(item,canAct)),
-        ...(reviews||[]).map(item=>{
+        h("div",{className:"fb-gallery"},...filtered.map(item=>{
           const {plugin,sha256,status,can_revoke,requires_alias_verification:aliases}=item;
           const can_approve=canApprove(item);
           const pairs=commandChanges(item);
           const allow=canAct;
           const state=status==="pending"&&item.high_risk?"已拒绝自动安装":status==="pending"&&item.review_level?
             ({notice:"可重试安装",confirm:"等待确认",blocked:"暂时无法安装"})[item.review_level]:states[status];
-          return h("details",{key:plugin+sha256,className:"fb-review",open:status==="pending"},
-            h("summary",null,h("bdi",null,item.display_name||plugin.replace(/^astrbot[_-](?:plugin[_-])?/i,"").replace(/[_-]+/g," ")||"未命名插件"),
-              item.author?h("span",{className:"fb-muted"}," · ",h("bdi",null,item.author)):null," · ",state,item.warnings?.length?" · 有使用提醒":null),
+          const name=display(item.display_name||plugin.replace(/^astrbot[_-](?:plugin[_-])?/i,"").replace(/[_-]+/g," "))||"未命名插件";
+          return h("details",{key:plugin+sha256,className:"fb-tile","data-status":status},
+            h("summary",null,
+              h("span",{className:"fb-monogram","aria-hidden":true},Array.from(name)[0].toUpperCase()),
+              h("span",{className:"fb-tile-name"},h("bdi",null,name),h("small",null,display(item.author)||"作者未提供")),
+              h("span",{className:"fb-chevron","aria-hidden":true},"⌄"),
+              h("span",{className:"fb-tile-status"},state||"待核对",item.warnings?.length?" · 有使用提醒":null)),
+            feedbackPanel(item),dialogPanel(item,canAct),
             explanation(item,pairs),
             toolPanel(item,allow),
             status==="installed"&&can_revoke?h("p",{className:"fb-note"},
-              "先在上方关闭核心。撤销会隔离已安装的插件并保留插件数据，完成后可重新启动核心。"):null,
+              "先在运行总览关闭核心。撤销会隔离已安装的插件并保留插件数据，完成后可重新启动核心。"):null,
             canReject(item)?h("p",{className:"fb-note"},
               "拒绝后将清除本次申请和暂存的安装包，不会卸载已安装的插件。以后仍可从市场重新申请。"):null,
             aliases&&pairs&&can_approve?h("label",{className:"fb-review-check"},
@@ -727,7 +946,7 @@ window.__ModuleLoader__.load({
                 item.draft_only?"继续生成旧版申请的草稿":item.source_id?"批准适配并安装":item.risk_override?"我已了解风险，仍要安装":"批准此插件包"):null,
               can_revoke?h("button",{type:"button",className:"fb-btn",disabled:!allow,
                 onClick:()=>run(item.draft_only?"plugin-draft-deny":"plugin-revoke",item)},status==="installed"?"撤销并隔离插件":item.source_id?"拒绝本次申请":"撤销批准"):null));
-        }));
+        })));
     }
 
     function CommandsCard({state,usageMode,busy,submit}) {
@@ -749,48 +968,57 @@ window.__ModuleLoader__.load({
           : daily||saved?.owner===true?"主人私聊已开启。":"主人私聊状态请用 /naturalcommand 核对。"));
     }
 
-    function ChatPanel({values,busy,submit,host,lifecycle,usageMode,pluginReview,ownerReady,qqReady,snowOffline,snowReady,platforms}) {
+    function ChatPanel({tab,panel,health,maintenance,refresh,hostPending,values,busy,submit,host,lifecycle,usageMode,pluginReview,ownerReady,qqReady,snowOffline,snowReady,platforms}) {
       const [selected,setSelected]=useState(null);
       const configured=platforms?.configured || [];
       const selection=selected ?? platforms?.enabled ?? [];
-      const operating=lifecycle?.state==="running";
+      const operating=hostPending||lifecycle?.state==="running";
       const [persona,setPersona] = useState(null);
       const state=values?.chat;
       const value=persona ?? state?.persona ?? "";
       return h("div",{className:"fb-stack"},
-        h(Card,{title:"服务与控制台",hint:"服务启动后，聊天平台需要重新连接。"},
+        tab==="overview"&&panel&&!panel.capabilities?.lifecycle?h("p",{className:"fb-note"},"当前实例没有配置启停入口。"):
+        tab==="overview"&&!panel?.systemd?h(Card,{title:"核心服务",kind:"control"},
           h("p",{className:"fb-service-status",role:"status"},
             lifecycle?.state==="running"?"正在处理服务操作…":
               lifecycle?.detail==="dashboard_port"?"AstrBot 管理端口不可绑定，请检查本机端口设置。":
               lifecycle?.state==="failed"?"服务操作未完成，请检查实例日志。":
               lifecycle?.detail==="snow_login"&&!qqReady?"肥鱼助手已运行，请在 SnowLuma 管理页连接 QQ。":
               lifecycle?.detailMessage&&!snowReady?lifecycle.detailMessage:
-              snowOffline?"SnowLuma 不在运行中。可以单独启动 SnowLuma，或勾选 QQ 后启动。":
+              snowOffline?"QQ 尚未连接，请检查 SnowLuma 设置。":
               values?.chat?(ownerReady?"肥鱼助手已运行，主人私聊可用。":"肥鱼助手已运行，正在等待主人私聊。"):
               "肥鱼助手尚未就绪或已关闭。"),
           lifecycle?.memoryMessage ? h("p",{className:"fb-muted",role:"status"},lifecycle.memoryMessage) : null,
           h("fieldset",{className:"fb-platform-picker",disabled:operating||!platforms},
-            h("legend",null,"随肥鱼助手启动的平台"),
+            h("legend",null,"启动时连接"),
             ...launchPlatforms.map(([key,title])=>h("label",{key},h("input",{type:"checkbox",
               checked:selection.includes(key),disabled:!configured.includes(key),
               onChange:e=>setSelected(e.target.checked?[...selection,key]:selection.filter(id=>id!==key))}),title))),
           h("div",{className:"fb-actions"},
             ...[["start","启动所选"],["restart","重启所选"],["stop","关闭核心"]].map(([action,title])=>
-              h("button",{key:action,type:"button",className:"fb-btn",disabled:operating||(!platforms&&action!=="stop"),
+              h("button",{key:action,type:"button",className:action==="start"?"fb-btn fb-primary":"fb-btn",disabled:operating||(!platforms&&action!=="stop"),
                 onClick:()=>host(action,action==="stop"?[]:selection)},title))),
-          h("div",{className:"fb-actions"},
+          configured.length?h("details",{className:"fb-extra"},h("summary",null,"单独启动一个平台"),h("div",{className:"fb-actions"},
             ...launchPlatforms.filter(([key])=>configured.includes(key)).map(([key,title])=>
               h("button",{key,type:"button",className:"fb-btn",disabled:operating,onClick:async()=>{
                 if(await host("start",[key]))setSelected([key]);
-              }},"仅启动 "+title))),
-          h("div",{className:"fb-actions"},
-            ...[["snowluma-start","后台启动 SnowLuma"],["astrbot","打开 AstrBot 设置"],["snowluma","打开 SnowLuma 设置"]]
+              }},"仅启动 "+title)))):null,
+          h("div",{className:"fb-console"},
+            ...[["astrbot","打开 AstrBot 设置"],["snowluma","打开 SnowLuma 设置"]]
               .map(([action,title])=>h("button",{key:action,type:"button",className:"fb-btn",disabled:operating,
-                onClick:()=>host(action)},title)))),
-        h(PluginReviews,{latest:pluginReview,operating}),
-        h(WorkPanel,{work:state?.work,busy,submit}),
-        h(PlatformAccess,{state,busy,submit}),
-        !state?h("p",{className:"fb-note"},"更新肥鱼助手后，可在这里修改全局聊天设置。"):null,
+                onClick:()=>host(action)},title)))):tab==="overview"?h(Card,{title:"核心服务",hint:"仅控制已登记的 Linux 用户服务。"},
+          h("div",{className:"fb-actions"},...[["start","启动"],["restart","重启"],["stop","停止"]].map(([key,text])=>
+            h("button",{type:"button",className:key==="start"?"fb-btn fb-primary":"fb-btn",key,onClick:()=>host(key)},text)))):null,
+        tab==="plugins"?(panel&&!panel.capabilities?.plugins?h("p",{className:"fb-note"},"当前宿主或角色没有插件审核权限。"):h(PluginReviews,{latest:pluginReview,operating})):null,
+        tab==="maintenance"?h(Maintenance,{info:maintenance,host,locked:operating,alias:instanceName(panel?.alias),refresh}):null,
+        tab==="work"?h(TaskQueue,{work:state?.work,busy,submit}):null,
+        tab==="work"?(state?.work?h(WorkPanel,{work:state.work,busy,submit}):h("p",{className:"fb-note"},"未连接工作设备。请检查核心与 Windows 工作端。")):null,
+        tab==="access"?h(ConnectGuide,{platforms,host,operating,status:health,desktop:!panel||panel.capabilities?.desktop}):null,
+        tab==="access"?h(PlatformAccess,{state,usageMode,busy,submit}):null,
+        tab==="chat"?h("div",{className:"fb-stack"},
+
+
+
         h(Card,{title:"聊天时查阅网页",hint:"设置普通聊天能否按需查阅网页。",
           action:toggle("聊天时查阅网页",state?.features?.webresearch===true,busy||!state,flag=>submit("chat",flag?"web-on":"web-off"))}),
         h("div",{style:{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(min(100%,290px),1fr))",gap:"12px"}},
@@ -798,6 +1026,16 @@ window.__ModuleLoader__.load({
           h(Card,{title:"开发者模式",hint:"关闭后使用日常模式，精简帮助并始终开启自然语言指令。",
             action:toggle("开发者模式",usageMode==="developer",busy||operating||!usageMode,
               flag=>host(flag?"mode-developer":"mode-daily"))})),
+        state?.personal?h(Card,{title:"主人私聊偏好",hint:"只影响已绑定的主人，不改变群聊或其他人的偏好。"},
+          h("div",{className:"fb-pref"},
+            label("个人回复长度",pick(["简短","标准","详细"],state.personal,
+              next=>submit("chat","personal",[next]),{disabled:busy})),
+            ...[
+              ["主人私聊自然语言指令","owner-commands",usageMode==="daily"||state.commands?.owner,usageMode!=="developer"||!state.commands?.global],
+              ["允许私聊联网","owner-web",state.ownerWeb,!state.features?.webresearch],
+              ["展示检索来源","owner-sources",state.ownerSources,false],
+            ].map(([name,action,enabled,locked])=>h("div",{key:action,className:"fb-row"},
+              name,toggle(name,!!enabled,busy||locked||enabled===undefined,flag=>submit("chat",action+(flag?"-on":"-off"))))))):null,
         h(Card,{title:"全局聊天偏好",hint:"适用于所有平台的聊天风格和表达偏好。"},
           h("form",{onSubmit:async e=>{e.preventDefault();if(await submit("chat","persona",[value.trim()]))setPersona(null);}},
             label("聊天偏好",h("textarea",{rows:3,maxLength:300,disabled:busy||!state,value,onChange:e=>setPersona(e.target.value)}),true),
@@ -808,7 +1046,7 @@ window.__ModuleLoader__.load({
         h(Interest,{section:"bot",title:"肥鱼助手自主兴趣",hint:"在各个平台探索时使用同一套兴趣。",
           state:values?.bot,busy,submit}),
         h(Card,{title:"自主更新兴趣",hint:"从多次成功阅读的公开内容中学习主题。手动移除的主题不会被重新加入。",
-          action:toggle("自主更新兴趣",values?.bot?.learning===true,busy||!state,flag=>submit("bot",flag?"learn-on":"learn-off"))}));
+          action:toggle("自主更新兴趣",values?.bot?.learning===true,busy||!state,flag=>submit("bot",flag?"learn-on":"learn-off"))})):null);
     }
 
     const healthLabels = {
@@ -816,6 +1054,8 @@ window.__ModuleLoader__.load({
     };
 
     function HealthPanel({health, title="健康检查", connectionError, loading, reloadRequired, refreshing, refresh}) {
+      const last=health?.lastSuccess;
+      const lastKnown=last&&last<health.checked_at?new Date(last).toLocaleString("zh-CN"):null;
       const entries = Array.isArray(health?.components)
         ? health.components.filter(item=>typeof item?.name==="string" && item.name) : [];
       const checked = Number.isFinite(health?.checked_at) && health.checked_at > 0
@@ -837,7 +1077,7 @@ window.__ModuleLoader__.load({
           })) : h("p",{className:"fb-service-status",role:"status"},unavailable),
           entries.length && (checked || connectionError) ? h("p",{className:"fb-muted fb-health-time"},
             connectionError ? (checked?"连接中断，显示 "+checked+" 的结果。":"连接中断，显示上次结果。")
-              : "检查时间 "+checked) : null));
+              : lastKnown?"最近一次成功检查 "+lastKnown+"，本次探测未完成。":"检查时间 "+checked) : null));
     }
 
     function previewSettings(settings, change) {
@@ -902,8 +1142,277 @@ window.__ModuleLoader__.load({
       return "暂时无法确认肥鱼助手核心状态。页面会自动重试。";
     }
 
-    function Settings({chat=false}={}) {
-      const [tab,setTab] = useState("account");
+    const panelStyle = `
+.fb-page{--fb-text:#101e43;--fb-muted:#53617d;--fb-line:#dce3f2;--fb-accent:#3659bb;--fb-paper:#fff;--fb-soft:#f5f7fd;--fb-pick:#e5ecff;--fb-on-accent:white;color-scheme:light;container-type:inline-size;background:var(--fb-paper);max-width:none;padding:0;line-height:1.55;font-family:Inter,"Segoe UI","Microsoft YaHei",sans-serif;overflow-wrap:anywhere;accent-color:var(--fb-accent)}
+.fb-page[data-theme=dark]{--fb-text:#ecf1ff;--fb-muted:#aebbd9;--fb-line:#303e61;--fb-paper:#151f38;--fb-soft:#10182c;--fb-pick:#233866;--fb-accent:#a9c2ff;--fb-on-accent:#0b1949;color-scheme:dark}
+.fb-page *{box-sizing:border-box}
+.fb-frame{display:grid;grid-template-columns:224px minmax(0,1fr);min-height:var(--fb-height,640px)}
+.fb-rail{background:var(--fb-soft);border-right:1px solid var(--fb-line);padding:26px 16px;display:flex;flex-direction:column;gap:24px}
+.fb-brand,.fb-link,.fb-foot,.fb-context{display:flex;align-items:center;gap:11px}
+.fb-brand{font-weight:650;font-size:17px;padding:0 10px;letter-spacing:.04em}
+.fb-brand img{width:38px;height:38px;flex:none}
+.fb-group{display:grid;gap:3px;margin-bottom:21px}
+.fb-group small{font-size:12px;color:var(--fb-muted);margin:0 12px 5px}
+.fb-link{border:0;border-radius:7px;background:none;color:var(--fb-text);text-align:left;cursor:pointer;padding:8px 12px;white-space:nowrap}
+.fb-link svg{width:18px;height:18px;color:var(--fb-muted)}
+.fb-link:hover{background:color-mix(in srgb,var(--fb-muted) 9%,transparent)}
+.fb-link[aria-current]{background:var(--fb-pick);color:var(--fb-accent);font-weight:600}
+.fb-link[aria-current] svg{color:inherit}
+.fb-foot{margin-top:auto;justify-content:space-between;padding:0 4px}
+.fb-content{width:100%;max-width:996px;margin:0 auto;padding:32px clamp(24px,5cqi,70px) 60px;min-width:0}
+.fb-context{color:var(--fb-muted);font-size:12px;flex-wrap:wrap;gap:8px;margin-bottom:22px;font-variant-numeric:tabular-nums}
+.fb-context strong{color:var(--fb-text);font-weight:550}
+.fb-signal{margin-left:auto;display:flex;align-items:center;gap:7px}
+.fb-signal:before,.fb-health-badge:before{content:"";width:6px;height:6px;background:currentColor;border-radius:50%;display:inline-block}
+.fb-signal[data-live=true]:before{background:var(--fb-accent)}
+.fb-head h2{font-size:24px;font-weight:650;letter-spacing:.015em;margin:0 0 7px}
+.fb-content .fb-note{margin-bottom:16px;font-size:13px;border-radius:0 6px 6px 0}
+.fb-content .fb-card{background:var(--fb-paper);padding:20px 22px;border-radius:10px}
+.fb-content .fb-stack{gap:14px;grid-template-columns:minmax(0,1fr)}
+.fb-content .fb-row>div{min-width:0}
+.fb-content .fb-card>.fb-row:first-child>div:first-child:has(+.fb-switch){flex:1}
+.fb-content .fb-switch{flex:none}
+.fb-content .fb-card>.fb-row:first-child:has(>.fb-switch){align-items:flex-start}
+.fb-content .fb-card>.fb-row:first-child>.fb-switch{margin-top:1px}
+.fb-content .fb-health-list{display:block;margin-top:14px}
+.fb-content .fb-health-entry{display:grid;grid-template-columns:minmax(0,1fr) 100px;align-items:center;gap:3px 14px;padding:14px 0;border:0;border-top:1px solid var(--fb-line);border-radius:0;background:none}
+.fb-content .fb-health-entry:last-child{padding-bottom:0}
+.fb-content .fb-health-heading{display:contents}
+.fb-content .fb-health-entry .fb-muted{grid-column:1;margin:0}
+.fb-content .fb-health-badge{grid-area:1/2/3/3;display:flex;gap:7px;align-items:center;justify-self:end;color:var(--fb-muted);background:none;border:0;padding:0;font-size:13px}
+.fb-content .fb-health-badge[data-state=ready]{color:var(--fb-accent)}
+.fb-content .fb-health-badge:is([data-state=offline],[data-state=degraded],[data-state=unavailable]){color:light-dark(#9f5618,#f0b879)}
+.fb-content fieldset{min-inline-size:0}
+.fb-page .fb-body{margin:0;padding:0;border:0;min-inline-size:0}
+.fb-page .fb-knob{background:white}
+.fb-page .fb-switch[aria-checked=true]{background:#4068d3}
+.fb-page input,.fb-page select,.fb-page textarea{background:var(--fb-paper);font-size:14px;min-width:0}
+.fb-page .fb-btn{font-size:13px;min-height:34px}
+.fb-page .fb-btn:enabled,.fb-page summary{cursor:pointer}
+.fb-page .fb-fields>*{max-width:100%}
+.fb-record{border-top:1px solid var(--fb-line);margin-top:10px;padding-top:10px;color:var(--fb-muted);font-size:13px;font-variant-numeric:tabular-nums}
+.fb-record strong{font-weight:550;color:var(--fb-text)}
+.fb-page .fb-policy-entry{flex-wrap:wrap;gap:12px}
+.fb-page .fb-content .fb-record{margin-top:12px}
+.fb-page .fb-card>.fb-row+.fb-row,.fb-page .fb-card>.fb-row+.fb-row~.fb-row{margin-top:10px}
+.fb-page input::placeholder,.fb-page textarea::placeholder{opacity:1;color:var(--fb-muted)}
+.fb-page .fb-pref label:has(input[type=number]){flex-wrap:wrap}
+.fb-policy-entry>div:first-child{flex:1 1 150px}
+.fb-task-state{display:flex;align-items:center;gap:10px;font-size:13px}
+.fb-content .fb-answer{margin-top:16px;display:grid;gap:10px}
+.fb-content .fb-answer>.fb-btn{justify-self:start}
+.fb-content .fb-answer .fb-record p{color:var(--fb-text);margin-top:6px;white-space:pre-wrap}
+.fb-page :is(input,textarea){caret-color:var(--fb-accent)}
+.fb-history{margin-top:16px}.fb-content ol.fb-list li+li{margin-top:8px}
+.fb-mobile{display:none}
+.fb-content .fb-health{margin-block:0 18px}
+.fb-pref>*{padding:13px 0;border-bottom:1px solid var(--fb-line)}
+.fb-pref>*:last-child{padding-bottom:0;border:0}
+.fb-pref .fb-field{display:flex;justify-content:space-between;align-items:center;font-size:14px;color:var(--fb-text)}
+.fb-content .fb-health-entry{padding-block:12px}
+.fb-page .fb-card+.fb-card{margin-block-start:0}
+.fb-content .fb-head{margin-bottom:20px}
+.fb-page .fb-health-badge{background:transparent!important}
+.fb-page .fb-card-head{align-items:center;gap:12px}
+.fb-page .fb-card-head>div:first-child{flex:1 1 180px}
+.fb-page .fb-card-head:not(:last-child){margin-block-end:16px}
+.fb-page [data-kind=control]>.fb-card-head:not(:last-child){margin:0}
+.fb-page .fb-health-entry .fb-muted{padding-top:3px}
+.fb-page .fb-card-head h3{margin:0;line-height:1.45;font-size:16px}
+.fb-page .fb-card-head p,.fb-page .fb-explain{margin-block-start:7px;line-height:1.7}
+.fb-page .fb-field{gap:7px;font-size:13px}
+.fb-page .fb-field>span{white-space:normal}
+.fb-page .fb-card>.fb-field+.fb-field,.fb-page .fb-card>p+p,.fb-page .fb-review-block>.fb-field{margin-block-start:12px}
+.fb-page .fb-card>.fb-field:not(.fb-wide){max-width:400px}
+.fb-page .fb-btn,.fb-page :is(select,input:not([type=checkbox]),textarea){min-height:36px;padding:7px 11px}
+.fb-page .fb-btn{font-weight:500;line-height:1.5;text-decoration:none}
+.fb-page .fb-btn:disabled{cursor:not-allowed}
+.fb-page input[type=checkbox]{width:16px;height:16px;min-height:0;margin:0;accent-color:var(--fb-accent)}
+.fb-content .fb-note{border:0;border-radius:8px;padding:12px 14px;background:var(--fb-soft);color:var(--fb-muted)}
+.fb-content .fb-note[role=alert]{background:light-dark(#fff2ee,#402635);color:light-dark(#9c342b,#ffbdaf)}
+.fb-overview{display:grid;gap:16px;margin-top:16px}
+.fb-overview .fb-health{margin:0}
+.fb-page [data-kind=control]{display:grid;grid-template-columns:1fr auto;align-items:center;gap:12px 18px;background:var(--fb-soft)}
+.fb-page [data-kind=control] :is(.fb-card-head,.fb-platform-picker,.fb-service-status,.fb-actions,.fb-extra){margin:0}
+.fb-page [data-kind=control] .fb-extra .fb-actions{margin-top:10px}
+.fb-page [data-kind=control] .fb-service-status{color:var(--fb-muted);font-size:13px}
+.fb-page [data-kind=control]>:is(p,.fb-extra){grid-column:1/-1}
+.fb-console{grid-area:1/2;display:flex;flex-wrap:wrap;gap:8px}
+.fb-page .fb-console .fb-btn{background:var(--fb-paper)}
+.fb-page .fb-console .fb-btn:hover{color:var(--fb-accent)}
+.fb-page [data-kind=control]>.fb-actions{align-self:end;justify-self:end}
+.fb-page .fb-platform-picker{gap:8px}
+.fb-page .fb-platform-picker label{border:1px solid var(--fb-line);background:var(--fb-paper);padding:7px 10px;border-radius:8px;font-size:13px}
+.fb-page .fb-platform-picker label:has(:checked){background:var(--fb-pick);border-color:var(--fb-accent)}
+.fb-page .fb-platform-picker label:has(:disabled){color:var(--fb-muted)}
+.fb-page [data-kind=resources]{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,148px),1fr));gap:16px}
+.fb-page [data-kind=resources] :is(.fb-card-head,.fb-note){grid-column:1/-1;margin:0}
+.fb-page [data-kind=resources] .fb-record{display:grid;gap:5px;border:none;margin:0;padding:0}
+.fb-page [data-kind=resources] strong{font-size:15px}
+.fb-page .fb-health-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,285px),1fr));column-gap:28px}
+.fb-page .fb-health-entry{grid-template-columns:minmax(0,1fr) auto;align-content:start}
+.fb-page .fb-health-entry .fb-muted{grid-column:1/-1;line-height:1.65}
+.fb-page .fb-health-entry .fb-health-badge{grid-area:1/2}
+.fb-page [data-kind=about] h3{font-size:24px}
+.fb-page [data-kind=about] .fb-card-head{flex-direction:row-reverse;justify-content:start}
+.fb-page [data-kind=about] a{display:inline-flex;align-items:center;color:var(--fb-accent)}
+.fb-catalog-bar,.fb-filters{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.fb-catalog-bar{justify-content:space-between;gap:14px}
+.fb-page .fb-catalog-bar input{flex:1 1 160px;max-width:260px}
+.fb-filters button{cursor:pointer;border:0;color:var(--fb-muted);background:none;border-radius:7px;padding:7px 9px;font-size:13px}
+.fb-filters button:hover{background:var(--fb-soft)}
+.fb-filters button[aria-pressed=true]{background:var(--fb-pick);color:var(--fb-accent);font-weight:600}
+.fb-filters span{margin-left:7px;font-variant-numeric:tabular-nums}
+.fb-empty{background:var(--fb-soft);padding:38px 18px;text-align:center;border-radius:10px;margin-top:20px}
+.fb-empty p{margin-top:8px}
+.fb-gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,210px),1fr));gap:14px;margin-top:18px;align-items:start}
+.fb-tile{border:1px solid var(--fb-line);border-radius:10px;padding:16px}
+.fb-tile:hover{border-color:var(--fb-accent)}
+.fb-tile[open]{grid-column:1/-1}
+.fb-tile>summary{display:grid;align-items:center;grid-template-columns:42px minmax(0,1fr) 18px;gap:12px;list-style:none}
+.fb-tile[open]>summary{border-bottom:1px solid var(--fb-line);padding-bottom:14px;margin-bottom:16px}
+.fb-tile[open] .fb-chevron{transform:rotate(180deg)}
+.fb-monogram{display:grid;place-items:center;color:var(--fb-accent);background:var(--fb-pick);height:42px;border-radius:11px;font-size:21px;font-weight:650}
+.fb-tile-name{display:grid;gap:4px;font-weight:600}
+.fb-tile-name small{font-weight:400;color:var(--fb-muted)}
+.fb-tile-status{grid-column:1/-1;justify-self:start;background:var(--fb-soft);color:var(--fb-accent);border-radius:5px;padding:4px 8px;font-size:12px}
+.fb-tile[data-status=pending] .fb-tile-status{background:light-dark(#fff1dc,#423528);color:light-dark(#885112,#ffd28a)}
+@container(max-width:960px){
+ .fb-page [data-kind=control]{grid-template-columns:minmax(0,1fr)}
+ .fb-page [data-kind=control]>.fb-actions{justify-self:start}
+ .fb-console{grid-area:auto;border-top:1px solid var(--fb-line);padding-top:12px}
+}
+@container(max-width:800px){
+ .fb-frame{display:block}.fb-rail{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;padding:14px 16px 0;border:0;border-bottom:1px solid var(--fb-line)}
+ .fb-brand{padding:0;font-size:16px}.fb-brand img{width:30px;height:30px}.fb-foot{grid-area:1/2;margin:0;padding:0}
+ .fb-rail nav{display:none}
+ .fb-page[data-embedded=true] .fb-rail{grid-template-columns:auto minmax(0,1fr) auto;align-items:center;padding:12px 14px;gap:10px}
+ .fb-page[data-embedded=true] .fb-brand span{display:none}
+ .fb-page[data-embedded=true] .fb-foot{grid-area:1/3}
+ .fb-page[data-embedded=true] .fb-mobile{grid-column:2;margin:0;min-height:36px}
+ .fb-page .fb-mobile{display:block;grid-column:1/-1;width:100%;min-height:40px;margin-bottom:14px}
+ .fb-group{display:contents}.fb-group small{display:none}.fb-link{padding:8px;gap:6px}
+ .fb-content{padding:18px 16px 40px}.fb-head h2{font-size:21px}.fb-content .fb-card{padding:16px}
+ .fb-context{margin-bottom:14px}.fb-content .fb-health-entry{grid-template-columns:minmax(0,1fr) 76px}
+}
+@container(max-width:500px){
+ .fb-page .fb-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,142px),1fr))}
+ .fb-page .fb-field>span{white-space:normal}.fb-page .fb-btn{min-height:38px}
+ .fb-page .fb-content{padding:16px 12px 36px}.fb-rail{padding-inline:12px}.fb-brand{gap:6px;font-size:15px}.fb-foot{gap:6px}.fb-context .fb-signal{margin-left:0}
+}
+@container(max-width:420px){
+ .fb-admit{display:grid;grid-template-columns:1fr 1fr}.fb-admit input{grid-column:1/-1;width:100%}
+ .fb-pref form.fb-row .fb-btn,.fb-pref form.fb-row label{width:100%}
+ .fb-task-state{width:100%;justify-content:space-between}
+}
+@media(prefers-reduced-motion:reduce){.fb-page *{transition:none!important}}
+`;
+    const groups=[
+      ["实例",[
+        ["overview","运行总览","管理核心、启动平台及连接状态。","M3 12h4l3-8 4 16 3-8h4"],
+        ["plugins","插件中心","审核插件、管理工具范围与反馈问题。","M4 4h6a2 2 0 1 1 4 0h6v6a2 2 0 1 0 0 4v6H4V4Z"],
+        ["work","任务与设备","检查工作端连接与桌面效果。","M3 4h18v13H3zM8 21h8m-4-4v4"],
+      ]],
+      ["对话",[
+        ["chat","聊天与指令","管理联网、自然语言指令与回复习惯。","M4 4h16v13H9l-5 4zM8 9h8m-8 4h5"],
+        ["access","平台准入","管理 QQ 与飞书的群和账号访问权限。","M12 2 3 6v5q1 7 9 11 8-4 9-11V6zM8 12l3 3 5-6"],
+        ["memory","长期记忆","检查长期记忆服务，按会话管理记忆。","M5 5a7 3 0 1 0 14 0 7 3 0 1 0-14 0v14a7 3 0 0 0 14 0V5M5 12a7 3 0 0 0 14 0"],
+      ]],
+      ["Bilibili",[
+        ["account","账号与连接","核对账号授权和平台依赖。","M8 9a4 4 0 1 0 8 0 4 4 0 1 0-8 0M4 21a8 6 0 0 1 16 0"],
+        ["interests","兴趣偏好","选择希望收到的推荐主题。","M12 21 4 13C-2 6 7 1 12 7 17 1 26 6 20 13Z"],
+        ["schedules","活动日程","设置探索、每日推荐与日总结的时段和授权。","M4 5h16v16H4zM8 3v5m8-5v5M4 11h16m-12 5h3"],
+        ["interaction","互动策略","管理公开互动范围与回复限制。","M3 8h17l-5-5M21 16H4l5 5"],
+      ]],
+      ["管理",[
+        ["maintenance","运维与恢复","管理模型、分段回复、版本与本机恢复点。","M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"],
+        ["about","关于","项目与版本信息。","M12 2a10 10 0 1 0 .01 0M12 11v6m0-10v.2"],
+      ]],
+    ];
+    const auditSections={task:"工作任务",group:"群聊偏好",memory:"主人记忆",host:"服务与插件",chat:"聊天与设备",bot:"自主兴趣",mine:"推荐兴趣",interaction:"互动策略",
+      "platform-access":"平台准入",schedule:"自主探索","daily-recommendation":"每日推荐",policy:"日总结","reply-policy":"自动回复"};
+    const auditActions={"backup-create":"创建备份","backup-verify":"验证恢复","segments-on":"启用分段","segments-off":"停用分段",
+      "model-select":"模型切换","release-upgrade":"切换版本","release-rollback":"回滚版本",cancel:"请求取消",
+      status:"状态",search:"检索",cards:"内容卡",update:"更正",cooldown:"插话冷却",mode:"群聊模式","start-selected":"启动所选平台","restart-selected":"重启所选平台",start:"启动核心",stop:"关闭核心",
+      restart:"重启核心","web-on":"开启联网","web-off":"关闭联网",personal:"回复长度",persona:"聊天偏好",
+      "persona-reset":"恢复聊天偏好","mode-daily":"切换日常模式","mode-developer":"切换开发者模式",
+      add:"添加",remove:"移除",on:"开启",off:"关闭",save:"保存",full:"完全模式",restricted:"受限模式"};
+    function actionName(action) {
+      const [section,key]=action.split(".");
+      return (auditSections[section]||section)+" · "+(auditActions[key]||key);
+    }
+    const auditLabels={pending:"结果待核对",accepted:"已受理",completed:"已完成",queued:"等待回执",applied:"已保存",rejected:"未通过"};
+    const instanceName=alias=>display(alias).replace(/^N\d{2,}$/i,"独立测试实例")||"本机实例";
+    function Connection({live,error,loaded}) {
+      const [seconds,setSeconds]=useState(0);
+      useEffect(()=>{
+        setSeconds(0);
+        if (!live) return;
+        const start=Date.now();
+        const timer=setInterval(()=>setSeconds(Math.floor((Date.now()-start)/1000)),1000);
+        return ()=>clearInterval(timer);
+      },[live]);
+      const duration=[Math.floor(seconds/3600),Math.floor(seconds/60)%60,seconds%60]
+        .map(v=>String(v).padStart(2,"0")).join(":");
+      return h("span",{className:"fb-signal","data-live":live,title:"本次页面与核心设置服务的连续连接时长"},
+        error?"连接中断":live?"已连接 "+duration:loaded?"设置离线":"连接中");
+    }
+    function About({panel}) {
+      const repo="https://github.com/WhiteApricot/Fat-Fish-Assistant";
+      return h("div",{className:"fb-stack"},
+        h(Card,{title:"肥鱼助手",kind:"about",action:h("img",{src:"/ffa-bilibili/FatFish.svg",alt:"",width:78,height:78})},
+          h("p",null,"基于 AstrBot 的个人助手，连接 QQ、飞书和 Bilibili。在同一个工作区管理对话、记忆、插件和跨设备任务。"),
+          h("div",{className:"fb-actions"},...[["项目主页",""],["使用指南","/blob/main/docs/QUICK_START.md"],["反馈问题","/issues"]].map(([title,url])=>
+            h("a",{key:url,className:"fb-btn",href:repo+url,target:"_blank",rel:"noopener noreferrer"},title)))),
+        h(Card,{title:"项目信息"},...[["维护者","WhiteApricot"],["开源许可","GNU AGPL v3"],
+          ["管理入口",panel?panel.host+" · 独立面板":"DeepSeek Harness"],...(panel?.version?[["面板源码版本","v"+panel.version]]:[])]
+          .map(([name,value])=>h("div",{className:"fb-row fb-record",key:name},name,h("strong",null,value)))));
+    }
+    function Shell({tab,setTab,data,error,children}) {
+      const [theme,setTheme]=useState(()=>{try{return localStorage.getItem("fish.theme")||"auto";}catch{return "auto";}});
+      const [dark,setDark]=useState(()=>window.matchMedia?.("(prefers-color-scheme:dark)").matches);
+      useEffect(()=>{
+        const media=window.matchMedia("(prefers-color-scheme:dark)");
+        const update=()=>setDark(media.matches);
+        media.addEventListener("change",update);
+        return ()=>media.removeEventListener("change",update);
+      },[]);
+      const panel=data?.panel;
+      const [,title,description]=groups.flatMap(g=>g[1]).find(item=>item[0]===tab);
+      const live=!!data?.state?.settings&&!error;
+      const icon=path=>h("svg",{"aria-hidden":true,viewBox:"0 0 24 24",fill:"none",stroke:"currentColor",strokeWidth:1.7,strokeLinecap:"round",strokeLinejoin:"round"},h("path",{d:path}));
+      return h("div",{className:"fb-page","data-embedded":!window.fishPanel,"data-theme":theme==="auto"?(dark?"dark":"light"):theme,style:window.fishPanel?{"--fb-height":"100vh"}:{}},
+        h("style",null,styles+panelStyle),
+        h("div",{className:"fb-frame"},
+          h("aside",{className:"fb-rail"},
+            h("div",{className:"fb-brand"},h("img",{src:"/ffa-bilibili/FatFish.svg",alt:""}),h("span",null,"肥鱼助手")),
+            h("select",{className:"fb-mobile","aria-label":"切换设置分类",value:tab,onChange:e=>setTab(e.target.value)},
+              ...groups.map(([name,items])=>h("optgroup",{key:name,label:name},
+                ...items.map(([key,text])=>h("option",{key,value:key},text))))),
+            h("nav",{"aria-label":"设置分类"},...groups.map(([name,items])=>
+              h("div",{key:name,className:"fb-group"},h("small",null,name),...items.map(([key,text,,path])=>
+                h("button",{type:"button",className:"fb-link",key,"aria-current":tab===key?"page":undefined,
+                  onClick:()=>setTab(key)},icon(path),text))))),
+            h("div",{className:"fb-foot"},pick([["auto","跟随系统"],["light","浅色"],["dark","深色"]],theme,v=>{
+              setTheme(v);try{localStorage.setItem("fish.theme",v);}catch{}
+            },{"aria-label":"外观主题"}),window.fishPanel?h("button",{type:"button",className:"fb-btn",onClick:window.fishPanel.logout},"退出"):null)),
+          h("div",{className:"fb-content"},
+            h("div",{className:"fb-context"},h("strong",null,panel?instanceName(panel.alias):"DeepSeek Harness"),
+              panel?panel.host+" · "+(panel.role==="admin"?"管理员":"只读"):null,
+              h(Connection,{live,error,loaded:!!data})),
+            h("header",{className:"fb-head"},h("h2",null,title),h("p",{className:"fb-muted"},description)),
+            h("fieldset",{className:"fb-body",onInputCapture:e=>{
+              const card=e.target.closest(".fb-card");
+              if (!window.fishPanel && card && revision && !drafts.has(card)) drafts.set(card,revision);
+            },disabled:panel?.role==="viewer"&&!["overview","memory","about"].includes(tab)},children),
+            tab==="overview"&&panel?.history?.length?h("div",{className:"fb-history"},h(Card,{title:"最近操作"},...panel.history.map(item=>
+              h("div",{key:item.id,className:"fb-row fb-record"},h("span",null,new Date(item.at).toLocaleString("zh-CN")," · ",actionName(item.action)),h("strong",null,auditLabels[item.result]))))):null)));
+    }
+
+    function Settings() {
+      const [tab,setTab] = useState("overview");
+      const chat=!["account","interests","schedules","interaction"].includes(tab);
+
       const [data,setData] = useState(null);
       const [error,setError] = useState("");
       const [receipt,setReceipt] = useState("");
@@ -918,7 +1427,7 @@ window.__ModuleLoader__.load({
         if (!request.current) {
           request.current=api(endpoint,undefined,7000,refreshHost).then(current=>{
             // Host actions invalidate the probe until the next health refresh.
-            setData(previous=>({...current,usageMode:current.usageMode ?? previous?.usageMode}));
+            setData(previous=>({...current,result:current.result?.section==="memory"?null:current.result,usageMode:current.usageMode ?? previous?.usageMode}));
             setConnectionError(settingsConnectionError(current));
             return current;
           }).finally(()=>{request.current=null;});
@@ -926,7 +1435,7 @@ window.__ModuleLoader__.load({
         return request.current;
       };
       async function readBiliDeps() {
-        if (chat) return;
+        if (chat || window.fishPanel) return;
         try { setBiliDeps(await api(auth + "/deps",undefined,7000)); }
         catch { setBiliDeps(false); }
       }
@@ -949,10 +1458,11 @@ window.__ModuleLoader__.load({
           if (mounted) timer=setTimeout(poll,2500);
         }
         void poll();
-        void readBiliDeps();
+
         return ()=>{mounted=false;clearTimeout(timer);};
       },[]);
-      async function submit(section, action, values=[]) {
+      useEffect(()=>{if (!chat) void readBiliDeps();},[chat]);
+      async function submit(section, action, values=[],onPrivateResult) {
         if (sent.current) return false;
         sent.current=true;setPending({section,action,values});setError("");setReceipt("");
         const slowTimer = setTimeout(()=>setSlowSave(true),650);
@@ -964,6 +1474,10 @@ window.__ModuleLoader__.load({
             if (delay) await new Promise(resolve=>setTimeout(resolve,delay));
             const current=await read().catch(()=>null);
             if (current?.result?.id===id) {
+              if (section==="memory") {
+                onPrivateResult?.(current.result.message||"当前没有可显示的结果。");
+                return current.result.ok===true;
+              }
               const message=display(current.result.message);
               if (/^用法[：:]/.test(message)) {
                 setError("保存失败。请检查日程时间、授权到期日或送达方式。");return false;
@@ -991,15 +1505,16 @@ window.__ModuleLoader__.load({
       const snowOffline=snowStatus==="offline";
       const qqExpected=data?.platforms?.enabled?.includes("qq");
       const readiness=(chat&&snowOffline&&qqExpected ? "SnowLuma 不在运行中，QQ 暂未连接。"
-        : display(data?.state?.status?.owner)) || (!values?"正在连接肥鱼助手的设置服务。":"");
+        : display(data?.state?.status?.owner)) || (!data?"正在连接设置服务…":!values&&tab!=="overview"?"设置快照不可用，请检查核心和主人身份。":"");
       const busy=!!pending || !!connectionError || !!data?.settings_pending || !values;
       const recommendationOutcome=display(data?.state?.status?.["daily-recommendation"] || data?.state?.status?.recommend).split("\n")
         .find(line=>line.startsWith("最近一次："));
       const queued=data?.settings_pending && !pending ? "肥鱼助手正在处理一条设置，页面会自动刷新。" : "";
-      const notice=error || connectionError || receipt || slowSave || queued || readiness
+      const connectionNote=tab==="maintenance"&&!data?.state?null:connectionError;
+      const notice=error || receipt || connectionNote || slowSave || queued || (tab!=="maintenance"&&readiness)
         ? h("p",{className:"fb-note",role:error||connectionError?"alert":"status"},
-            display(error||connectionError)||(slowSave?"正在保存，请稍候。":receipt||queued||readiness)) : null;
-      const biliRows=(biliDeps && Array.isArray(biliDeps.items))
+            display(error)||(receipt||display(connectionNote))||(slowSave?"正在保存，请稍候。":receipt||queued||readiness)) : null;
+      const biliRows=window.fishPanel?[]:(biliDeps && Array.isArray(biliDeps.items))
         ? biliDeps.items.filter(item=>typeof item?.name==="string"&&typeof item.ok==="boolean")
             .map(item=>({name:item.name,status:item.ok?"ready":"offline"}))
         : [{name:"BiliWhale 依赖检查",status:"unknown",detail:biliDeps===false?"依赖检查暂不可用。":"正在读取依赖状态。"}];
@@ -1007,19 +1522,31 @@ window.__ModuleLoader__.load({
         {...data?.bili_health,components:[...biliRows,...(data?.bili_health?.components||[])]};
       const healthPanel=h(HealthPanel,{health,title:chat?"健康检查":"Bilibili 健康检查",connectionError,loading:!data&&!connectionError,
         reloadRequired:!!data && !data.health && !data.state?.health && !connectionError, refreshing,refresh:refreshHealth});
-      if (chat) return h("div",{className:"fb-page"},h("style",null,styles),
-        h("header",{className:"fb-head"},h("h2",null,"聊天"),h("p",{className:"fb-muted"},"管理肥鱼助手在各平台共用的聊天设置。")),
-        notice,h(ChatPanel,{values,busy,submit,pluginReview:data?.pluginReview,usageMode:pending?.usageMode ?? data?.usageMode,lifecycle:data?.lifecycle,ownerReady:!!data?.state?.status&&!data.state.status.owner,qqReady:data?.health?.components?.some(item=>item.name==="QQ"&&item.status==="ready"),
+      const wrap=(...nodes)=>h(Shell,{tab,data,error:connectionError,setTab:key=>{setTab(key);setReceipt("");setError("");}},...nodes);
+      if (tab==="about") return wrap(h(About,{panel:data?.panel}));
+      if (tab==="overview" && data?.panel?.role==="viewer") return wrap(notice,healthPanel);
+      if (data?.panel?.role==="viewer" && tab!=="chat") return wrap(h("p",{className:"fb-note"},"只读账户可查看运行总览和全局功能状态。"));
+      if (data?.panel?.role==="viewer") return wrap(h(Card,{title:"全局功能状态"},
+        ...[["webresearch","联网查阅"],["naturalcommand","自然语言指令"]].map(([key,title])=>
+          h("div",{className:"fb-row fb-record",key},title,!values?.chat?"状态未知":values.chat.features[key]?"已开启":"已关闭"))));
+      if (tab==="memory") return wrap(notice,h("div",{className:"fb-stack"},
+        h(HealthPanel,{title:"记忆服务",health:{...health,components:health?.components?.filter(row=>row.name==="长期记忆")},refreshing,refresh:refreshHealth}),
+        h(MemoryTools,{busy,submit}),
+        h(Card,{title:"会话内管理",hint:"为保护私人内容，请在本人私聊或有管理权限的群内发送指令。"},
+          h("p",null,"查看状态 · /memory status"),h("p",null,"检索本人记忆 · /memory search 关键词"),
+          h("p",null,"启用或暂停 · /memory on 或 /memory off"),h("p",null,"群记忆 · /groupmemory status"))));
+      if (chat) return wrap(
+
+        notice,h(ChatPanel,{tab,health,maintenance:data?.maintenance,refresh:refreshHealth,hostPending:pending?.section==="host",panel:data?.panel,values,busy,submit,pluginReview:data?.pluginReview,usageMode:pending?.usageMode ?? data?.usageMode,lifecycle:data?.lifecycle,ownerReady:!!data?.state?.status&&!data.state.status.owner,qqReady:data?.health?.components?.some(item=>item.name==="QQ"&&item.status==="ready"),
           platforms:data?.platforms,snowOffline:snowOffline&&qqExpected,snowReady:snowStatus==="ready",host:async (action,values=[])=>{
           const mode=action==="mode-developer"?"developer":action==="mode-daily"?"daily":null;
-          if (mode) {
-            if (sent.current) return false;
-            sent.current=true;
-            setPending({section:"host",action,values,usageMode:mode});
-          }
+          if (sent.current) return false;
+          sent.current=true;
+          setPending({section:"host",action,values,usageMode:mode});
           setError("");setReceipt("");
           try {
-            const requestAction=["start","restart"].includes(action)?action+"-selected":action;
+            if (["stop","restart"].includes(action) && !window.confirm((action==="stop"?"关闭":"重启")+"「"+instanceName(data?.panel?.alias)+"」将中断聊天连接。可从运行总览重新启动，确定继续？")) return false;
+            const requestAction=!data?.panel?.systemd&&["start","restart"].includes(action)?action+"-selected":action;
             const result=await api(endpoint,{section:"host",action:requestAction,values});
             if (mode) {
               if (request.current) await request.current.catch(()=>null);
@@ -1029,23 +1556,27 @@ window.__ModuleLoader__.load({
           }
           catch(err) { setError(err.message); return false; }
           finally {
-            if (mode) { sent.current=false;setPending(null); }
+            sent.current=false;setPending(null);
           }
-        }}),healthPanel);
-      const tabs=[["account","账号"],["interests","兴趣"],["schedules","日程"],["interaction","互动"]];
+        }}),tab==="overview"?h("div",{className:"fb-overview"},
+          h(Inventory,{info:data?.maintenance,review:data?.pluginReview}),healthPanel):null);
+
       const interactionMode=values?.interaction?.mode || (values?.interaction?.enabled?"restricted":"off");
-      return h("div",{className:"fb-page"},
-        h("style",null,styles),
-        h("header",{className:"fb-head"},h("h2",null,"Bilibili"),h("p",{className:"fb-muted"},"管理肥鱼助手的 B 站账号、兴趣与自动活动。")),
-        h("nav",{className:"fb-tabs","aria-label":"Bilibili 设置分类"},...tabs.map(([key,title])=>
-          h("button",{className:"fb-tab",key,type:"button","aria-current":tab===key?"page":undefined,
-            onClick:()=>{setTab(key);setReceipt("");}},title))),
-        notice,
-        h("div",{className:"fb-stack",hidden:tab!=="account"},h(BotLogin),tab==="account"?healthPanel:null),
+      return wrap(notice,
+        tab==="account"?h("div",{className:"fb-stack"},
+          window.fishPanel?h(Card,{title:"平台授权",hint:"请通过受信任的 Bilibili 授权入口完成扫码。面板不接收 Cookie。"},
+            ...Object.entries(data?.state?.features||{}).map(([key,value])=>h("div",{key,className:"fb-row"},key,value===true?"已开启":"未开启"))):h(BotLogin),healthPanel):null,
+
+
+
+
+
+
+
         h("div",{className:"fb-stack",hidden:tab!=="interests"},
           h(Interest,{section:"mine",title:"推荐给我的内容",hint:"这些主题用来给你挑选推荐。开启每日推荐后，可公开的主题也会用于在 B 站找视频。",
             state:values?.mine,busy,submit}),
-          h("p",{className:"fb-muted"},"肥鱼助手自己的兴趣可以在「聊天」设置。")),
+          h("p",{className:"fb-muted"},"肥鱼助手自己的兴趣可以在「聊天与指令」设置。")),
         h("div",{className:"fb-stack",hidden:tab!=="schedules"},
           h(Schedule,{section:"schedule",title:"自主探索",hint:"按肥鱼助手自己的兴趣，在允许时段随机探索。",
             state:values?.schedule,busy,interest:values?.bot,submit}),
@@ -1058,10 +1589,14 @@ window.__ModuleLoader__.load({
           h(Schedule,{section:"policy",title:"自主日总结",hint:"从本周期的公开阅读中选一篇谈感想。开启后会按授权自动发布。",
             state:values?.policy,busy,submit})),
         h("div",{className:"fb-stack",hidden:tab!=="interaction"},
-          h(Card,{title:"互动模式",hint:"完全模式会对读完并生成内容卡的公开视频或动态发表评论，并处理评论区回复。受限模式只在机器人自己和指定作者发布的内容下互动。禁用后仍可聊天、阅读和执行日程。"},
+          h(Card,{title:"互动模式",hint:"选择允许肥鱼助手公开评论和回复的内容范围。"},
             label("互动范围",pick([["off","禁用模式"],["restricted","受限模式"],["full","完全模式"]],
               interactionMode,
-              value=>submit("interaction",value),{disabled:busy}))),
+              value=>{
+                if (value!=="full" || window.confirm("切换到完全模式后，肥鱼助手可能在公开内容下发表评论。可在互动策略中关闭，已发布的评论会保留。确定开启？"))
+                  submit("interaction",value);
+              },{disabled:busy})),
+            h("p",{className:"fb-muted fb-explain"},interactionMode==="full"?"读完并生成内容卡后，可在公开视频或动态下发表评论并回复。":interactionMode==="restricted"?"仅在机器人自己和指定作者发布的内容下互动。":"停止公开互动，保留聊天、阅读和日程。")),
           interactionMode==="off"?null:h(ReplyPolicy,{state:values?.["reply-policy"],
             restricted:interactionMode==="restricted",busy,submit})));
     }
@@ -1070,11 +1605,12 @@ window.__ModuleLoader__.load({
       inject: ["slots"],
       apply(ctx) {
         ctx.effect(() => ctx.slots.inject("settings.section", () => ctx.slots.register(
-          {name:"settings.section",id:"ffa-bilibili-settings",order:7,label:() => "Bilibili"}, Settings),
-        "肥鱼助手 Bilibili 设置"), "肥鱼助手 Bilibili 设置");
-        ctx.effect(() => ctx.slots.inject("settings.section", () => ctx.slots.register(
-          {name:"settings.section",id:"ffa-chat-settings",order:8,label:() => "聊天"}, () => h(Settings,{chat:true})),
-        "肥鱼助手聊天设置"), "肥鱼助手聊天设置");
+          {name:"settings.section",id:"ffa-bilibili-settings",order:7,label:() => "肥鱼助手"}, Settings),
+        "肥鱼助手设置"), "肥鱼助手设置");
+
+
+
+
       },
     };
   },

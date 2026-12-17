@@ -1360,7 +1360,7 @@ class BilibiliAuthenticationTests(unittest.TestCase):
                         )
                         result = bilibili_read.read_whale(reference, str(cli))
                         self.assertEqual(result["failure_code"], failure)
-                        self.assertEqual("「Bilibili → 账号」" in result["reason"],
+                        self.assertEqual("「肥鱼助手 → 账号与连接」" in result["reason"],
                                          failure in {"bot_auth", "bot_mismatch"})
                         run.assert_called_with(cli, "session", None, home)
 

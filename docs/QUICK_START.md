@@ -2,9 +2,11 @@
 
 在 Windows 10/11 x64 上准备好源码、DeepSeek API Key 和机器人 QQ 号。**当前 Windows 向导在首次安装时必填机器人 QQ 号**，即使计划先接入飞书也会要求填写。请使用准备交给 SnowLuma 登录的账号。先阅读[依赖与许可](DEPENDENCIES.md)。
 
+已有实例请直接查看 [Windows 一键启停](../Windows/README.md)。本页的安装、修复和迁移步骤记录旧版流程，暂不维护。
+
 ## 首次安装
 
-1. 在源码根目录双击 **Install-Fat-Fish-Assistant.cmd**。使用默认位置，或输入 `C` 选择新的空目录。源码和运行数据分开放。
+1. 在源码的 Windows 目录双击 **Install-Fat-Fish-Assistant.cmd**。使用默认位置，或输入 `C` 选择新的空目录。源码和运行数据分开放。
 2. 阅读并接受组件许可。看到「本地长期记忆检索（可选）」时，想使用本地相似内容检索就输入 `Y`，直接回车会跳过。语音转写使用 DeepSeek，无需安装此组件。
 3. 等待下载和安装完成。缺少 Microsoft 运行库时，Windows 可能要求确认安装。保留向导窗口。
 4. 在隐藏输入框粘贴 DeepSeek API Key，按回车。输入时屏幕不显示字符。接着填写纯数字的机器人 QQ 号。
@@ -19,9 +21,9 @@
 
 ## 日常启动
 
-只需双击 **Start-Fat-Fish-Assistant.cmd**。安装位置从当前用户的本地登记读取。已有服务直接复用，未安装的可选组件跳过。可选服务失败会单独报告，聊天服务会继续尝试启动。若上次异常退出导致记忆索引需要恢复且所需 Embedding 不可用，聊天服务会暂停启动，直到检索服务恢复。
+进入 [Windows 目录](../Windows/)，双击 **Start-Fat-Fish-Assistant.cmd**，成功后窗口自动退出。绑定方法见[一键启停](../Windows/README.md)。未绑定时从当前用户的本地安装登记读取。已有服务直接复用，未安装的可选组件跳过。可选服务失败会单独报告，聊天服务会继续尝试启动。若上次异常退出导致记忆索引需要恢复且所需 Embedding 不可用，聊天服务会暂停启动，直到检索服务恢复。
 
-需要重新扫码时，从 SnowLuma 启动窗口进入官方 WebUI。关闭肥鱼助手窗口或用 Ctrl+C 停止肥鱼助手后，按 SnowLuma 官方方式单独停止通信服务。不要同时在两台主机启动同一个机器人身份。失败窗口会保留。按屏幕显示到安装根 logs 和 instance/logs 查看诊断，不要直接上传私人日志。
+需要重新扫码时，从 SnowLuma 启动窗口进入官方 WebUI。双击同目录的 **Stop-Fat-Fish-Assistant.cmd** 停止肥鱼助手后，按 SnowLuma 官方方式单独停止通信服务。不要同时在两台主机启动同一个机器人身份。失败窗口会保留。按屏幕显示到安装根 logs 和 instance/logs 查看诊断，不要直接上传私人日志。
 
 ## 重复安装与修复
 
@@ -33,4 +35,4 @@
 
 **Migrate-Fat-Fish-Assistant.cmd** 处理肥鱼助手自有数据。SnowLuma 由用户在源端通过官方方式停止，并在目标端通过官方流程重新接入。操作范围和源实例暂停要求见 [迁移指南](MIGRATION.md)。
 
-已安装 DeepSeek Harness 本机设置插件时，也可在「设置 → 聊天」启动肥鱼助手及打开本机控制台。双击脚本的启动方式继续可用。 [运维指南](OPERATIONS.md#deepseek-harness-桌面管理)
+已安装 DeepSeek Harness 本机设置插件时，也可在「设置 → 肥鱼助手 → 运行总览」启动肥鱼助手及打开本机控制台。双击脚本的启动方式继续可用。 [运维指南](OPERATIONS.md#deepseek-harness-桌面管理)

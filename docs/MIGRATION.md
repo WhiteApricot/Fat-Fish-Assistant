@@ -1,22 +1,24 @@
 # Windows 换机
 
+本文记录旧版换机流程，迁移向导暂不维护。当前版本未通过换机验收。
+
 两台电脑都准备好源码。目标机需要新的空安装目录和下载依赖的网络连接。**迁出后保持源实例暂停**，同一个机器人账号只在一台电脑运行。
 
 ## 在源机迁出
 
-1. 通过 SnowLuma 官方界面停止 QQ 服务。双击 **Migrate-Fat-Fish-Assistant.cmd**，输入 `1`，再按提示输入大写 `YES`。向导会停止肥鱼助手并暂停源实例。
+1. 通过 SnowLuma 官方界面停止 QQ 服务。双击 **Windows/Migrate-Fat-Fish-Assistant.cmd**，输入 `1`，再按提示输入大写 `YES`。向导会停止肥鱼助手并暂停源实例。
 2. 选择 `.ffa.zip` 的保存位置，设置并确认至少 12 个字符的密码。密码丢失将无法导入。
 3. 记录向导显示的 SHA256 校验值。将加密包传到目标机，密码分开保管。
 
 ## 在目标机导入
 
 1. 在 PowerShell 用 `Get-FileHash -Algorithm SHA256 -LiteralPath 'D:\备份\迁移包.ffa.zip'` 核对校验值。把示例路径换成实际位置。
-2. 双击 **Migrate-Fat-Fish-Assistant.cmd**，输入 `2`。选择迁移包，输入密码，接受许可并选择空目录。确认源机已停止后输入 `YES`。
+2. 双击 **Windows/Migrate-Fat-Fish-Assistant.cmd**，输入 `2`。选择迁移包，输入密码，接受许可并选择空目录。确认源机已停止后输入 `YES`。
 3. 等待重建依赖并恢复数据。按[QQ 指南](SNOWLUMA_WINDOWS.md)重新登录并连接，或检查[飞书](LARK.md)的应用配置与长连接。在每个已接入平台私聊发送 `/help` 和「你好」，再用 `/memory status` 查看记忆状态。
 
 ## 放弃换机
 
-先停止目标实例，确认目标机不会再启动该机器人。回到源机双击 **Install-Fat-Fish-Assistant.cmd**，在「撤销暂停」提示处输入 `YES`。恢复后检查私聊收发。
+先停止目标实例，确认目标机不会再启动该机器人。回到源机双击 **Windows/Install-Fat-Fish-Assistant.cmd**，在「撤销暂停」提示处输入 `YES`。恢复后检查私聊收发。
 
 ## 迁移范围
 

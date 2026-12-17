@@ -15,7 +15,7 @@ python -B ffa.py --root "C:\FFA" snowluma webui
 python -B ffa.py --root "C:\FFA" snowluma guide
 ```
 
-若使用已配置的 DeepSeek Harness，可在「聊天」点击「打开 SnowLuma 设置」。这会启动已登记的服务并尝试用已保存的密码登录本机控制台。[桌面设置](OPERATIONS.md#deepseek-harness-桌面管理)
+若使用已配置的 DeepSeek Harness，可在「设置 → 肥鱼助手 → 服务控制」点击「打开 SnowLuma 设置」。这会启动已登记的服务并尝试用已保存的密码登录本机控制台。[桌面设置](OPERATIONS.md#deepseek-harness-桌面管理)
 
 使用 `python -B ffa.py --root "<肥鱼助手安装目录>" snowluma <操作>` 运行下表命令。肥鱼助手安装请使用[快速开始](QUICK_START.md)中的双击入口。
 
@@ -33,7 +33,7 @@ python -B ffa.py --root "C:\FFA" snowluma guide
 
 默认 WebUI 端口为 5099。若端口已占用，可在 `launch` 指定 `--webui-port`，后续查询复用该 Launcher 端口。独立手动启动的既有安装可用同一选项指定端口。只有经过 ZIP 校验并留有安装记录的程序由肥鱼助手打开 Launcher，现有独立目录可由用户双击官方入口。
 
-从 DeepSeek Harness 的「聊天」启动已登记的 SnowLuma 时，如果 Windows 在重启后保留了原管理端口，肥鱼助手会改用空闲的本机端口。继续通过「打开 SnowLuma 设置」即可访问，无需手动输入新地址。SnowLuma 管理页启动后，QQ 登录和账号加载仍在官方界面完成。
+从 DeepSeek Harness 的「设置 → 肥鱼助手 → 服务控制」启动已登记的 SnowLuma 时，如果 Windows 在重启后保留了原管理端口，肥鱼助手会改用空闲的本机端口。继续通过「打开 SnowLuma 设置」即可访问，无需手动输入新地址。SnowLuma 管理页启动后，QQ 登录和账号加载仍在官方界面完成。
 
 ## 登录和设置
 
