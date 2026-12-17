@@ -2,10 +2,9 @@
 
 import asyncio
 import json
-import sqlite3
-import time
 
 from fat_fish.memory.evidence import Evidence
+from fat_fish.memory.snapshots import read_snapshot
 
 
 class ContentCards:
@@ -55,15 +54,7 @@ class ContentCards:
                        (card["summary"], policy["revision"], row["operation"]))
 
     def _public_card_snapshot(self, query, parameters):
-        for delay in (.05, .10, None):
-            try:
-                with self._connect() as db:
-                    return db.execute(query, parameters).fetchall()
-            except sqlite3.OperationalError as error:
-                code = getattr(error, "sqlite_errorcode", 0)
-                if delay is None or (code & 0xff) not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
-                    raise
-                time.sleep(delay)
+        return read_snapshot(self._connect, query, parameters)
 
     async def recommendable_cards(self, scope, topics, *, excluded_targets=(), required_card=None):
         """Rank existing public cards locally without exporting recommendation interests."""

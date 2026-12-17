@@ -18,6 +18,7 @@ from datetime import date, datetime, timezone
 
 from fat_fish.memory.backend import MemoryBackend
 from fat_fish.memory.content_cards import ContentCards
+from fat_fish.memory.snapshots import read_snapshot
 from fat_fish.memory.evidence import Evidence
 
 log = logging.getLogger(__name__)
@@ -423,8 +424,8 @@ class MemoryRuntime:
                           (scope, memory, principal)).fetchone() is not None
 
     def _policy(self, scope):
-        with self._db() as db:
-            return db.execute("SELECT * FROM policy WHERE scope=?", (scope,)).fetchone()
+        rows = read_snapshot(self._db, "SELECT * FROM policy WHERE scope=?", (scope,))
+        return rows[0] if rows else None
 
     async def enabled(self, scope):
         if self.backend is None:

@@ -96,6 +96,21 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
         finally:
             await runtime.close()
 
+    async def test_policy_read_retries_transient_locks_without_assuming_access(self):
+        read = self.runtime._db
+        busy = sqlite3.OperationalError("busy")
+        busy.sqlite_errorcode = sqlite3.SQLITE_BUSY_RECOVERY
+        with patch.object(self.runtime, "_db", side_effect=[busy, read()]):
+            self.assertTrue(await self.runtime.enabled(self.scope))
+        with patch.object(self.runtime, "_db", side_effect=busy) as blocked:
+            with self.assertRaises(sqlite3.OperationalError):
+                await self.runtime.enabled(self.scope)
+            self.assertEqual(blocked.call_count, 3)
+        with patch.object(self.runtime, "_db", side_effect=sqlite3.OperationalError("schema")) as broken:
+            with self.assertRaises(sqlite3.OperationalError):
+                await self.runtime.enabled(self.scope)
+            broken.assert_called_once()
+
     async def test_public_card_snapshot_retries_only_sqlite_locks(self):
         from contextlib import contextmanager
 
