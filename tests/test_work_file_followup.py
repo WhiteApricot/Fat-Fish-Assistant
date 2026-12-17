@@ -51,7 +51,9 @@ class FileFollowup(unittest.IsolatedAsyncioTestCase):
             self.message.reply_to = parent
             await self.follow()
             self.assertTrue(self.state["_ffa_material"])
-            await upload_attachments(self.event, self.gateway.context, lambda: True)
+            paths = NS(get_astrbot_temp_path=lambda: str(self.path.parent))
+            with patch.dict("sys.modules", {"astrbot.core.utils.astrbot_path": paths}):
+                await upload_attachments(self.event, self.gateway.context, lambda: True)
             doc, = self.state["_ffa_document_texts"]
             self.assertEqual(doc["text"], self.path.read_text(encoding="utf8"))
             self.assertIn("3 行", doc["读取范围"])

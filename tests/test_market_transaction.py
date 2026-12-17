@@ -157,7 +157,7 @@ def render(uid):
         self.assertEqual(review.reviews(self.root)[0]["tool_scope"], "off")
 
     async def test_initial_live_catalog_is_bound_once_and_only_to_verified_tools(self):
-        from astrbot.core.star.star_handler import star_map
+        star_map = {}
         from fat_fish_management import plugin_review as review
         from fat_fish_management.plugin_resume import _publish_tools
 
@@ -172,7 +172,8 @@ def render(uid):
         tools = [tool("forecast", module), tool("foreign", "data.plugins.other.main"),
                  tool("ffa_internal", module)]
         self.manager.context.get_llm_tool_manager = lambda: SimpleNamespace(func_list=tools)
-        with patch.dict(star_map, {module: SimpleNamespace(name="demo", activated=True)}):
+        star_map[module] = SimpleNamespace(name="demo", activated=True)
+        with patch.dict("sys.modules", {"astrbot.core.star.star_handler": SimpleNamespace(star_map=star_map)}):
             await self.install()
         item, = review.reviews(self.root)
         self.assertEqual(item["tool_scope"], "global")

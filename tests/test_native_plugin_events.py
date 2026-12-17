@@ -268,7 +268,9 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
             self.fail("revoked plugin continued")
 
         wrapped = call_scoped(self.event, "example", handler())
-        self.assertEqual(await anext(wrapped), "first")
+        entities = SimpleNamespace(ProviderRequest=type("ProviderRequest", (), {}))
+        with patch.dict("sys.modules", {"astrbot.core.provider.entities": entities}):
+            self.assertEqual(await anext(wrapped), "first")
         self.data["_ffa_platform_authorize"] = lambda: False
         with self.assertRaises(StopAsyncIteration):
             await anext(wrapped)
