@@ -27,6 +27,20 @@ class DesktopReview(unittest.TestCase):
                                       "adapter_plan": {"decision": "adapt", "patches": ["command_alias"]}})
         return row
 
+    def test_installed_without_approval_reanalyzes_current_request_only(self):
+        row = self.request()
+        market.save(self.root, {"demo": row})
+        self.assertTrue(review.reviews(self.root)[0]["can_analyze"])
+        decision = dict(decision="manual", summary="插件会定时检查新消息",
+                        approval="批准后会安装插件并开始检查", suggestion="不需要通知时可以停用本插件")
+        with patch.object(review, "analyze_decision", new=AsyncMock(return_value=decision)):
+            review.action(self.root, "plugin-analyze", "demo", row["sha256"])
+        item, = review.reviews(self.root)
+        self.assertEqual(item["status"], "pending")
+        self.assertEqual(item["approval_summary"], decision["approval"])
+        with self.assertRaises(ValueError):
+            market.plugin_overlay.require_review(self.root, row)
+
     def test_analysis_is_advisory_and_redacted(self):
         row = self.request()
         worker = AsyncMock()
@@ -218,6 +232,10 @@ class DesktopReview(unittest.TestCase):
         self.assertEqual(item["status"], "pending")
         self.assertFalse(item["can_approve"])
         self.assertFalse(item["can_analyze"])
+        with patch.object(review, "analyze_decision") as analyze:
+            with self.assertRaises(ValueError):
+                review.action(self.root, "plugin-analyze", "demo", row["sha256"])
+            analyze.assert_not_called()
         self.assertTrue(item["can_revoke"])
         review.remember(self.root, row)
         item, = review.reviews(self.root)

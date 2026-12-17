@@ -268,6 +268,14 @@ def _enrich(instance, records, items, pending):
             continue
 
 
+def _has_review(instance, row):
+    try:
+        overlay.require_review(instance, row)
+    except (OSError, ValueError, RecursionError):
+        return False
+    return True
+
+
 def reviews(instance):
     from fat_fish.permissions.plugin_tools import read_catalog, tool_list, tool_scope
 
@@ -308,13 +316,12 @@ def reviews(instance):
             continue
     for name, row in records.items():
         proposal = overlay.draft(instance, row)
-        try:
-            overlay.require_review(instance, row)
-        except (OSError, ValueError, RecursionError):
+        if not _has_review(instance, row):
             data = analyses.get(name, {})
             fresh = data.get("proposal") == proposal and verified_plan(data)
             note = (data["analysis"] if fresh else "插件文件仍在，但当前版本缺少有效批准。请从市场重新发起安装并复核。")
-            item = _record(proposal, "pending", note, data.get("suggestion") if fresh else "")
+            item = _record(proposal, "pending", note, data.get("suggestion") if fresh else "",
+                           data.get("guidance") if fresh else None)
             pending_rows.setdefault((name, proposal["sha256"]), _as_row(proposal))
             item.update(can_analyze=fresh, can_approve=fresh, can_revoke=True)
             if not fresh:
@@ -568,10 +575,8 @@ def action(instance, command, name, digest, alias_verified=False, tool_sha256=No
     if command == "plugin-analyze":
         records = inventory(instance)
         installed = records.get(name)
-        if installed and installed["sha256"] == digest:
-            # An installed package can be inspected even if it never required approval.
-            # Keep advice separate from any pending update or signed approval.
-            overlay.require_review(instance, installed)
+        same_package = installed is not None and installed["sha256"] == digest
+        if same_package and _has_review(instance, installed):
             proposal = overlay.draft(instance, installed)
             context = _matches(instance, proposal, records)
             # A matching advisory is display-only. Never replay a grant or an approval.
@@ -595,6 +600,10 @@ def action(instance, command, name, digest, alias_verified=False, tool_sha256=No
                             context=features.signature(context), result=result))
             return {"ok": True, "message": "已对照当前插件分析，未更改任何设置。"}
         original = _request(instance, name, digest)
+        # Files on disk alone do not establish approval. Match the pending plan too.
+        if same_package and (original["proposal"] != overlay.draft(instance, installed)
+                             or not verified_plan(original)):
+            raise ValueError("请从市场重新发起安装并复核")
         recommendation = asyncio.run(analyze_decision(instance, original["proposal"]))
     if command == "plugin-revoke":
         from fat_fish_management.manage import process

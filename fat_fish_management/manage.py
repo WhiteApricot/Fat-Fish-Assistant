@@ -189,7 +189,7 @@ def _activate_locked(instance,release,fail=False,crash=False, *, convert_memory=
         from fat_fish_management.plugin_review import required_reviews
         missing = required_reviews(instance, release)
         if missing:
-            raise ValueError("目标发行版本尚未复核以下市场插件，请完成复核或停机隔离后再升级。"
+            raise ValueError("以下市场插件的批准仅适用于原版本。请先停机备份并隔离这些插件，升级后从市场重新安装。"
                              + "、".join(missing))
     suffix=secrets.token_hex(6)
     stage=instance/('.plugin-stage-'+suffix)

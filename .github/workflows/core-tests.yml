@@ -55,7 +55,7 @@ jobs:
           from pathlib import Path
 
           versions = {entry["name"]: entry["version"] for entry in json.loads(Path("manifests/core.json").read_text(encoding="utf-8"))}
-          names = ("cryptography", "psutil", "tzdata", "tzlocal", "aiohttp", "pillow", "python-docx", "reportlab", "jsonschema")
+          names = ("cryptography", "psutil", "tzdata", "tzlocal", "aiohttp", "pillow", "python-docx", "reportlab", "jsonschema", "packaging", "PyYAML")
           dependencies = [f"{name}=={versions[name]}" for name in names]
           subprocess.check_call([sys.executable, "-m", "pip", "install", *dependencies])
         shell: python
