@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 
 from fat_fish_management import plugin_effects as effects
 from fat_fish_management.plugin_inventory import checksum, fingerprint, identifier
+from fat_fish_management.plugin_platform_lifecycle import PLATFORM_OPERATIONS, member_name, native_listeners_only
 
 HOST = "4.29.3"
 RISK = {"exec", "eval", "system", "Popen", "create_subprocess_shell", "run_until_complete",
@@ -566,6 +567,8 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
     declared_aliases = set()
     adapters = []
     active_platform = None
+    platform_modules = set()
+    adapter_locations = set()
     platform_classes = set()
     constructors = set()
     for file in sorted(files):
@@ -610,6 +613,9 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
                     review.append({"file": file, "line": call.lineno, "capability": "process_control"})
         interactive = market_review and file not in verified_files
         if interactive:
+            if file == "main.py":
+                from fat_fish_management.plugin_conflict_probe import chat_findings
+                review.extend(chat_findings(tree))
             direct = set(effects.host_writes(tree))
             lines = {line for line, _ in direct}
             direct.update((line, key) for line, key in effects.conditional_writes(tree) if line not in lines)
@@ -617,18 +623,14 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
                           for line, capability in sorted(direct))
         native_senders = _native_senders(tree)
         declarations = _platform_declarations(tree, file, dependency=file in verified_files)
+        if file not in verified_files:
+            platform_modules.add(file)
         switches = set(_session_switches(tree)) if any(
             isinstance(n, ast.Attribute) and n.attr == "set_provider" for n in ast.walk(tree)) else set()
         joined = set(_joined_tasks(tree)) | set(_lifecycle_tasks(tree))
         for node in ast.walk(tree):
-            if file not in verified_files:
-                member = (node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name)
-                          else node.name if isinstance(node, ast.alias) else None)
-                if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                    member = node.value
-                if member in {"platform_registry", "platform_cls_map", "platform_insts", "platform_manager",
-                              "unregister_platform_adapters_by_module", "start_server", "serve", "bind", "listen"}:
-                    active_platform = (file, node.lineno)
+            if file not in verified_files and member_name(node) in PLATFORM_OPERATIONS:
+                active_platform = (file, node.lineno)
             if isinstance(node, ast.Call):
                 symbol = ast.unparse(node.func)
                 key = symbol.split(".")[-1]
@@ -637,6 +639,7 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
                 if node in declarations:
                     adapter_name, cls_name = declarations[node]
                     platform_classes.add(cls_name)
+                    adapter_locations.add((file, cls_name))
                     adapters.append(adapter_name)
                     review.append({"file": file, "line": node.lineno, "capability": "platform_adapter"})
                     continue
@@ -776,6 +779,9 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
         if other.casefold() == name.casefold() or routes.intersection(row["routes"]):
             raise ValueError(f"与 {other} 的标识或路由冲突，请保留一个版本")
         occupied.update(_roots(other, row, reserved))
+    if market_review and active_platform and adapters:
+        if native_listeners_only(directory, platform_modules, adapter_locations):
+            active_platform = None
     if constructors.intersection(platform_classes) or (active_platform and adapters):
         if not market_review:
             if constructors.intersection(platform_classes):

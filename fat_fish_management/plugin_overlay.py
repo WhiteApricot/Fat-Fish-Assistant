@@ -73,10 +73,10 @@ class PendingReview(ValueError):
 
     def __init__(self, row):
         from fat_fish_management.plugin_review import SERVICE_NOTICE
-        from fat_fish_management.plugin_effects import effects, HIGH_RISK, MESSAGES, OVERRIDE
+        from fat_fish_management.plugin_effects import effects, HIGH_RISK, MESSAGES, OVERRIDE, verified_conflicts
         risks = effects(row) & OVERRIDE.keys()
-        if risks & HIGH_RISK.keys():
-            reason = "已拒绝自动安装。" + "".join(HIGH_RISK[k] for k in sorted(risks & HIGH_RISK.keys()))
+        if verified := verified_conflicts(row):
+            reason = "已拒绝自动安装。" + "".join(HIGH_RISK[k] for k in sorted(verified))
             reason += "建议不要安装。如仍要安装，请自行承担后果。"
         elif risks:
             reason = MESSAGES[sorted(risks)[0]] + "请核对风险后决定是否继续。"

@@ -167,7 +167,7 @@ def _record(p, status, analysis="", suggestion="", guidance=None):
                 **(_guidance(guidance or {}) if status == "pending" else {}),
                 review_level=review_level(p),
                 risk_notes=[effects.MESSAGES[k] for k in sorted(effects.effects(p))],
-                high_risk=bool(checks.keys() & effects.HIGH_RISK.keys()),
+                high_risk=bool(effects.verified_conflicts(p)),
                 risk_override=bool(effects.effects(p) & effects.OVERRIDE.keys()),
                 capabilities=sorted(checks), suggestion=suggestion if _valid_text(suggestion) else "",
                 analysis=analysis, permissions=["分析不会修改权限。新装插件的已核验工具默认向已获准的会话开放，管理员和主动外发权限保持不变。"],
@@ -432,10 +432,13 @@ async def analyze_decision(instance, p, *, installed=False, context=None, packag
     }
     facts = {"代码中出现的能力": {key: meanings.get(key, CHECKS.get(key, "未知")) for key in sorted(capabilities)},
              "命令冲突数": len(p["aliases"])}
+    verified = effects.verified_conflicts(p)
     guided = not installed and review_level(p) == "confirm"
     if guided:
-        if capabilities & effects.HIGH_RISK.keys():
+        if verified:
             facts["安装决定"] = "默认拒绝安装，建议不要安装。用户仍可明确接受后果，继续尝试。"
+        else:
+            facts["安装决定"] = "需要确认，未验证严重冲突。不能仅凭调用名称断言已有功能会失效或建议拒装。"
         facts["批准的实际操作"] = "尝试自动安装这一版本。只执行列出的已验证调整，没有列出的修复不会执行。"
         if not p.get("adjustment") and not p["aliases"]:
             facts["本次调整"] = "原样安装，未加入隔离或冲突修复。"
@@ -491,7 +494,7 @@ async def analyze_decision(instance, p, *, installed=False, context=None, packag
     if guided:
         recommendation = (
             "suggestion 只写安装前如何避免损失，优先保留当前状态。禁止建议安装、触发、试运行、关闭或操作任何程序。"
-            if capabilities & effects.HIGH_RISK.keys() else
+            if verified else
             "suggestion 只写一项安装后可以进行的简单验证，说明做什么、正常时应看到什么、异常时怎么处理。"
         )
         prompt = (
@@ -512,10 +515,8 @@ async def analyze_decision(instance, p, *, installed=False, context=None, packag
     result = _parse_decision(await worker._complete(scope, prompt, current))
     if not await current():
         raise ValueError("审核内容已变化，请重新检查")
-    if capabilities & effects.HIGH_RISK.keys():
-        result["decision"] = "deny"
     if needs_consent(p):
-        return {**result, "decision": "manual" if result["decision"] == "allow" else result["decision"]}
+        return {**result, "decision": "deny" if verified else "manual"}
     if (p["aliases"] and not numbered(p)) or (not capabilities and not context) or "other" in capabilities:
         reason = ("有指令重名，请先核对原来的指令和新名称。" if p["aliases"]
                   else "现有检查信息不足，请先核对插件会执行的操作。")

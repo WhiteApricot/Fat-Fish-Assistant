@@ -9,6 +9,17 @@ from fat_fish_management.plugin_compatibility import inspect_package
 from fat_fish_management.plugin_inventory import inventory
 
 
+TAKEOVER = """from astrbot.api.event import filter
+from astrbot.api.star import Star
+
+class Replacement(Star):
+    @filter.event_message_type(filter.EventMessageType.ALL)
+    async def handle(self, event):
+        event.should_call_llm(True)
+        await self.provider.text_chat()
+"""
+
+
 class HostEffects(IsolatedAsyncioTestCase):
     def setUp(self):
         self.f = f = fixtures.Market()
@@ -100,15 +111,66 @@ async def hook(self, event, request):
                 self.assertEqual({i["capability"] for i in row["review"]}, expected)
                 self.assertEqual(review.needs_consent(row), bool(expected))
 
-    async def test_l4_deny_stays_pending_until_explicit_consent_for_exact_package(self):
-        self.advice.return_value = {"decision": "deny", "summary": "可能结束运行中的程序，建议不要安装。"}
+    async def test_unverified_capability_or_model_denial_never_proves_l4(self):
         self.f.code.write_text("subprocess.run(['taskkill', target])")
+        self.advice.return_value = {"decision": "deny", "summary": "未确认目标"}
+        with self.assertRaises(plugin_overlay.PendingReview):
+            await self.f.install()
+        item, = review.reviews(self.f.root)
+        self.assertEqual(item["review_level"], "confirm")
+        self.assertFalse(item["high_risk"])
+
+    async def test_incomplete_or_irrelevant_takeover_evidence(self):
+        from fat_fish_management import plugin_conflict_probe as probe
+        self.f.manager.config = {"provider_settings": {"enable": True}}
+        for source in (
+            TAKEOVER.replace("event.should", "if event.flag: event.should"),
+            TAKEOVER.replace("event.should", "return\n        event.should"),
+            TAKEOVER.replace("await self.provider.text_chat()", "event.should_call_llm(False)"),
+            TAKEOVER.replace("await self.provider.text_chat()", "pass\n    async def other(self): await self.provider.text_chat()"),
+            TAKEOVER.replace("await self.provider.text_chat()", "yield event.request_llm(prompt='test')"),
+            TAKEOVER.replace("filter.EventMessageType.ALL", "filter.EventMessageType.GROUP_MESSAGE"),
+            TAKEOVER.replace("@filter.event_message_type", "@filter.command('demo')\n    @filter.event_message_type"),
+        ):
+            with self.subTest(source=source), patch.object(probe, "_compare") as compare:
+                self.f.code.write_text(source)
+                row = inspect_package(self.f.package, market_review=True)
+                await probe.verify(self.f.manager, row)
+                compare.assert_not_called()
+                self.assertFalse(review.effects.verified_conflicts(row))
+        self.f.code.write_text(TAKEOVER)
+        row = inspect_package(self.f.package, market_review=True)
+        for result in (RuntimeError("no host"), (0, 0), (1, 1)):
+            with patch.object(probe, "_compare", AsyncMock(side_effect=[result])):
+                await probe.verify(self.f.manager, row)
+                self.assertFalse(review.effects.verified_conflicts(row))
+                self.assertTrue(review.needs_consent(row))
+        with patch.object(probe, "_compare") as compare:
+            await probe.verify(self.f.manager, dict(row, adjustment="managed_service"))
+            compare.assert_not_called()
+        self.f.manager.config["provider_settings"]["enable"] = False
+        with patch.object(probe, "_compare") as compare:
+            await probe.verify(self.f.manager, row)
+            compare.assert_not_called()
+
+    async def test_pinned_native_chat_gate_when_available(self):
+        from importlib.util import find_spec
+        if not find_spec("astrbot"):
+            self.skipTest("requires pinned AstrBot")
+        from fat_fish_management.plugin_conflict_probe import _compare
+        self.assertEqual(await _compare(), (1, 0))
+
+    async def test_l4_deny_stays_pending_until_explicit_consent_for_exact_package(self):
+        from fat_fish_management import plugin_conflict_probe
+        self.f.manager.config = {"provider_settings": {"enable": True}}
+        self.enterContext(patch.object(plugin_conflict_probe, "_compare", AsyncMock(return_value=(1, 0))))
+        self.f.code.write_text(TAKEOVER)
         with self.assertRaisesRegex(plugin_overlay.PendingReview, "建议不要安装"):
             await self.f.install()
         item, = review.reviews(self.f.root)
         self.assertTrue(item["risk_override"])
         self.assertTrue(item["high_risk"])
-        self.assertEqual(item["capabilities"], ["process_control"])
+        self.assertEqual(item["capabilities"], ["verified_chat_loss"])
         args = (self.f.root, "plugin-approve", "demo", item["sha256"])
         with self.assertRaisesRegex(ValueError, "风险"):
             review.action(*args)
@@ -117,7 +179,7 @@ async def hook(self, event, request):
             self.assertTrue(review.action(*args, accept_risk=True)["message"])
         await self.f.install()
         self.assertEqual(inventory(self.f.root)["demo"]["sha256"], item["sha256"])
-        self.f.code.write_text("subprocess.run(['taskkill', other])")
+        self.f.code.write_text(TAKEOVER + "\n# new version")
         with self.assertRaises(plugin_overlay.PendingReview):
             await self.f.install()
         with self.assertRaises(ValueError):

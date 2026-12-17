@@ -116,6 +116,8 @@ async def review_install(instance, manager, row, package, source, expected, *,
     if record["proposal"] != proposal:
         raise ValueError("审核内容已变化")
     label = "自动审核通过" if allowed else "需要确认"
+    if plugin_effects.verified_conflicts(proposal):
+        label = "已验证原有功能会受影响，默认拒绝自动安装"
     atomic_json(review._path(instance, row["name"]), {
         **record, "numbered": numbered, **({"adapter_plan": plan} if plan else {}),
         "analysis": f"{label}。{result['summary']}" + (plan["summary"] if plan else ""),

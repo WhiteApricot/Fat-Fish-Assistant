@@ -346,7 +346,7 @@ def render(uid):
         self.assertEqual(market.inventory(self.root), {})
 
 
-    async def test_dashboard_reports_high_risk_without_disclosing_source(self):
+    async def test_dashboard_reports_unverified_process_risk_without_disclosing_source(self):
         import sys
         from unittest.mock import AsyncMock
         from fat_fish_management.plugin_review import reviews
@@ -367,12 +367,13 @@ def render(uid):
                 await install(self.manager, self.package, ignore_version_check=True)
             notice = error.exception.public_message
             self.assertIn("结束系统进程", notice)
-            self.assertIn("建议不要安装", notice)
+            self.assertNotIn("建议不要安装", notice)
             self.assertIn("市场插件审核", notice)
             self.assertNotIn("secret_token", notice)
             self.assertNotIn(str(self.root), notice)
             high, = reviews(self.root)
             self.assertTrue(high["risk_override"])
+            self.assertFalse(high["high_risk"])
             self.assertEqual(high["status"], "pending")
             source.write_text("asyncio.create_task(job())")
             with self.assertRaises(PluginServiceError) as error:

@@ -24,13 +24,17 @@ ADVISORY = {
     "request_filter": "插件会在部分请求中替换工具、提示词或上下文。请检查原有人格、指令和连续对话。",
     "method_wrapper": "插件会替换现有对象的方法。如果这个对象由其他功能共用，调用方式也可能改变。",
 }
+# Capability names alone never establish a verified failure.
 HIGH_RISK = {
-    "process_control": "插件含结束系统进程的操作，可能关闭正在使用的程序，未保存的内容可能丢失。",
-    "dashboard_write": "插件可能修改肥鱼助手的设置页面，导致页面打不开，或下次启动时文件校验失败。",
-    "platform_control": "插件可能自行启动或改变聊天连接，导致机器人断线或重复收发消息。",
+    "verified_chat_loss": "同一条模拟私聊原本会触发一次默认回答。复现插件的接管操作后，默认回答不再触发，聊天将由插件自己处理。"
+                          "仅改指令名或保存位置无法保留原聊天流程，强行恢复还可能重复回答。",
 }
 OVERRIDE = {
     **HIGH_RISK,
+    "chat_override": "插件可能接管聊天，尚未证实肥鱼助手原有的回答会失效。",
+    "process_control": "插件含结束系统进程的操作，可能关闭正在使用的程序，未保存的内容可能丢失。",
+    "dashboard_write": "插件可能修改肥鱼助手的设置页面，导致页面打不开，或下次启动时文件校验失败。",
+    "platform_control": "插件可能启动或改变聊天连接，尚未证实会影响已有连接。",
     "stop_all": "插件会直接停止整类消息的后续处理，肥鱼助手可能收不到提问或指令。",
     "clear_tools": "插件会清空模型可用的工具，原有的自然语言指令和其他插件工具可能失效。",
     "clear_context": "插件会清空对话历史，追问时肥鱼助手可能不记得上文。",
@@ -57,6 +61,14 @@ SEND = {"send_group_msg", "send_private_msg", "send_group_forward_msg", "send_pr
 
 def effects(proposal):
     return {r["capability"] for r in proposal.get("review", ())} & MESSAGES.keys()
+
+
+def verified_conflicts(proposal):
+    """Only normalized findings from the current package replay can justify L4."""
+    return {r["capability"] for r in proposal.get("review", ())
+            if r["capability"] in HIGH_RISK and r.get("file") == "main.py"
+            and r.get("probe") == "default_chat" and r.get("evidence") == {
+                "version": 1, "before": 1, "after": 0, "incompatible": "global_suppression"}}
 
 
 def _name(expr):

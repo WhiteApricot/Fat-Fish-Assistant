@@ -38,6 +38,47 @@ class PlatformDeclaration(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "重名"):
                     self.inspect(SAMPLE + code, market_review=True, platform_names={"demo"})
 
+    def test_listener_owned_by_native_run(self):
+        source = SAMPLE + "    async def run(self):\n        await ws.serve(handler)\n"
+        row = self.inspect(source, market_review=True)
+        self.assertEqual(row["review"][0]["capability"], "platform_adapter")
+        with self.assertRaises(ValueError):
+            self.inspect(source)
+        for other in ("plugin.run()", "Demo()", "ws.serve(other)", "platform_registry.clear()",
+                      "    async def initialize(self):\n        self.listen()"):
+            with self.subTest(other=other):
+                row = self.inspect(source + other, market_review=True)
+                self.assertEqual(row["review"][0]["capability"], "platform_control")
+
+    def test_listener_in_owned_helper_and_standalone_cli(self):
+        source = "from .transport import Listener\n" + SAMPLE + """
+    async def run(self):
+        self.worker = Listener(self.config)
+        await self.worker.open()
+"""
+        helper = """
+class Listener:
+    async def open(self):
+        await ws.serve(handler)
+
+async def main():
+    worker = Listener(config)
+    await worker.open()
+
+if __name__ == "__main__":
+    asyncio.run(main())
+"""
+        path = self.root / "transport.py"
+        path.write_text(helper)
+        self.assertEqual(self.inspect(source, market_review=True)["review"][0]["capability"],
+                         "platform_adapter")
+        for other in ("main()", "Listener(config)", "worker.open()", "service.bind(address)",
+                      "from .transport import Listener as Alternate\nAlternate(config)"):
+            with self.subTest(other=other):
+                path.write_text(helper + other)
+                self.assertEqual(self.inspect(source, market_review=True)["review"][0]["capability"],
+                                 "platform_control")
+
     def test_core_alias(self):
         row = self.inspect(SAMPLE.replace("from astrbot.api.platform import register_platform_adapter, Platform",
             "from astrbot.core.platform.register import register_platform_adapter as register\n"

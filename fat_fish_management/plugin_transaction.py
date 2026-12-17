@@ -313,6 +313,8 @@ async def transaction(manager, *, staged=None, source="", expected=None, remove=
             if candidate.get("pending_patterns"):
                 from fat_fish_management import plugin_source_adapter
                 await plugin_source_adapter.prepare(instance, directory, candidate, records.get(name))
+            from fat_fish_management.plugin_conflict_probe import verify
+            await verify(manager, candidate)
             plugin_resume.validate_resume(instance, candidate)
             help_notes = await asyncio.to_thread(alias_help_warnings, directory, candidate)
             await review_install(instance, manager, candidate, Path(staged), source, expected,
