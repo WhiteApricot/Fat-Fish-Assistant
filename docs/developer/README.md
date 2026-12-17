@@ -19,7 +19,7 @@
 | B 站评论、投稿和回执 | [互动流程](BILIBILI_INTERACTION.md) · [外部平台](MODULES.md#外部平台与受控执行) | `test_bili_comment_publication.py`、`test_pending_publication_intent.py`、`test_external_bili_receipts.py` |
 | 电脑任务、文件和引擎会话 | [Work 全流程](WORKER_PROTOCOL.md) · [Windows 执行端](MODULES.md#windows-任务执行) | `test_work_session_router.py`、`test_work_delivery_recovery.py` 和 [Worker 测试](../../worker/windows-worker/tests/) |
 | 桌面设置、启动、升级与恢复 | [管理运行时](MANAGEMENT_RUNTIME.md) · [桌面入口](MODULES.md#桌面入口) · [Linux](LINUX.md) | `test_management.py`、`test_work_desktop_settings.py`、`test_dsh_windows.py`、`test_linux_deployment.py` |
-| 插件、工具和新增功能 | [插件生命周期](PLUGINS.md) · [扩展步骤](EXTENDING_FFA.md) · [依赖版本](../DEPENDENCIES.md) | 按入口选上面的测试，并给新功能补一条成功和一条拒绝用例 |
+| 插件、工具和新增功能 | [插件生命周期](PLUGINS.md) · [市场事务与兼容审核](MARKET.md) · [源码入口](MODULES.md#市场插件与原生接口) · [扩展步骤](EXTENDING_FFA.md) · [依赖版本](../DEPENDENCIES.md) | 按入口选上面的测试，并给新功能补一条成功和一条拒绝用例 |
 
 ## 提交前
 

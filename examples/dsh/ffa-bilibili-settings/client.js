@@ -442,6 +442,7 @@ window.__ModuleLoader__.load({
           setSaving({item,scope});
           if (scope!=="off"&&item.tool_sha256) values.push(item.tool_sha256);
         }
+        if (action==="plugin-reject"&&!canReject(item)) return;
         if (action==="plugin-approve"&&(!canApprove(item)||item.source_id)) return;
         const sourceAction=["plugin-adapt","plugin-draft-allow","plugin-draft-deny"].includes(action);
         if (sourceAction) {
@@ -493,6 +494,9 @@ window.__ModuleLoader__.load({
         if (item.requires_alias_verification&&changes.length!==item.adaptations.length) return null;
         const pairs=changes.map(line=>line.split(" → "));
         return pairs.length&&pairs.every(pair=>pair.length===2&&pair.every(name=>name&&!/[\s/]/.test(name)))?pairs:null;
+      }
+      function canReject(item) {
+        return item?.status==="pending"&&item.high_risk===true&&!item.can_revoke;
       }
       function canApprove(item) {
         return item.status==="pending"&&item.can_approve&&(!item.review_level||item.review_level==="confirm");
@@ -707,6 +711,8 @@ window.__ModuleLoader__.load({
             toolPanel(item,allow),
             status==="installed"&&can_revoke?h("p",{className:"fb-note"},
               "先在上方关闭核心。撤销会隔离已安装的插件并保留插件数据，完成后可重新启动核心。"):null,
+            canReject(item)?h("p",{className:"fb-note"},
+              "拒绝后将清除本次申请和暂存的安装包，不会卸载已安装的插件。以后仍可从市场重新申请。"):null,
             aliases&&pairs&&can_approve?h("label",{className:"fb-review-check"},
               h("input",{type:"checkbox",disabled:!allow,checked:!!verified[plugin+sha256],
                 onChange:e=>setVerified({...verified,[plugin+sha256]:e.target.checked})}),
@@ -714,7 +720,9 @@ window.__ModuleLoader__.load({
             h("div",{className:"fb-actions"},
               item.can_analyze?h("button",{type:"button",className:"fb-btn",disabled:!allow,
                 onClick:()=>run("plugin-analyze",item)},"用 DeepSeek Harness 分析"):null,
-              can_approve?h("button",{type:"button",className:"fb-btn fb-primary",
+              canReject(item)?h("button",{type:"button",className:"fb-btn fb-primary",disabled:!allow,
+                onClick:()=>run("plugin-reject",item)},"拒绝并清除申请"):null,
+              can_approve?h("button",{type:"button",className:canReject(item)?"fb-btn":"fb-btn fb-primary",
                 disabled:!allow||!pairs||(aliases&&!verified[plugin+sha256]),onClick:()=>run(item.draft_only?"plugin-draft-allow":item.source_id?"plugin-adapt":"plugin-approve",item)},
                 item.draft_only?"继续生成旧版申请的草稿":item.source_id?"批准适配并安装":item.risk_override?"我已了解风险，仍要安装":"批准此插件包"):null,
               can_revoke?h("button",{type:"button",className:"fb-btn",disabled:!allow,

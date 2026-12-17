@@ -170,13 +170,14 @@ for (const [index, folder] of reviewSources.entries()) {
     assert.deepEqual(calls[0].argv,["-X","utf8","controls","plugin-reviews"]);
     for (const [action,values] of [
       ["plugin-reviews",["extra"]],["plugin-approve",["--instance",digest]],
+      ["plugin-reject",[item.plugin,digest,"accept-risk"]],["plugin-reject",[item.plugin,"invalid"]],
       ["plugin-revoke",[item.plugin,digest,"alias-verified"]],["plugin-approve",[item.plugin,"wrong"]],
       ["plugin-analyze",["../folder",digest]],["plugin-install",[item.plugin,digest]],
       ["plugin-dialog-on",[item.plugin,digest,"extra"]],["plugin-dialog-off",[item.plugin]],
     ]) assert.equal((await call(action,values)).code,400);
     assert.equal(calls.length,1);
     output={ok:true,message:"已完成"};
-    for (const action of ["plugin-analyze","plugin-approve","plugin-revoke","plugin-dialog-on","plugin-dialog-off","plugin-tools-on","plugin-tools-global","plugin-tools-off"]) {
+    for (const action of ["plugin-analyze","plugin-approve","plugin-reject","plugin-revoke","plugin-dialog-on","plugin-dialog-off","plugin-tools-on","plugin-tools-global","plugin-tools-off"]) {
       const response=await call(action,[item.plugin,digest]);
       assert.equal(response.message,"已完成");
       assert.deepEqual(calls.at(-1).argv.slice(3),[action,"--plugin",item.plugin,"--sha256",digest]);
@@ -324,9 +325,29 @@ for (const [index, folder] of reviewSources.entries()) {
     await refresh();
     assert.match(mainCopy(),/哪些功能可能受影响.*群聊提醒可能收不到.*批准后会发生什么.*启用新的群聊提醒.*暂不批准.*不会安装.*不会自动执行.*先限定测试群/);
     assert.doesNotMatch(mainCopy(),/共享模块|无需更改插件|请确认是否接受上述调整/);
-    row={...row,high_risk:true};
+    assert.equal(draw().button("拒绝并清除申请"),undefined);
+    row={...row,high_risk:true,can_revoke:true};
+    await refresh();
+    assert.equal(draw().button("拒绝并清除申请"),undefined);
+    row={...row,can_revoke:false};
     await refresh();
     assert.match(mainCopy(),/已拒绝自动安装.*自行承担/);
+    assert.match(copy(),/不会卸载已安装的插件/);
+    denied="plugin-reject";
+    await draw().button("拒绝并清除申请").onClick();
+    assert.deepEqual(calls.at(-2),{section:"host",action:"plugin-reject",values:[item.plugin,digest]});
+    assert.equal(calls.at(-1).action,"plugin-reviews");
+    assert.match(copy(),/包已变化.*已重新读取当前状态/);
+    assert.equal(draw().button("拒绝并清除申请").disabled,false);
+    denied=false;
+    const highRisk=row;
+    row={...older,high_risk:true};
+    await draw().button("拒绝并清除申请").onClick();
+    assert.equal(calls.at(-1).action,"plugin-reviews");
+    assert.equal(draw().button("拒绝并清除申请"),undefined);
+    assert.match(copy(),/旧包分析/);
+    row=highRisk;
+    await refresh();
     denied="plugin-approve";
     await draw().button("我已了解风险，仍要安装").onClick();
     assert.deepEqual(calls.at(-2),{section:"host",action:"plugin-approve",values:[item.plugin,digest,"accept-risk"]});

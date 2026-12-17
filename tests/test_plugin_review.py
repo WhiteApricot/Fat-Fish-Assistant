@@ -27,6 +27,12 @@ class DesktopReview(unittest.TestCase):
                                       "adapter_plan": {"decision": "adapt", "patches": ["command_alias"]}})
         return row
 
+    def test_reject_cannot_remove_an_ordinary_request(self):
+        row = self.request()
+        with self.assertRaises(ValueError):
+            review.action(self.root, "plugin-reject", "demo", row["sha256"])
+        self.assertTrue(review._path(self.root, "demo").is_file())
+
     def test_installed_without_approval_reanalyzes_current_request_only(self):
         row = self.request()
         market.save(self.root, {"demo": row})

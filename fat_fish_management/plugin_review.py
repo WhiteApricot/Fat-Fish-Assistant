@@ -535,7 +535,7 @@ def action(instance, command, name, digest, alias_verified=False, tool_sha256=No
     if command not in {"plugin-dialog-on", "plugin-dialog-off", "plugin-draft-allow", "plugin-draft-deny", "plugin-feedback-source",
                        "plugin-feedback-apply", "plugin-feedback-dismiss", "plugin-adapt",
                        "plugin-tools-on", "plugin-tools-global", "plugin-tools-off",
-                       "plugin-analyze", "plugin-revoke", "plugin-approve"}:
+                       "plugin-analyze", "plugin-reject", "plugin-revoke", "plugin-approve"}:
         raise ValueError("操作无效")
     identifier(name)
     if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
@@ -625,6 +625,17 @@ def action(instance, command, name, digest, alias_verified=False, tool_sha256=No
     with exclusive(instance, ".plugin-lock"):
         data = _request(instance, name, digest)
         p = data["proposal"]
+        if command == "plugin-reject":
+            from fat_fish_management.plugin_resume import discard_staged
+
+            installed = inventory(instance).get(name)
+            if (not effects.verified_conflicts(p)
+                    or (installed and installed["sha256"] == digest)
+                    or _has_review(instance, _as_row(p))):
+                raise ValueError("仅能拒绝尚未批准的高风险安装申请")
+            discard_staged(instance, p)
+            _path(instance, name).unlink()
+            return {"ok": True, "message": "已拒绝安装并清除本次申请。已安装的插件和数据不受影响。"}
         if command == "plugin-analyze":
             if p != original["proposal"]:
                 raise ValueError("提案已变化")

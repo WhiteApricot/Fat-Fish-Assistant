@@ -8,7 +8,7 @@
 
 [提醒](#提醒) · [模型与工具](#模型与工具) · [代理工具](#代理工具) · [后台任务](#后台任务) · [电脑任务服务端](#电脑任务服务端)
 
-[外部平台与受控执行](#外部平台与受控执行) · [管理与安装](#管理与安装) · [构建脚本](#构建脚本) · [桌面入口](#桌面入口) · [环境检查](#环境检查)
+[外部平台与受控执行](#外部平台与受控执行) · [管理与安装](#管理与安装) · [市场插件与原生接口](#市场插件与原生接口) · [构建脚本](#构建脚本) · [桌面入口](#桌面入口) · [环境检查](#环境检查)
 
 [进程与目录](#进程与目录) · [本地模型](#本地模型) · [Windows 任务执行](#windows-任务执行) · [Worker 发行脚本](#worker-发行脚本) · [DSH 桌面桥](#dsh-桌面桥)
 
@@ -555,13 +555,24 @@
 | [__init__.py](../../src/fat_fish/__init__.py) | 包入口 | — |
 | [model_config.py](../../src/fat_fish/model_config.py) | 聊天模型配置 | — |
 
+## 市场插件与原生接口
+
+[核心入口](../../plugins/fat_fish_core/main.py)统一登记下文的转发、权限、健康和提醒服务。各服务可分开维护，发布时随核心一起装配。市场包使用独立的[安装和审核流程](MARKET.md)。
+
+| 场景 | 源码入口 | 回归 |
+| --- | --- | --- |
+| 安装、升级、卸载与续装 | [事务](../../fat_fish_management/plugin_transaction.py) · [暂存与自动审核](../../fat_fish_management/plugin_autoreview.py) · [续装](../../fat_fish_management/plugin_resume.py) | [安装事务](../../tests/test_market_transaction.py) · [恢复](../../tests/test_plugin_resume.py) |
+| 兼容判定与严重冲突复现 | [包检查](../../fat_fish_management/plugin_compatibility.py) · [影响](../../fat_fish_management/plugin_effects.py) · [消息回放](../../fat_fish_management/plugin_conflict_probe.py) | [宿主影响](../../tests/test_market_host_effects.py) · [安装决策](../../tests/test_market_decision.py) |
+| 审核页操作、反馈和轻量调整 | [审核](../../fat_fish_management/plugin_review.py) · [问题反馈](../../fat_fish_management/plugin_feedback.py) · [方案选择](../../fat_fish_management/plugin_adapter_plan.py) | [审核](../../tests/test_plugin_review.py) · [桌面操作](../../tests/desktop_work.test.mjs) |
+| 命令、会话交互与工具授权 | [事件授权](../../src/fat_fish/permissions/native_plugins.py) · [工具校验](../../src/fat_fish/commands/native_tools.py) | [原生事件](../../tests/test_native_plugin_events.py) · [会话接续](../../tests/test_plugin_dialog.py) |
+
 ## 转发插件
 
 目录 `src/fat_fish/integrations/core`
 
 | 文件 | 修改什么时看这里 | 关键符号 |
 | --- | --- | --- |
-| [main.py](../../src/fat_fish/integrations/core/forwards.py) | 将合并转发交给消息收集器 | `FatFishForwards` |
+| [forwards.py](../../src/fat_fish/integrations/core/forwards.py) | 将合并转发交给消息收集器 | `FatFishForwards` |
 
 ## 权限插件
 
@@ -577,7 +588,7 @@
 
 | 文件 | 修改什么时看这里 | 关键符号 |
 | --- | --- | --- |
-| [main.py](../../src/fat_fish/integrations/core/health.py) | 提供运行状态接口 | `FatFishHealth` |
+| [health.py](../../src/fat_fish/integrations/core/health.py) | 提供运行状态接口 | `FatFishHealth` |
 
 ## 启动页面
 
@@ -593,7 +604,7 @@
 
 | 文件 | 修改什么时看这里 | 关键符号 |
 | --- | --- | --- |
-| [main.py](../../src/fat_fish/integrations/core/reminders.py) | 注册提醒和定时回调 | `FatFishReminders` |
+| [reminders.py](../../src/fat_fish/integrations/core/reminders.py) | 注册提醒和定时回调 | `FatFishReminders` |
 
 ## Linux 启动示例
 

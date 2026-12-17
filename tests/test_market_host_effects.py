@@ -160,6 +160,33 @@ async def hook(self, event, request):
         from fat_fish_management.plugin_conflict_probe import _compare
         self.assertEqual(await _compare(), (1, 0))
 
+    async def test_reject_removes_only_pending_package_and_allows_reapplication(self):
+        from fat_fish_management import plugin_conflict_probe
+        self.f.manager.config = {"provider_settings": {"enable": True}}
+        self.enterContext(patch.object(plugin_conflict_probe, "_compare", AsyncMock(return_value=(1, 0))))
+        self.f.code.write_text(TAKEOVER)
+        root = self.f.root
+        with self.assertRaises(plugin_overlay.PendingReview):
+            await self.f.install()
+        item, = review.reviews(root)
+        args = (root, "plugin-reject", "demo")
+        staged = root / "private/market-staged" / item["sha256"]
+        with self.assertRaises(ValueError):
+            review.action(*args, "0" * 64)
+        self.assertTrue(staged.exists())
+        self.assertTrue(review.action(*args, item["sha256"])["ok"])
+        self.assertFalse(staged.exists())
+        self.assertEqual(review.reviews(root), [])
+        with self.assertRaises(ValueError):
+            review.action(root, "plugin-approve", "demo", item["sha256"], accept_risk=True)
+        with self.assertRaises(plugin_overlay.PendingReview):
+            await self.f.install()
+        with patch.object(plugin_resume, "result", lambda path: path.exists()):
+            review.action(root, "plugin-approve", "demo", item["sha256"], accept_risk=True)
+        with self.assertRaises(ValueError):
+            review.action(*args, item["sha256"])
+        self.assertTrue(staged.exists())
+
     async def test_l4_deny_stays_pending_until_explicit_consent_for_exact_package(self):
         from fat_fish_management import plugin_conflict_probe
         self.f.manager.config = {"provider_settings": {"enable": True}}
@@ -185,6 +212,11 @@ async def hook(self, event, request):
         with self.assertRaises(ValueError):
             review.action(*args, accept_risk=True)
         self.assertEqual(inventory(self.f.root)["demo"]["sha256"], item["sha256"])
+
+        update, = [x for x in review.reviews(self.f.root) if x["status"] == "pending"]
+        review.action(self.f.root, "plugin-reject", "demo", update["sha256"])
+        remaining, = review.reviews(self.f.root)
+        self.assertEqual((remaining["status"], remaining["sha256"]), ("installed", item["sha256"]))
 
     async def test_link_parser_offers_proven_route_while_preserving_default(self):
         self.f.code.write_text("""

@@ -35,6 +35,15 @@ def _cache(instance, proposal):
     return package, data
 
 
+def discard_staged(instance, proposal):
+    """Remove only this pending package under the transaction lock."""
+    folder = instance / "private/market-staged" / proposal["sha256"]
+    if folder.exists() or folder.is_symlink() or folder.is_junction():
+        package, _ = _cache(instance, proposal)
+        package.parent.resolve().relative_to(instance.resolve() / "private/market-staged")
+        shutil.rmtree(package.parent)
+
+
 def enqueue(instance, proposal):
     """Called under .plugin-lock. Bind one request to this approval and this cache."""
     try:
