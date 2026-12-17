@@ -95,7 +95,11 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         from fat_fish_worker.engines import EngineResult
         with TemporaryDirectory() as folder:
             state = Path(folder)
-            cwd = state / "Computer Use"
+            # Windows can expose the temporary root under its short path.
+            # Exercise two names for the same state without needing 8.3 aliases.
+            (state / "nested").mkdir()
+            state = state / "nested" / ".."
+            cwd = state.resolve(strict=True) / "Computer Use"
             cwd.mkdir()
             engines = Engines({"dsh": {"enabled": True, "desktop": {"app_verified": True, "port": 12345}}}, state)
             context = SimpleNamespace(task_id=str(uuid4()), role="owner", live=lambda: True,

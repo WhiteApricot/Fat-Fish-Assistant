@@ -463,7 +463,7 @@
 | [client.py](../../worker/windows-worker/src/fat_fish_worker/client.py) | 连接、收发与重放 | `Client`、`unique_object`、`reject_constant` |
 | [codex.py](../../worker/windows-worker/src/fat_fish_worker/codex.py) | Codex 可执行文件、代理与运行环境 | `CodexEvents`、`run_codex`、`codex_proxy_environment` |
 | [codex_app_server.py](../../worker/windows-worker/src/fat_fish_worker/codex_app_server.py) | 处理 Codex 原生会话和异步提问 | `AppServer`、`open_server` |
-| [official_cua.py](../../worker/windows-worker/src/fat_fish_worker/official_cua.py) | 官方 DSH cua-mcp 会话与原生授权转发 | 运行时 |
+| [official_cua.py](../../worker/windows-worker/src/fat_fish_worker/official_cua.py) | DeepSeek Harness 官方 cua-mcp 会话与授权转发。桌面交接时先解析状态根目录的真实路径，再校验固定的 Computer Use 子目录，避免 Windows 短路径误拒绝或目录重定向越界 | 运行时 |
 | [device.py](../../worker/windows-worker/src/fat_fish_worker/device.py) | 检查桌面与截图 | `capture`、`monitors`、`inspect_foreground` |
 | [document_text.py](../../worker/windows-worker/src/fat_fish_worker/document_text.py) | 提取 Office、PDF 和日志正文 | `extract` |
 | [dsh.py](../../worker/windows-worker/src/fat_fish_worker/dsh.py) | DSH 任务与会话 | `DshSession`、`ModelRelay`、`run_dsh` |

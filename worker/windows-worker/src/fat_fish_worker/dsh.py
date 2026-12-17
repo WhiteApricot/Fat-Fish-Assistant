@@ -365,7 +365,7 @@ async def run_dsh(options, workspace, goal, mode, context, state, *, process_fac
             from .official_cua import OfficialCUA
             cua = isinstance(tools, OfficialCUA)
             if cua:
-                if (workspace != state / "Computer Use" or app_workspace != workspace
+                if (workspace != state.resolve(strict=True) / "Computer Use" or app_workspace != workspace
                         or context.role != "owner" or options.get("_workspace_id") != "@official-cua"):
                     raise EngineError("permission_denied")
             elif tools is None or not tools.edit_files or tools.cwd != workspace or app_workspace is None:
