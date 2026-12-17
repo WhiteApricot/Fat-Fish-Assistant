@@ -62,7 +62,7 @@ class ProactiveIssues(unittest.IsolatedAsyncioTestCase):
         feedback.decide(self.f.root, "demo", digest, feedback.state(self.f.root, row)["id"], "dismiss")
         self.assertIsNone(feedback.active_adapter(self.f.root, row))
 
-    async def test_multiple_help_locations_are_reported_separately(self):
+    async def test_multiple_help_locations_validated_and_approved_together(self):
         self.f.code.write_text(self.f.code.read_text() + (
             "@filter.command('lobby')\n"
             "async def lobby(event):\n"
@@ -76,7 +76,14 @@ class ProactiveIssues(unittest.IsolatedAsyncioTestCase):
         await self.install_with_alias()
         row = market.inventory(self.f.root)["demo"]
         impact = feedback.state(self.f.root, row)["impact"]
-        self.assertIn("另有 1 个入口", impact)
+        self.assertIn("调整 2 个回复入口", impact)
+        self.assertIsNone(feedback.active_adapter(self.f.root, row))
+        state = feedback.state(self.f.root, row)
+        feedback.decide(self.f.root, "demo", row["sha256"], state["id"], "apply")
+        plans = feedback.active_adapter(self.f.root, row)["adapters"]
+        self.assertEqual({p["handler"] for p in plans}, {"reply", "lobby"})
+        feedback.decide(self.f.root, "demo", row["sha256"], feedback.state(self.f.root, row)["id"], "dismiss")
+        self.assertIsNone(feedback.active_adapter(self.f.root, row))
         self.assertIn("/hello 改为 /hello1", impact)
 
     async def test_self_consistent_examples_cannot_replace_real_reply(self):

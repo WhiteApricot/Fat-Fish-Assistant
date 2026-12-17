@@ -97,8 +97,10 @@ async def review_install(instance, manager, row, package, source, expected, *,
         raise overlay.UnavailablePlan()
     # The model can advise about the impact, but cannot add permissions,
     # veto ordinary capabilities or waive an actual change in behavior.
+    from fat_fish_management import plugin_effects
     allowed = level == "notice"
-    if allowed:
+    advisory = bool(plugin_effects.effects(proposal) & plugin_effects.ADVISORY.keys())
+    if allowed and not advisory:
         result = {"summary": "保留插件原有功能。"}
     elif plan and proposal.get("adjustment") == "managed_service":
         # Already reviewed once by the selector. Use the verified local notice.
@@ -108,7 +110,8 @@ async def review_install(instance, manager, row, package, source, expected, *,
             result = await asyncio.wait_for(review.analyze_decision(instance, proposal), timeout=80)
         except Exception as exc:
             log.warning("Market advice unavailable (%s)", type(exc).__name__)
-            result = {"summary": "暂时没有补充建议，请根据下面列出的变化决定是否安装。"}
+            result = {"summary": ("补充分析暂时不可用，请留意下方的兼容提示。" if allowed else
+                                  "暂时没有补充建议，请根据下面列出的变化决定是否安装。")}
     record = review._request(instance, row["name"], row["sha256"])
     if record["proposal"] != proposal:
         raise ValueError("审核内容已变化")

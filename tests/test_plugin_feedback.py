@@ -68,6 +68,23 @@ async def reply(event):
         fb.decide(self.root, "alpha", self.row["sha256"],
                   ticket or fb.state(self.root, self.row)["id"], op)
 
+    def test_batch_requires_valid_unique_complete_coverage(self):
+        hooks = {"reply": ["command"], "help": ["command"]}
+        extra = dict(PLAN, handler="help")
+        for entries in ([], [PLAN, PLAN], [PLAN, dict(extra, handler="unknown")],
+                        [PLAN, dict(extra, phase="guard")], [PLAN, dict(extra, tests=[])]):
+            with self.subTest(entries=entries), self.assertRaises(ValueError):
+                fb._trial_batch({"adapters": entries}, hooks, [])
+        with self.assertRaises(ValueError):
+            fb._trial_batch(PLAN, hooks, [("reply", "old", "new"), ("help", "foo", "bar")])
+        extra.update(code='def adapt(text):\n    return text.replace("foo", "bar")',
+                     tests=[dict(input="foo", expected="bar"), dict(input="none", expected="none")])
+        plan, cases = fb._trial_batch({"adapters": [PLAN, extra]}, hooks,
+                                      [("reply", "old", "new"), ("help", "foo", "bar")])
+        self.assertEqual(len(plan["adapters"]), 2)
+        self.assertEqual(set(cases), set(hooks))
+        fb._recheck(dict(adapter=plan, cases=cases), {}, {}, hooks)
+
     def test_global_locates_then_auto_audit_and_revoke(self):
         self.responses(SOURCE, PLAN)
         self.submit(True)

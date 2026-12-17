@@ -263,6 +263,61 @@ def _trial(result, hooks):
     return dict(handler=handler, phase=phase, code=code)
 
 
+def _trial_batch(result, hooks, examples):
+    """Validate all requested handlers together, including the actual affected replies."""
+    from fat_fish.permissions.plugin_adapter import verify_case
+    entries = result.get("adapters", [result])
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 16:
+        raise ValueError("入口数量无效")
+    plans = {}
+    cases = {}
+    for entry in entries:
+        plan = _trial(entry, hooks)
+        handler = plan["handler"]
+        if handler in plans:
+            raise ValueError("入口重复")
+        plans[handler] = plan
+        cases[handler] = entry["tests"]
+    if examples:
+        # A shared output transform can cover several declared locations. Only
+        # bind it after independently replaying every literal at each location.
+        required = {h for h, _, _ in examples}
+        if not plans.keys() <= required or len(required) > 16 or any(
+                plan["phase"] != "output" for plan in plans.values()):
+            raise ValueError("未核实改名提示的实际回复入口")
+        for handler in sorted(required):
+            if handler not in plans:
+                if len({p["code"] for p in plans.values()}) != 1:
+                    raise ValueError("缺少对应入口的适配")
+                first = next(iter(plans))
+                plans[handler] = dict(plans[first], handler=handler)
+                cases[handler] = cases[first]
+            for h, original, expected in examples:
+                if h == handler:
+                    for text in (original, expected):
+                        verify_case("output", plans[h]["code"], hooks[h], text, expected)
+    if len(plans) == 1:
+        handler, = plans
+        return plans[handler], cases[handler]
+    return {"adapters": list(plans.values())}, cases
+
+
+def _recheck(data, row, sources, hooks):
+    plan = data["adapter"]
+    if "adapters" in plan:
+        result = {"adapters": [dict(item, tests=data["cases"][item["handler"]]) for item in plan["adapters"]]}
+    else:
+        result = dict(plan, tests=data["cases"])
+    examples = []
+    if data.get("alias_audit"):
+        from fat_fish_management.plugin_features import alias_reply_examples
+        examples = alias_reply_examples(sources, hooks, row.get("aliases") or {})
+        if not examples:
+            raise ValueError("提示已改变")
+    if _trial_batch(result, hooks, examples)[0] != plan:
+        raise ValueError("需要重新核实适配范围")
+
+
 async def _audit(instance, row, data, previous):
     sources, hooks = model.source_bundle(instance, row, data.get("problem", ""))
     if model.digest(sources) != data["source_hash"]:
@@ -282,7 +337,7 @@ async def _audit(instance, row, data, previous):
             return dict(status="uncertain", summary="发现旧指令，但无法核实是哪条回复。请在反馈中提供实际提示，暂未修改。",
                         impact="", tests=[], files=data["files"])
         payload["output_check"] = {
-            "rule": "只能修复已改名的指令提示。优先选择以下实际回复入口之一，保持其余文字和其他指令不变。",
+            "rule": "只能修复已改名的指令提示。必须覆盖以下所有实际回复入口。相同逻辑仅提交一个可共用的函数，宿主会逐一验证绑定。保持其余文字和其他指令不变。",
             "handlers": sorted({handler for handler, _, _ in examples})[:16],
         }
     for attempt in range(2):
@@ -290,31 +345,21 @@ async def _audit(instance, row, data, previous):
             result = await model.ask(instance, "source-feedback", model.AUDIT, payload, current)
             answer = _result(result, "proposal")
             if answer["status"] == "proposal":
-                adapter = _trial(result, hooks)
-                if data.get("alias_audit"):
-                    from fat_fish.permissions.plugin_adapter import verify_case
-                    handler = adapter["handler"]
-                    if adapter["phase"] != "output" or not any(h == handler for h, _, _ in examples):
-                        raise ValueError("未核实改名提示的实际回复入口")
-                    for h, original, expected in examples:
-                        if h == handler:
-                            for text in (original, expected):
-                                verify_case("output", adapter["code"], hooks[h], text, expected)
-                answer.update(problem=data["problem"], adapter=adapter, impact=_text(result["impact"]), cases=result["tests"],
-                              source_hash=data["source_hash"], files=data["files"],
-                              tests=[f"已用 {len(result['tests'])} 条模拟消息验证变化和不变的情况，尚未在真实聊天中运行。"])
+                adapter, cases = _trial_batch(result, hooks, examples)
+                count = len(adapter.get("adapters", [adapter]))
+                answer.update(problem=data["problem"], adapter=adapter, impact=_text(result["impact"]), cases=cases,
+                              alias_audit=bool(examples), source_hash=data["source_hash"], files=data["files"],
+                              tests=[f"已验证 {count} 个入口的变化和不变对照，尚未在真实聊天中运行。"])
+                if len(json.dumps(answer, ensure_ascii=False).encode()) > 90000:
+                    raise ValueError("方案过大")
                 if examples:
-                    remaining = len({h for h, _, _ in examples} - {adapter["handler"]})
-                    # A model may describe several fixes even though the host binds just one handler.
-                    checked = [text for h, text, _ in examples if h == adapter["handler"]]
+                    checked = [text for _, text, _ in examples]
                     from fat_fish_management.plugin_features import command_tokens
                     tokens = {token for text in checked for token in command_tokens(text)}
                     pairs = [f"/{old} 改为 /{new}" for old, new in row["aliases"].items() if old in tokens]
                     answer["summary"] = "新插件已改用新指令，但部分提示仍指向旧指令。"
-                    answer["impact"] = (f"批准后只调整一个回复入口的提示文字，已核对 {len(checked)} 条原提示。"
+                    answer["impact"] = (f"批准后只调整 {count} 个回复入口的提示文字，已核对 {len(checked)} 条原提示。"
                                         + "、".join(pairs) + "。指令本身和权限不变。")
-                    if remaining:
-                        answer["impact"] += f"另有 {remaining} 个入口可能仍显示旧指令，未包含在本次方案中。"
             return answer
         except (KeyError, TypeError, ValueError, SyntaxError, RecursionError):
             if attempt or not await current():
@@ -347,7 +392,7 @@ def decide(instance, name, digest, token, action):
         sources, hooks = model.source_bundle(instance, row, data.get("problem", ""))
         if model.digest(sources) != data["source_hash"]:
             raise ValueError("源码已改变")
-        _trial(dict(data["adapter"], tests=data["cases"]), hooks)
+        _recheck(data, row, sources, hooks)
         data["status"] = "active"
         message = ("已批准此版本的适配，仍需单独完成安装。" if row.get("staged")
                    else "已启用，后续消息生效。可随时撤销。")

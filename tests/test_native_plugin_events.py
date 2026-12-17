@@ -177,6 +177,27 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
         self.data["_ffa_platform_admission"] = replace(self.admission, role=Role.MEMBER, room_moderator=True)
         self.assertFalse(filter_matches(self.event, "example", checker, {}))
 
+    async def test_batch_dispatch_rechecks_entire_approval_before_output(self):
+        self.data["_ffa_native_selected"] = {"example"}
+        self.event.get_result = lambda: None
+        seen = []
+        plans = [dict(handler=h, phase="output", code="def adapt(text):\n    return text")
+                 for h in ("reply", "lobby")]
+        self.plugin["adapter"] = {"adapters": plans}
+
+        async def callback(revoke):
+            if revoke:
+                self.plugin.pop("adapter", None)
+            yield None
+
+        from unittest.mock import patch
+        with patch("fat_fish.permissions.plugin_adapter.after_handler",
+                   side_effect=lambda event, plan, previous: seen.append(plan["handler"])):
+            for name, revoke in (("reply", False), ("other", False), ("lobby", False), ("reply", True)):
+                async for _ in call_scoped(self.event, "example", callback(revoke), name, "command"):
+                    pass
+        self.assertEqual(seen, ["reply", "lobby"])
+
     async def test_renamed_command_view_exists_only_during_authorized_callback(self):
         from fat_fish_management.plugin_overlay import apply_aliases
         handler = SimpleNamespace(handler_name="notes")

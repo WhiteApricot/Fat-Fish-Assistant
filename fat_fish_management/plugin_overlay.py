@@ -73,8 +73,11 @@ class PendingReview(ValueError):
 
     def __init__(self, row):
         from fat_fish_management.plugin_review import SERVICE_NOTICE
-
-        if row.get("adjustment") == "managed_service":
+        from fat_fish_management.plugin_effects import effects, MESSAGES, OVERRIDE
+        risks = sorted(effects(row) & OVERRIDE.keys())
+        if risks:
+            reason = MESSAGES[risks[0]] + "请核对风险后决定是否继续。"
+        elif row.get("adjustment") == "managed_service":
             reason = "为了避免关闭电脑上正在运行的程序，" + SERVICE_NOTICE
         elif row.get("aliases"):
             reason = "有指令与现有功能重名，请核对更改后的用法。"

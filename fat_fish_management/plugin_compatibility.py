@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from fat_fish_management import plugin_effects as effects
 from fat_fish_management.plugin_inventory import checksum, fingerprint, identifier
 
 HOST = "4.29.3"
@@ -510,7 +511,7 @@ def _check_platform_names(name, declarations, occupied, plugins, installed):
 
 
 def inspect_package(directory, source="", installed=None, *, wheelhouse=None, download=False,
-                    reserved=(), platform_names=None, plugin_names=None):
+                    reserved=(), platform_names=None, plugin_names=None, market_review=False):
     import yaml
     from packaging.specifiers import SpecifierSet
     files = fingerprint(directory, staged=True)
@@ -591,6 +592,13 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
                     and re.split(r"[\\/]", program.value)[-1].lower() in {"taskkill", "taskkill.exe", "kill", "pkill"}):
                 if (call.lineno, call.col_offset) not in covered:
                     raise BlockedOperation(file, call.lineno, operation="process_control")
+        interactive = market_review and file not in verified_files
+        if interactive:
+            direct = set(effects.host_writes(tree))
+            lines = {line for line, _ in direct}
+            direct.update((line, key) for line, key in effects.conditional_writes(tree) if line not in lines)
+            review.extend({"file": file, "line": line, "capability": capability}
+                          for line, capability in sorted(direct))
         native_senders = _native_senders(tree)
         declarations = _platform_declarations(tree, file, dependency=file in verified_files)
         switches = set(_session_switches(tree)) if any(
@@ -625,6 +633,25 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
                 action = None
                 if key == "call_action" and node.args and isinstance(node.args[0], ast.Constant):
                     action = node.args[0].value
+                if interactive:
+                    if key == "call_action" and not node.args:
+                        arg = next((k.value for k in node.keywords if k.arg == "action"), None)
+                        if isinstance(arg, ast.Constant):
+                            action = arg.value
+                    operation = action if key == "call_action" else key
+                    effect = effects.ACTIONS.get(operation)
+                    if operation in ("get_login_info", "get_group_list", "get_stranger_info"):
+                        effect = operation
+                    if (key == "eval" and isinstance(node.func, ast.Attribute)
+                            and isinstance(node.func.value, ast.Name)
+                            and node.func.value.id not in {"builtins", "__builtins__"}
+                            and any(isinstance(arg, ast.Lambda) for arg in node.args)):
+                        effect = "method_eval"
+                    if operation in effects.SEND:
+                        effect = "platform_send"
+                    if effect:
+                        review.append({"file": file, "line": node.lineno, "capability": effect})
+                        continue
                 if action in ("send_group_msg", "send_private_msg", "send_msg"):
                     raise BlockedOperation(file, node.lineno, operation="direct_delivery")
                 if key in ("set_group_card", "set_qq_profile") or action in ("set_group_card", "set_qq_profile"):
@@ -654,6 +681,20 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
                 if (file in verified_files and key in RISK and not registry_call
                         and key not in {"set_provider", "register_platform_adapter", "set_event_loop"}):
                     review.append({"file": file, "line": node.lineno, "capability": "dependency_" + key})
+                    continue
+                if interactive and not registry_call:
+                    effect = {
+                        "call_action": "unknown_platform", "send_message": "platform_send",
+                        "set_provider": "change_model", "set_event_loop": "host_loop",
+                        "run_until_complete": "host_loop", "create_task": "create_task",
+                        "eval": "host_execution", "exec": "host_execution", "system": "host_execution",
+                        "Popen": "host_execution", "create_subprocess_shell": "host_execution",
+                    }.get(key)
+                    if effect:
+                        review.append({"file": file, "line": node.lineno, "capability": effect})
+                        continue
+                if interactive and registry_call:
+                    review.append({"file": file, "line": node.lineno, "capability": "registry_change"})
                     continue
                 if key in RISK or registry_call:
                     raise BlockedOperation(file, node.lineno, operation=key)
@@ -693,11 +734,15 @@ def inspect_package(directory, source="", installed=None, *, wheelhouse=None, do
                 if node in fallbacks:
                     continue
                 for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                    if interactive and isinstance(target, ast.Attribute) and target.attr in {"call_action", "send_message"}:
+                        review.append({"file": file, "line": node.lineno, "capability": "platform_hook"})
                     if any((isinstance(part, ast.Name) and part.id in REGISTRIES)
                            or (isinstance(part, ast.Attribute) and
                                (part.attr in REGISTRIES or ast.unparse(part) in REGISTRIES))
                            for part in ast.walk(target)):
-                        raise BlockedOperation(file, node.lineno, registry_write=True)
+                        if not interactive:
+                            raise BlockedOperation(file, node.lineno, registry_write=True)
+                        review.append({"file": file, "line": node.lineno, "capability": "registry_change"})
     for other, row in (installed or {}).items():
         if other == name:
             continue

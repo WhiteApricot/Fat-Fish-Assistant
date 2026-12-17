@@ -19,11 +19,16 @@ def _leaf(node):
     return getattr(node, "attr", getattr(node, "id", ""))
 
 
-def candidates(instance, row):
+NOTICE = ("插件可能在你发链接提问时只发卡片，导致肥鱼助手无法回答。"
+          "可在 DeepSeek Harness 的市场插件审核中开启智能分流，让单独的链接出卡片，带问题的链接交给助手。")
+
+
+def candidates(instance, row, *, directory=None):
     """Only consider automatic event hooks that parse links and consume events."""
     if "intercept" not in row.get("features", ()):
         return []
-    path = instance / "data/plugins" / identifier(row["name"]) / "main.py"
+    folder = directory if directory is not None else instance / "data/plugins" / identifier(row["name"])
+    path = folder / "main.py"
     try:
         if path.is_symlink() or path.stat().st_size > 2_000_000:
             return []

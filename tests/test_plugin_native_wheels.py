@@ -41,7 +41,7 @@ class NativeWheels(unittest.TestCase):
             for key, data in entries.items():
                 digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
                 rows.append(f"{key},sha256={digest},{len(data)}")
-                z.writestr(key, data + b"!" if corrupt and key == self.module else data)
+                z.writestr(key, data + b"!" if corrupt and key == (self.module if corrupt is True else corrupt) else data)
             rows.append(prefix + "RECORD,,")
             z.writestr(prefix + "RECORD", "\n".join(rows))
         return path
@@ -57,6 +57,24 @@ class NativeWheels(unittest.TestCase):
         self.assertNotEqual(fingerprint(self.plugin), row["files"])
         with self.assertRaises(ValueError), normalized_package(self.plugin):
             self.fail("a plugin cannot supply the reserved dependency directory")
+
+    def test_wheel_metadata_is_checked_without_claiming_a_module(self):
+        notes = {".DS_Store": b"desktop metadata", "README.md": b"notes", "LICENSE": b"terms"}
+        path = self.wheel(additional=notes)
+        _, modules = stage(self.plugin, {"ffa-native-probe": path}, ())
+        self.assertEqual(modules, ["_ffa_probe"])
+        for name, payload in notes.items():
+            self.assertEqual((self.plugin / DIRECTORY / name).read_bytes(), payload)
+        path = self.wheel(additional=notes, corrupt=".DS_Store")
+        with self.assertRaisesRegex(ValueError, "RECORD"):
+            stage(self.root / "tampered", {"ffa-native-probe": path}, ())
+
+    def test_metadata_exception_does_not_hide_imports(self):
+        for i, name in enumerate((".DS_Store/sub.py", "README.md/package.py", "sys.py", "README.pth")):
+            with self.subTest(name=name):
+                path = self.wheel(additional={name: b"pass"})
+                with self.assertRaises(ValueError):
+                    stage(self.root / str(i), {"ffa-native-probe": path}, ())
 
     def test_foreign_tag_is_not_a_candidate(self):
         self.wheel(filename_tag="cp39-cp39-other_os")

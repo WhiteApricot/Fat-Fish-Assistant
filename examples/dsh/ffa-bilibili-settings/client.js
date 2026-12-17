@@ -448,8 +448,8 @@ window.__ModuleLoader__.load({
         }
         if (action==="plugin-approve" && item.requires_alias_verification) {
           if (!commandChanges(item) || !verified[item.plugin+item.sha256]) return;
-          values.push("alias-verified");
-        }
+          values.push(item.risk_override?"alias-verified-risk":"alias-verified");
+        } else if (action==="plugin-approve"&&item.risk_override) values.push("accept-risk");
         lock.current=true;
         setActive(action); setError(""); setReceipt(""); setVerified({});
         try {
@@ -580,6 +580,7 @@ window.__ModuleLoader__.load({
         if (!pairs) return h("p",{className:"fb-note",role:"alert"},"无法核对指令改名方案，请刷新审核列表后再决定。");
         const changes=item.adaptations.filter(line=>!line.includes(" → "));
         const adjustment=changes.length?lines(canApprove(item)?"安装后哪些功能会改变":"系统如何处理",changes,""):null;
+        if (!pairs.length&&item.risk_notes?.length) return adjustment;
         if (!pairs.length) return adjustment||h("p",null,"无需更改插件。原有指令和权限保持不变。");
         return h("div",{className:"fb-review-block"},
           h("strong",null,"指令重名，原来的用法不变"),
@@ -590,6 +591,8 @@ window.__ModuleLoader__.load({
       }
       function effects(item) {
         const messages={
+          get_group_list:"可查看机器人所在的群。",get_login_info:"可查看登录账号。",get_stranger_info:"可查看用户资料。",
+          get_group_info:"可查看群资料。",get_group_member_list:"可查看群成员列表。",
           session_provider:"可以切换当前会话使用的模型。",
           set_group_card:"可以修改群名片。",
           set_qq_profile:"可以修改 QQ 账号资料。",
@@ -618,6 +621,7 @@ window.__ModuleLoader__.load({
         const keys=item.capabilities??item.issues.map(line=>line.match(/\((\w+) × \d+\)$/)?.[1]);
         const notes=new Set();
         for (const key of keys) {
+          if (item.risk_notes?.length&&(!Object.hasOwn(messages,key)||(key==="send_message"&&keys.includes("platform_send")))) continue;
           if (key==="get_msg" && keys.includes("get_forward_msg")) continue;
           if (key==="get_forward_msg" && keys.includes("get_msg")) notes.add("可以读取历史消息和合并转发里的聊天内容。");
           else notes.add(Object.hasOwn(messages,key)?messages[key]:"部分操作的影响还不明确，可展开检查详情查看。");
@@ -643,7 +647,11 @@ window.__ModuleLoader__.load({
         return h("div",null,
           blocked?h("p",{role:"alert"},analysis||"暂时无法安装，请查看检查详情。"):null,
           retry?h("p",null,"无需手动批准，请返回 AstrBot 市场重新安装。"):null,
-          canApprove(item)&&item.review_level==="confirm"?
+          item.risk_notes?.length?h("div",{className:"fb-review-block",role:pending?"alert":undefined},
+            lines(item.risk_override?"风险较高，建议暂不安装":"使用这个插件时请注意",item.risk_notes,""),
+            pending&&item.risk_override?h("p",null,"插件使用本机账号已有的权限。接受风险后将自动安装此版本。停用插件无法撤回已发出的消息或恢复已删除的数据。"):null,
+            pending&&analysis?h("p",null,analysis):null):null,
+          canApprove(item)&&item.review_level==="confirm"&&!item.risk_override?
             h("p",null,item.draft_only?"批准后只生成草稿，插件不会安装。":item.source_id?"批准仅适用于当前版本和上面列出的调整。验证通过后自动继续安装。":"请确认是否接受上述调整。批准后自动继续安装，暂不批准则保留现状。"):null,
           warnings(item),
           effects(item),
@@ -692,7 +700,7 @@ window.__ModuleLoader__.load({
                 onClick:()=>run("plugin-analyze",item)},"用 DeepSeek Harness 分析"):null,
               can_approve?h("button",{type:"button",className:"fb-btn fb-primary",
                 disabled:!allow||!pairs||(aliases&&!verified[plugin+sha256]),onClick:()=>run(item.draft_only?"plugin-draft-allow":item.source_id?"plugin-adapt":"plugin-approve",item)},
-                item.draft_only?"继续生成旧版申请的草稿":item.source_id?"批准适配并安装":"批准此插件包"):null,
+                item.draft_only?"继续生成旧版申请的草稿":item.source_id?"批准适配并安装":item.risk_override?"我已了解风险，仍要安装":"批准此插件包"):null,
               can_revoke?h("button",{type:"button",className:"fb-btn",disabled:!allow,
                 onClick:()=>run(item.draft_only?"plugin-draft-deny":"plugin-revoke",item)},status==="installed"?"撤销并隔离插件":item.source_id?"拒绝本次申请":"撤销批准"):null));
         }));

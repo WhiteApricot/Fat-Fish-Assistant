@@ -283,7 +283,7 @@ async def transaction(manager, *, staged=None, source="", expected=None, remove=
             def preflight():
                 directory = staging.enter_context(normalized_package(Path(staged), instance / "private"))
                 return directory, inspect_package(
-                    directory, source, records, reserved=reserved, platform_names=platform_names,
+                    directory, source, records, market_review=True, reserved=reserved, platform_names=platform_names,
                     plugin_names=plugin_names, wheelhouse=instance / "private/plugin-wheels", download=True,
                 )
 
@@ -325,7 +325,11 @@ async def transaction(manager, *, staged=None, source="", expected=None, remove=
                 from fat_fish_management.plugin_features import interactions, profiles, warnings
                 installed = await asyncio.to_thread(profiles, instance, records)
                 matches = interactions(name, candidate.get("features"), installed)
-                message = installation_notice(candidate, help_notes + warnings(matches))
+                from fat_fish_management import plugin_dialog
+                notes = help_notes + warnings(matches)
+                if await asyncio.to_thread(plugin_dialog.candidates, instance, candidate, directory=directory):
+                    notes.insert(0, plugin_dialog.NOTICE)
+                message = installation_notice(candidate, notes)
                 if message:
                     receipt["ffa_notice"] = message
         change = prepare(instance, name, candidate, native=True, delete_data=delete_data)

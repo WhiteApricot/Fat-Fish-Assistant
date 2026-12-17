@@ -278,7 +278,8 @@ async function pluginAction(dir, body, res) {
   const reporting = action === "plugin-feedback";
   const feedbackAction = ["plugin-feedback-source","plugin-feedback-apply","plugin-feedback-dismiss"].includes(action);
   const globalReport = reporting && values[0] === "" && values[1] === "";
-  const verified = action === "plugin-approve" && values[2] === "alias-verified";
+  const accepted = action === "plugin-approve" && ["accept-risk","alias-verified-risk"].includes(values[2]);
+  const verified = action === "plugin-approve" && ["alias-verified","alias-verified-risk"].includes(values[2]);
   const sourceAction=["plugin-adapt","plugin-draft-allow","plugin-draft-deny"].includes(action);
   const catalog = (sourceAction || feedbackAction || action==="plugin-tools-on" || action==="plugin-tools-global")
     && reviewTarget(values[0], values[2]);
@@ -287,7 +288,7 @@ async function pluginAction(dir, body, res) {
     return respond(res, 400, {ok:false, error:"请用 1 到 800 个字描述遇到的问题。"});
   }
   if (((sourceAction||feedbackAction)&&!catalog)||!pluginActions.has(action) || (listing ? values.length !== 0
-      : values.length !== (reporting || verified || catalog ? 3 : 2) || (!globalReport && !reviewTarget(values[0], values[1])))) {
+      : values.length !== (reporting || verified || accepted || catalog ? 3 : 2) || (!globalReport && !reviewTarget(values[0], values[1])))) {
     return respond(res, 400, {ok:false, error:"插件标识、操作或包摘要无效，请刷新审核列表。"});
   }
   const key = JSON.stringify([dir, values[0]]);
@@ -298,6 +299,7 @@ async function pluginAction(dir, body, res) {
   try {
     const {python, argv} = await hostCommand(dir, action);
     if (!listing && !globalReport) argv.push("--plugin", values[0], "--sha256", values[1]);
+    if (accepted) argv.push("--accept-risk");
     if (verified) argv.push("--alias-verified");
     if (catalog) argv.push(sourceAction||feedbackAction?"--source-id":"--tool-sha256", values[2]);
     const {error, stdout} = await new Promise((resolve,reject) => {

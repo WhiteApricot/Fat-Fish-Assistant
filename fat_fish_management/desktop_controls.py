@@ -245,6 +245,7 @@ def main():
     parser.add_argument("--sha256")
     parser.add_argument("--source-id")
     parser.add_argument("--tool-sha256")
+    parser.add_argument("--accept-risk", action="store_true")
     parser.add_argument("--alias-verified", action="store_true")
     parser.add_argument("--refresh-login", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -264,7 +265,7 @@ def main():
                 problem = json.loads(sys.stdin.buffer.read(8193).decode("utf-8"))["problem"]
                 payload = submit(instance, args.plugin or "", args.sha256 or "", problem)
             else:
-                payload = action(instance, args.action, args.plugin, args.sha256, args.alias_verified, args.tool_sha256, source_id=args.source_id)
+                payload = action(instance, args.action, args.plugin, args.sha256, args.alias_verified, args.tool_sha256, source_id=args.source_id, accept_risk=args.accept_risk)
         except Exception:
             payload = {"ok": False, "message": "复核未完成，请检查运行状态、版本摘要和核验记录。"
                        if args.action != "plugin-analyze" else "DeepSeek Harness 分析未完成，请检查模型服务和当前提案。"}

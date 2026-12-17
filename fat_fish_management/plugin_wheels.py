@@ -209,7 +209,12 @@ def stage(directory, selected, owned, *, verified_files=None):
                 if native and name == path.name and not entry.file_size:
                     continue
                 library = native and root.endswith(".libs") and "/" in name
-                if not root.endswith(".dist-info") and not library and not ancillary:
+                # Top-level packaging notes and desktop folder metadata have no
+                # import name. Keep normal size, collision, RECORD and file checks.
+                metadata = "/" not in name and (
+                    name.casefold() in {".ds_store", "thumbs.db", "license", "notice", "readme"}
+                    or suffix in {".txt", ".rst", ".md"})
+                if not root.endswith(".dist-info") and not library and not ancillary and not metadata:
                     module = root.removesuffix(".py")
                     if "/" not in name and suffix in NATIVE_SUFFIXES:
                         module = next((root.removesuffix(ext) for ext in EXTENSION_SUFFIXES if root.endswith(ext)), "")

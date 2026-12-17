@@ -210,7 +210,7 @@ AUDIT = """只审计所列代码片段，生命周期钩子只供判断，不得
 核心目标是修复可证实的剩余问题。请根据用户原话找到实际返回错误内容的函数名，若由辅助函数生成，沿调用和 yield 转交路径核实最终输出该消息的 hooks 注册入口，只能选该入口。既有设置无法解决、证据确凿且下述方式可以安全修复时，必须生成 proposal。临时绕过不等于已解决。
 特别注意 aliases 是原命令到当前入口的映射，宿主只改了输入路由，绝不会纠正输出。若用户按提示走错入口，源码也确实 yield 了包含旧指令的单段纯文本，这就是适配引入的新问题。必须输出 proposal，用 output 只修正该函数的错误提示，不能判 existing 或 native。不要只告诉用户换个指令。选择与用户描述一致的实际输出函数，不要选被提示指令的执行函数。正例使用原提示文字，反例确保已经修正的提示原样返回，避免重复后缀。
 禁止修改自身规则、工作方式和预算。不得改源码、改权限、改指令路由、改写提问和授权、代替宿主发消息。代码没有阻止后续处理只能说明可能继续，不能据此认定宿主实际发生重复回复。
-只能对一个已有入口生成纯函数 def adapt(text): ，不写注解。phase 为 output 时处理该函数返回的纯文本，
+每个相关入口只能生成一个纯函数 def adapt(text): ，不写注解。phase 为 output 时处理该函数返回的纯文本，
 只支持 yield 的单一纯文本回复，禁止改直接 send、图片、混合消息。input 只调整 event.message_str，
 不改变已经解析的命令参数或 raw_message，不能改变指令名或把普通消息变成指令。guard 只允许自动监听器，返回空串跳过或原文保留。
 仅能使用字符串、整数、局部赋值、if/else、return、切片、字符串拼接、比较、and/or/not、len、
@@ -219,4 +219,5 @@ strip/lstrip/rstrip/startswith/endswith/replace/lower/upper/removeprefix/removes
 输出 {"status":"existing|native|conflict|uncertain|proposal","summary":"具体原因与处理办法（不超过240字）"}。
 仅 proposal 还需 impact（具体改变、仍保留的行为和局限，240字内）, handler（入口原名）,
 phase, code（完整函数源码字符串，限制在4096字符和200个语法节点内）, tests（2至6项，格式 {"input":"合成文本","expected":"精确预期文本"}，
-至少一项改变和一项无关输入不变，不要含用户信息）。"""
+至少一项改变和一项无关输入不变，不要含用户信息）。
+同一问题涉及多个入口时，顶层保留 status、summary、impact，另用 adapters 数组逐一提供 handler、phase、code、tests，最多16个不同入口。只覆盖有证据的入口，不能遗漏。若有 output_check 且所有入口共用同一个变换，按单入口格式提供一次，确保每处原始提示都能正确修复。"""

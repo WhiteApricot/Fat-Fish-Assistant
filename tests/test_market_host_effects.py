@@ -1,0 +1,114 @@
+"""Real install transaction with an inert plugin loader, no external actions."""
+import asyncio
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock, patch
+
+import test_market_transaction as fixtures
+from fat_fish_management import plugin_review as review, plugin_overlay, plugin_resume
+from fat_fish_management.plugin_compatibility import inspect_package
+from fat_fish_management.plugin_inventory import inventory
+
+
+class HostEffects(IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.f = f = fixtures.Market()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        f.manager._pm_lock = asyncio.Lock()
+        self.advice = self.enterContext(patch.object(
+            review, "analyze_decision", AsyncMock(return_value={"decision": "allow", "summary": "未发现冲突。"})))
+
+    async def test_inherent_actions_are_not_reasons_for_consent(self):
+        self.f.code.write_text("""
+bot.call_action("get_image", file=token)
+bot.call_action("send_group_msg", group_id=gid)
+bot.send_private_msg(user_id=uid)
+bot.set_group_ban(group_id=gid)
+bot.call_action(action="set_group_kick", group_id=gid)
+bot.call_action(action, **parameters)
+""")
+        await self.f.install()
+        self.advice.assert_not_awaited()
+        row = inventory(self.f.root)["demo"]
+        self.assertEqual({x["capability"] for x in row["review"]},
+                         {"image_lookup", "platform_send", "moderate_group", "remove_member", "unknown_platform"})
+        self.assertIn("禁言", review.installation_notice(row))
+        self.assertFalse(review.needs_consent(row))
+
+    async def test_conditional_output_filter_gets_advice_without_blocking(self):
+        self.f.code.write_text("""
+@filter.on_decorating_result()
+async def format_result(self, event):
+    result = event.get_result()
+    if result and should_merge(event):
+        result.chain.clear()
+""")
+        self.advice.return_value = {"decision": "manual", "summary": "需要检查分条行为。"}
+        await self.f.install()
+        await self.f.install()
+        self.advice.assert_awaited_once()
+        item, = review.reviews(self.f.root)
+        self.assertIn("reply_filter", item["capabilities"])
+        self.assertFalse(item["risk_override"])
+        self.assertEqual(item["status"], "installed")
+
+    async def test_user_may_accept_only_the_matching_risk(self):
+        self.f.code.write_text("""
+@filter.on_llm_request()
+async def hook(self, event, request):
+    request.func_tool = None
+    request.system_prompt = ""
+    request.contexts.clear()
+""")
+        with self.assertRaises(plugin_overlay.PendingReview):
+            await self.f.install()
+        item, = review.reviews(self.f.root)
+        self.assertEqual(set(item["capabilities"]), {"clear_tools", "clear_prompt", "clear_context"})
+        self.assertTrue(item["risk_override"])
+        self.advice.assert_awaited_once()
+        args = (self.f.root, "plugin-approve", "demo", item["sha256"])
+        with self.assertRaisesRegex(ValueError, "风险"):
+            review.action(*args)
+        with patch.object(plugin_resume, "result", lambda path: path.exists()):
+            self.assertTrue(review.action(*args, accept_risk=True)["message"])
+        await self.f.install()
+        self.advice.assert_awaited_once()
+        self.f.code.write_text(self.f.code.read_text() + "# new version")
+        with self.assertRaises(plugin_overlay.PendingReview):
+            await self.f.install()
+        with self.assertRaises(ValueError):
+            review.action(*args, accept_risk=True)
+
+    def test_distinct_effects_and_gated_handlers(self):
+        for code, expected in [
+            ("@filter.command('demo')\nasync def f(e): e.stop_event()", set()),
+            ("@filter.event_message_type(ALL)\nasync def f(e):\n if e.message_str: e.stop_event()", set()),
+            ("@filter.event_message_type(ALL)\nasync def f(e): e.stop_event()", {"stop_all"}),
+            ("@filter.on_llm_response()\nasync def f(e,r): r.completion_text = ''", {"clear_reply"}),
+            ("@filter.on_decorating_result()\nasync def f(e): e.get_result().chain.clear()", {"clear_reply"}),
+            ("asyncio.set_event_loop(loop)", {"host_loop"}),
+            ("bot.call_action = custom", {"platform_hook"}),
+            ("star_handlers_registry.remove(h)", {"registry_change"}),
+            ("@filter.on_llm_request()\nasync def f(e,r): r.contexts.append(extra)", set()),
+        ]:
+            with self.subTest(code=code):
+                self.f.code.write_text(code)
+                row = inspect_package(self.f.package, market_review=True)
+                self.assertEqual({i["capability"] for i in row["review"]}, expected)
+                self.assertEqual(review.needs_consent(row), bool(expected))
+
+    async def test_link_parser_offers_proven_route_while_preserving_default(self):
+        self.f.code.write_text("""
+@filter.event_message_type(ALL)
+async def parse(self, event):
+    url = extract_link(event)
+    if url:
+        event.stop_event()
+""")
+        receipt = {}
+        await fixtures.simulate_native(self.f.manager, staged=self.f.package, receipt=receipt)
+        self.assertIn("智能分流", receipt["ffa_notice"])
+        item, = review.reviews(self.f.root)
+        self.assertTrue(item["link_dialog_available"])
+        self.assertFalse(item["link_dialog_enabled"])
+        self.advice.assert_not_awaited()

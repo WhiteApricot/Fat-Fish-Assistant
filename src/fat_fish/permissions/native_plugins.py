@@ -316,8 +316,9 @@ async def call_scoped(event, name, iterator, handler_name=None, category=None):
                     event.stop_event()
                     return
                 candidate = current.get("adapter")
-                if handler_name and isinstance(candidate, dict) and candidate.get("handler") == handler_name:
-                    plan = candidate
+                if handler_name and isinstance(candidate, dict):
+                    plan = next((item for item in candidate.get("adapters", [candidate])
+                                 if item.get("handler") == handler_name), None)
             try:
                 with (as_handler(event, name),
                       _command_view(event, name, handler_name, category if scoped else None)):
@@ -328,7 +329,7 @@ async def call_scoped(event, name, iterator, handler_name=None, category=None):
                                 return
                             previous = event.get_result() if plan.get("phase") == "output" else None
                             result = await anext(iterator)
-                        if plan.get("phase") == "output" and grants(event).get(name, {}).get("adapter") == plan:
+                        if plan.get("phase") == "output" and grants(event).get(name, {}).get("adapter") == candidate:
                             after_handler(event, plan, previous)
                     else:
                         result = await anext(iterator)

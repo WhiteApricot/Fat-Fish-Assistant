@@ -42,7 +42,7 @@ class AutoReview(unittest.IsolatedAsyncioTestCase):
 
     async def test_direct_and_blocked_skip_dsh(self):
         with patch.object(plugin_review, "analyze_decision") as analyze:
-            self.f.code.write_text("asyncio.set_event_loop(loop)")
+            self.f.code.write_text("subprocess.run(['taskkill', target])")
             with self.assertRaises(market.BlockedOperation):
                 await self.f.install()
             self.f.code.write_text("pass")
