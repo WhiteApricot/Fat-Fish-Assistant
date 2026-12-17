@@ -107,6 +107,21 @@ def prepare_start(instance):
     return release, cfg
 
 
+def wait_core_health(instance, owner, timeout=120):
+    from fat_fish_management.connection_health import read_connection
+    from fat_fish_management.components import communication_health
+    deadline=time.monotonic()+timeout
+    while True:
+        if not owner.is_running():
+            raise RuntimeError('Chat exited during memory initialization')
+        health=communication_health(read_connection(instance))
+        if health['core_ready'] or time.monotonic() >= deadline:
+            label='就绪' if health['core_ready'] else '未就绪，进程保留运行'
+            print(f"[Fat-Fish-Assistant] Core {label}，长期记忆 {health['memory_status']}",file=sys.stderr,flush=True)
+            return health
+        time.sleep(1)
+
+
 def _start_locked(instance,python,cfg):
     port=cfg.get('dashboard',{}).get('port',6185)
     # A failed connection does not prove Windows will allow this address to bind.
@@ -133,10 +148,13 @@ def _start_locked(instance,python,cfg):
         try:
             with socket.create_connection(('127.0.0.1',port),timeout=.2):
                 owner=process(instance)
-                if owner is not None and (owner.pid==proc.pid or any(parent.pid==proc.pid for parent in owner.parents())):return
+                if owner is not None and (owner.pid==proc.pid or any(parent.pid==proc.pid for parent in owner.parents())):
+                    break
         except OSError:pass
         time.sleep(.5)
-    raise RuntimeError('Chat readiness timed out; use stop and inspect private logs')
+    else:
+        raise RuntimeError('Chat readiness timed out; use stop and inspect private logs')
+    return wait_core_health(instance,owner)
 
 def stop(instance,force=False):
     proc=process(instance)
@@ -167,12 +185,18 @@ def _activate_locked(instance,release,fail=False,crash=False, *, convert_memory=
         raise ValueError('Convert the stopped instance memory settings before activating this release')
     journal=instance/'private/upgrade-journal.json'
     if journal.exists():raise ValueError('Interrupted upgrade requires recovery')
+    if Path(previous["release"]).resolve() != release.resolve():
+        from fat_fish_management.plugin_review import required_reviews
+        missing = required_reviews(instance, release)
+        if missing:
+            raise ValueError("以下市场插件的批准仅适用于原版本。请先停机备份并隔离这些插件，升级后从市场重新安装。"
+                             + "、".join(missing))
     suffix=secrets.token_hex(6)
     stage=instance/('.plugin-stage-'+suffix)
     previous_plugins=instance/('.plugin-rollback-'+suffix)
     current_plugins=instance/'data/plugins'
     shutil.copytree(release/'plugins',stage)
-    copy_plugin_resources(current_plugins,stage,Path(json.loads(before)['release']))
+    copy_plugin_resources(current_plugins,stage,Path(json.loads(before)['release']),instance)
     record = {'previous': previous, 'requested': str(release), 'transaction': suffix}
     journal.write_text(json.dumps(record))
     current_plugins.rename(previous_plugins)
@@ -242,7 +266,7 @@ def recover_upgrade(instance):
         shutil.copytree(previous/'plugins',staged)
         rollback=instance/('.plugin-rollback-'+record['transaction'])
         resource_source=rollback if rollback.exists() else plugins
-        copy_plugin_resources(resource_source,staged,previous)
+        copy_plugin_resources(resource_source,staged,previous,instance)
         if plugins.exists():plugins.rename(instance/('.plugin-quarantine-'+suffix))
         staged.rename(plugins)
         pointer=instance/'instance.json';pending=pointer.with_suffix('.pending')
@@ -282,15 +306,62 @@ def convert_queue(instance):
 
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('command',choices=['start','stop','status','upgrade','rollback','recover-upgrade','recover-lifecycle','convert-memory','convert-queue','retire-memory'])
+    p.add_argument('command',choices=['recover-plugin','plugin-inspect','plugin-draft','plugin-approve','plugin-revoke','plugin-rollback','plugin-list','plugin-quarantine','start','stop','status','upgrade','rollback','recover-upgrade','recover-lifecycle','convert-memory','convert-queue','retire-memory'])
     p.add_argument('--instance',required=True,type=Path)
     p.add_argument('--python',type=Path,default=Path(sys.executable))
     p.add_argument('--release',type=Path)
     p.add_argument('--force',action='store_true')
     p.add_argument('--simulate-failure',action='store_true')
     p.add_argument('--simulate-crash',action='store_true')
+    p.add_argument('--package',type=Path)
+    p.add_argument('--plugin')
+    p.add_argument('--sha256')
+    p.add_argument('--evidence',type=Path)
+    p.add_argument('--source-file', action='append', help='Request desktop approval for this package-relative Python file')
+    p.add_argument('--problem', help='Describe the uncovered managed-only incompatibility')
     a=p.parse_args();root=a.instance.resolve()
-    if a.command=='start':start(root,a.python.resolve())
+    if a.command in {'recover-plugin','plugin-inspect','plugin-draft','plugin-approve','plugin-revoke','plugin-rollback','plugin-list','plugin-quarantine'}:
+        from fat_fish_management import plugin_transaction as market
+        if a.command == 'plugin-list':
+            print(json.dumps(market.inventory(root)))
+        elif a.command == 'plugin-draft':
+            import asyncio
+            from fat_fish_management.plugin_adapter_draft import write_draft
+            from fat_fish_management.plugin_normalize import normalized_package
+            from fat_fish_management.plugin_diagnosis import safe
+            if not (a.package and a.sha256 and a.source_file and a.problem):
+                p.error('--package, --sha256, --source-file and --problem are required')
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+            with normalized_package(a.package, root / "private") as staged:
+                draft = asyncio.run(write_draft(root, staged, a.sha256, a.source_file, safe(a.problem)))
+            print(json.dumps({'draft_created': bool(draft), 'activated': False}))
+        elif a.command == 'plugin-inspect':
+            if not a.package:
+                p.error('--package is required')
+            row = market.inspect_offline(root, a.package)
+            print(json.dumps({"proposal": market.plugin_overlay.draft(root, row),
+                              "dependencies": row["dependencies"], "trial": row["trial"]}, ensure_ascii=False))
+        else:
+            with exclusive(root,'.start-lock'), exclusive(root), exclusive(root,'.plugin-lock'):
+                if process(root) or (root/'private/RUNNING').exists():
+                    raise ValueError('Stop before plugin maintenance')
+                if a.command == 'recover-plugin':
+                    market.recover(root)
+                elif a.command == 'plugin-approve':
+                    if not a.package or not a.sha256:
+                        p.error('--package and --sha256 are required')
+                    evidence = json.loads(a.evidence.read_bytes()) if a.evidence else None
+                    print(json.dumps(market.plugin_overlay.approve(
+                        root, market.inspect_offline(root, a.package), a.sha256, evidence)))
+                elif a.command == 'plugin-rollback':
+                    market.rollback(root, a.plugin)
+                elif a.command == 'plugin-revoke':
+                    market.revoke(root, a.plugin)
+                else:
+                    market.quarantine(root,a.plugin)
+    elif a.command=='start':
+        health=start(root,a.python.resolve())
+        print(json.dumps(health))
     elif a.command=='recover-lifecycle':
         with exclusive(root,'.start-lock'),exclusive(root):recover_stale(root)
     elif a.command=='stop':stop(root,a.force)

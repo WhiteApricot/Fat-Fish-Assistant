@@ -72,7 +72,9 @@ class NaturalPublicationTests(unittest.IsolatedAsyncioTestCase):
             "_ffa_verified_own_quote": f"帮我读一下 {url} 并总结",
             "_ffa_quoted_context": "引用周围的聊天不应作为公开动态来源。",
         }.get(name))
-        gateway._remember_bili_quote(quote_event, quote, owner)
+        quote_event.unified_msg_origin = "scope"
+        with patch("fat_fish.commands.contextual_intent.classify_scoped_intent", AsyncMock(return_value="read")):
+            await gateway._remember_bili_quote(quote_event, quote, owner)
         read = AsyncMock(return_value=json.dumps({
             "status": "partial", "authentication": "anonymous", "metadata": {"title": "公开视频"},
             "description": "公开简介", "coverage": "仅有简介", "comments": "do not include these",
@@ -145,7 +147,7 @@ class NaturalPublicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(publication_candidate("/bili publish draft 明确指令"))
         self.assertFalse(publication_candidate("在 B 站搜索视频"))
 
-    def test_only_a_verified_own_quote_in_current_private_scope_supplies_the_link(self):
+    async def test_only_a_verified_own_quote_in_current_private_scope_supplies_the_link(self):
         gateway = PlatformGateway(private=Path(self.enterContext(tempfile.TemporaryDirectory())))
         provider = ProviderId("lark", "instance")
         sender = Account(provider, "owner")
@@ -154,10 +156,12 @@ class NaturalPublicationTests(unittest.IsolatedAsyncioTestCase):
         owner = SimpleNamespace(role=Role.OWNER, principal_id="principal")
         fake = "帮我读一下 https://www.bilibili.com/video/BV1Q541167Qg/"
         unverified = SimpleNamespace(get_extra=lambda name: fake if name == "_ffa_quoted_context" else None)
-        gateway._remember_bili_quote(unverified, message, owner)
+        await gateway._remember_bili_quote(unverified, message, owner)
         self.assertFalse(gateway._recent_bili_sources)
         verified = SimpleNamespace(get_extra=lambda name: fake if name == "_ffa_verified_own_quote" else None)
-        gateway._remember_bili_quote(verified, message, owner)
+        verified.unified_msg_origin = "scope"
+        with patch("fat_fish.commands.contextual_intent.classify_scoped_intent", AsyncMock(return_value="read")):
+            await gateway._remember_bili_quote(verified, message, owner)
         other = Conversation(provider, "bot", ChatKind.PRIVATE, "other-room", "other-peer")
         self.assertNotIn((owner.principal_id, sender.storage_key, other.storage_key), gateway._recent_bili_sources)
 

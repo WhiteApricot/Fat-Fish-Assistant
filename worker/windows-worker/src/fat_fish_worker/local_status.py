@@ -18,7 +18,7 @@ STATE_TEXT = {
     "rejected": "设备拒绝了任务",
 }
 FAILURE_TEXT = {
-    "target_missing": "未找到指定的文件、已登记窗口或显示器。请核对目标或本机登记。",
+    "target_missing": "未找到指定的文件、可见窗口或显示器。请核对目标。",
     "target_ambiguous": "找到多个符合登记条件的窗口。请关闭多余窗口后重试。",
     "target_busy": "目标当前不可用或正在被占用。请检查本机后重试。",
     "capture_timeout": "登记窗口抓图超时，请检查窗口是否响应。",
@@ -30,7 +30,7 @@ FAILURE_TEXT = {
     "invalid_capture_size": "目标画面尺寸超出支持范围。",
     "permission_denied": "当前账号或任务未获得该操作的权限。",
     "capability_unavailable": "本机尚未启用此能力，或目标不支持该操作。",
-    "computer_use_unavailable": "当前应用或工作区未启用窗口操作能力。",
+    "computer_use_unavailable": "官方 DeepSeek Harness 电脑操作服务不可用，请检查本机服务与应用配置。",
     "worker_paused": "Worker 已暂停接单。可使用 --resume 恢复。",
     "queue_full": "Worker 队列已满。请等待现有任务完成后重试。",
     "expired": "任务授权已过期。请重新发起。",
@@ -42,9 +42,11 @@ FAILURE_TEXT = {
     "request_expired": "回答或确认已过期。请重新发起任务。",
     "no_pending_request": "此任务当前没有等待回答或确认的请求。",
     "agent_execution_failed": "任务引擎没有完成本次请求。请查看本机 Worker 日志。",
-    "engine_credentials_missing": "请在 DSH 应用的模型设置中配置 DeepSeek API 密钥。",
-    "engine_login_required": "后台 DSH 缺少 DeepSeek API 凭据。请检查 Worker 启动配置。",
-    "engine_input_required": "DSH 原生任务需要互动。请在 DSH 应用中查看对应工作区。",
+    "engine_credentials_missing": "请在 DeepSeek Harness 应用的模型设置中配置 DeepSeek API 密钥。",
+    "dsh_api_key_missing": "后台 DeepSeek Harness 没有可用的 DeepSeek API 密钥，请检查 Worker 凭据配置，无需重新登录桌面应用",
+    "dsh_api_key_rejected": "DeepSeek 拒绝了后台 DeepSeek Harness 的 API 密钥，请检查 Worker 凭据配置",
+    "engine_login_required": "后台 DeepSeek Harness 缺少 DeepSeek API 凭据。请检查 Worker 启动配置。",
+    "engine_input_required": "DeepSeek Harness 原生任务需要互动，请在应用中查看对应工作区。",
     "engine_edit_scope_required": "该工作区尚未登记可编辑文件。",
     "engine_tool_limit": "任务已达到本机工具调用上限。",
     "engine_unavailable": "任务引擎未启用、缺少配置，或安装版本发生变化。",
@@ -169,7 +171,7 @@ def format_task(row):
         if row.get("state") in {"waiting_input", "waiting_approval"} and (prompt := _safe_text(result.get("prompt"), 1200)):
             lines.append(f"待处理：{prompt}")
     if row.get("engine") in {"codex", "dsh"} and (session := _safe_text(row.get("session_id"), 160)):
-        label = "DSH" if row["engine"] == "dsh" else "Codex"
+        label = "DeepSeek Harness" if row["engine"] == "dsh" else "Codex"
         lines.append(f"{label} 原生会话编号：{session}")
     return "\n".join(lines)
 

@@ -1,4 +1,4 @@
-"""Expand public b23.tv links without following or loading the destination."""
+"""Expand public Bilibili short links without loading the destination."""
 import asyncio
 from ipaddress import ip_address
 import re
@@ -9,10 +9,9 @@ import aiohttp
 from aiohttp.abc import AbstractResolver
 from aiohttp.resolver import DefaultResolver
 
-from fat_fish.integrations.bilibili_read import resolve
+from fat_fish.integrations.bilibili_read import SHORT_HOSTS, resolve
 
 
-_SHORT_HOST = "b23.tv"
 _CANONICAL_HOSTS = {"bilibili.com", "www.bilibili.com", "t.bilibili.com"}
 _REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 _SHORT_PATH = re.compile(r"/[A-Za-z0-9]{1,64}/?")
@@ -33,9 +32,15 @@ def _https_link(value):
 
 
 def _short_request(link):
-    if link is None or link.hostname != _SHORT_HOST or not _SHORT_PATH.fullmatch(link.path):
+    if link is None or link.hostname not in SHORT_HOSTS or not _SHORT_PATH.fullmatch(link.path):
         return None
-    return f"https://{_SHORT_HOST}{link.path}"
+    return f"https://{link.hostname}{link.path}"
+
+
+def canonical_shortlink(value):
+    """Validate a short URL and remove tracking parameters before use."""
+    url = _short_request(_https_link(value))
+    return url.rstrip("/") if url else None
 
 
 class _PublicShortResolver(AbstractResolver):
@@ -43,7 +48,7 @@ class _PublicShortResolver(AbstractResolver):
         self.resolver = DefaultResolver()
 
     async def resolve(self, host, port=0, family=socket.AF_UNSPEC):
-        if host != _SHORT_HOST:
+        if host not in SHORT_HOSTS:
             raise OSError("Unexpected short-link host")
         rows = await self.resolver.resolve(host, port, family)
         if not rows:
@@ -61,7 +66,7 @@ class _PublicShortResolver(AbstractResolver):
 
 async def expand_bilibili_shortlink(url, allowed):
     """Return a canonical read reference for the current authorized short link."""
-    current = _short_request(_https_link(url))
+    current = canonical_shortlink(url)
     if current is None:
         return None
     if not allowed():

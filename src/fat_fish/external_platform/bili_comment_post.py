@@ -9,7 +9,7 @@ import re
 from fat_fish.communication.model import NotSubmitted
 from fat_fish.external_platform.dsh_stdio import DshProtocolError, DshStdio
 from fat_fish.integrations.bilibili_read import (
-    _finish_blocking_read, _run_read_process, resolve, whale_public_tool_environment, whale_tool_environment,
+    _finish_blocking_read, _run_read_process, resolve, video_read_environment, whale_tool_environment,
 )
 
 _ID = re.compile(r"[1-9][0-9]{0,23}")
@@ -129,6 +129,7 @@ class WhaleCommentPublisher:
         return await _finish_blocking_read(read)
 
     async def read_public(self, intent: CommentIntent, reply: str):
+        """Look up a public comment using the same verified Bot as the posting route."""
         from fat_fish.external_platform.tool_scratch import tool_scratch
         if not isinstance(intent, CommentIntent) or not CommentIntent._id(reply):
             raise ValueError("Invalid comment receipt coordinates")
@@ -136,13 +137,16 @@ class WhaleCommentPublisher:
 
         def read():
             with tool_scratch("ffa-bili-comment-receipt-") as home:
+                env = video_read_environment(home)
+                if "FFA_VIDEO_READER_UID" in env and env["FFA_VIDEO_READER_UID"] != self.account:
+                    raise ValueError("Comment reader account mismatch")
                 result = _run_read_process(
                     ["node", str(bridge), str(self.tools), intent.target, intent.oid,
                      str(intent.comment_type), reply, intent.root or ""],
-                    cwd=home, env=whale_public_tool_environment(home),
+                    cwd=home, env=env,
                 )
             if result.returncode or not 0 < len(result.stdout) < 16384:
-                raise OSError("Anonymous comment receipt unavailable")
+                raise OSError("Public comment receipt unavailable")
             return json.loads(result.stdout)
 
         return await _finish_blocking_read(read)

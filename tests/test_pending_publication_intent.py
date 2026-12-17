@@ -1,9 +1,12 @@
 import json
 from pathlib import Path
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from fat_fish.adapters.astrbot_communication import convert
 from fat_fish.communication.model import Account, ProviderId
@@ -108,6 +111,11 @@ class PendingPublicationIntentTests(unittest.IsolatedAsyncioTestCase):
             event, downstream = await self.run_message("确认")
             downstream.assert_not_awaited()
             self.assertEqual(len(event.sent), 1)
+            self.assertIn("请指定待确认操作", event.sent[0])
+            dispatch.assert_not_awaited()
+            choices = self.gateway.pending.choices(self.actor, self.room.storage_key)
+            delete_id = next(key for key, kind in choices.items() if kind == "bili-dynamic-revision")
+            event, downstream = await self.run_message("/confirm " + delete_id)
             self.assertIn("B 站已接受删除请求", event.sent[0])
             await self.run_message("/confirm")
             dispatch.assert_awaited_once()
@@ -119,6 +127,9 @@ class PendingPublicationIntentTests(unittest.IsolatedAsyncioTestCase):
                                             "送达形式": "会话消息", "素材类型": "纯文字，未附图",
                                             "正文节选": "原动态的正文", "附图数量": 0})
         self.assertEqual(self.runtime.identities.resolve_principal(target)[1], role_before)
+        self.assertEqual(self.gateway.pending.peek(self.actor, self.room.storage_key)[1], "global-admin")
+        admin_id = next(key for key, kind in choices.items() if kind == "global-admin")
+        await self.run_message("/cancel " + admin_id)
         self.assertIsNone(self.gateway.pending.peek(self.actor, self.room.storage_key))
 
     async def test_natural_deletion_ambiguity_and_cancellation_do_not_dispatch(self):

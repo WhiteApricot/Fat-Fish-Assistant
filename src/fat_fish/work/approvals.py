@@ -12,9 +12,9 @@ from fat_fish.communication.model import Outgoing
 from fat_fish.core.identity import Role
 from fat_fish.work.commands import system_text
 from fat_fish.work.context import WorkAgentReply, task_reply
-from fat_fish.work.presentation import approval_action_text, evidence_text
+from fat_fish.work.presentation import evidence_text
 from fat_fish.work.protocol import uuid_text
-from fat_fish.work.security import Requester
+from fat_fish.work.security import Requester, computer_parameters
 
 
 @dataclass(frozen=True)
@@ -44,13 +44,13 @@ def pending_request(row, *, clock=time.time):
     return ident, digest, prompt
 
 
-async def preview_computer(runtime, pending_actions, message, admission, selectors):
+async def preview_computer(runtime, pending_actions, message, admission, goal, *, natural=False):
     from .service import Origin
 
-    workspace, window, goal = selectors
-    args = message.event_id, workspace, window, goal, Origin.quote_message_id(message)
-    body = (f"DSH 将操作已登记窗口「{window}」，工作区「{workspace}」。\n"
-            f"任务：{goal}\n请发送 /confirm 开始，或发送 /cancel 取消。")
+    computer_parameters(goal)
+    args = message.event_id, goal, Origin.quote_message_id(message), natural is True
+    body = ("DeepSeek Harness 原生 Computer Use 将按以下要求操作桌面应用，可能读取窗口内容并交给模型处理。"
+            f"\n任务：{goal}\n请发送 /confirm 开始，或发送 /cancel 取消。应用授权会另行询问。")
     return await send_preview(runtime, pending_actions, message, admission, "work-computer", args, body)
 
 
@@ -103,32 +103,26 @@ async def send_preview(runtime, pending_actions, message, admission, operation, 
 async def decide_computer(service, runtime, message, admission, pending, *, approved):
     if not approved:
         return "已取消本机应用任务。"
-    source, workspace, window, goal, *native_source = pending
-    return await submit_computer(service, runtime, message, admission, source, (workspace, window, goal),
-                                 native_source[0] if native_source else None)
-
-
-async def submit_computer(service, runtime, message, admission, source, selectors, native_source, *, full=False):
     from .commands import submission_receipt
     from .service import Origin
 
+    if len(pending) != 4 or type(pending[-1]) is not bool:
+        return "电脑操作预览已失效，请重新发送 /work computer --native 操作要求。"
+    source, goal, native_source, natural = pending
     actual = await asyncio.to_thread(runtime.authorize, message)
     requester = Requester.from_admission(actual, message)
-    if service is None or requester.role != "owner" or actual.principal_id != admission.principal_id:
-        raise PermissionError("Work permission denied")
-    workspace, window, goal = selectors
     room = message.conversation
+    if (service is None or requester.role != "owner" or room.provider.platform != "qq"
+            or actual.principal_id != admission.principal_id):
+        raise PermissionError("Work permission denied")
     origin = Origin(room.provider.platform, room.provider.instance, room.bot, room.peer, room.thread,
-                    native_message_id=native_source, natural=False)
+                    native_message_id=native_source, natural=natural)
     revision = await asyncio.to_thread(runtime.identities.authorization_revision)
-    parameters = {"engine": "dsh", "mode": "background", "workspace_id": workspace,
-                  "window_alias": window, "goal": goal, "computer_use": True}
-    if full:
-        parameters["approval_mode"] = "full"
+    parameters = computer_parameters(goal)
     try:
         row = await service.submit(requester, source, "agent.run", parameters, origin, policy_revision=revision)
     except (ConnectionError, NotImplementedError):
-        return "电脑当前未连接或未开放 DSH 任务能力。"
+        return "电脑当前未连接或未开放 DeepSeek Harness 任务能力。"
     return submission_receipt(service, row)
 
 
@@ -156,9 +150,23 @@ async def preview(service, runtime, pending_actions, row):
     if row["role"] != "owner":
         return
     request = pending_request(row)
-    if request is None:
-        return
     actor, room = await asyncio.to_thread(resolve, runtime, row)
+    if request is None:
+        from .delivery import DeliveryDeferred, send_part
+
+        def still_waiting():
+            saved = service.store.get(row["id"])
+            resolve(runtime, row)
+            return saved is not None and saved["seq"] == row["seq"] and saved["state"] == row["state"]
+
+        task = short_id(row["id"])
+        text = system_text(f"电脑任务 {task} 的请求已过期或不完整，无法作答。请用 /work show {task} 核对状态。")
+        try:
+            await send_part(runtime, actor, room, task_reply(row, actor, room, text),
+                            preview_operation(row["id"], f"invalid:{row['seq']}"), recheck=still_waiting)
+        except DeliveryDeferred as exc:
+            return exc.issue if still_waiting() else None
+        return
     ident, digest, prompt = request
     args = row["id"], ident, digest
     pending_actor = row["principal"], row["account"]
@@ -181,9 +189,6 @@ async def preview(service, runtime, pending_actions, row):
 
     body = f"电脑任务 {short_id(row['id'])}\n{evidence_text(prompt, limit=1200)}\n"
     if approval:
-        action = json.loads(row["result"]).get("action")
-        if detail := approval_action_text(action):
-            body += detail + "\n"
         body += "请引用这条消息回复「同意」或「拒绝」。只有一项待审批时，也可发送 /confirm 或 /cancel。"
         for label in project_preferences(row):
             body += f"\n回复「同意 {label}」可同时{label}。"
@@ -204,15 +209,42 @@ def preview_operation(task_id, request_id):
     return hashlib.sha256(f"work-preview:{task_id}:{request_id}".encode()).hexdigest()
 
 
+def _unbound_choice(service, requester, text):
+    """Recognize only options from live Worker questions, never grant a decision."""
+    answer = text.strip()
+    waiting = getattr(getattr(service, "store", None), "waiting_for", None)
+    if not waiting or not answer or len(answer) > 1200 or answer.startswith("/"):
+        return None
+    matches = []
+    for row in waiting(requester):
+        if row["state"] != "waiting_input" or not (request := pending_request(row)):
+            continue
+        # Existing Worker versions render numbered options in the question itself.
+        options = re.findall(r"^([1-9][0-9]*)[.] +([^\r\n]+)", request[2], re.MULTILINE)
+        if not options:
+            choices = json.loads(row["result"]).get("choices")
+            if isinstance(choices, list) and all(isinstance(item, str) and item.strip() for item in choices):
+                options = [(str(i), label) for i, label in enumerate(choices, 1)]
+        if any(answer == number or answer == label.strip() for number, label in options):
+            matches.append(short_id(row["id"]))
+    if len(matches) > 1:
+        return "多项电脑任务都包含这个选项，尚未转交。请引用对应提问回答，或发送 /work answer 任务号 回答。"
+    if matches:
+        return (f"这条选择没有绑定电脑任务，尚未转交。请引用任务 {matches[0]} 的提问回答，"
+                f"或发送 /work answer {matches[0]} 选项序号。")
+    return None
+
+
 async def respond(service, runtime, pending_actions, message, admission, *, approval=None, before_control=None):
     """Route a native reply through the verified receipt for the exact active request."""
     option = project_answer(message.text) if approval is None else None
     room = message.conversation
     if (service is None or admission.role != Role.OWNER or room.kind.value != "private"
-            or room.provider.platform not in {"qq", "lark"} or message.media
-            or message.reply_to is None and approval is None and not option):
+            or room.provider.platform not in {"qq", "lark"} or message.media):
         return None
     requester = Requester.from_admission(admission, message)
+    if message.reply_to is None and approval is None and not option:
+        return await asyncio.to_thread(_unbound_choice, service, requester, message.text)
 
     def select():
         candidates = []

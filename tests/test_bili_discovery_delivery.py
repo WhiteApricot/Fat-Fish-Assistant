@@ -39,6 +39,36 @@ class BiliDiscoveryDeliveryTests(unittest.IsolatedAsyncioTestCase):
             store=SimpleNamespace(discovery_reply_origin=Mock(return_value=""), finish_discovery_reply=Mock()),
         )
 
+    async def test_pending_bili_task_waits_once_by_mode_before_separate_final_result(self):
+        from fat_fish.commands.usage_mode import set_mode
+
+        self.message.text = "/bili explore"
+        for mode in ("daily", "developer"):
+            set_mode(self.folder, mode)
+            self.runtime.send.reset_mock()
+            waiting = {"state": "leased", "purpose": "exploration"}
+            finished = {"state": "succeeded", "purpose": "exploration",
+                        "result": {"status": "partial", "text": "本次摘要"}}
+            self.tasks.status.side_effect = [waiting] * 4 + [finished]
+            with (patch("fat_fish.integrations.web_chat.PROGRESS_SECONDS", 0),
+                  patch("fat_fish.gateway.platform_gateway.asyncio.sleep", new=AsyncMock())):
+                await self.gateway._deliver_bili_discovery(self.tasks, self.runtime, self.message, "principal", "task")
+            sent = self.runtime.send.await_args_list
+            self.assertEqual(len(sent), 3 if mode == "developer" else 2)
+            if mode == "developer":
+                self.assertTrue(sent[0].args[2].text.startswith("【系统】"))
+            self.assertFalse(sent[-2].args[2].text.startswith("【系统】"))
+            self.assertEqual(sent[-1].args[2].text, "【系统】本次摘要")
+            self.assertEqual(len(set(call.args[3] for call in sent)), len(sent))
+
+    async def test_bili_wait_rechecks_task_before_each_send(self):
+        waiting = {"state": "queued"}
+        self.tasks.status.side_effect = [waiting, {"state": "cancelled"}]
+        await self.gateway._bili_wait_notice(self.tasks, self.runtime, self.message, "principal", "task",
+                                             lambda: True, waiting)
+        self.runtime.send.assert_awaited_once()
+        self.assertTrue(self.runtime.send.await_args.args[2].text.startswith("【系统】"))
+
     async def test_manual_exploration_starts_outbox_and_describes_receipts_in_chinese(self):
         from fat_fish.communication.model import ProviderId
 
@@ -76,6 +106,58 @@ class BiliDiscoveryDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.runtime.send.await_args.args[2].text,
                          "【系统】本次探索已跳过。没有取得足够的公开视频资料。")
         self.tasks.store.finish_discovery_reply.assert_called_once_with("task")
+
+    async def test_natural_exploration_does_not_inherit_synthetic_slash_notice(self):
+        from fat_fish.communication.model import Account, Conversation, MessageEvent, ProviderId
+        from fat_fish.gateway.management_event import _ManagementEvent
+
+        provider = ProviderId("qq", "fixture")
+        self.runtime.connections[provider] = self.runtime.connections["qq"]
+        room = Conversation(provider, "bot", ChatKind.PRIVATE, "owner", "owner")
+        original = MessageEvent(room, Account(provider, "owner"), "request", 0, "找个视频推荐给我")
+        event = _ManagementEvent(SimpleNamespace(), original)
+        self.tasks.submit_exploration = Mock(return_value="task")
+        admission = SimpleNamespace(role=Role.OWNER, principal_id="principal")
+        with patch.object(self.gateway, "_start_external_reads", return_value=self.tasks), patch.object(
+            self.gateway, "_notify_bili_discovery", return_value=True,
+        ) as notify:
+            await self.gateway._bili_command(self.runtime, replace(original, text="/bili explore push"),
+                                              admission, ["/bili", "explore", "push"], event)
+        self.tasks.submit_exploration.assert_not_called()
+        notify.assert_not_called()
+
+    async def test_daily_slash_exploration_preserves_fixed_notices_after_recovery(self):
+        from fat_fish.commands.usage_mode import render
+        from fat_fish.communication.model import Account, Conversation, MessageEvent, ProviderId
+        from fat_fish.tasks.owner_reads import OwnerReadTasks
+
+        provider = ProviderId("qq", "fixture")
+        self.runtime.connections[provider] = self.runtime.connections["qq"]
+        room = Conversation(provider, "bot", ChatKind.PRIVATE, "owner", "owner")
+        tasks = OwnerReadTasks(Path(self.folder) / "notices.sqlite", lambda: self.runtime, lambda: {})
+        tasks.authorized = Mock(return_value=True)
+        for index, (text, state, result, expected) in enumerate((
+            ("/bili explore push", "failed", {"reason": "read_failed"}, "【系统】探索未完成。暂时没有取得可用资料。"),
+            ("/bili explore push", "failed", {"status": "partial"}, "【系统】探索未完成。暂时没有取得可用资料。"),
+            ("/bili explore push", "succeeded", {"status": "batch_complete", "recommendation_review": True},
+             "【系统】本轮探索结束，没有找到能确认符合你兴趣的候选。"),
+            ("/bili explore", "succeeded", {"status": "partial", "text": "只有简介。"}, "【系统】只有简介。"),
+            ("帮我探索一下", "failed", {"reason": "read_failed"}, "【系统】探索未完成。暂时没有取得可用资料。"),
+            ("帮我探索一下", "succeeded", {"status": "complete", "text": "我发现了新内容。"}, "我发现了新内容。"),
+        )):
+            with self.subTest(index=index):
+                message = MessageEvent(room, Account(provider, "owner"), str(index), 0, text)
+                task = tasks._enqueue(message, "principal", None, discovery_origin="", exploration={"bot": "1"})
+                lease = tasks.store.claim(60)
+                self.assertNotIn(text, str(lease.payload))
+                self.assertTrue(tasks.store.finish(lease, state=state, document=result))
+                (saved, recovered, principal), = tasks.recoverable_discovery_replies()
+                self.assertEqual(saved, task)
+                self.assertEqual(recovered.text, "")
+                await self.gateway._deliver_bili_discovery(tasks, self.runtime, recovered, principal, task)
+                self.runtime.send.assert_awaited_once()
+                self.assertEqual(render(self.runtime.send.await_args.args[2].text, "daily"), expected)
+                self.runtime.send.reset_mock()
 
     def test_latest_exploration_status_does_not_select_another_scope_or_scheduled_task(self):
         from fat_fish.tasks.store import TaskStore

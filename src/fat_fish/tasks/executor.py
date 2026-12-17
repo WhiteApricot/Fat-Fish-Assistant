@@ -114,6 +114,9 @@ class ReadExecutor:
                     self.startup_readiness = "degraded"
                     self.startup_readiness_reason = "handshake_timeout" if reason == "timeout" else "handshake_failed"
                     logger.warning("FFA DSH SDK readiness unavailable (%s)", error_type)
+                elif "exploration" in lease.payload:
+                    stage = next(iter(lease.checkpoint or {}), "start")
+                    logger.warning("FFA exploration failed (stage=%s, type=%s)", stage, error_type)
                 elif "account_reply" in lease.payload:
                     stage = _account_reply_stage(lease.checkpoint or {})
                     document.update(stage=stage, error_type=error_type)

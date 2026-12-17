@@ -1,5 +1,6 @@
 """Resolve persisted Work result delivery through the existing FFA communication scope."""
 import asyncio
+from dataclasses import replace
 import hashlib
 import json
 import logging
@@ -7,13 +8,14 @@ from pathlib import Path
 import time
 
 from .task_numbers import short_id
+from fat_fish.commands.usage_mode import read_mode
 from fat_fish.communication.model import DeliveryRejected, NotSubmitted
 from fat_fish.communication.model import Account, ChatKind, Conversation, Media, Outgoing, ProviderId, identifier
-from fat_fish.persona.persona_reply import reply_segments
+from fat_fish.persona.persona_reply import daily_reply_segments, reply_segments
 
 from .artifacts import ARTIFACT_RETENTION_SECONDS
 from .commands import describe, system_text
-from .context import WorkFileReply, WorkGroupPopup, WorkGroupScreenshot, public_agent_artifact, task_reply, artifact_excerpt
+from .context import WorkFileReply, WorkGroupPopup, WorkGroupScreenshot, public_agent_artifact, task_reply, artifact_evidence, artifact_excerpt, inline_agent_report
 from .effects import interactive_popup, popup_selection
 from .presentation import agent_receipt_text, edit_summary_text, evidence_text, failure_text
 from .security import TRUSTED_GROUP, Requester, authorize, authorize_artifact_retry, verify_group_member
@@ -61,17 +63,24 @@ async def send_part(runtime, actor, room, reply, operation, **options):
     raise DeliveryDeferred("failed" if state == "rejected" else "retry")
 
 
-async def deliver(service, runtime, task_id, *, retry=False, request_id=None, render_agent=None):
+async def deliver(service, runtime, task_id, *, retry=False, request_id=None, render_agent=None, render_screen=None):
     if retry:
         identifier(request_id)
     async with service.task_lock(task_id):
         try:
-            return await _deliver(service, runtime, task_id, retry=retry, request_id=request_id, render_agent=render_agent)
+            return await _deliver(service, runtime, task_id, retry=retry, request_id=request_id, render_agent=render_agent, render_screen=render_screen)
         except DeliveryDeferred as exc:
             return "暂时无法确认附件已送达，请稍后查看任务状态。" if retry else exc.issue
 
 
-async def deliver_progress(service, runtime, task_id, *, cancelling=False):
+async def _daily_agent(runtime, row):
+    return (row["action"] == "agent.run" and json.loads(row["origin"]).get("natural") is True
+            and await asyncio.to_thread(read_mode, getattr(runtime, "mode_directory", None)) == "daily")
+
+
+async def deliver_progress(service, runtime, task_id, *, cancelling=False, notes_for=None, voice=None):
+    from fat_fish.commands.progress import voice_now, waiting_messages
+
     states = CANCEL_IN_PROGRESS if cancelling else IN_PROGRESS
 
     def pending(row):
@@ -102,7 +111,19 @@ async def deliver_progress(service, runtime, task_id, *, cancelling=False):
         operation = hashlib.sha256(f"{key}:{task_id}".encode()).hexdigest()
         status = "正在取消，等待电脑确认停止。" if cancelling else "仍在处理中，完成后会发送结果。"
         text = system_text(f"电脑任务 {short_id(task_id)} {status}")
-        await runtime.send(actor, room, Outgoing(text), operation, proactive=True, recheck=recheck)
+        developer = await asyncio.to_thread(read_mode, getattr(runtime, "mode_directory", None)) == "developer"
+        notes = ""
+        if notes_for:
+            try:
+                notes = await asyncio.to_thread(notes_for, row, room)
+            except (OSError, ValueError, LookupError, sqlite3.Error):
+                logger.info("Work progress persona notes unavailable")
+        persona = voice_now(voice, notes, "cancel" if cancelling else "work")
+        for index, line in enumerate(waiting_messages(developer, text, persona)):
+            if not await asyncio.to_thread(recheck):
+                break
+            key_id = operation if not index else hashlib.sha256(f"{key}:persona:{task_id}".encode()).hexdigest()
+            await runtime.send(actor, room, Outgoing(line), key_id, proactive=True, recheck=recheck)
 
 
 def _edit_patch_notice(task_id, result, params, has_patch):
@@ -119,7 +140,7 @@ def _edit_patch_notice(task_id, result, params, has_patch):
     return prefix + f"可用 /work fetch {short_id(task_id)} 查看补丁，或用 /work apply {short_id(task_id)} 预览并申请应用。"
 
 
-async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_agent=None):
+async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_agent=None, render_screen=None):
     row = await asyncio.to_thread(service.store.get, task_id)
     if not row:
         return
@@ -135,6 +156,9 @@ async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_
     result = json.loads(row["result"] or "null")
     agent = row["action"] == "agent.run"
     screenshot = row["action"] == "screen.capture"
+    deferred_screen = screenshot and task_id in getattr(service, "deferred_screens", ())
+    if deferred_screen:
+        service.deferred_screens.discard(task_id)
     script_failure = (row["state"] == "failed" and
                       (row["action"] == "script.run" or row["action"] == "project.lookup" and row["code"] == "script_failed"))
     edit_params = json.loads(row["params"]) if agent else {}
@@ -143,9 +167,11 @@ async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_
     primary = result.get("artifact") if isinstance(result, dict) else None
     artifact = public_agent_artifact(result) if agent and not retry else primary
     media = ()
+    file_scope = ""
     excerpt = ""
     artifact_id = artifact.get("artifact_id") if isinstance(artifact, dict) else None
     stored = None
+    missing = None
     if isinstance(artifact_id, str):
         stored = await asyncio.to_thread(service.store.artifact, task_id, artifact_id, include_expired=True,
                                          valid_after=time.time() - ARTIFACT_RETENTION_SECONDS)
@@ -158,8 +184,13 @@ async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_
         else:
             missing = None
         if missing:
-            if retry or not (agent or script_failure):
-                return missing if retry else None
+            if retry:
+                return missing
+            if not stored and not (agent or script_failure):
+                # The result and its attachment can arrive in different frames.
+                pending = await asyncio.to_thread(service.store.pending_delivery, task_id)
+                if pending and pending["attempts"] < 3:
+                    return "retry"
             stored = None
     if stored is not None:
         if retry and edit_task and (has_patch or stored["filename"].lower().endswith((".patch", ".diff"))):
@@ -169,13 +200,19 @@ async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_
             if verified is None:
                 return "这份补丁未通过校验，无法发送。"
         if screenshot and stored["content_type"] not in {"image/png", "image/jpeg"}:
-            return "这项任务没有可重新发送的截图。" if retry else None
+            missing = "截图格式不受支持，无法发送。"
+            if retry:
+                return missing
+            stored = None
+    if stored is not None:
         kind = "image" if screenshot else "file"
         if kind == "file" and row["role"] != "owner":
             return
         media = (Media(kind, stored["path"], stored["content_type"], stored["filename"]),)
         if kind == "file":
-            excerpt = await asyncio.to_thread(artifact_excerpt, result, stored)
+            info = await asyncio.to_thread(artifact_evidence, result, stored)
+            excerpt = info["file_excerpt"] if info else await asyncio.to_thread(artifact_excerpt, result, stored)
+            file_scope = info.get("file_scope", "")
     if retry and not media:
         return "这项任务没有可重新发送的产物。"
 
@@ -233,16 +270,20 @@ async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_
     if retry:
         reply = (Outgoing("", media) if screenshot else
                  WorkFileReply("" if agent or script_failure else system_text(describe(row, details=True)),
-                               media, excerpt=excerpt))
+                               media, excerpt=excerpt, file_scope=file_scope))
         await send(reply, f"work-fetch:{task_id}:{request_id}")
         return True
 
     text = system_text(describe(row, details=True))
+    if missing and not (agent or script_failure):
+        await send(Outgoing(system_text(f"{describe(row)}\n{missing}")),
+                   f"work-screen-text:{receipt_id}" if screenshot else previous_key, check=scope_live)
+        return
     if script_failure:
         # Private file uploads omit the caption. Keep both existing delivery keys across upgrades.
         await send(Outgoing(text), f"work:{receipt_id}:False", check=scope_live)
         if media:
-            await send(WorkFileReply("", media, excerpt=excerpt), previous_key)
+            await send(WorkFileReply("", media, excerpt=excerpt, file_scope=file_scope), previous_key)
         return
     if screenshot and media:
         if await asyncio.to_thread(outbound_state, previous_key) in PREVIOUS_DELIVERY:
@@ -251,7 +292,18 @@ async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_
         sent = await send(Outgoing(text), text_key)
         if sent or await asyncio.to_thread(outbound_state, text_key) in ACCEPTED_DELIVERY:
             image = WorkGroupScreenshot("", media, actor=actor) if group else Outgoing("", media)
-            await send(image, f"work-screen-image:{receipt_id}")
+            image_key = f"work-screen-image:{receipt_id}"
+            sent_image = await send(image, image_key)
+            if (render_screen and row["role"] == "owner" and json.loads(row["params"]).get("describe")
+                    and (deferred_screen or not json.loads(row["origin"]).get("natural")) and await asyncio.to_thread(recheck)
+                    and (sent_image or await asyncio.to_thread(outbound_state, image_key) in ACCEPTED_DELIVERY)
+                    and not await asyncio.to_thread(outbound_state, f"work-image-voice:{receipt_id}:0")):
+                from .screens import image_content
+                content = await asyncio.to_thread(image_content, service, task_id, artifact)
+                if content and await asyncio.to_thread(recheck):
+                    voice = await render_screen(room, row["principal"], content)
+                    for index, part in enumerate(daily_reply_segments(voice or "截图发过去了，这次没看清内容")):
+                        await send(Outgoing(part), f"work-image-voice:{receipt_id}:{index}")
         return
     if agent:
         if not edit_task:
@@ -261,19 +313,48 @@ async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_
         text_key = (f"work-edit-summary:{receipt_id}" if edit_task and row["state"] == "succeeded"
                     else f"work-agent-text:{receipt_id}")
         status = text if row["state"] != "succeeded" else system_text(describe(row))
-        sent = await send(task_reply(row, actor, room, status), text_key, check=scope_live)
-        if not sent and await asyncio.to_thread(outbound_state, text_key) not in ACCEPTED_DELIVERY:
-            return
+        if notice := _edit_patch_notice(task_id, result, edit_params, has_patch):
+            status = system_text(f"{status}\n{notice}")
         summary_key = f"work-agent-persona:{receipt_id}"
         origin = json.loads(row["origin"])
         natural = origin.get("natural")
         requested_segments = origin.get("summary_segments")
         if not natural or type(requested_segments) is not int or not 1 <= requested_segments <= 5:
             requested_segments = None
-        if natural is not False and await asyncio.to_thread(outbound_state, summary_key) not in PREVIOUS_DELIVERY:
-            parts = await asyncio.to_thread(service.store.persona_parts, task_id, row["seq"]) if natural else None
+        # Freeze which reply carries the quote before sending. A later attachment or
+        # mode change must not add a second status or regenerate an earlier reply.
+        parts = await asyncio.to_thread(service.store.persona_parts, task_id, row["seq"]) if natural else None
+        if parts is None and natural and await _daily_agent(runtime, row):
+            primary_parts = []
+            preserve_notice = edit_task or edit_params.get("computer_use")
+            if (row["state"] in {"succeeded", "failed"}
+                    and await asyncio.to_thread(outbound_state, text_key) not in PREVIOUS_DELIVERY):
+                summary = await _agent_summary(row, result, edit_params, render_agent, room,
+                                               requested_segments, scope_live, persona_only=True)
+                if summary:
+                    primary_parts = reply_segments(summary) if requested_segments else daily_reply_segments(summary)
+            frozen = {"primary": primary_parts}
+            if preserve_notice and primary_parts:
+                frozen = {"primary": [], "after_notice": primary_parts}
+            parts = await asyncio.to_thread(service.store.persona_parts, task_id, row["seq"], frozen)
+        if isinstance(parts, dict):
+            primary_parts = parts["primary"]
+            first = primary_parts[0] if primary_parts else text
+            if notice:
+                first = system_text(f"{first}\n{notice}")
+        else:
+            first = status
+        sent = await send(task_reply(row, actor, room, first), text_key, check=scope_live)
+        if not sent and await asyncio.to_thread(outbound_state, text_key) not in ACCEPTED_DELIVERY:
+            return
+        if isinstance(parts, dict):
+            followups = parts.get("after_notice", primary_parts[1:])
+            for index, part in enumerate(followups, start=1 if "after_notice" in parts else 2):
+                followup = replace(task_reply(row, actor, room, part), reply_to=None)
+                await send(followup, f"{summary_key}:{index}", check=scope_live)
+        elif natural is not False and await asyncio.to_thread(outbound_state, summary_key) not in PREVIOUS_DELIVERY:
             if parts is None:
-                summary = await _agent_summary(row, result, edit_params, has_patch, render_agent,
+                summary = await _agent_summary(row, result, edit_params, render_agent,
                                                room, requested_segments, scope_live)
                 if natural:
                     parts = await asyncio.to_thread(service.store.persona_parts, task_id, row["seq"],
@@ -284,18 +365,27 @@ async def _deliver(service, runtime, task_id, *, retry, request_id=None, render_
                 for index, part in enumerate(parts, start=1):
                     await send(Outgoing(part), f"{summary_key}:{index}", check=scope_live)
         if media:
-            await send(WorkFileReply("", media, excerpt=excerpt), f"work-agent-report:{receipt_id}")
+            inline = await asyncio.to_thread(inline_agent_report, artifact, stored)
+            report = (replace(task_reply(row, actor, room, system_text(inline)), reply_to=None)
+                      if inline else WorkFileReply("", media, excerpt=excerpt, file_scope=file_scope))
+            await send(report, f"work-agent-report:{receipt_id}")
         return
-    await send(WorkFileReply(text, media, excerpt=excerpt), previous_key)
+    if (row["action"] == "project.lookup" and row["state"] == "succeeded" and not media
+            and isinstance(result, dict) and isinstance(result.get("items"), list)):
+        # Keep the native message ID so a later request can refer to this exact list.
+        await send(replace(task_reply(row, actor, room, text), reply_to=None), previous_key)
+        return
+    await send(WorkFileReply(text, media, excerpt=excerpt, file_scope=file_scope), previous_key)
 
 
-async def _agent_summary(row, result, edit_params, has_patch, render_agent, room, requested_segments, scope_live):
+async def _agent_summary(row, result, edit_params, render_agent, room, requested_segments, scope_live, *, persona_only=False):
     edit_task = edit_params.get("edit_workspace") is True
-    task_id = row["id"]
     if row["state"] == "succeeded" and isinstance(result, dict):
         details = (edit_summary_text(result, limit=1500) if edit_task
                    else evidence_text(result.get("summary") or result.get("text"), limit=1500))
         details = agent_receipt_text(details, result)
+        if persona_only and not details:
+            return None
         summary = "结果摘要：" + details if details else "这项任务没有返回可供概括的结果。"
     else:
         summary = (describe(row, details=True).partition("\n")[2]
@@ -303,17 +393,24 @@ async def _agent_summary(row, result, edit_params, has_patch, render_agent, room
     if render_agent is not None and scope_live():
         try:
             options = {"segments": requested_segments} if requested_segments is not None else {}
-            rendered = await render_agent(room, row["principal"], summary, **options)
+            async with asyncio.timeout(10):
+                rendered = await render_agent(room, row["principal"], summary, **options)
             if isinstance(rendered, str) and "【系统】" not in rendered:
                 rendered = agent_receipt_text(rendered, result)
                 safe = (edit_summary_text({"summary": rendered}, limit=600) if edit_task
                         else evidence_text(rendered, limit=600))
-                if safe and (requested_segments is None or len(reply_segments(safe)) == requested_segments
-                             or len(reply_segments(summary)) != requested_segments):
-                    summary = safe
+                if (safe and safe != describe(row) and
+                        (requested_segments is None or len(reply_segments(safe)) == requested_segments
+                         or len(reply_segments(summary)) != requested_segments)):
+                    return safe
         except Exception as exc:
             logger.info("Work persona summary unavailable (%s)", type(exc).__name__)
-    notice = _edit_patch_notice(task_id, result, edit_params, has_patch)
-    if notice:
-        summary += "\n" + notice
-    return summary
+    if persona_only:
+        return None
+    if row["state"] == "succeeded":
+        return summary
+    if row["state"] == "cancelled":
+        return "我已停止跟进这项任务。"
+    if row["state"] == "outcome_unknown":
+        return "我还不能确定电脑上的执行结果，请先核对原任务，避免重复操作。"
+    return f"这次没能完成，可以用 /work show {short_id(row['id'])} 核对详情。"

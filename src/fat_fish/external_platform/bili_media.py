@@ -84,7 +84,7 @@ _AUDIO_DOWNLOAD_REASONS = {
     "metadata_unavailable": "这次没能读取视频的公开信息。",
     "source_changed": "视频分 P 或时长与已核验来源不一致。",
     "platform_restricted": "B 站当前限制了这次公开媒体读取。",
-    "playback_unavailable": "B 站未返回这个视频的匿名播放地址。",
+    "playback_unavailable": "B 站未返回这个视频的可用播放地址。",
     "preview_only": "B 站只提供试看片段，无法取得可核验的音频样本。",
     "progressive_unavailable": "B 站没有提供可直接下载的单个视频文件。",
     "over_budget": "媒体文件超过本次采样的 12 MiB 下载上限。",

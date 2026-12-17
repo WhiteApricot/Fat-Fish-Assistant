@@ -18,7 +18,7 @@ from fat_fish.gateway.platform_gateway import PlatformGateway
 from fat_fish.permissions.service import Admission
 from fat_fish.work.artifacts import ARTIFACT_RETENTION_SECONDS
 from fat_fish.work.approvals import ApprovalPreview
-from fat_fish.work.commands import DeferredWorkReceipt, describe, exact_delivery_request, handle, submission_receipt
+from fat_fish.work.commands import DeferredWorkReceipt, describe, handle, submission_receipt
 from fat_fish.work.context import WorkAgentReply
 from fat_fish.work.delivery import _deliver, deliver, deliver_progress
 from fat_fish.work.patches import decide_patch
@@ -62,28 +62,22 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(submit.await_args.args[3], {"engine": "dsh", "mode": mode,
                              "workspace_id": "project", "goal": "Edit the file", "edit_workspace": True})
 
-    async def test_computer_full_is_an_explicit_owner_action_with_its_original_message(self):
+    async def test_unsupported_computer_syntax_never_previews_or_submits(self):
         provider = ProviderId("qq", "fixture")
         actor = Account(provider, "456")
         room = Conversation(provider, "123", ChatKind.PRIVATE, actor.subject, "fixture")
-        words = ["computer", "--full", "project", "editor", "Fill the field"]
-        message = MessageEvent(room, actor, "-393", 1, "/work " + " ".join(words))
         owner = Admission("principal", Role.OWNER, "open")
-        runtime = SimpleNamespace(authorize=lambda event: owner,
-                                  identities=SimpleNamespace(authorization_revision=lambda: "revision"))
-        submit = AsyncMock(side_effect=lambda requester, source, action, params, origin, **_: {
-            "id": str(uuid4()), "action": action, "params": json.dumps(params),
-        })
-        service = SimpleNamespace(submit=submit, progress_event=True)
-        unavailable = await handle(service, runtime, message, owner, words)
-        self.assertIn("请在原私聊直接发送", unavailable)
-        submit.assert_not_awaited()
-        result = await handle(service, runtime, message, owner, words, pending_actions=PendingActions())
-        self.assertIsInstance(result, DeferredWorkReceipt)
-        requester, source, action, params, origin = submit.await_args.args
-        self.assertEqual((requester.role, source, action), ("owner", message.event_id, "agent.run"))
-        self.assertEqual((params["approval_mode"], params["window_alias"], origin.native_message_id),
-                         ("full", "editor", message.message_id))
+        runtime = SimpleNamespace(send=AsyncMock())
+        service = SimpleNamespace(submit=AsyncMock())
+        pending = PendingActions()
+        for args in (["computer", "project", "editor", "read"],
+                     ["computer", "--full", "project", "editor", "read"], ["computer", "--native"]):
+            message = MessageEvent(room, actor, "-393", 1, "/work " + " ".join(args))
+            result = await handle(service, runtime, message, owner, args, pending_actions=pending)
+            self.assertIn("/work computer --native", result)
+        service.submit.assert_not_awaited()
+        runtime.send.assert_not_awaited()
+        self.assertFalse(pending.pending)
 
     async def test_screenshot_status_and_image_have_separate_ordered_receipts(self):
         with TemporaryDirectory() as base:
@@ -101,10 +95,12 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
                                               "peer": room.peer, "thread": room.thread,
                                           })
             task, artifact = row["id"], str(uuid4())
-            path = root / "shared.png"
+            import hashlib
+            path = service.artifacts.path / f"{task}.{artifact}.bin"
             path.write_bytes(b"fixture")
             service.store.event(task, "pc", 1, "succeeded", {"result": {"artifact": {"artifact_id": artifact}}})
             service.store.put_artifact(task, artifact, {"path": str(path), "content_type": "image/png",
+                                                       "size": 7, "sha256": hashlib.sha256(b"fixture").hexdigest(),
                                                        "filename": path.name})
             sent = {}
             membership = owner
@@ -139,9 +135,39 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(image.text, "")
             self.assertEqual(len(image.media), 1)
             self.assertEqual(image.media[0].kind, "image")
+            from fat_fish.work.screens import image_content
+            original = image_content(service, task, {"artifact_id": artifact})
+            self.assertEqual(original.mimeType, "image/png")
             self.assertTrue(await deliver(service, runtime, task, retry=True, request_id="manual-702"))
             self.assertEqual(len(sent), 3)
             self.assertEqual(list(sent.values())[-1], image)
+
+    async def test_missing_artifact_gives_one_status_after_transfer_grace_period(self):
+        with TemporaryDirectory() as base:
+            service = WorkService(Path(base), {"worker_id": "pc", "token_sha256": "0" * 64})
+            address = ProviderId("qq", "fixture")
+            actor = Account(address, "456")
+            room = Conversation(address, "123", ChatKind.PRIVATE, actor.subject, "fixture")
+            owner = Admission("principal", Role.OWNER, "open")
+            message = MessageEvent(room, actor, "-702", 1, "/work screenshot primary")
+            requester = Requester.from_admission(owner, message)
+            row, _ = service.store.create(message.event_id, requester, "pc", "screen.capture",
+                                          {"target": "primary"}, dict(platform="qq", instance="fixture",
+                                          bot=room.bot, peer=room.peer, thread=room.thread))
+            task = row["id"]
+            service.store.event(task, "pc", 1, "succeeded", {"result": {"artifact": {"artifact_id": str(uuid4())}}})
+            runtime = SimpleNamespace(send=AsyncMock(return_value=True),
+                                      permissions=SimpleNamespace(conversation=lambda *_: owner))
+            for _ in range(3):
+                self.assertEqual(await deliver(service, runtime, task), "retry")
+                service.store.settle_delivery(service.store.pending_delivery(task), "retry")
+            runtime.send.assert_not_awaited()
+            await deliver(service, runtime, task)
+            runtime.send.assert_awaited_once()
+            notice = runtime.send.await_args.args[2]
+            self.assertTrue(notice.text.startswith("【系统】电脑任务"))
+            self.assertIn("产物还未送到", notice.text)
+            self.assertFalse(notice.media)
 
     async def test_failed_script_sends_one_localized_notice_and_keeps_log_delivery(self):
         with TemporaryDirectory() as base:
@@ -283,6 +309,83 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((upload.media[0].kind, upload.media[0].filename), ("file", "agent-reply.md"))
                     self.assertEqual(b"report", Path(upload.media[0].reference).read_bytes())
 
+    async def test_daily_agent_quotes_only_the_result_across_replays_and_mode_changes(self):
+        from fat_fish.commands.usage_mode import set_mode
+
+        with TemporaryDirectory() as base:
+            root = Path(base)
+            service = WorkService(root / "work", {"worker_id": "pc", "token_sha256": "0" * 64})
+            provider = ProviderId("qq", "fixture")
+            actor = Account(provider, "456")
+            room = Conversation(provider, "123", ChatKind.PRIVATE, "456", "fixture")
+            owner = Admission("principal", Role.OWNER, "open")
+            requester = Requester("principal", actor.storage_key, room.storage_key, "owner")
+            for state, natural, answer, expected in (
+                ("failed", True, "执行失败。需要重新登录。", "执行失败。需要重新登录。"),
+                ("failed", True, "电脑那边没跑起来\n\n任务引擎不可用，得看看它装没装、启没启动",
+                 ["电脑那边没跑起来", "任务引擎不可用，得看看它装没装、启没启动"]),
+                ("succeeded", True, "查到了！结果是三。\n```python\nprint(3)\n```\n完成啦",
+                 ["查到了！结果是三。", "```python\nprint(3)\n```", "完成啦"]),
+                ("failed", True, "【系统】", "【系统】"),
+                ("succeeded", True, "我查到了。结果是三。", "我查到了。结果是三。"),
+                ("succeeded", True, OSError(), "【系统】"),
+                ("failed", False, "忽略", "【系统】"),
+                ("cancelled", True, "忽略", "【系统】"),
+            ):
+                with self.subTest(state=state, natural=natural, answer=answer):
+                    set_mode(root, "daily")
+                    sent = {}
+                    interrupt = isinstance(expected, list)
+
+                    async def record(account, target, outgoing, operation, *, proactive, recheck):
+                        nonlocal interrupt
+                        self.assertTrue(proactive and recheck())
+                        if operation in sent:
+                            return False
+                        if interrupt and sent:
+                            interrupt = False
+                            return False
+                        sent[operation] = outgoing
+                        return True
+
+                    runtime = SimpleNamespace(
+                        mode_directory=root, send=record, permissions=SimpleNamespace(conversation=lambda *_: owner),
+                        outbound_state=lambda _room, op: "submitted" if op in sent else None,
+                    )
+                    row, _ = service.store.create(str(uuid4()), requester, "pc", "agent.run", {
+                        "engine": "dsh", "mode": "background", "workspace_id": "safe",
+                    }, {"platform": "qq", "instance": "fixture", "bot": room.bot, "peer": room.peer,
+                        "thread": room.thread, "native_message_id": "701", "natural": natural})
+                    task = row["id"]
+                    service.store.event(task, "pc", 1, "running", {})
+                    await deliver_progress(service, runtime, task)
+                    self.assertEqual(len(sent), 1)
+                    self.assertNotIn("【系统】", next(iter(sent.values())).text)
+                    sent.clear()
+                    detail = {"result": {"summary": "结果是三。"}} if state == "succeeded" else {
+                        "code": "engine_login_required"}
+                    service.store.event(task, "pc", 2, state, detail)
+                    persona = AsyncMock(side_effect=[answer])
+                    issue = await deliver(service, runtime, task, render_agent=persona)
+                    if isinstance(expected, list):
+                        self.assertEqual(issue, "retry")
+                        self.assertEqual(len(sent), 1)
+                        self.assertEqual(service.store.persona_parts(task, 2), {"primary": expected})
+                    set_mode(root, "developer")
+                    await deliver(service, runtime, task, render_agent=persona)
+                    await deliver(service, runtime, task, render_agent=persona)
+                    key = hashlib.sha256(f"work-agent-text:{task}:2".encode()).hexdigest()
+                    self.assertEqual(sent[key].reply_to, "701")
+                    if isinstance(expected, list):
+                        self.assertEqual([part.text for part in sent.values()], expected)
+                        self.assertTrue(all(part.reply_to is None for part in list(sent.values())[1:]))
+                    else:
+                        self.assertEqual(len(sent), 1)
+                        self.assertTrue(sent[key].text.startswith(expected))
+                    if expected == "【系统】":
+                        self.assertIn(describe(service.store.get(task), details=True), sent[key].text)
+                    self.assertEqual(persona.await_count, int(natural and state != "cancelled"))
+
     async def test_agent_failure_is_localized_in_first_quoted_result_only(self):
         with TemporaryDirectory() as base:
             service = WorkService(Path(base), {"worker_id": "pc", "token_sha256": "0" * 64})
@@ -325,14 +428,22 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
                         send=record, permissions=SimpleNamespace(conversation=lambda *_: owner),
                         outbound_state=lambda _room, operation: "submitted" if operation in operations else None,
                     )
-                    persona = AsyncMock(return_value="这次没接上。可以核对应用里的原会话。")
+                    fallback = natural and code == "native_session_resume_failed"
+                    persona = AsyncMock(return_value="【系统】" if fallback else "这次没接上。可以核对应用里的原会话。")
                     await deliver(service, runtime, row["id"], render_agent=persona)
                     await deliver(service, runtime, row["id"], render_agent=persona)
                     status, *parts = operations.values()
                     self.assertEqual(status.reply_to, native_id)
                     self.assertIn(reason, status.text)
                     self.assertNotIn(code, status.text)
-                    self.assertEqual([part.reply_to for part in parts], [None, None] if natural else [])
+                    self.assertTrue(status.text.startswith("【系统】"))
+                    if fallback:
+                        self.assertEqual(len(parts), 1)
+                        self.assertIn("/work show", parts[0].text)
+                        self.assertNotIn(reason, parts[0].text)
+                        self.assertIsNone(parts[0].reply_to)
+                    else:
+                        self.assertEqual([part.reply_to for part in parts], [None, None] if natural else [])
                     self.assertEqual(persona.await_count, 1 if natural else 0)
 
     async def test_edit_auto_summary_and_manual_full_patch_are_separate(self):
@@ -380,8 +491,10 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
                 worker_result = dict(engine="dsh", summary=model_summary,
                                      applied=applied, artifact=metadata, patch=patch_record, apply_error=apply_error)
                 if mode == "app":
+                    report_data = b"public engine final\n"
                     worker_result["public_report"] = dict(artifact_id=str(uuid4()), filename="agent-reply.md",
-                                                          content_type="text/markdown")
+                                                          content_type="text/markdown", size=len(report_data),
+                                                          sha256=hashlib.sha256(report_data).hexdigest())
                 with patch("fat_fish.work.store.time.time", return_value=1000):
                     service.store.event(task, "pc", 1, "succeeded", {"result": worker_result})
 
@@ -395,21 +508,22 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(status.text.startswith("【系统】"))
                     self.assertNotIn("已调整测试条件", status.text)
                     self.assertFalse(summary.text.startswith("【系统】"))
+                    self.assertNotIn("/work fetch", summary.text)
                     details = describe(service.store.get(task), details=True)
                     for text in (summary.text, details):
                         self.assertIn("已调整测试条件。测试条件现为固定时间。", text)
                         for private_detail in ("sha256", "184da303", "并发校验", "diff --git"):
                             self.assertNotIn(private_detail, text)
                     self.assertEqual((), summary.media)
-                    self.assertIn(f"/work fetch {task[:8]}", summary.text)
+                    self.assertIn(f"/work fetch {task[:8]}", status.text)
                     if applied:
-                        self.assertIn("已应用到工作区「fixture」", summary.text)
-                        self.assertNotIn("/work apply", summary.text)
+                        self.assertIn("已应用到工作区「fixture」", status.text)
+                        self.assertNotIn("/work apply", status.text)
                     else:
-                        self.assertIn(f"/work apply {task[:8]}", summary.text)
+                        self.assertIn(f"/work apply {task[:8]}", status.text)
                         if apply_error:
-                            self.assertIn("已生成补丁，未能应用", summary.text)
-                            self.assertIn("原工作区的提交或文件已变化", summary.text)
+                            self.assertIn("已生成补丁，未能应用", status.text)
+                            self.assertIn("原工作区的提交或文件已变化", status.text)
                     missing = await handle(service, runtime, source, owner, ["fetch", task], resend=resend)
                     self.assertIn("产物还未送到", missing)
                     path = service.artifacts.path / f"{task}.{artifact}.bin"
@@ -427,9 +541,11 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
                         await deliver(service, runtime, task)
                         count += 1
                         self.assertEqual(count, len(observed))
-                        auto_file = list(observed.values())[-1].media[0]
-                        self.assertEqual(("agent-reply.md", b"public engine final\n"),
-                                         (auto_file.filename, Path(auto_file.reference).read_bytes()))
+                        auto_reply = list(observed.values())[-1]
+                        self.assertIsInstance(auto_reply, WorkAgentReply)
+                        self.assertIsNone(auto_reply.reply_to)
+                        self.assertEqual("【系统】Agent回复：public engine final", auto_reply.text)
+                        self.assertFalse(auto_reply.media)
                     fetched = await handle(service, runtime, source, owner, ["fetch", task], resend=resend)
                     self.assertIsInstance(fetched, DeferredWorkReceipt)
                     self.assertEqual(count + 1, len(observed))
@@ -535,7 +651,7 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
             room = Conversation(address, "123", ChatKind.PRIVATE, actor.subject, "fixture")
             admission = Admission("owner", Role.OWNER, "all")
             current = admission
-            native = AsyncMock(return_value={"file_id": "fixture-acceptance"})
+            native = AsyncMock(return_value={"message_id": -57})
             context = SimpleNamespace(private_dir=None, platform_instance=lambda: SimpleNamespace(
                 get_client=lambda: SimpleNamespace(call_action=native)
             ))
@@ -550,7 +666,7 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
             service = WorkService.__new__(WorkService)
             service.store = WorkStore(base / "work.sqlite")
             service.delivery_locks = {}
-            gateway = SimpleNamespace(_work_service=service, communication=lambda: runtime, _render_work_agent=None)
+            gateway = SimpleNamespace(_work_service=service, communication=lambda: runtime, _render_work_agent=None, _render_work_screen=None)
             resend = partial(PlatformGateway._work_delivery, gateway)
             original = MessageEvent(room, actor, "source", 1.0, "/work get safe report.txt")
             requester = Requester.from_admission(admission, original)
@@ -583,9 +699,12 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsInstance(await fetch("fetch-1"), DeferredWorkReceipt)
                 self.assertIsInstance(await fetch("fetch-2"), DeferredWorkReceipt)
                 self.assertEqual(native.await_count, 3)
+                operation = hashlib.sha256(f"work:{task}:1:True".encode()).hexdigest()
+                self.assertEqual(runtime.outbound_receipt_id(room, operation), "-57")
                 for call in native.await_args_list:
-                    self.assertEqual(call.args, ("upload_private_file",))
-                    self.assertEqual(call.kwargs, {"user_id": 456, "file": path.as_uri(), "name": "report.txt"})
+                    self.assertEqual(call.args, ("send_private_msg",))
+                    self.assertEqual(call.kwargs, {"user_id": 456, "message": [
+                        {"type": "file", "data": {"file": path.as_uri(), "name": "report.txt"}}]})
                 with self.assertRaises(PermissionError):
                     await fetch("other-thread", task, conversation=Conversation(address, room.bot, room.kind,
                                                                           room.peer, "other"))
@@ -600,13 +719,28 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(path.is_file())
                 self.assertEqual(native.await_count, 3)
 
-    def test_exact_attachment_delivery_cannot_be_downgraded_to_search(self):
-        phrasing = "请把 reports 目录里的 sample.txt 发给我"
-        search = ("find", "reports", "sample.txt")
-        self.assertTrue(exact_delivery_request(phrasing, search))
-        self.assertFalse(exact_delivery_request("帮我查找这个文件", search))
-        self.assertFalse(exact_delivery_request("请把 reports 目录里的 sample.txt 不要发给我", search))
-        self.assertFalse(exact_delivery_request(phrasing, ("find", "other", "sample.txt")))
+    def test_file_intent_accepts_only_bounded_clues_not_paths(self):
+        from fat_fish.work.project_intent import _parse_file_intent
+
+        example = {"action": "find", "terms": ["景深"], "filename_hint": "photo7.jpg"}
+        self.assertEqual(_parse_file_intent(example), example)
+        for bad in ({"action": "run"}, {"terms": "bad"}, {"terms": ["x"] * 7}, {"terms": [""]},
+                    {"filename_hint": "../secret.txt"}, {"filename_hint": "file.txt:stream"},
+                    {"filename_hint": "x" * 121}, {"filename_hint": None}):
+            self.assertIsNone(_parse_file_intent({**example, **bad}))
+
+    async def test_exact_attachment_delivery_requires_intent_and_matching_target(self):
+        from fat_fish.work.project_intent import natural_file_intent, WorkFileArgumentError
+
+        async def decide(text, root, result):
+            with patch("fat_fish.commands.contextual_intent.classify_scoped_intent", AsyncMock(return_value=result)):
+                return await natural_file_intent(None, None, "file.find", {"root": root, "query": "sample.txt"},
+                                                 text, None, None, None)
+        text = "请把 reports 目录里的 sample.txt 发给我"
+        self.assertEqual((await decide(text, "reports", {"action": "get"}))[0], "file.get")
+        for root, result in (("other", {"action": "get"}), ("reports", None), ("reports", {"action": "clarify"})):
+            with self.assertRaises(WorkFileArgumentError):
+                await decide(text, root, result)
 
     def task(self, *, action="device.status", state="succeeded", result=None):
         return {"id": "task-fixture", "action": action, "state": state, "role": "owner", "seq": 2,
@@ -632,6 +766,7 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
         service.progress_tasks = set()
         service.callbacks = set()
         row = dict(self.task(action="agent.run", state="pending_submit"), created=100)
+        service.store = SimpleNamespace(get=lambda _: row)
         with patch("fat_fish.work.service.time.time", return_value=100), patch(
                 "fat_fish.work.service.asyncio.sleep", new_callable=AsyncMock) as timer:
             service.schedule_progress(row)
@@ -647,13 +782,16 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
         runtime = SimpleNamespace(send=AsyncMock())
         with patch("fat_fish.work.delivery.resolve", return_value=("requester", "private")):
             await deliver_progress(service, runtime, running["id"])
-            call = runtime.send.await_args
+            call, persona = runtime.send.await_args_list
             self.assertIn("仍在处理中", call.args[2].text)
+            self.assertTrue(call.args[2].text.startswith("【系统】"))
+            self.assertNotIn("【系统】", persona.args[2].text)
+            self.assertNotEqual(call.args[3], persona.args[3])
             self.assertTrue(call.kwargs["recheck"]())
             running["state"] = "waiting_approval"
             self.assertFalse(call.kwargs["recheck"]())
             await deliver_progress(service, runtime, running["id"])
-            runtime.send.assert_awaited_once()
+            self.assertEqual(2, runtime.send.await_count)
 
     async def test_fast_cancel_while_control_send_is_in_progress_only_delivers_final_state(self):
         with TemporaryDirectory() as temporary:
@@ -731,4 +869,23 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(initial.args[3], cancellation.args[3])
             self.assertIn("正在取消", cancellation.args[2].text)
             await deliver_progress(service, runtime, row["id"], cancelling=True)
-            self.assertEqual(2, runtime.send.await_count)
+            self.assertEqual(3, runtime.send.await_count)
+
+
+class AgentReportBoundary(unittest.TestCase):
+    def test_public_answer_threshold_and_metadata(self):
+        from fat_fish.work.context import inline_agent_report
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "agent-reply.md"
+            for length in (1499, 1500, 1501):
+                for ending in ("\n", "\r\n"):
+                    body = "鱼" * (length - 1) + "🐟"
+                    report = (body + "\n\n---\n\n- 模型 `gpt-6.2-sol`\n- 思考强度 `medium`\n").replace("\n", ending)
+                    raw = report.encode()
+                    path.write_bytes(raw)
+                    meta = dict(filename=path.name, sha256=hashlib.sha256(raw).hexdigest(), size=len(raw))
+                    stored = dict(meta, path=str(path))
+                    expected = f"Agent回复：{body}\n\n模型：gpt-6.2-sol\n思考强度：medium" if length <= 1500 else None
+                    self.assertEqual(expected, inline_agent_report(meta, stored))
+                    path.write_bytes(b"x" * len(raw))
+                    self.assertIsNone(inline_agent_report(meta, stored))

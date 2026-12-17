@@ -8,7 +8,7 @@
 
 [提醒](#提醒) · [模型与工具](#模型与工具) · [代理工具](#代理工具) · [后台任务](#后台任务) · [电脑任务服务端](#电脑任务服务端)
 
-[外部平台与受控执行](#外部平台与受控执行) · [管理与安装](#管理与安装) · [构建脚本](#构建脚本) · [桌面入口](#桌面入口) · [环境检查](#环境检查)
+[外部平台与受控执行](#外部平台与受控执行) · [管理与安装](#管理与安装) · [市场插件与原生接口](#市场插件与原生接口) · [构建脚本](#构建脚本) · [桌面入口](#桌面入口) · [环境检查](#环境检查)
 
 [进程与目录](#进程与目录) · [本地模型](#本地模型) · [Windows 任务执行](#windows-任务执行) · [Worker 发行脚本](#worker-发行脚本) · [DSH 桌面桥](#dsh-桌面桥)
 
@@ -111,6 +111,7 @@
 
 | 文件 | 修改什么时看这里 | 关键符号 |
 | --- | --- | --- |
+| [progress.py](../../src/fat_fish/commands/progress.py) | 按模式生成等待提示 | `waiting_messages` |
 | [agent_tool.py](../../src/fat_fish/commands/agent_tool.py) | 模型提出的指令及结果 | `ManagementTurn`、`offer_management`、`install_native_tool_boundary` |
 | [bili_help.py](../../src/fat_fish/commands/bili_help.py) | B 站帮助菜单 | `bili_help` |
 | [bili_schedule.py](../../src/fat_fish/commands/bili_schedule.py) | 解析日程命令 | `expand_schedule`、`local_zone`、`delivery_channel` |
@@ -233,7 +234,10 @@
 | [artifacts.py](../../src/fat_fish/work/artifacts.py) | 收发产物与临时文件 | `ArtifactReceiver`、`Download`、`prune_completed` |
 | [commands.py](../../src/fat_fish/work/commands.py) | 电脑命令解析和分派 | `handle`、`DeferredWorkReceipt`、`describe` |
 | [context.py](../../src/fat_fish/work/context.py) | 把已核验的结果提供给聊天 | `ReceivedWorkFile`、`WorkAgentReply`、`WorkFileReply` |
+| [screens.py](../../src/fat_fish/work/screens.py) | 窗口截图参数与原图校验 | 运行时 |
 | [delivery.py](../../src/fat_fish/work/delivery.py) | 状态、摘要与文件投递 | `DeliveryDeferred`、`deliver_progress`、`resolve` |
+| [file_followup.py](../../src/fat_fish/work/file_followup.py) | 从已送达记录核验附件并读取缓存原件 | — |
+| [file_observation.py](../../src/fat_fish/work/file_observation.py) | 等待平台文件回执和进度通知 | — |
 | [effects.py](../../src/fat_fish/work/effects.py) | 彩蛋开关、参数和主题文字 | `EffectPreparationError`、`EffectDisabledError`、`validate` |
 | [overwrite.py](../../src/fat_fish/work/overwrite.py) | 文件覆盖预览与确认 | `decide_overwrite`、`replacement`、`preview_overwrite` |
 | [patches.py](../../src/fat_fish/work/patches.py) | 补丁预览及应用确认 | `verified_patch`、`decide_patch`、`preview_patch` |
@@ -261,6 +265,10 @@
 | [autonomous_favorites.py](../../src/fat_fish/external_platform/autonomous_favorites.py) | 自动收藏决策 | `AutonomousFavorites` |
 | [autonomous_likes.py](../../src/fat_fish/external_platform/autonomous_likes.py) | 自动点赞决策 | `AutonomousLikes` |
 | [bili_access.py](../../src/fat_fish/external_platform/bili_access.py) | B 站访问控制 | `BiliAccessStore`、`BiliRole`、`BiliPeerIdentity` |
+| [bili_read_access.py](../../src/fat_fish/external_platform/bili_read_access.py) | 核验读取账号、登录状态与匿名降级条件 | — |
+| [bili_discovery_access.mjs](../../src/fat_fish/external_platform/bili_discovery_access.mjs) | 搜索与发现的访问范围 | — |
+| [bili_video_access.mjs](../../src/fat_fish/external_platform/bili_video_access.mjs) | 视频与媒体读取账号校验 | — |
+| [bili_public_page.mjs](../../src/fat_fish/external_platform/bili_public_page.mjs) | 公开页面的登录态读取与地址限制 | — |
 | [bili_audio_transcription.py](../../src/fat_fish/external_platform/bili_audio_transcription.py) | 音频转写 | `transcribe_public_video`、`audio_transcription_configured` |
 | [bili_card_evidence.py](../../src/fat_fish/external_platform/bili_card_evidence.py) | 卡片提供的内容依据 | `evidence_versions`、`card_provenance`、`preferred_card_provenance` |
 | [bili_comment_post.mjs](../../src/fat_fish/external_platform/bili_comment_post.mjs) | 提交评论的平台调用 | `ToolExit` |
@@ -455,7 +463,7 @@
 | [client.py](../../worker/windows-worker/src/fat_fish_worker/client.py) | 连接、收发与重放 | `Client`、`unique_object`、`reject_constant` |
 | [codex.py](../../worker/windows-worker/src/fat_fish_worker/codex.py) | Codex 可执行文件、代理与运行环境 | `CodexEvents`、`run_codex`、`codex_proxy_environment` |
 | [codex_app_server.py](../../worker/windows-worker/src/fat_fish_worker/codex_app_server.py) | 处理 Codex 原生会话和异步提问 | `AppServer`、`open_server` |
-| [computer_use.py](../../worker/windows-worker/src/fat_fish_worker/computer_use.py) | 限定窗口操作范围 | `ComputerUse`、`WindowIdentity` |
+| [official_cua.py](../../worker/windows-worker/src/fat_fish_worker/official_cua.py) | DeepSeek Harness 官方 cua-mcp 会话与授权转发。桌面交接时先解析状态根目录的真实路径，再校验固定的 Computer Use 子目录，避免 Windows 短路径误拒绝或目录重定向越界 | 运行时 |
 | [device.py](../../worker/windows-worker/src/fat_fish_worker/device.py) | 检查桌面与截图 | `capture`、`monitors`、`inspect_foreground` |
 | [document_text.py](../../worker/windows-worker/src/fat_fish_worker/document_text.py) | 提取 Office、PDF 和日志正文 | `extract` |
 | [dsh.py](../../worker/windows-worker/src/fat_fish_worker/dsh.py) | DSH 任务与会话 | `DshSession`、`ModelRelay`、`run_dsh` |
@@ -466,8 +474,6 @@
 | [files.py](../../worker/windows-worker/src/fat_fish_worker/files.py) | 文件收发与路径核验 | `put`、`find`、`locked_parent` |
 | [handoff.py](../../worker/windows-worker/src/fat_fish_worker/handoff.py) | 把会话交给桌面应用 | `run_desktop_dsh`、`desktop_host`、`read_desktop_token` |
 | [local_status.py](../../worker/windows-worker/src/fat_fish_worker/local_status.py) | 本机中文状态 | `main`、`LocalArgumentParser`、`history` |
-| [native_cua.ps1](../../worker/windows-worker/src/fat_fish_worker/native_cua.ps1) | Windows 控件自动化 | `Assert-Bound` |
-| [native_cua.py](../../worker/windows-worker/src/fat_fish_worker/native_cua.py) | 窗口动作适配 | `execute_registered`、`bind_window` |
 | [native_popup.ps1](../../worker/windows-worker/src/fat_fish_worker/native_popup.ps1) | 原生按钮弹窗 | — |
 | [overlay.ps1](../../worker/windows-worker/src/fat_fish_worker/overlay.ps1) | 动画、弹幕和文字绘制 | — |
 | [pairing.py](../../worker/windows-worker/src/fat_fish_worker/pairing.py) | 读取配对邀请 | `redeem`、`unprotect` |
@@ -477,7 +483,6 @@
 | [projects.py](../../worker/windows-worker/src/fat_fish_worker/projects.py) | 共享目录登记和默认只读范围 | `read_scope`、`remember`、`remembered_directory` |
 | [retention.py](../../worker/windows-worker/src/fat_fish_worker/retention.py) | 核对和清理过期报告 | `inventory` |
 | [runtime.py](../../worker/windows-worker/src/fat_fish_worker/runtime.py) | 任务并发、询问与取消 | `Runtime`、`Context` |
-| [screen_ocr.ps1](../../worker/windows-worker/src/fat_fish_worker/screen_ocr.ps1) | 提取画面文字 | `Read-Operation` |
 | [scripts.py](../../worker/windows-worker/src/fat_fish_worker/scripts.py) | 执行已授权版本的脚本 | `process_stream`、`run_script`、`run_process` |
 | [search_agent.py](../../worker/windows-worker/src/fat_fish_worker/search_agent.py) | DSH 多轮只读补搜 | `SearchTools`、`explore` |
 | [search_catalog.py](../../worker/windows-worker/src/fat_fish_worker/search_catalog.py) | 按位置、类型、日期筛选和检索正文 | `Catalog`、`Entry`、`walk` |
@@ -550,45 +555,56 @@
 | [__init__.py](../../src/fat_fish/__init__.py) | 包入口 | — |
 | [model_config.py](../../src/fat_fish/model_config.py) | 聊天模型配置 | — |
 
+## 市场插件与原生接口
+
+[核心入口](../../plugins/fat_fish_core/main.py)统一登记下文的转发、权限、健康和提醒服务。各服务可分开维护，发布时随核心一起装配。市场包使用独立的[安装和审核流程](MARKET.md)。
+
+| 场景 | 源码入口 | 回归 |
+| --- | --- | --- |
+| 安装、升级、卸载与续装 | [事务](../../fat_fish_management/plugin_transaction.py) · [暂存与自动审核](../../fat_fish_management/plugin_autoreview.py) · [续装](../../fat_fish_management/plugin_resume.py) | [安装事务](../../tests/test_market_transaction.py) · [恢复](../../tests/test_plugin_resume.py) |
+| 兼容判定与严重冲突复现 | [包检查](../../fat_fish_management/plugin_compatibility.py) · [影响](../../fat_fish_management/plugin_effects.py) · [消息回放](../../fat_fish_management/plugin_conflict_probe.py) | [宿主影响](../../tests/test_market_host_effects.py) · [安装决策](../../tests/test_market_decision.py) |
+| 审核页操作、反馈和轻量调整 | [审核](../../fat_fish_management/plugin_review.py) · [问题反馈](../../fat_fish_management/plugin_feedback.py) · [方案选择](../../fat_fish_management/plugin_adapter_plan.py) | [审核](../../tests/test_plugin_review.py) · [桌面操作](../../tests/desktop_work.test.mjs) |
+| 命令、会话交互与工具授权 | [事件授权](../../src/fat_fish/permissions/native_plugins.py) · [工具校验](../../src/fat_fish/commands/native_tools.py) | [原生事件](../../tests/test_native_plugin_events.py) · [会话接续](../../tests/test_plugin_dialog.py) |
+
 ## 转发插件
 
-目录 `plugins/fat_fish_forwards`
+目录 `src/fat_fish/integrations/core`
 
 | 文件 | 修改什么时看这里 | 关键符号 |
 | --- | --- | --- |
-| [main.py](../../plugins/fat_fish_forwards/main.py) | 将合并转发交给消息收集器 | `FatFishForwards` |
+| [forwards.py](../../src/fat_fish/integrations/core/forwards.py) | 将合并转发交给消息收集器 | `FatFishForwards` |
 
 ## 权限插件
 
-目录 `plugins/fat_fish_guard`
+目录 `plugins/fat_fish_core`
 
 | 文件 | 修改什么时看这里 | 关键符号 |
 | --- | --- | --- |
-| [main.py](../../plugins/fat_fish_guard/main.py) | 把原生事件交给网关 | `FatFishGuard` |
+| [main.py](../../plugins/fat_fish_core/main.py) | 把原生事件交给网关 | `FatFishGuard` |
 
 ## 健康插件
 
-目录 `plugins/fat_fish_health`
+目录 `src/fat_fish/integrations/core`
 
 | 文件 | 修改什么时看这里 | 关键符号 |
 | --- | --- | --- |
-| [main.py](../../plugins/fat_fish_health/main.py) | 提供运行状态接口 | `FatFishHealth` |
+| [health.py](../../src/fat_fish/integrations/core/health.py) | 提供运行状态接口 | `FatFishHealth` |
 
 ## 启动页面
 
-目录 `plugins/fat_fish_health/views/launcher`
+目录 `plugins/fat_fish_core/views/launcher`
 
 | 文件 | 修改什么时看这里 | 关键符号 |
 | --- | --- | --- |
-| [launcher.js](../../plugins/fat_fish_health/views/launcher/launcher.js) | 启动页交互 | — |
+| [launcher.js](../../plugins/fat_fish_core/views/launcher/launcher.js) | 启动页交互 | — |
 
 ## 提醒插件
 
-目录 `plugins/fat_fish_reminders`
+目录 `src/fat_fish/integrations/core`
 
 | 文件 | 修改什么时看这里 | 关键符号 |
 | --- | --- | --- |
-| [main.py](../../plugins/fat_fish_reminders/main.py) | 注册提醒和定时回调 | `FatFishReminders` |
+| [reminders.py](../../src/fat_fish/integrations/core/reminders.py) | 注册提醒和定时回调 | `FatFishReminders` |
 
 ## Linux 启动示例
 

@@ -1,5 +1,6 @@
 // Public creator activity through the fixed tool's request guard.
 import path from 'node:path'
+import { discoveryAccess } from './bili_discovery_access.mjs'
 import { pathToFileURL } from 'node:url'
 
 const [, , tools, uid, offset] = process.argv
@@ -8,6 +9,7 @@ const validOffset = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}
 if (!path.isAbsolute(tools) || !canonical.test(uid ?? '') || (offset !== undefined && !validOffset(offset))) process.exit(2)
 const { guardedFetch } = await import(pathToFileURL(path.join(tools, 'lib', 'traffic.mjs')).href)
 const { exactJson } = await import(pathToFileURL(path.join(tools, 'lib', 'json-exact.mjs')).href)
+const cookie = await discoveryAccess(tools)
 const endpoint = new URL('https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space')
 endpoint.searchParams.set('host_mid', uid)
 if (offset) endpoint.searchParams.set('offset', offset)
@@ -25,7 +27,8 @@ globalThis.fetch = async (address, options = {}) => {
     throw new Error('Unexpected space request')
   }
   requested = true
-  const response = await realFetch(address, { ...options, redirect: 'error', credentials: 'omit' })
+  if (cookie) headers.set('cookie', cookie)
+  const response = await realFetch(endpoint.href, { ...options, headers, redirect: 'error', credentials: 'omit' })
   if (!response.ok || !response.body) return response
   const stream = response.body.getReader()
   const cap = 262144

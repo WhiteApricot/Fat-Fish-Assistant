@@ -18,6 +18,7 @@ from datetime import date, datetime, timezone
 
 from fat_fish.memory.backend import MemoryBackend
 from fat_fish.memory.content_cards import ContentCards
+from fat_fish.memory.snapshots import read_snapshot
 from fat_fish.memory.evidence import Evidence
 
 log = logging.getLogger(__name__)
@@ -28,6 +29,39 @@ AUTO_RECALL_MIN_COSINE = 0.45
 
 def _key(*values):
     return sha256(json.dumps(values, ensure_ascii=False).encode()).hexdigest()
+
+
+def _dashboard_ref(ref):
+    if not ref or "dashboard-" not in ref:
+        return None
+    try:
+        fields = json.loads(ref)
+    except (ValueError, TypeError):
+        return None
+    if isinstance(fields, list):
+        if len(fields) == 2 and fields[0] == "dashboard-owner":
+            return ref, None, False
+        if (len(fields) == 4 and fields[0] == "dashboard-correction"
+                and all(isinstance(x, str) and x for x in fields[1:3]) and isinstance(fields[3], bool)):
+            return tuple(fields[1:])
+    return None
+
+
+def _correction_ref(db, scope, principal, memory, dashboard):
+    # Capture the verified source before cleanup removes the old publication.
+    old = db.execute("""SELECT j.authorization_ref,p.direct FROM publication p JOIN job j USING(operation)
+        WHERE p.scope=? AND p.memory=? AND j.scope=p.scope AND j.principal=? AND j.scope_kind='private'
+        AND j.kind IN ('chat','explicit_fact') AND j.state='committed'""",
+                     (scope, memory, principal)).fetchone()
+    if not old:
+        return dashboard
+    source, direct = old["authorization_ref"], bool(old["direct"])
+    previous = _dashboard_ref(source)
+    if previous:
+        _, source, direct = previous
+    if not _recorded_platform(source, private_only=True):
+        return dashboard
+    return json.dumps(["dashboard-correction", dashboard, source, direct], separators=(",", ":"))
 
 
 def _recorded_platform(authorization_ref, *, private_only=False):
@@ -94,6 +128,7 @@ class SourceEvent:
     delivery_ref: str | None = None
     authorization_ref: str | None = None
     card: ContentCard | None = None
+    preserve_card_scopes: tuple[str, ...] = ()
 
 
 _SCHEMA = """
@@ -163,7 +198,7 @@ class MemoryRuntime:
                  recall_timeout=.25, top_k=5,
                  scope_limit=3, token_budget=600, queue_limit=256, recall_parallel=10,
                  authorize_source: Callable[[str, str], bool] | None = None, allow_cards=True,
-                 cutover_at: float | None = None):
+                 cutover_at: float | None = None, group_default: Callable[[Scope], bool] | None = None):
         if min(top_k, scope_limit, token_budget, queue_limit, recall_parallel) < 1 or recall_timeout <= 0:
             raise ValueError("Invalid memory runtime limits")
         if cutover_at is not None and (type(cutover_at) not in (int, float) or not math.isfinite(cutover_at)
@@ -179,6 +214,7 @@ class MemoryRuntime:
         self.recall_parallel = recall_parallel
         self.authorize_source = authorize_source
         self.allow_cards = allow_cards
+        self.group_default = group_default
         self.cutover_at = cutover_at
         self.backend: MemoryBackend | None = None
         self.worker = None
@@ -208,6 +244,18 @@ class MemoryRuntime:
 
     def _init(self):
         initialize_governance(self.path)
+        # Only upgrade legacy corrections with an intact exact publication link.
+        with self._db(True) as db:
+            rows = db.execute("""SELECT j.* FROM job j JOIN publication p
+                ON p.scope=j.scope AND p.memory=j.replaces
+                WHERE j.scope_kind='private' AND j.kind='chat' AND j.authorization_ref LIKE '%dashboard-owner%'
+                AND j.state IN ('committed','pending','applying','receipt') ORDER BY j.rowid""").fetchall()
+            for row in rows:
+                auth = row["authorization_ref"]
+                if _dashboard_ref(auth) == (auth, None, False):
+                    ref = _correction_ref(db, row["scope"], row["principal"], row["replaces"], auth)
+                    if ref != auth:
+                        db.execute("UPDATE job SET authorization_ref=? WHERE operation=?", (ref, row["operation"]))
 
     async def start(self):
         if self.worker is not None:
@@ -243,26 +291,27 @@ class MemoryRuntime:
     async def submit(self, event: SourceEvent):
         return await self._offer(event, None)
 
-    async def correct(self, scope: Scope, memory_id: str, event: SourceEvent):
+    async def correct(self, scope: Scope, memory_id: str, event: SourceEvent, *, expected_revision=None):
         if (scope != event.scope or not memory_id or event.role != "confirmed"
                 or event.source_kind != "chat" or not event.source_ref):
             return "denied"
-        return await self._offer(event, memory_id)
+        return await self._offer(event, memory_id, expected_revision)
 
-    async def _offer(self, event, replaces):
+    async def _offer(self, event, replaces, expected_revision=None):
         if self.backend is None or self.stopping:
             return "busy"
         if self.cutover_at is not None and (type(event.occurred_at) not in (int, float)
                                             or not math.isfinite(event.occurred_at)
                                             or event.occurred_at < self.cutover_at):
             return "denied"
-        if (event.schema_version != 1 or event.source_kind not in {"chat", "public_activity", "work", "content_read", "content_feedback"}
+        if (event.schema_version != 1 or event.source_kind not in {"chat", "explicit_fact", "public_activity", "work", "content_read", "content_feedback"}
                 or event.role not in {"user", "confirmed"}
                 or not all((event.event_id, event.principal, event.text.strip()))
                 or len(event.text) > 6000
                 or (event.authorization_ref and len(event.authorization_ref) > 2048)
                 or (event.source_kind != "chat" and not event.source_ref)
-                or (event.source_kind == "chat" and event.scope.kind not in {"private", "group"})
+                or (event.source_kind == "explicit_fact" and (event.role != "confirmed" or not event.authorization_ref))
+                or (event.source_kind in {"chat", "explicit_fact"} and event.scope.kind not in {"private", "group"})
                 or (event.scope.kind == "private" and event.scope.owner != event.principal)
                 or (event.source_kind == "public_activity" and event.scope.kind != "public")
                 or (event.source_kind == "content_read" and event.scope.kind not in {"private", "group", "public"})
@@ -291,11 +340,13 @@ class MemoryRuntime:
                 return "denied"
         elif event.source_kind == "content_read":
             return "denied"
-        receipt = await asyncio.to_thread(self._submit, event, replaces)
+        receipt = await asyncio.to_thread(self._submit, event, replaces, expected_revision)
         self.wake.set()
         return receipt
 
-    def _submit(self, event, replaces=None):
+    def _submit(self, event, replaces=None, expected_revision=None):
+        if event.scope.kind == "group" and self.group_default and not self._group_enabled(event.scope):
+            return "denied"
         scope = event.scope.namespace
         digest = _key(event.text, event.principal, event.source_kind, event.role, event.source_ref, event.authorization_ref, replaces, vars(event.card) if event.card else None)
         if event.card is None:
@@ -313,6 +364,11 @@ class MemoryRuntime:
             row = db.execute("SELECT digest FROM job WHERE scope=? AND event=?", (scope, event.event_id)).fetchone()
             if row:
                 return "duplicate" if row["digest"] == digest else "denied"
+            if expected_revision is not None and (
+                    expected_revision != policy["revision"] or db.execute(
+                        "SELECT 1 FROM job WHERE scope=? AND replaces=? AND state IN ('pending','applying','receipt')",
+                        (scope, replaces)).fetchone()):
+                return "conflict"
             if replaces is not None and not self._can_correct(db, scope, replaces, event.principal):
                 return "denied"
             if db.execute("SELECT count(*) FROM job WHERE state IN ('pending','applying','receipt')").fetchone()[0] >= self.queue_limit:
@@ -320,6 +376,14 @@ class MemoryRuntime:
             operation = _key(scope, event.event_id, self.cutover_at)
             if event.card is not None:
                 card = event.card
+                # Check inside the same write transaction, including an in-flight full read.
+                if event.preserve_card_scopes and db.execute("""
+                    SELECT 1 FROM content_card c JOIN job j USING(operation)
+                    LEFT JOIN publication p USING(operation)
+                    WHERE c.url=? AND c.scope IN (SELECT value FROM json_each(?))
+                    AND (p.visible=1 OR j.state IN ('pending','applying','receipt')) LIMIT 1
+                """, (card.url, json.dumps(event.preserve_card_scopes))).fetchone():
+                    return "duplicate"
                 card_id = _key(scope, "web", card.url, self.cutover_at)
                 excerpts = json.dumps(card.excerpts, ensure_ascii=False)
                 provenance = json.dumps(card.provenance, ensure_ascii=False, sort_keys=True) if card.provenance else None
@@ -343,10 +407,13 @@ class MemoryRuntime:
                     updated=excluded.updated,excerpts=excluded.excerpts,provenance=excluded.provenance""",
                            (card_id, scope, card.url, card.title, card.summary, card.expires,
                             previous["version"] + 1 if previous else 1, operation, now, now, excerpts, provenance))
+            authorization = event.authorization_ref
+            if replaces and event.scope.kind == "private" and _dashboard_ref(authorization):
+                authorization = _correction_ref(db, scope, event.principal, replaces, authorization)
             db.execute("""INSERT INTO job(operation,scope,event,principal,scope_kind,kind,occurred,source_ref,delivery_ref,authorization_ref,body,digest,revision,replaces)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (operation, scope, event.event_id,
                 event.principal, event.scope.kind, event.source_kind, event.occurred_at, event.source_ref,
-                event.delivery_ref, event.authorization_ref, event.text,
+                event.delivery_ref, authorization, event.text,
                 digest, policy["revision"], replaces))
             return "accepted"
 
@@ -357,14 +424,27 @@ class MemoryRuntime:
                           (scope, memory, principal)).fetchone() is not None
 
     def _policy(self, scope):
-        with self._db() as db:
-            return db.execute("SELECT * FROM policy WHERE scope=?", (scope,)).fetchone()
+        rows = read_snapshot(self._db, "SELECT * FROM policy WHERE scope=?", (scope,))
+        return rows[0] if rows else None
 
     async def enabled(self, scope):
         if self.backend is None:
             return False
+        if scope.kind == "group" and self.group_default is not None:
+            return await asyncio.to_thread(self._group_enabled, scope)
         row = await asyncio.to_thread(self._policy, scope.namespace)
         return scope.kind != "group" if row is None else bool(row["enabled"])
+
+    def _group_enabled(self, scope):
+        if not self.group_default(scope):
+            return False
+        row = self._policy(scope.namespace)
+        if row is None:
+            # A concurrent explicit off must always win over the initial default.
+            with self._db(True) as db:
+                db.execute("INSERT OR IGNORE INTO policy(scope,enabled) VALUES (?,1)", (scope.namespace,))
+                row = db.execute("SELECT enabled FROM policy WHERE scope=?", (scope.namespace,)).fetchone()
+        return bool(row["enabled"])
 
     async def set_enabled(self, scope, enabled):
         await asyncio.to_thread(self._block, scope, None, None, bool(enabled))
@@ -396,24 +476,67 @@ class MemoryRuntime:
                                   (scope.namespace, event_id, event_id, principal)).fetchone() is not None
         return self.backend is not None and await asyncio.to_thread(check)
 
-    async def erase(self, scope, event_id=None, memory_id=None):
-        changed = await asyncio.to_thread(self._block, scope, event_id, memory_id, None)
+    def visible_revision(self, scope, memory_id):
+        with self._db() as db:
+            row = db.execute("SELECT revision FROM policy JOIN publication USING(scope) "
+                             "WHERE scope=? AND enabled=1 AND memory=? AND visible=1",
+                             (scope.namespace, memory_id)).fetchone()
+            return None if row is None else row[0]
+
+    async def erase(self, scope, event_id=None, memory_id=None, *, expected_revision=None):
+        changed = await asyncio.to_thread(self._block, scope, event_id, memory_id, None, expected_revision)
         if changed is False:
             return "duplicate"
         self.wake.set()
         return "blocked"
 
-    def _block(self, target, event_id, memory_id, enabled):
+    async def erase_publications(self, scope, targets, expected_revision):
+        """Atomically block one private page selection or reject the entire stale preview."""
+        if scope.kind != "private" or not 1 <= len(targets) <= 20:
+            return False
+
+        def block():
+            with self._db(True) as db:
+                for memory, operation in targets:
+                    row = db.execute("""
+                        SELECT j.authorization_ref,j.kind FROM publication p
+                        JOIN job j USING(operation) JOIN policy s ON s.scope=p.scope
+                        WHERE p.scope=? AND p.memory=? AND p.operation=? AND p.visible=1
+                        AND j.principal=? AND s.revision=? AND s.enabled=1
+                        """, (scope.namespace, memory, operation, scope.owner, expected_revision)).fetchone()
+                    if (not row or not row["authorization_ref"]
+                            or not self._source_allowed(row["authorization_ref"], scope.owner, strict=True)
+                            or row["kind"] == "content_read" and (
+                                not self.allow_cards or not self._card(db, operation))):
+                        return False
+                db.executemany("UPDATE publication SET visible=0 WHERE memory=? AND operation=?", targets)
+                db.executemany("DELETE FROM content_card WHERE operation=?", [(op,) for _, op in targets])
+                db.execute("UPDATE policy SET revision=revision+1,clean=0,retry_at=0 WHERE scope=?",
+                           (scope.namespace,))
+            return True
+
+        blocked = await asyncio.to_thread(block)
+        if blocked:
+            self.wake.set()
+        return blocked
+
+    def _block(self, target, event_id, memory_id, enabled, expected_revision=None):
         scope = target.namespace
+        default = target.kind != "group" or bool(self.group_default and self.group_default(target))
         with self._db(True) as db:
+            if expected_revision is not None and not db.execute(
+                    "SELECT 1 FROM policy JOIN publication USING(scope) "
+                    "WHERE scope=? AND revision=? AND enabled=1 AND memory=? AND visible=1",
+                    (scope, expected_revision, memory_id)).fetchone():
+                return False
             if event_id is not None:
+                # Delivery and source IDs may coincide. Insert the requested tombstone first.
+                if not db.execute("INSERT OR IGNORE INTO tombstone VALUES (?,?)",
+                                  (scope, event_id)).rowcount:
+                    return False
                 db.execute("INSERT OR IGNORE INTO tombstone SELECT scope,event FROM job "
                            "WHERE scope=? AND delivery_ref=?", (scope, event_id))
-            if event_id is not None and not db.execute(
-                "INSERT OR IGNORE INTO tombstone VALUES (?,?)", (scope, event_id),
-            ).rowcount:
-                return False
-            db.execute("INSERT OR IGNORE INTO policy(scope,enabled) VALUES (?,?)", (scope, target.kind != "group"))
+            db.execute("INSERT OR IGNORE INTO policy(scope,enabled) VALUES (?,?)", (scope, default))
             db.execute("UPDATE policy SET revision=revision+1,clean=0,retry_at=0,enabled=coalesce(?,enabled) WHERE scope=?",
                        (enabled, scope))
             if enabled is not None:
@@ -468,6 +591,10 @@ class MemoryRuntime:
         if self.authorize_source is None:
             return False
         try:
+            dashboard = _dashboard_ref(auth_ref)
+            if dashboard and dashboard[1]:
+                return bool(self.authorize_source(dashboard[0], principal)
+                            and self.authorize_source(dashboard[1], principal))
             return bool(self.authorize_source(auth_ref, principal))
         except Exception as exc:
             if strict:
@@ -596,7 +723,7 @@ class MemoryRuntime:
             result = self.backend.add([{"role": "user", "content": card["summary"]}],
                                       scope, operation, infer=False, metadata=metadata,
                                       expiration_date=card["expires"])
-        elif row["replaces"] is not None or row["kind"] in {"public_activity", "content_feedback"}:
+        elif row["replaces"] is not None or row["kind"] in {"public_activity", "content_feedback", "explicit_fact"}:
             result = self.backend.add(messages, scope, operation, infer=False)
         else:
             metadata = {"ffa_speaker": speaker} if speaker else {}
@@ -706,16 +833,58 @@ class MemoryRuntime:
             except TimeoutError:
                 continue
 
-    def _read(self, query, direct_scopes, principal, purpose, tenant, bot, deadline, keywords, automatic):
+    def _source_candidates(self, db, scope, query, points, deadline):
+        """URL fragments are not indexed in the LivingMemory summary text."""
+        term = query.strip().lower()
+        if not self.allow_cards or not term.isascii() or len(term) < 6 or any(c.isspace() for c in term):
+            return points
+        links = db.execute("""SELECT c.operation, p.memory FROM content_card c
+            JOIN publication p ON p.operation=c.operation AND p.scope=c.scope
+            WHERE p.visible=1 AND c.scope=? AND instr(lower(c.url),?)>0
+            ORDER BY c.updated DESC LIMIT ?""", (scope, term, self.top_k)).fetchall()
+        if not links:
+            return points
+        remaining = {str(item["id"]): item for item in points}
+        matches = []
+        for operation, memory in links:
+            if time.monotonic() >= deadline:
+                break
+            if memory in remaining:
+                matches.append(remaining.pop(memory))
+            else:
+                # Verify the point still exists in the scoped backend. Policy,
+                # source, active version and expiry are checked in _read.
+                matches.extend(item for item in self.backend.scan(scope, operation)
+                               if str(item["id"]) == memory and item.get("indexed", True))
+        return [*matches, *remaining.values()]
+
+    def _read(self, query, direct_scopes, principal, purpose, tenant, bot, deadline, keywords, automatic, readings=()):
         with self._db() as db:
             shared = db.execute("""SELECT scope FROM scope_grant WHERE recipient=? AND purpose=? AND tenant=? AND bot=?
                 ORDER BY scope LIMIT ?""", (principal, purpose, tenant, bot, self.scope_limit)).fetchall()
         scopes = tuple(dict.fromkeys((*direct_scopes, *(row["scope"] for row in shared))))[:self.scope_limit]
+        # Separate bounded reader namespaces from user grants. Only content
+        # cards may cross this boundary, never Bot interaction or user records.
+        if readings:
+            with self._db() as db:
+                readings = tuple(name for name in readings if db.execute(
+                    "SELECT 1 FROM publication WHERE scope=? AND visible=1 LIMIT 1", (name,)).fetchone())
+            # Prefer the current Bot copy over a legacy user-owned card for
+            # the same URL, but only after that copy qualifies for this query.
+            wants_read = keywords or any(word in query for word in (
+                "读过", "看过", "读了", "看了", "网页", "视频", "动态", "字幕", "阅读", "链接"))
+            if wants_read:
+                scopes = tuple(dict.fromkeys((*readings, *scopes)))
+            else:
+                scopes = tuple(dict.fromkeys((*direct_scopes, *readings, *scopes)))
         evidence = []
         counts = dict(candidates=0, low_relevance=0, unavailable=0)
         scores = []
         # A UTF-8 byte is a conservative upper bound for text tokens. Hosts also budget prompt markup.
         remaining = self.token_budget
+        # Direct scopes precede grants. Suppress only a matching read receipt
+        # after its private card has actually qualified for this answer.
+        private_reads = set()
         for scope in scopes:
             if time.monotonic() >= deadline or len(evidence) >= self.top_k:
                 break
@@ -723,11 +892,18 @@ class MemoryRuntime:
             if not policy or not policy["enabled"]:
                 continue
             search = self.backend.search_keywords if keywords else self.backend.search
-            points = search(query, scope, self.top_k)
-            recipient = None if scope in direct_scopes else principal
+            try:
+                points = search(query, scope, self.top_k)
+            except TimeoutError:
+                if keywords and evidence:
+                    break
+                raise
+            recipient = None if scope in direct_scopes or scope in readings else principal
             with self._db() as db:
                 if recipient is not None and not self._granted(db, scope, recipient, purpose):
                     continue
+                if keywords and not automatic:
+                    points = self._source_candidates(db, scope, query, points, deadline)
                 for item in points:
                     counts["candidates"] += 1
                     score = item.get("score")
@@ -737,17 +913,25 @@ class MemoryRuntime:
                     if automatic and (not finite or semantic < AUTO_RECALL_MIN_COSINE):
                         counts["low_relevance"] += 1
                         continue
-                    row = db.execute("""SELECT j.event,j.kind,j.occurred,j.scope,j.scope_kind,j.principal,j.source_ref,j.authorization_ref,p.operation,p.direct,s.revision FROM publication p
+                    row = db.execute("""SELECT j.event,j.kind,j.occurred,j.scope,j.scope_kind,j.principal,j.source_ref,j.authorization_ref,j.replaces,p.operation,p.direct,s.revision FROM publication p
                         JOIN job j USING (operation) JOIN policy s ON s.scope=p.scope
                         WHERE p.scope=? AND p.memory=? AND p.visible=1 AND s.enabled=1 AND s.revision=?""",
                         (scope, str(item["id"]), policy["revision"])).fetchone()
+                    if scope in readings and (not row or row["kind"] != "content_read"):
+                        continue
                     value = item.get("memory", "")
                     if (not row or not value or (row["kind"] != "content_read" and len(value.encode()) > remaining)
                             or (row["kind"] != "content_read" and any(word not in value.casefold() for word in keywords))
                             or not self._source_allowed(row["authorization_ref"], row["principal"])):
                         continue
+                    if (row["kind"] == "public_activity" and row["scope_kind"] == "public"
+                            and row["source_ref"] in private_reads and value.startswith("已阅读公开网页：")
+                            and len(value.splitlines()) == 1):
+                        continue
                     card = None
                     if row["kind"] == "content_read":
+                        if row["source_ref"] in private_reads:
+                            continue
                         if not self.allow_cards:
                             continue
                         card = self._card(db, row["operation"])
@@ -758,18 +942,39 @@ class MemoryRuntime:
                             continue
                         value = f'{card["title"]}\n{card["summary"]}\n{card["url"]}'.strip()
                         if len(value.encode()) > remaining:
-                            value = card["summary"].encode()[:remaining].decode(errors="ignore")
-                        excerpt = next((part for part in json.loads(card["excerpts"])
-                                        if any(term in part.casefold() for term in query.casefold().split())), "")
-                        if excerpt and len((value + "\n" + excerpt).encode()) <= remaining:
-                            value += "\n" + excerpt
+                            from .experience import fit_summary
+                            suffix = "\n" + card["url"]
+                            prefix = card["title"] + "\n"
+                            if len((prefix + suffix).encode()) + 60 > remaining:
+                                prefix = ""
+                            if len(suffix.encode()) + 30 > remaining:
+                                suffix = ""
+                            value = prefix + fit_summary(card["summary"], remaining - len((prefix + suffix).encode())) + suffix
+                        excerpts = [part for part in json.loads(card["excerpts"]) if part and part not in value]
+                        terms = query.casefold().split()
+                        excerpt = next((part for part in excerpts if any(term in part.casefold() for term in terms)), "")
+                        # A natural follow-up often contains no whitespace or literal
+                        # quote. The card already passed the semantic threshold.
+                        if not excerpt and automatic and excerpts:
+                            excerpt = excerpts[0]
+                        if excerpt:
+                            addition = ("\n摘录：" if automatic else "\n") + excerpt
+                            if len((value + addition).encode()) <= remaining:
+                                value += addition
+                            elif automatic and len((card["summary"] + addition).encode()) <= remaining:
+                                value = card["summary"] + addition
                         if (not value or len(value.encode()) > remaining or time.monotonic() >= deadline
                                 or any(word not in value.casefold() for word in keywords)):
                             continue
                     direct = bool(row["direct"])
+                    source = row["authorization_ref"]
+                    correction = _dashboard_ref(source) if row["replaces"] else None
+                    source_direct = direct
+                    if correction:
+                        _, source, source_direct = correction
                     extraction_platform = None
-                    if not direct and row["kind"] == "chat" and row["scope_kind"] == "private":
-                        extraction_platform = _recorded_platform(row["authorization_ref"], private_only=True)
+                    if not source_direct and row["kind"] == "chat" and row["scope_kind"] == "private":
+                        extraction_platform = _recorded_platform(source, private_only=True)
                     evidence.append(Evidence(str(item["id"]), value, row["event"], row["kind"], row["occurred"],
                                              direct, scope, row["revision"],
                                              self._speaker(row) if card is None else None, row["source_ref"],
@@ -777,8 +982,11 @@ class MemoryRuntime:
                                              card["id"] if card else None, card["version"] if card else None,
                                              score if type(score) in (int, float) and math.isfinite(score) else None,
                                              semantic if finite else None,
-                                             recorded_platform=_recorded_platform(row["authorization_ref"])
-                                             if direct else None, extraction_platform=extraction_platform))
+                                             recorded_platform=_recorded_platform(source) if source_direct and scope not in readings else None,
+                                             extraction_platform=extraction_platform,
+                                             dashboard_corrected=bool(correction)))
+                    if card is not None and recipient is None:
+                        private_reads.add(card["url"])
                     remaining -= len(value.encode())
                     if len(evidence) >= self.top_k:
                         break
@@ -792,25 +1000,36 @@ class MemoryRuntime:
         return db.execute("SELECT 1 FROM scope_grant WHERE scope=? AND recipient=? AND purpose=?",
                           (scope, recipient, purpose)).fetchone() is not None
 
-    async def recall(self, query, scopes, *, principal=None, purpose=None, require_keywords=False, automatic=False):
-        if self.backend is None or self.stopping or not query or len(self.readers) >= self.recall_parallel:
+    async def recall(self, query, scopes, *, principal=None, purpose=None, require_keywords=False, automatic=False, reading_scopes=()):
+        if not query:
+            return []
+        if self.backend is None or self.stopping or len(self.readers) >= self.recall_parallel:
+            if require_keywords:
+                raise RuntimeError("Keyword search unavailable")
             return []
         direct_scopes = tuple(dict.fromkeys(scopes))[:self.scope_limit]
         keys = tuple(scope.namespace for scope in direct_scopes)
+        readings = tuple(scope.namespace for scope in reading_scopes[:3]
+                         if self.allow_cards and direct_scopes and scope not in direct_scopes
+                         and (scope.tenant, scope.bot) == (direct_scopes[0].tenant, direct_scopes[0].bot))
         private_scope = next((scope for scope in direct_scopes if scope.kind == "private"
                               and scope.owner == principal), None)
         tenant = private_scope.tenant if private_scope and purpose == "private_chat" else None
         bot = private_scope.bot if tenant is not None else None
-        deadline = time.monotonic() + self.recall_timeout
+        # Explicit searches visit direct and granted scopes serially. Keep the
+        # short automatic prompt budget independent of user-requested searches.
+        deadline = time.monotonic() + (3.0 if require_keywords else self.recall_timeout)
         query = query[:6000]
         keywords = tuple(query.casefold().split()) if require_keywords else ()
         task = asyncio.create_task(asyncio.to_thread(
-            self._read, query, keys, principal, purpose, tenant, bot, deadline, keywords, automatic))
+            self._read, query, keys, principal, purpose, tenant, bot, deadline, keywords, automatic, readings))
         self.readers.add(task)
         task.add_done_callback(self._finish_read)
         try:
             return await asyncio.wait_for(asyncio.shield(task), max(0, deadline - time.monotonic()))
         except Exception:
+            if require_keywords:
+                raise
             return []
 
     def _finish_read(self, task):

@@ -1,0 +1,6 @@
+name: fat_fish_core
+author: Fat-Fish-Assistant
+version: 0.2.0
+display_name: 肥鱼助手 · 核心
+desc: 管理消息、记忆、转发、提醒与连接健康。
+astrbot_version: ">=4.29.3,<5"

@@ -1,11 +1,8 @@
 """Chinese operator-facing Work messages, separate from persisted wire values."""
 import re
 
-from fat_fish.memory.experience import sensitive_information
-
-
 ERROR_TEXT = {
-    "capture_timeout": "登记窗口在 5 秒内没有响应，请检查该窗口后重试",
+    "capture_timeout": "截图超时，请检查目标窗口后重试",
     "search_incomplete": "搜索范围过大，尚未查完，请指定子目录或补充文件线索",
     "agent_execution_failed": "任务引擎未能完成执行，请查看对应应用是否正常运行",
     "approval_denied": "操作未获批准，或批准后本机授权已变化",
@@ -19,7 +16,7 @@ ERROR_TEXT = {
     "artifact_too_large": "文件或截图超过此次传输的大小限制",
     "capability_unavailable": "电脑当前没有启用这项功能",
     "capture_unavailable": "电脑未能从指定窗口取得可用画面",
-    "computer_use_unavailable": "电脑未配置可用的界面操作功能，或目标窗口不在登记范围内",
+    "computer_use_unavailable": "DeepSeek Harness 原生 Computer Use 当前不可用，请核对桌面应用和授权状态",
     "delivery_failed": "任务结果未能送达聊天平台，请查看任务详情后再领取",
     "desktop_locked": "Windows 桌面可能已锁定或当前不可交互，请解锁电脑后再试",
     "engine_credentials_missing": "任务引擎缺少有效的登录凭据",
@@ -27,8 +24,11 @@ ERROR_TEXT = {
     "engine_effort_unavailable": "任务引擎不支持所选推理强度，请核对引擎设置",
     "engine_model_unavailable": "所选模型不可用，请核对任务引擎的模型设置",
     "engine_input_required": "任务引擎需要补充输入，请打开对应应用查看提示",
+    "dsh_api_key_missing": "后台 DeepSeek Harness 没有可用的 DeepSeek API 密钥，请检查 Worker 凭据配置，无需重新登录桌面应用",
+    "dsh_api_key_rejected": "DeepSeek 拒绝了后台 DeepSeek Harness 的 API 密钥，请检查 Worker 凭据配置",
     "engine_login_required": "请先在电脑上的对应应用完成登录",
     "engine_tool_limit": "本轮使用本机工具的次数已达上限",
+    "engine_workspace_unavailable": "该工作区未登记给所选引擎，或项目登记已失效。请核对工作区名称和该引擎的项目授权",
     "engine_unavailable": "电脑上的任务引擎不可用，请核对它的安装和启动状态",
     "execution_error": "电脑执行时遇到错误，请查看 Worker 日志",
     "execution_timeout": "电脑未在任务时限内完成操作",
@@ -67,7 +67,7 @@ ERROR_TEXT = {
     "restarted_before_settlement": "Worker 在结果确认前重启，请先核对电脑上的实际结果",
     "script_failed": "脚本执行失败，请查看返回的日志",
     "submission_conflict": "已有同一任务编号的请求，但参数不一致，请核对原任务",
-    "target_ambiguous": "找到多个符合登记条件的窗口，无法确定要操作哪一个",
+    "target_ambiguous": "匹配到多个目标，无法确定要操作哪一个",
     "target_busy": "目标当前正忙、被占用或不可交互",
     "target_changed": "目标在任务执行前发生变化，请核对实际情况后重新发起",
     "target_missing": "找不到指定对象，请核对登记配置及电脑上的实际状态",
@@ -93,7 +93,7 @@ TARGET_MISSING_TEXT = {
     "file.list": "找不到指定目录，请核对登记目录和子目录",
     "file.put": "找不到保存目录或要替换的文件，请核对登记目录",
     "file.stat": "找不到要覆盖的同名文件，可以先保存一份新文件",
-    "screen.capture": "找不到指定的显示器或已登记的窗口",
+    "screen.capture": "找不到指定的显示器或窗口，请核对应用名或窗口标题",
     "script.run": "找不到登记脚本或运行它所需的程序",
     "workspace.apply": "找不到登记工作区或应用补丁所需的程序",
 }
@@ -129,6 +129,8 @@ def failure_text(action, state, code, *, shared=False):
     fallback = CANCELLED_OR_INTERRUPTED.get(state, "电脑没有提供明确原因，请核对本机状态后再试")
     if shared and action == "screen.capture":
         return SHARED_CAPTURE_TEXT.get(code, ERROR_TEXT.get(code, fallback))
+    if action == "screen.capture" and code == "target_ambiguous":
+        return "匹配到多个窗口，无法确认目标，请提供更具体的窗口标题"
     if code == "target_missing":
         return TARGET_MISSING_TEXT.get(action, ERROR_TEXT[code])
     if code == "target_changed" and action == "workspace.apply":
@@ -223,29 +225,3 @@ def screen_target_text(value):
     if re.fullmatch(r"display:[1-9][0-9]{0,3}", value):
         return f"显示器 {value.split(':', 1)[1]}（{value}）"
     return f"已登记窗口「{value}」" if re.fullmatch(r"[\w.-]{1,64}", value) else ""
-
-
-def approval_action_text(action):
-    """Render the bounded desktop operation without raw keys, paths or credentials."""
-    if not isinstance(action, dict) or action.get("tool") != "computer_action":
-        return ""
-    operation, arguments = action.get("action"), action.get("arguments")
-    if not isinstance(arguments, dict):
-        return ""
-    ident = arguments.get("id")
-    control = (f"控件「{ident}」" if isinstance(ident, str) and re.fullmatch(r"[\w .-]{1,120}", ident)
-               and not sensitive_information(ident) else "目标控件")
-    if operation == "click":
-        return f"拟执行：点击{control}。"
-    if operation == "scroll":
-        direction = arguments.get("direction")
-        direction = {"up": "向上", "down": "向下"}.get(direction) if isinstance(direction, str) else None
-        return f"拟执行：在{control}{direction}滚动。" if direction else ""
-    if operation == "type":
-        text = arguments.get("text")
-        if not isinstance(text, str):
-            return ""
-        if sensitive_information(text) or _ABSOLUTE_PATH.search(text):
-            return f"拟执行：在{control}输入 {len(text)} 个字符，内容包含敏感信息或本机路径，已隐藏。"
-        return f"拟执行：在{control}输入「{text[:160]}」" + ("（显示前 160 字）" if len(text) > 160 else "") + "。"
-    return ""

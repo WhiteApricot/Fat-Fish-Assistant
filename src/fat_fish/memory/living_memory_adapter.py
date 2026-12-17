@@ -60,6 +60,7 @@ class LivingMemoryAdapter:
     def __init__(self, engine, processor):
         self.engine = engine
         self.processor = processor
+        self.prompt_file = None
         self.loop = asyncio.get_running_loop()
         self.closed = False
         core_package = type(engine).__module__.rsplit(".", 2)[0]
@@ -98,9 +99,11 @@ class LivingMemoryAdapter:
             statement["speaker"] = speaker
         if known_facts:
             statement["known_facts"] = known_facts
+        from .native_prompts import effective
+        instructions = await asyncio.to_thread(effective, self.prompt_file) if self.prompt_file else EXTRACTION_PROMPT
         async with asyncio.timeout(12):
             response = await self.processor._call_llm_with_retry(
-                json.dumps(statement, ensure_ascii=False), EXTRACTION_PROMPT, max_retries=1,
+                json.dumps(statement, ensure_ascii=False), instructions, max_retries=1,
             )
         response = response.strip()
         if response.startswith("```json") and response.rstrip().endswith("```"):
@@ -203,7 +206,7 @@ class LivingMemoryAdapter:
     def search_keywords(self, query, namespace, limit=5):
         if not query.strip() or limit <= 0:
             return []
-        return self._run(self._search_keywords, query, namespace, limit, timeout=.24)
+        return self._run(self._search_keywords, query, namespace, limit, timeout=2.0)
 
     @contextmanager
     def _session_scope(self, namespace):
@@ -215,12 +218,8 @@ class LivingMemoryAdapter:
             self.memory_scope.current_adapter_access.reset(token)
 
     async def _search_keywords(self, query, namespace, limit):
-        try:
-            with self._session_scope(namespace):
-                hits = await self.engine.bm25_retriever.search(query[:2000], limit * 4, session_id=namespace)
-        except Exception as exc:
-            log.debug("LivingMemory lexical candidates unavailable (%s)", type(exc).__name__)
-            hits = []
+        with self._session_scope(namespace):
+            hits = await self.engine.bm25_retriever.search(query[:2000], limit * 4, session_id=namespace)
         candidates = {}
         for hit in hits:
             record = self._record({"text": hit.content, "metadata": hit.metadata}, namespace)

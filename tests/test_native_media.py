@@ -40,7 +40,7 @@ class ForwardPluginLoadOrderTest(unittest.IsolatedAsyncioTestCase):
         star_module.Star = object
         gateway_module = ModuleType("astrbot.core.fat_fish_gateway")
         gateway_module.gateway = gateway
-        path = Path(__file__).resolve().parents[1] / "plugins/fat_fish_forwards/main.py"
+        path = Path(__file__).resolve().parents[1] / "src/fat_fish/integrations/core/forwards.py"
         spec = importlib.util.spec_from_file_location("fixture_forward_plugin", path)
         module = importlib.util.module_from_spec(spec)
         with patch.dict(sys.modules, {
@@ -82,7 +82,14 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
                "message": [{"type": "text", "data": {"text": "verified content"}}]}
         event = NativeEvent(platform="aiocqhttp", parts=[reply])
         event.bot.call_action = AsyncMock(side_effect=[raw, {"messages": []}])
-        quote, _ = await resolve_quote_thread(event, reply, author_allowed=lambda user: user == "32")
+        live = True
+        quote, _ = await resolve_quote_thread(event, reply, author_allowed=lambda user: user == "32",
+                                              message_allowed=lambda *_: live)
+        ident, valid = event.get_extra("_ffa_verified_text_quote")
+        self.assertEqual(ident, "-42")
+        self.assertTrue(valid())
+        live = False
+        self.assertFalse(valid())
         self.assertIn("verified content", quote)
         self.assertNotIn("unverified native content", quote)
         self.assertEqual(event.bot.call_action.await_args_list[0].kwargs, {"message_id": -42})
@@ -92,6 +99,29 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
                 event.bot.call_action = AsyncMock(return_value=response)
                 self.assertEqual(await resolve_quote_thread(event, reply), ("", []))
                 event.bot.call_action.assert_awaited_once_with("get_msg", message_id=-42)
+
+    async def test_qq_miniapp_shortlink_is_normalized_before_chat_merge(self):
+        from astrbot.api.message_components import Json
+        from fat_fish.integrations.qq_bili_card import card_link
+
+        def raw(url):
+            payload = {"meta": {"detail_1": {"url": "https://example.test/mini", "qqdocurl": url}}}
+            return {"message": [{"type": "json", "data": {"data": json.dumps(payload)}}]}
+
+        for invalid in ("https://bili2233.cn.evil.test/Ab123", "https://bili2233.cn@evil.test/Ab123",
+                        "http://bili2233.cn/Ab123", "https://bili2233.cn/Ab123/extra"):
+            self.assertIsNone(card_link(raw(invalid)))
+        link = "https://bili2233.cn/Ab123"
+        envelope = raw(link + "?share_source=qq&tracking=unused")
+        native = Json(data=envelope["message"][0]["data"]["data"])
+        card = NativeEvent(platform="aiocqhttp", text="[QQ小程序]", parts=[native], raw=envelope)
+        message = convert(card)
+        self.assertEqual(card.get_extra("_ffa_qq_bili_card_link"), link)
+        self.assertIsInstance(card.parts[0], Plain)
+        self.assertNotIn("tracking", message.text)
+        card.parts.append(Plain("说说这段视频"))
+        await prepare_media(card, lambda: True)
+        self.assertEqual([item.text for item in card.parts], [link, "说说这段视频"])
 
     async def test_qq_quote_reuses_only_authorized_original_bili_card(self):
         from fat_fish.adapters.onebot_communication import OneBotCommunication
@@ -135,6 +165,7 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNone(event.get_extra("_ffa_verified_qq_quote_card"))
                     continue
                 await provider.prepare_media(event, message, lambda: True, lambda user: user == "32")
+                event.set_extra("_ffa_bili_video_intent", ("read" if expected else "chat", frozenset(), False))
                 evidence = json.dumps({"status": "partial", "source": {"url": url}, "text": "字幕样本"},
                                       ensure_ascii=False)
                 request = SimpleNamespace(func_tool=None, system_prompt="")
@@ -358,6 +389,8 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
                 event.set_extra("_ffa_qq_previous_card_read", previous)
                 request = SimpleNamespace(func_tool=None, system_prompt="")
                 needs_source = not group and text.startswith(("我是说", "再看一下", "再看看呢"))
+                if expected or needs_source:
+                    event.set_extra("_ffa_bili_video_intent", ("evidence", frozenset({"comments"}), False))
                 self.assertEqual(web_search.scoped_bili_comment_question(event, text), bool(expected or needs_source))
                 focused = AsyncMock(side_effect=evidence)
                 with patch("fat_fish.integrations.bili_chat_video.focused_video_read", focused):
@@ -378,6 +411,7 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
         event.set_extra("_ffa_message_event", convert(event))
         event.set_extra("_ffa_platform_admission", SimpleNamespace(principal_id="owner", role=Role.OWNER))
         event.set_extra("_ffa_qq_previous_card_read", anchor)
+        event.set_extra("_ffa_bili_video_intent", ("evidence", frozenset({"comments"}), False))
         request = SimpleNamespace(func_tool=None, system_prompt="")
         tool = web_search.offer_search(event, request, {}, resolved_key="", may_search=lambda: True)
         self.assertIsNotNone(tool)
@@ -455,6 +489,7 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
             {"messages": []},
         ])
         await provider.prepare_media(event, message, lambda: True, lambda author: author == "32")
+        event.set_extra("_ffa_bili_video_intent", ("read", frozenset(), False))
         request = SimpleNamespace(func_tool=None, system_prompt="")
         tool = web_search.offer_search(event, request, {}, resolved_key="", may_search=lambda: True)
         self.assertIsNotNone(tool)
@@ -483,9 +518,25 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
         event.bot.call_action = AsyncMock(side_effect=[dict(raw, target_id=99), {"messages": []}])
         self.assertIsNone(await provider.verify_private_bot_quote(event, message))
 
+    async def test_file_quote_requires_a_native_private_bot_file(self):
+        from fat_fish.adapters.onebot_communication import OneBotCommunication
+
+        event = NativeEvent(platform="aiocqhttp", sender="32", parts=[Reply(id="-42", sender_id="900")])
+        message = convert(event)
+        provider = OneBotCommunication(message.conversation.provider, message.conversation.bot, None)
+        raw = {"message_id": -42, "message_type": "private", "target_id": 32,
+               "sender": {"user_id": 900}, "message": [{"type": "file", "data": {"name": "demo.txt"}}]}
+        event.bot.call_action = AsyncMock(return_value=raw)
+        self.assertTrue(await provider.verify_private_file_quote(event, message))
+        event.bot.call_action.assert_awaited_once_with("get_msg", message_id=-42)
+        for override in (dict(message_id=42), dict(sender={"user_id": 32}), dict(target_id=99),
+                         dict(message=[{"type": "text", "data": {"text": "demo.txt"}}])):
+            event.bot.call_action = AsyncMock(side_effect=[dict(raw, **override), {"messages": []}])
+            self.assertFalse(await provider.verify_private_file_quote(event, message))
+
     async def test_sent_file_is_in_the_serialized_followup(self):
         from astrbot.core.provider.entities import ProviderRequest
-        from plugins.fat_fish_guard.main import FatFishGuard
+        from plugins.fat_fish_core.main import FatFishGuard
         from fat_fish.gateway.platform_gateway import PlatformGateway
         from fat_fish.communication.model import Media
         from fat_fish.work.context import WorkFileReply
@@ -511,7 +562,7 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_qq_private_quote_of_one_image_does_not_imply_two_images(self):
         from fat_fish.adapters.qq_quote import resolve_quote_thread
-        from plugins.fat_fish_guard.main import FatFishGuard
+        from plugins.fat_fish_core.main import FatFishGuard
 
         reply = Reply(id="42")
         event = NativeEvent(platform="aiocqhttp", parts=[reply])
@@ -573,7 +624,7 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
         from astrbot.core.agent.message import ImageURLPart, Message, TextPart
         from fat_fish.adapters.onebot_retraction import OneBotRetractions
         from fat_fish.communication.model import MessageRetraction
-        from plugins.fat_fish_guard.main import FatFishGuard
+        from plugins.fat_fish_core.main import FatFishGuard
         from test_communication import QQ
 
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -621,7 +672,7 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_denied_persona_is_removed_from_native_agent_history(self):
         from astrbot.core.agent.message import Message
-        from plugins.fat_fish_guard.main import FatFishGuard
+        from plugins.fat_fish_core.main import FatFishGuard
 
         event = NativeEvent()
         event.set_extra("_ffa_platform_admission", object())
@@ -702,7 +753,7 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
     async def test_qq_publication_observation_tracks_only_images_in_a_delivered_current_turn(self):
         from astrbot.core.agent.message import ImageURLPart, Message, TextPart
         from fat_fish.communication.model import Account
-        from plugins.fat_fish_guard.main import FatFishGuard
+        from plugins.fat_fish_core.main import FatFishGuard
         from test_communication import QQ, VerifiedIdentityTests
 
         fixture = VerifiedIdentityTests()

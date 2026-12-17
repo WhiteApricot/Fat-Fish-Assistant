@@ -82,20 +82,75 @@ def extract(stream, suffix, size):
         return "", True
 
 
-def delivery_excerpt(artifacts, artifact):
-    """Read the transfer copy without reopening the original user path."""
+EXCERPT_LIMIT = 4096
+_OMITTED = "\n…（中间内容已省略）…\n"
+_SECRET = re.compile(
+    r"password|passwd|token|secret|api[_ -]?key|cookie|authorization|private key|"
+    r"bearer |sk-|gh[pousr]_|密码|口令|验证码|密钥|令牌|身份证|手机号|银行卡", re.I)
+
+
+def _text_ends(stream):
+    """Decode each end separately. A byte cut may bisect a multi-byte character."""
+    from codecs import getincrementaldecoder
+
+    first = stream.read(MAX_TEXT // 2)
+    stream.seek(-MAX_TEXT // 2, 2)
+    last = stream.read(MAX_TEXT // 2)
+    if first.startswith((b"\xff\xfe", b"\xfe\xff")):
+        encoding = "utf-16-le" if first.startswith(b"\xff\xfe") else "utf-16-be"
+        first = first[2:]
+    else:
+        encoding = "utf-8-sig"
+        try:
+            getincrementaldecoder(encoding)().decode(first, final=False)
+        except UnicodeDecodeError:
+            encoding = "gb18030"
+    head = getincrementaldecoder(encoding)().decode(first, final=False)
+    for offset in range(4):
+        try:
+            tail = last[offset:].decode(encoding)
+            return head, tail
+        except UnicodeDecodeError:
+            continue
+    raise ValueError("unreadable end")
+
+
+def delivery_evidence(artifacts, artifact):
+    """Read only the transfer snapshot. Counts refer to extracted text, not page layout."""
+    unavailable = dict(file_excerpt="", file_complete=False, file_chars=None, file_lines=None)
     try:
         suffix = Path(artifact["filename"]).suffix.lower()
         if suffix not in TEXT and suffix not in DOCUMENTS:
-            return ""
+            return unavailable
+        size = artifact["size"]
         with artifacts.path(artifact["artifact_id"]).open("rb") as stream:
-            text, _ = extract(stream, suffix, artifact["size"])
-        text = text.strip()[:2048]
-        if "\x00" in text or re.search(
-                r"password|passwd|token|secret|api[_ -]?key|cookie|authorization|private key|"
-                r"bearer |sk-|gh[pousr]_|密码|口令|验证码|密钥|令牌|身份证|手机号|银行卡", text, re.I):
-            return ""
-        return text[:600]
+            if stream.seek(0, 2) != size:
+                return unavailable
+            stream.seek(0)
+            if suffix in TEXT and size > MAX_TEXT:
+                head, tail = _text_ends(stream)
+                text, partial = head + "\n" + tail, True
+            else:
+                text, partial = extract(stream, suffix, size)
+                if suffix in DOCUMENTS:
+                    text = text.strip()
+                head = tail = text
+        if not text or "\0" in text or "\ufffd" in text or _SECRET.search(text):
+            return unavailable
+        chars = None if partial else len(text)
+        lines = None if partial else len(text.splitlines())
+        complete = not partial and len(text) <= EXCERPT_LIMIT
+        if partial and suffix in DOCUMENTS:
+            marker = "\n…（仅提取到部分文档，后续内容未读取）"
+            text = text[:EXCERPT_LIMIT - len(marker)] + marker
+        elif not complete:
+            count = EXCERPT_LIMIT - len(_OMITTED)
+            text = head[:count // 2] + _OMITTED + tail[-(count - count // 2):]
+        return dict(file_excerpt=text, file_complete=complete, file_chars=chars, file_lines=lines)
     except Exception:
         # A malformed document must not prevent delivery of the original.
-        return ""
+        return unavailable
+
+
+def delivery_excerpt(artifacts, artifact):
+    return delivery_evidence(artifacts, artifact)["file_excerpt"]

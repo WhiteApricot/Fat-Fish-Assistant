@@ -1,5 +1,6 @@
 // One bounded public media read through fixed BiliWhale guardedFetch.
 import path from 'node:path'
+import { videoAccess, publicVideo, verifyPublicPart } from './bili_video_access.mjs'
 import { pathToFileURL } from 'node:url'
 
 const [, , tools, bvid, kind, cid] = process.argv
@@ -12,6 +13,8 @@ const api = 'https://api.bilibili.com'
 const navUrl = api + '/x/web-interface/nav'
 let asset = kind === 'danmaku' ? 'https://comment.bilibili.com/' + cid + '.xml' : null
 if (kind === 'tags') asset = api + '/x/tag/archive/tags?bvid=' + bvid
+let access
+try { access = await videoAccess(tools) } catch { process.exit(4) }
 const transport = globalThis.fetch
 globalThis.fetch = (address, options = {}) => {
   const url = new URL(address)
@@ -20,11 +23,12 @@ globalThis.fetch = (address, options = {}) => {
   const view = url.origin === api && url.pathname === '/x/web-interface/wbi/view' &&
     query.size === 3 && query.get('bvid') === bvid && /^\d{1,14}$/.test(query.get('wts') ?? '') &&
     /^[a-f0-9]{32}$/.test(query.get('w_rid') ?? '')
-  if ((url.href !== asset && !(kind === 'cover' && (url.href === navUrl || view))) ||
+  if ((url.href !== asset && !((access || kind === 'cover') && (url.href === navUrl || view))) ||
       url.username || url.password || url.hash || (options.method ?? 'GET').toUpperCase() !== 'GET' ||
       headers.has('cookie') || headers.has('authorization') || headers.has('proxy-authorization')) {
     throw new Error('Public video evidence scope changed')
   }
+  if (access) options = access.request(url, options)
   return transport(address, { ...options, redirect: 'error', credentials: 'omit' })
 }
 
@@ -47,9 +51,14 @@ async function bounded(response, limit) {
 
 async function extra() {
   const { guardedFetch } = await import(moduleUrl('traffic.mjs'))
+  if (access && kind !== 'cover') {
+    const { apiGet } = await import(moduleUrl('bili-api.mjs'))
+    await verifyPublicPart(apiGet, bvid, cid)
+  }
   if (kind === 'cover') {
     const { apiGet } = await import(moduleUrl('bili-api.mjs'))
     const metadata = await apiGet(api + '/x/web-interface/view?bvid=' + bvid, {}, { noCache: true })
+    if (access && !publicVideo(metadata?.data)) process.exit(5)
     if (metadata?.code !== 0 || metadata.data?.bvid !== bvid || typeof metadata.data.pic !== 'string') return null
     const url = new URL(metadata.data.pic, 'https://www.bilibili.com')
     if (!['http:', 'https:'].includes(url.protocol) || !/^i[012]\.hdslb\.com$/.test(url.hostname) ||

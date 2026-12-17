@@ -26,6 +26,9 @@ def read_connection(instance):
                 or not 0 <= time.time() - record['time'] <= 20):
             return {'connected': False, 'reason': 'stale_or_unowned_evidence'}
         result = {key: record[key] for key in FLAGS if type(record.get(key)) is bool}
+        memory = record.get('memory_status')
+        if memory in ('starting', 'ready', 'disabled', 'unavailable'):
+            result['memory_status'] = memory
         connected = record.get('connected') is True
         if record['schema'] == 2:
             connected = connected and all(result.get(key) is True for key in FLAGS[:4])

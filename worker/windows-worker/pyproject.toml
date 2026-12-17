@@ -15,4 +15,4 @@ ffa-worker = "fat_fish_worker.__main__:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-fat_fish_worker = ["search_bin/*", "overlay.ps1", "native_popup.ps1", "native_cua.ps1", "screen_ocr.ps1", "dsh_readonly.yml", "dsh_model_bridge.cjs"]
+fat_fish_worker = ["search_bin/*", "overlay.ps1", "native_popup.ps1", "dsh_readonly.yml", "dsh_model_bridge.cjs"]

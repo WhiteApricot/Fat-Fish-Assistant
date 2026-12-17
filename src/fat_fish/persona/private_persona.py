@@ -37,6 +37,9 @@ def sentence_affix(note):
     match=re.search(r'每句(?:话)?(?:的)?(?:在)?(开头|前面|前|末尾|结尾|之后|后边|后面|后)(?:都)?(?:多)?加(?:上|入)?(?:一个|个)?[「“]?([^。！？!?\s”」]{1,8})',note)
     if not match:return None
     where, token=match.groups()
+    # Unquoted phrases can include quantifiers. Defer those to the persona model.
+    if len(token) > 1 and note[match.start(2)-1] not in "「“":
+        return None
     return where in {'开头','前面','前'},token.removesuffix('字') if len(token)>1 else token
 
 
@@ -54,3 +57,28 @@ def apply_affix(text,note,*,remove=False):
         body=sentence.removesuffix(token)
         return (body if remove else body+token)+ending
     return re.sub(r'([^。！？!?\n]+)([。！？!?]*)',replace,text)
+
+def chat_lines(text):
+    """Separate casual statements without editing quotations or structured material."""
+    if not isinstance(text, str) or len(text) > 600 or "```" in text:
+        return text
+    lines = []
+    for line in text.split("\n"):
+        if any(ch in line for ch in ("`", "://", "【系统】")):
+            lines.append(line)
+            continue
+        nested = []
+        pairs = {"“": "”", "「": "」", "（": "）", "《": "》", "『": "』", '"': '"'}
+        start = 0
+        for i, ch in enumerate(line):
+            if nested and ch == nested[-1]:
+                nested.pop()
+            elif ch in pairs:
+                nested.append(pairs[ch])
+            elif ch == "。" and not nested and line[i:i+2] != "。。" and (not i or line[i-1] != "。"):
+                if line[start:i].strip():
+                    lines.append(line[start:i].strip())
+                start = i + 1
+        if start == 0 or line[start:].strip():
+            lines.append(line[start:] if not start else line[start:].strip())
+    return "\n".join(lines) or text

@@ -12,17 +12,18 @@
 
 ## 联网和自然语言指令
 
-两个功能分别控制，默认全局关闭。主人或全局管理员用 `/websearch global`、`/naturalcommand global` 查看，在末尾加 `on` 开启或 `off` 关闭，例如 `/websearch global on`。
+日常模式下，自然语言指令在私聊和群聊中始终开启。开发者模式下，主人或全局管理员可用 `/naturalcommand global` 查看全局状态，追加 `on` 或 `off` 切换，默认关闭。联网搜索独立控制，两种模式下均默认关闭，可用 `/websearch global` 查看，追加 `on` 或 `off` 切换。
 
-全局开启后，成员可设置本人私聊，本群管理员和可信 QQ 群成员可设置本群。`/websearch` 查看联网状态，`/websearch on` 开启，`/websearch off` 关闭。`/websearch sources` 查看是否显示网页来源，默认显示，追加 `on` 或 `off` 调整。`/naturalcommand` 用同样的开关，例如 `/naturalcommand on` 后可以说「以后回答先说结论」。关闭后仍能用斜杠命令。
+全局开启后，成员可设置本人私聊，本群管理员和可信 QQ 群成员可设置本群。`/websearch` 查看联网状态，`/websearch on` 开启，`/websearch off` 关闭。`/websearch sources` 查看是否显示网页来源，默认显示，追加 `on` 或 `off` 调整。开发者模式下，`/naturalcommand` 用同样的开关，例如 `/naturalcommand on` 后可以说「以后回答先说结论」。关闭后仍能用斜杠命令。
 
 ## 查找和更正记忆
 
 在私聊管理自己的记忆，在群里操作会涉及本群内容。请勿把私密资料发到群里。详见[长期记忆](../MEMORY.md)。
 
+- 私聊用 `/memory remember 我喜欢无糖咖啡` 记录自己的事实。群管理员可用 `/groupmemory remember 内容` 写入群记忆。
 - `/memory search 咖啡` 查询，再用 `/memory update 编号 喜欢无糖咖啡` 更正本人记录。`/memory status` 查看状态。
-- 本人私聊或本群管理员可用 `/memory on`、`/memory off` 启用或暂停，`/memory delete 编号` 删除一条，`/memory reset` 申请清空当前范围，清空需确认。
-- 本群管理员可用 `/groupmemory status`、`/groupmemory on`、`/groupmemory off` 查看或切换本群记忆，用 `/groupmemory search 例会` 查找，再用 `/groupmemory update 记忆键 周四开例会` 或 `/groupmemory delete 记忆键` 修改或删除。`/groupmemory reset` 清空本群共享记忆，需确认。仅加入可信群不会获得群记忆管理权。帮助中列出的 `/groupmemory remember` 目前无法直接写入新记录。
+- 本人私聊或本群管理员可用 `/memory on`、`/memory off` 启用或暂停，`/memory delete 编号` 申请永久删除一条，`/memory reset` 申请清空当前范围，两者均需确认。
+- 白名单群默认开启群长期记忆。管理员明确关闭后保持关闭，移出白名单则暂停使用。本群管理员可用 `/groupmemory status`、`/groupmemory on`、`/groupmemory off` 查看或切换本群记忆，用 `/groupmemory search 例会` 查找，再用 `/groupmemory update 记忆键 周四开例会` 或 `/groupmemory delete 记忆键` 修改或删除。`/groupmemory reset` 清空本群共享记忆，需确认。仅加入可信群不会获得群记忆管理权。帮助中列出的 `/groupmemory remember` 目前无法直接写入新记录。
 
 ## 安排文字提醒
 
@@ -41,5 +42,18 @@
 | 查看语音支持 | `/remind audio` 提示当前只支持文字 |
 
 `/reminder` 和 `/remind` 通用。刚刚误操作时可用 `/undo remind` 尝试撤销。
+
+## 使用模式
+
+主人在私聊发送 `/mode` 查看当前模式，用 `/mode daily` 或 `/mode developer` 切换整个实例。也可以在 DeepSeek Harness 的肥鱼助手「聊天」设置中切换「开发者模式」开关，关闭即为日常模式。未设置时沿用开发者模式。切换模式不会改变角色或群授权。
+
+| 功能 | 日常模式 | 开发者模式 |
+| --- | --- | --- |
+| 帮助 | `/help` 只列常用指令，`/help all` 查看完整清单。未列出的指令仍可按原权限执行 | `/help` 查看完整帮助 |
+| 自然语言指令 | 始终开启，无法单独关闭 | 恢复原有设置，全局和当前会话都开启时可用 |
+| 自然语言操作回执 | 通常只收到人格回复 | 可以同时收到【系统】执行结果和人格回复 |
+| 耗时任务的等待提示 | 只发人格提示 | 同时发送【系统】进度和人格提示 |
+
+两种模式都保留斜杠指令的【系统】回执。即使使用自然语言发起任务，电脑任务的提问、审批和 Agent 原文等需要准确转达的消息也会保留【系统】标记。指令已返回结果但人格回复生成失败时，肥鱼助手会尝试发送原始系统回执。若平台送达状态不明，请先查询任务状态，避免重复执行。
 
 [返回指令目录](../COMMAND_REFERENCE.md)

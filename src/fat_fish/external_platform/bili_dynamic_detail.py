@@ -4,9 +4,10 @@ from functools import partial
 import json
 from pathlib import Path
 import re
+import os
 
 from fat_fish.integrations.bilibili_read import (
-    _finish_blocking_read, _run_read_process, dynamic_evidence, read_public_opus_detail, resolve,
+    _finish_blocking_read, _run_read_process, dynamic_evidence, public_dynamic_access, read_public_opus_detail, resolve,
     whale_public_tool_environment, whale_tool_environment,
 )
 
@@ -45,10 +46,31 @@ class WhalePublicDynamicReader:
     async def read(self, dynamic_id):
         if not isinstance(dynamic_id, str) or not re.fullmatch(r"[1-9][0-9]{0,23}", dynamic_id):
             raise ValueError("Invalid Bilibili dynamic ID")
-        return await _finish_blocking_read(self._read, dynamic_id)
+        from .bili_read_access import read_access
+
+        if await _finish_blocking_read(read_access) == "anonymous":
+            return await _finish_blocking_read(self._read_public_receipt, dynamic_id)
+        detail = await self.read_authenticated(dynamic_id, profile=os.environ["FFA_BILI_WHALE_PROFILE_DIR"],
+                                               account=os.environ["FFA_BILI_BOT_UID"])
+        data = detail.get("data")
+        item = data.get("item") if isinstance(data, dict) else None
+        if not public_dynamic_access(item) or item.get("id_str") != dynamic_id or detail.get("code") != 0:
+            raise ValueError("Cannot verify public dynamic visibility")
+        return {**detail, "transport_authentication": "verified_bot", "visibility": "public"}
+
+    def _page(self, detail, reference, receipt_images=False):
+        if detail.get("transport_authentication") != "verified_bot":
+            return read_public_opus_detail(reference, True, receipt_images=receipt_images)
+        from fat_fish.integrations.bilibili_read import _public_opus_detail, _session_html
+
+        page = _public_opus_detail(reference, _session_html(reference).decode("utf-8", "strict"),
+                                   receipt_links=True, receipt_images=receipt_images)
+        if page is not None:
+            page.update(transport_authentication="verified_bot", visibility=detail["visibility"])
+        return page
 
     async def read_image_detail(self, dynamic_id):
-        """Read exact text and image positions when anonymous API detail omits the text."""
+        """Read exact text and image positions when API detail omits the text."""
         from fat_fish.external_platform.image_publication import public_image_snapshot
 
         detail = await self.read(dynamic_id)
@@ -64,7 +86,7 @@ class WhalePublicDynamicReader:
         item = detail["data"]["item"]
         if item.get("orig") is not None or item["modules"]["module_dynamic"].get("additional") is not None:
             return detail
-        page = await _finish_blocking_read(partial(read_public_opus_detail, reference, True, receipt_images=True))
+        page = await _finish_blocking_read(partial(self._page, detail, reference, receipt_images=True))
         snapshot = public_image_snapshot(page, dynamic_id=dynamic_id, account=author)
         if snapshot is None or snapshot[1] != published or len(snapshot[2]) != image_count:
             return detail
@@ -96,7 +118,7 @@ class WhalePublicDynamicReader:
                 return detail
         elif metadata.get("type") != "DYNAMIC_TYPE_WORD" or major is not None:
             return detail
-        candidate = await _finish_blocking_read(read_public_opus_detail, reference, True)
+        candidate = await _finish_blocking_read(self._page, detail, reference)
         if candidate is None:
             return detail
         page = dynamic_evidence(reference, candidate)
@@ -107,7 +129,7 @@ class WhalePublicDynamicReader:
             return detail
         return candidate
 
-    def _read(self, dynamic_id):
+    def _read_public_receipt(self, dynamic_id):
         with tool_scratch("ffa-bili-public-detail-") as public:
             return self._run(dynamic_id, Path(public), whale_public_tool_environment(public))
 
@@ -118,5 +140,5 @@ class WhalePublicDynamicReader:
             raise OSError("Bilibili dynamic detail unavailable")
         payload = json.loads(result.stdout)
         if not isinstance(payload, dict):
-            raise ValueError("Invalid anonymous detail response")
+            raise ValueError("Invalid dynamic detail response")
         return payload

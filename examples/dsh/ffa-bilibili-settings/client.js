@@ -87,7 +87,8 @@ window.__ModuleLoader__.load({
       bilibili_mention:"视频评论 @ 我"};
     const explorationQuotaLimit = 12;
     const videosPerRunLimit = 6;
-    const display = text => typeof text === "string" ? text.replace(/\bFFA\b/g, "肥鱼助手")
+    const display = text => typeof text === "string" ? text
+      .replace(/(?<![\w./\\:-])(FFA|DSH)(?![\w/\\-]|\.\w)/g, name=>name==="FFA"?"肥鱼助手":"DeepSeek Harness")
       .replace(/[（(]修订\s*\d+[）)]|修订\s*\d+[，、：]?/g, "")
       .replace(/本轮任务\s+[a-f0-9]{32}[^\n]*/g, "").trim() : "";
     const timeParts = (stamp, zone) => {
@@ -109,7 +110,8 @@ window.__ModuleLoader__.load({
       ".fb-state{font-size:12px;color:var(--fb-muted);white-space:nowrap}.fb-state[data-on=true]{color:var(--fb-text);font-weight:650}.fb-extra{margin-top:12px;color:var(--fb-muted);font-size:13px}.fb-extra summary{cursor:pointer}.fb-note{padding:9px 11px;border-inline-start:2px solid var(--fb-accent);background:color-mix(in srgb,var(--fb-accent) 7%,transparent);white-space:pre-line}.fb-page> .fb-note{margin:0 0 12px}.fb-card .fb-note{margin-top:12px}.fb-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}.fb-chip{overflow-wrap:anywhere;border:1px solid var(--fb-line);border-radius:99px;padding:2px 8px;font-size:13px}.fb-qr{display:block;margin-top:12px;border-radius:8px}.fb-list{padding-left:20px}",
       ".fb-policy-list{list-style:none;margin:16px 0 0;padding:0;border:1px solid var(--fb-line);border-radius:9px;overflow:hidden}.fb-policy-entry{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px}.fb-policy-entry+.fb-policy-entry{border-top:1px solid var(--fb-line)}.fb-policy-entry strong{display:block;font-size:14px;line-height:1.45;overflow-wrap:anywhere}.fb-policy-entry small{display:block;color:var(--fb-muted);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.fb-policy-entry>div{min-width:0}.fb-service-status{margin-top:12px!important;color:var(--fb-muted);font-size:13px}",
       ".fb-authorization{margin-top:18px;padding-top:16px;border-top:1px solid var(--fb-line)}.fb-authorization>.fb-field{width:min(100%,16rem)}.fb-authorization .fb-fields{margin-top:14px}.fb-clock-note{margin-left:4px;font-weight:400;color:var(--fb-muted)}",
-      ".fb-health{margin-block:18px 24px}.fb-stack>.fb-health{margin-block-start:0}.fb-platform-picker{display:flex;flex-wrap:wrap;gap:10px 18px;border:0;padding:0;margin:16px 0 0}.fb-platform-picker legend{margin-bottom:8px;color:var(--fb-muted)}.fb-platform-picker label{display:inline-flex;align-items:center;gap:6px}.fb-platform-picker input{accent-color:var(--fb-primary)}.fb-health-list{list-style:none;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));gap:8px 16px;margin:12px 0 0;padding:0}.fb-health-entry{min-width:0;border-top:1px solid var(--fb-line);padding:9px 0 3px}.fb-health-heading{display:flex;justify-content:space-between;gap:8px;align-items:baseline}.fb-health-name{font-size:14px;overflow-wrap:anywhere}.fb-health-entry .fb-muted{margin-top:3px;overflow-wrap:anywhere}.fb-health-badge{flex:none;padding:1px 7px;border-radius:6px;font-size:12px;border:1px solid var(--fb-line)}.fb-health-badge[data-state=ready]{background:color-mix(in srgb,#2f9467 15%,transparent)}.fb-health-badge[data-state=offline]{background:color-mix(in srgb,#c35454 17%,transparent)}.fb-health-badge[data-state=degraded]{background:color-mix(in srgb,#bd851d 17%,transparent)}.fb-health-time{margin-top:12px!important}",
+      ".fb-health{margin-block:18px 24px}.fb-stack>.fb-health{margin-block-start:0}.fb-platform-picker{display:flex;flex-wrap:wrap;gap:10px 18px;border:0;padding:0;margin:16px 0 0}.fb-platform-picker legend{margin-bottom:8px;color:var(--fb-muted)}.fb-platform-picker label{display:inline-flex;align-items:center;gap:6px}.fb-platform-picker input{accent-color:var(--fb-primary)}.fb-health-list{list-style:none;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));gap:8px 16px;margin:12px 0 0;padding:0}.fb-health-entry{min-width:0;border-top:1px solid var(--fb-line);padding:9px 0 3px}.fb-health-heading{display:flex;justify-content:space-between;gap:8px;align-items:baseline}.fb-health-name{font-size:14px;overflow-wrap:anywhere}.fb-health-entry .fb-muted{margin-top:3px;overflow-wrap:anywhere}.fb-health-badge{flex:none;padding:1px 7px;border-radius:6px;font-size:12px;border:1px solid var(--fb-line)}.fb-health-badge[data-state=ready]{background:color-mix(in srgb,#2f9467 15%,transparent)}.fb-health-badge[data-state=unavailable],.fb-health-badge[data-state=offline]{background:color-mix(in srgb,#c35454 17%,transparent)}.fb-health-badge[data-state=starting],.fb-health-badge[data-state=degraded]{background:color-mix(in srgb,#bd851d 17%,transparent)}.fb-health-time{margin-top:12px!important}",
+      ".fb-review{margin-top:14px;padding-top:12px;border-top:1px solid var(--fb-line);overflow-wrap:anywhere}.fb-review summary{cursor:pointer;font-weight:650}.fb-review-block{margin:12px 0;white-space:pre-line}.fb-review-block ul{margin:4px 0}.fb-review-check{display:flex;gap:8px;align-items:center;margin-top:12px}",
       "@media(max-width:430px){.fb-card{padding:12px}.fb-tab{padding:7px 8px}.fb-fields{gap:10px}.fb-clock{grid-template-columns:3.6rem auto 3.6rem;gap:5px}}",
     ].join("");
 
@@ -390,7 +392,364 @@ window.__ModuleLoader__.load({
             flag=>submit("chat",flag?"effects-on":"effects-off",name?[name]:[])))),
         work.effects[0]?.enabled===false?h("p",{className:"fb-muted"},"总开关已关闭，分项设置保留。"):null);
     }
-    function ChatPanel({values,busy,submit,host,lifecycle,ownerReady,qqReady,snowOffline,snowReady,platforms}) {
+    function PluginReviews({latest, operating}) {
+      const [reviews,setReviews]=useState(null);
+      const [active,setActive]=useState("");
+      const [error,setError]=useState("");
+      const [receipt,setReceipt]=useState("");
+      const [verified,setVerified]=useState({});
+      const [saving,setSaving]=useState(null);
+      const [editing,setEditing]=useState(false);
+      const [problem,setProblem]=useState("");
+      const [targetKey,setTargetKey]=useState("");
+      const targets=(reviews||[]).filter(item=>!item.draft_only&&["installed","pending"].includes(item.status));
+      const issueKey=item=>item.plugin+"-"+item.sha256;
+      const pluginTitle=item=>(item.display_name||item.plugin.replace(/^astrbot[_-](?:plugin[_-])?/i,"").replace(/[_-]+/g," ")||"未命名插件")
+        +(item.author?" · "+item.author:"")+(item.status==="pending"?"（待审核）":"（已安装）");
+      const scopes={off:"关闭",owner:"仅主人私聊",global:"全局（已获准的私聊和群聊）"};
+      const actions={off:"plugin-tools-off",owner:"plugin-tools-on",global:"plugin-tools-global"};
+      const currentScope=item=>item.tool_scope??(item.owner_tools?"owner":"off");
+      const lock=useRef(false);
+      const [outdated,setOutdated]=useState(false);
+      const busy=!!active;
+      const canAct=!busy&&!outdated&&!operating;
+      async function run(action="plugin-reviews", item=null) {
+        if (lock.current||(outdated&&action!=="plugin-reviews")) return;
+        const values=item ? [item.plugin,item.sha256] : [];
+        const feedback=action.startsWith("plugin-feedback");
+        if (feedback) {
+          if (operating) return;
+          if (action==="plugin-feedback") {
+            if (!problem.trim()||problem.length>800||(targetKey&&(!item||issueKey(item)!==targetKey))
+                ||["active","proposal","source"].includes(item?.feedback?.status)) return;
+            if (!item) values.push("","");
+            values.push(problem.trim());
+          } else {
+            const report=item?.feedback;
+            if (!report?.id||(action==="plugin-feedback-source"&&report.status!=="source")
+                ||(action==="plugin-feedback-apply"&&report.status!=="proposal")) return;
+            values.push(report.id);
+          }
+        }
+        if (action==="plugin-dialog-on"||action==="plugin-dialog-off") {
+          if (operating||item?.status!=="installed"||item.link_dialog_available!==true
+              ||(item.link_dialog_enabled===true)===(action==="plugin-dialog-on")) return;
+        }
+        if (action.startsWith("plugin-tools-")) {
+          const scope=Object.keys(actions).find(key=>actions[key]===action);
+          if (!scope||!item||scope===currentScope(item)||item.status!=="installed"||!item.tools?.length
+              ||(scope==="global"&&item.tool_scope===undefined)) return;
+          setSaving({item,scope});
+          if (scope!=="off"&&item.tool_sha256) values.push(item.tool_sha256);
+        }
+        if (action==="plugin-reject"&&!canReject(item)) return;
+        if (action==="plugin-approve"&&(!canApprove(item)||item.source_id)) return;
+        const sourceAction=["plugin-adapt","plugin-draft-allow","plugin-draft-deny"].includes(action);
+        if (sourceAction) {
+          if (!canApprove(item)||!item.source_id) return;
+          values.push(item.source_id);
+        }
+        if (action==="plugin-approve" && item.requires_alias_verification) {
+          if (!commandChanges(item) || !verified[item.plugin+item.sha256]) return;
+          values.push(item.risk_override?"alias-verified-risk":"alias-verified");
+        } else if (action==="plugin-approve"&&item.risk_override) values.push("accept-risk");
+        lock.current=true;
+        setActive(action); setError(""); setReceipt(""); setVerified({});
+        let failure="";
+        try {
+          if (item||feedback) {
+            try {
+              const result=await api(endpoint,{section:"host",action,values},feedback?305000:sourceAction||action==="plugin-dialog-on"?205000:action==="plugin-analyze"?115000:35000);
+              setReceipt(display(result.message));
+              if (action==="plugin-feedback") setProblem("");
+            } catch (err) {
+              failure=err.message;
+            }
+          }
+          const data=await api(endpoint,{section:"host",action:"plugin-reviews",values:[]},35000);
+          if (!Array.isArray(data.reviews)) throw new Error("审核列表不可用，请更新本机设置插件。");
+          setReviews(data.reviews);
+          setOutdated(false);
+          if (failure) setError(failure+" 已重新读取当前状态。");
+        } catch (err) {
+          setOutdated(true);
+          const reason=failure&&failure!==err.message?failure+" "+err.message:err.message;
+          setError(reason+(reviews?.length?" 正在显示上次的审核列表，请刷新后再操作。":" 暂时无法读取审核列表，请刷新重试。"));
+        } finally {
+          setSaving(null);
+          lock.current=false;
+          setActive("");
+        }
+      }
+      useEffect(()=>{void run();},[latest?.sha256]);
+      function lines(title,items,empty) {
+        return h("div",{className:"fb-review-block"},h("strong",null,title),
+          items.length?h("ul",{className:"fb-list"},...items.map((line,index)=>h("li",{key:index},line))):
+            h("p",{className:"fb-muted"},empty));
+      }
+      function commandChanges(item) {
+        if (item.draft_only) return [];
+        const changes=item.adaptations.filter(line=>line.includes(" → "));
+        if (!item.requires_alias_verification&&!changes.length) return [];
+        if (item.requires_alias_verification&&changes.length!==item.adaptations.length) return null;
+        const pairs=changes.map(line=>line.split(" → "));
+        return pairs.length&&pairs.every(pair=>pair.length===2&&pair.every(name=>name&&!/[\s/]/.test(name)))?pairs:null;
+      }
+      function canReject(item) {
+        return item?.status==="pending"&&item.high_risk===true&&!item.can_revoke;
+      }
+      function canApprove(item) {
+        return item.status==="pending"&&item.can_approve&&(!item.review_level||item.review_level==="confirm");
+      }
+      const feedbackLabels={
+        source:"自动排查未完成",proposal:"适配方案待确认",active:"已启用适配",
+        native:"插件本来的行为",conflict:"存在严重冲突",existing:"可用已有方案",uncertain:"还需要更多信息"
+      };
+      function feedbackPanel(item) {
+        const report=item.feedback;
+        if (!report) return null;
+        const disabled=!canAct;
+        const {status,summary,impact,files,tests}=report;
+        const ready=status==="proposal";
+        const source=status==="source";
+        const enabled=status==="active";
+        return h("section",{className:"fb-review",key:"issue-"+item.plugin+item.sha256},
+          h("strong",null,h("bdi",null,pluginTitle(item)), " · ",feedbackLabels[status]),
+          h("p",null,display(summary)),
+          impact?h("p",null,display(impact)):null,
+          status==="conflict"?h("p",{className:"fb-note"},"建议先不要安装。若已安装，请考虑停用冲突的插件。"):null,
+          item.status==="pending"&&(source||ready||enabled)?h("p",{className:"fb-note"},"此插件还在等待安装审核。批准适配不会批准安装，请分别确认。"):null,
+          source?lines("排查涉及的文件",files,"没有可供审核的文件。"):null,
+          source?h("p",{className:"fb-muted"},"重试会核对所列文件中的相关代码。改变插件行为的方案需要你确认后才生效。"):null,
+          tests.length?lines("验证情况",tests,""):null,
+          ready?h("p",null,"仅适用于这次审核的版本。你随时可以撤销。"):null,
+          h("div",{className:"fb-actions"},
+            source&&files.length?h("button",{type:"button",className:"fb-btn",disabled,
+              onClick:()=>run("plugin-feedback-source",item)},"重试排查"):null,
+            ready?h("button",{type:"button",className:"fb-btn fb-primary",disabled,
+              onClick:()=>run("plugin-feedback-apply",item)},"批准并启用此方案"):null,
+            h("button",{type:"button",className:"fb-btn",disabled,
+              onClick:()=>run("plugin-feedback-dismiss",item)},
+              enabled?"撤销此适配":source?"取消排查":ready?"拒绝此方案":"关闭反馈结果")));
+      }
+      function feedbackForm() {
+        if (!targets.length) return null;
+        const disabled=!canAct;
+        const selected=targets.find(item=>issueKey(item)===targetKey);
+        const stale=!!targetKey&&!selected;
+        const pending=["active","proposal","source"].includes(selected?.feedback?.status);
+        return h("section",{className:"fb-review"},
+          h("button",{type:"button",className:"fb-btn","aria-expanded":editing,
+            onClick:()=>setEditing(!editing)},editing?"收起问题反馈":"反馈插件问题"),
+          editing?h("div",{className:"fb-review-block"},
+            label("问题来自哪个插件",pick([
+              ["","不确定，请先帮我定位"],
+              ...(stale?[[targetKey,"插件版本已变更，请重新选择"]]:[]),
+              ...targets.map(item=>[issueKey(item),pluginTitle(item)])
+            ],targetKey,setTargetKey,{disabled})),
+            label("遇到了什么问题",h("textarea",{value:problem,disabled,maxLength:800,
+              placeholder:"说说你做了什么、期待什么、实际发生了什么。请勿粘贴密钥或私人聊天。",
+              onChange:e=>setProblem(e.target.value)})),
+            h("p",{className:"fb-muted"},targetKey?"只检查所选插件。":"先从市场插件列表中定位可能的原因。",
+              "将向 DeepSeek Harness 发送你填写的问题和插件公开说明、功能及指令信息。已有方案无法解决时，会自动分析相关插件的代码片段。不会修改插件源码。"),
+            pending?h("p",null,"请先处理下方已有申请或撤销已启用的适配。"):null,
+            h("button",{type:"button",className:"fb-btn fb-primary",
+              disabled:disabled||stale||pending||!problem.trim(),
+              onClick:()=>run("plugin-feedback",selected)},"提交问题并排查")):null);
+      }
+      function dialogPanel(item,allow) {
+        if (item.status!=="installed"||item.link_dialog_available!==true) return null;
+        const enabled=item.link_dialog_enabled===true;
+        return h("section",{key:"dialog-"+item.plugin,className:"fb-review"},
+          h("strong",null,enabled?"链接智能分流已开启":"链接智能分流", " · ", h("bdi",null,item.display_name||"链接解析插件")),
+          h("p",null,"开启后，单独发送链接仍由这个插件处理。带着问题发送链接时，由肥鱼助手回答。手动输入插件指令仍然有效。"),
+          h("p",{className:"fb-muted"},enabled?
+            "撤销后恢复插件原来的链接处理方式，插件会继续运行。":
+            "批准后，DeepSeek Harness 会读取插件自动解析链接的函数名、装饰器类型和行为标签，生成分流规则。不会发送源码正文或聊天记录。"),
+          h("button",{type:"button",className:enabled?"fb-btn":"fb-btn fb-primary",disabled:!allow,
+            onClick:()=>run(enabled?"plugin-dialog-off":"plugin-dialog-on",item)},
+          enabled?"撤销智能分流":"批准并开启智能分流"));
+      }
+      function toolPanel(item,allow) {
+        if (item.status!=="installed"||!item.tools?.length) return null;
+        const pending=saving?.item===item;
+        const scope=pending?saving.scope:currentScope(item);
+        const choices=Object.entries(scopes).filter(([k])=>k!=="global"||item.tool_scope!==undefined);
+        return h("div",{className:"fb-review-block"},
+          lines("插件提供的工具",item.tools,""),
+          item.tool_sha256?h("p",{className:"fb-muted"},"工具清单变化后，需要重新授权。"):null,
+          label("工具使用范围",pick(choices,scope,value=>{
+            if (allow&&Object.hasOwn(actions,value)) return run(actions[value],item);
+          },{disabled:!allow})),
+          h("p",{className:"fb-muted",role:"status"},pending?"正在保存…":"选择后自动保存。新装插件的已核验工具默认全局可用，调用时可能收到聊天内容。"),
+          item.tool_scope!==undefined?h("p",null,"选择全局后，其他用户也可在已获准的会话中触发工具。原有白名单、会话和插件权限仍然有效。"):null);
+      }
+      function plan(item,pairs) {
+        if (item.draft_only) return lines("只申请生成草稿",item.adaptations,"");
+        if (!pairs) return h("p",{className:"fb-note",role:"alert"},"无法核对指令改名方案，请刷新审核列表后再决定。");
+        const changes=item.adaptations.filter(line=>!line.includes(" → "));
+        const adjustment=changes.length?lines(canApprove(item)?"安装后哪些功能会改变":"系统如何处理",changes,""):null;
+        if (!pairs.length&&(item.risk_notes?.length||item.guided_advice)) return adjustment;
+        if (!pairs.length) return adjustment||h("p",null,"无需更改插件。原有指令和权限保持不变。");
+        return h("div",{className:"fb-review-block"},
+          h("strong",null,"指令重名，原来的用法不变"),
+          ...pairs.map(([oldName,newName])=>
+            h("p",{key:oldName},h("code",null,"/"+oldName)," 已经在用。新插件的这条指令自动改为 ",
+              h("code",null,"/"+newName),"。")),
+          adjustment||h("p",{className:"fb-muted"},"只改上面列出的指令，其他功能仍按插件说明使用。"));
+      }
+      function effects(item) {
+        const messages={
+          get_group_list:"可查看机器人所在的群。",get_login_info:"可查看登录账号。",get_stranger_info:"可查看用户资料。",
+          get_group_info:"可查看群资料。",get_group_member_list:"可查看群成员列表。",
+          session_provider:"可以切换当前会话使用的模型。",
+          set_group_card:"可以修改群名片。",
+          set_qq_profile:"可以修改 QQ 账号资料。",
+          direct_delivery:"可以通过聊天平台直接发送消息。",
+          get_forward_msg:"可以查看合并转发中的聊天内容。",
+          get_msg:"可以读取之前的消息。",
+          get_group_msg_history:"可以查看群聊历史记录。",
+          get_group_member_info:"可以查看群成员资料。",
+          send_message:"可以发送消息。",
+          send_poke:"可以向他人发起戳一戳。",
+          persona_write:"可能修改或删除现有人格。请先检查学习范围和自动应用设置。",
+          add_job:"可以定时执行操作，请核对执行时间。",
+          create_task:"可以在后台运行。",
+          service_guard:"独立面板可能与电脑上的其他程序争用同一端口。",
+          data_bindings:"插件的使用记录由本机保存在独立数据目录。",
+          platform_adapter:"新增一个可选的消息平台，安装时不会自动连接。",
+          data_directory:"插件原本会把临时图片放在安装目录。",
+          respect_native_name:"沿用你在 AstrBot 中设置的指令名。",
+          get_handlers_by_event_type:"可以查看哪些插件正在处理消息。",
+          local_set_provider:"可能切换当前使用的模型服务。",
+          local_send_message:"可调用插件内部的消息发送功能。",
+          add_llm_tools:"可添加模型工具。新安装时已核验的工具默认在获准会话中可用。",
+          native_dependency:"需要额外安装系统组件，请确认来源可信。"
+        };
+        // Older cores only expose the capability in the diagnostic suffix.
+        const keys=item.capabilities??item.issues.map(line=>line.match(/\((\w+) × \d+\)$/)?.[1]);
+        const notes=new Set();
+        for (const key of keys) {
+          if (item.risk_notes?.length&&(!Object.hasOwn(messages,key)||(key==="send_message"&&keys.includes("platform_send")))) continue;
+          if (key==="get_msg" && keys.includes("get_forward_msg")) continue;
+          if (key==="get_forward_msg" && keys.includes("get_msg")) notes.add("可以读取历史消息和合并转发里的聊天内容。");
+          else notes.add(Object.hasOwn(messages,key)?messages[key]:"部分操作的影响还不明确，可展开检查详情查看。");
+        }
+        return notes.size?lines("插件功能提醒",[...notes],""):null;
+      }
+      function warnings(item) {
+        const notes=item.warnings||[];
+        if (!notes.length) return null;
+        return h("div",{className:"fb-review-block"},
+          lines("与现有功能一起使用时，请留意",notes.slice(0,2),""),
+          notes.length>2?h("details",null,h("summary",null,"另有 "+(notes.length-2)+" 项提醒"),
+            h("ul",{className:"fb-list"},...notes.slice(2).map((note,i)=>h("li",{key:i},note)))):null,
+          h("p",{className:"fb-muted"},"根据插件提供的功能判断，是否同时生效取决于实际设置。这些提醒不影响安装。"));
+      }
+      function explanation(item,pairs) {
+        const analysis=display(item.analysis);
+        const pending=item.status==="pending";
+        const retry=pending&&item.review_level==="notice";
+        const approve=canApprove(item);
+        const blocked=pending&&!retry&&!approve;
+        const guided=item.guided_advice===true&&approve&&!item.draft_only&&pairs
+          &&item.impact_summary?.trim()&&item.approval_summary?.trim();
+        const steps=display(item.suggestion||"").split(/(?<=[。！？])|；/).map(s=>s.trim()).filter(Boolean);
+        const advice=steps.length?lines("DeepSeek Harness 的建议（不会自动执行）",steps,""):null;
+        const notes=item.risk_notes||[];
+        const risk=notes.length?lines("使用这个插件时请注意",notes,""):null;
+        return h("div",null,
+          blocked?h("p",{role:"alert"},analysis||"暂时无法安装，请查看检查详情。"):null,
+          retry?h("p",null,"无需手动批准，请返回 AstrBot 市场重新安装。"):null,
+          approve&&item.high_risk?h("div",{role:"alert",className:"fb-review-block"},
+            h("strong",null,"L4 · 已拒绝自动安装，建议不要安装"),
+            risk,
+            h("p",null,"如果仍要安装，请自行承担插件造成的影响。肥鱼助手无法保证原有功能正常，也不能保证停用插件后能恢复。")):null,
+          guided?h("div",{className:"fb-review-block"},
+            h("strong",null,"哪些功能可能受影响"),
+            h("p",null,display(item.impact_summary)),
+            h("strong",null,"批准后会发生什么"),
+            h("p",null,display(item.approval_summary)),
+            h("p",{className:"fb-muted"},"暂不批准时，不会安装这个版本。现有功能保持原样。")):item.high_risk?null:risk,
+          item.review_level==="blocked"?null:plan(item,pairs),
+          approve&&item.risk_override?h("p",{role:"alert"},"插件会使用本机账号已有的权限。停用插件无法撤回已发出的消息或恢复已删除的数据。"):null,
+          approve&&!guided?h("p",null,item.draft_only?"批准后只生成草稿，插件不会安装。":item.source_id?
+            "批准仅适用于当前版本和上面列出的调整。验证通过后自动继续安装。":
+            "请确认是否接受上述调整。批准后自动继续安装，暂不批准则保留现状。"):null,
+          guided?advice:null,
+          warnings(item),
+          effects(item),
+          h("details",{className:"fb-muted"},h("summary",null,"检查详情"),
+            guided?risk:advice,
+            !blocked&&analysis&&analysis!==item.impact_summary&&analysis!==item.approval_summary?h("p",null,analysis):null,
+            lines("代码中出现的位置数，与实际执行次数无关",item.issues,"未发现需要列出的调用。"),
+            lines("权限范围",item.permissions,"未列出额外权限。"),
+            h("p",null,"分析会对照肥鱼助手和已安装插件的功能。常规分析和本机图片目录调整不发送源码。需要新方案时会自动检查相关源码片段。改变插件行为的适配需要你确认。")));
+      }
+      const states={pending:"待审核",approved:"已批准，请刷新查看安装结果",installed:"已安装"};
+      return h(Card,{title:"市场插件审核",hint:"已有方案带来的用法变化会直接提醒。需要编写新方案时，先由你确认。",
+        action:h("button",{type:"button",className:"fb-btn",disabled:busy,onClick:()=>run()},"刷新审核列表")},
+        busy?h("p",{className:"fb-note",role:"status"},active.startsWith("plugin-feedback")?"正在处理插件反馈，可能需要几分钟。":["plugin-adapt","plugin-draft-allow","plugin-dialog-on"].includes(active)?"正在按你批准的范围编写并检查方案，请稍候。":active==="plugin-analyze"?
+          "DeepSeek Harness 正在分析，请等待约 90 秒。":active==="plugin-reviews"?"正在读取审核列表…":"正在提交并核对审核结果…"):null,
+        receipt?h("p",{className:"fb-note",role:"status"},receipt):null,
+        error?h("p",{className:"fb-note",role:"alert"},display(error)):null,
+        reviews?.length===0?h("p",{className:"fb-muted"},"暂无需要审核的插件。"):null,
+        feedbackForm(),
+        ...(reviews||[]).map(feedbackPanel),
+        ...(reviews||[]).map(item=>dialogPanel(item,canAct)),
+        ...(reviews||[]).map(item=>{
+          const {plugin,sha256,status,can_revoke,requires_alias_verification:aliases}=item;
+          const can_approve=canApprove(item);
+          const pairs=commandChanges(item);
+          const allow=canAct;
+          const state=status==="pending"&&item.high_risk?"已拒绝自动安装":status==="pending"&&item.review_level?
+            ({notice:"可重试安装",confirm:"等待确认",blocked:"暂时无法安装"})[item.review_level]:states[status];
+          return h("details",{key:plugin+sha256,className:"fb-review",open:status==="pending"},
+            h("summary",null,h("bdi",null,item.display_name||plugin.replace(/^astrbot[_-](?:plugin[_-])?/i,"").replace(/[_-]+/g," ")||"未命名插件"),
+              item.author?h("span",{className:"fb-muted"}," · ",h("bdi",null,item.author)):null," · ",state,item.warnings?.length?" · 有使用提醒":null),
+            explanation(item,pairs),
+            toolPanel(item,allow),
+            status==="installed"&&can_revoke?h("p",{className:"fb-note"},
+              "先在上方关闭核心。撤销会隔离已安装的插件并保留插件数据，完成后可重新启动核心。"):null,
+            canReject(item)?h("p",{className:"fb-note"},
+              "拒绝后将清除本次申请和暂存的安装包，不会卸载已安装的插件。以后仍可从市场重新申请。"):null,
+            aliases&&pairs&&can_approve?h("label",{className:"fb-review-check"},
+              h("input",{type:"checkbox",disabled:!allow,checked:!!verified[plugin+sha256],
+                onChange:e=>setVerified({...verified,[plugin+sha256]:e.target.checked})}),
+              "我已确认指令确实重名，调整插件自带设置仍无法解决。我已在测试环境中分别和同时运行两个插件，确认指令可用且权限没有扩大。没做过这些检查请勿勾选。"):null,
+            h("div",{className:"fb-actions"},
+              item.can_analyze?h("button",{type:"button",className:"fb-btn",disabled:!allow,
+                onClick:()=>run("plugin-analyze",item)},"用 DeepSeek Harness 分析"):null,
+              canReject(item)?h("button",{type:"button",className:"fb-btn fb-primary",disabled:!allow,
+                onClick:()=>run("plugin-reject",item)},"拒绝并清除申请"):null,
+              can_approve?h("button",{type:"button",className:canReject(item)?"fb-btn":"fb-btn fb-primary",
+                disabled:!allow||!pairs||(aliases&&!verified[plugin+sha256]),onClick:()=>run(item.draft_only?"plugin-draft-allow":item.source_id?"plugin-adapt":"plugin-approve",item)},
+                item.draft_only?"继续生成旧版申请的草稿":item.source_id?"批准适配并安装":item.risk_override?"我已了解风险，仍要安装":"批准此插件包"):null,
+              can_revoke?h("button",{type:"button",className:"fb-btn",disabled:!allow,
+                onClick:()=>run(item.draft_only?"plugin-draft-deny":"plugin-revoke",item)},status==="installed"?"撤销并隔离插件":item.source_id?"拒绝本次申请":"撤销批准"):null));
+        }));
+    }
+
+    function CommandsCard({state,usageMode,busy,submit}) {
+      const daily=usageMode==="daily";
+      const saved=state?.commands;
+      const enabled=daily || (saved?.global ?? state?.features?.naturalcommand)===true;
+      const ownerOff=!daily && saved?.owner===false;
+      return h(Card,{title:"自然语言指令（全局）",
+        hint:daily?"日常模式下始终开启。":"全局开关不改变各私聊和群聊单独保存的设置。",
+        action:toggle("全局自然语言指令",enabled,busy||!state||usageMode!=="developer",
+          flag=>submit("chat",flag?"commands-on":"commands-off"))},
+        ownerOff ? h("div",{className:"fb-note",role:"status"},
+          h("strong",null,"主人私聊已单独关闭。"),
+          enabled ? h("button",{type:"button",className:"fb-btn",disabled:busy||usageMode!=="developer",
+            onClick:()=>submit("chat","owner-commands-on")},"开启主人私聊自然语言指令")
+            : "请先开启全局，再单独开启主人私聊。")
+        : h("p",{className:"fb-muted"},!state?"正在读取设置…"
+          : !enabled?"全局已关闭，主人私聊暂不可用。"
+          : daily||saved?.owner===true?"主人私聊已开启。":"主人私聊状态请用 /naturalcommand 核对。"));
+    }
+
+    function ChatPanel({values,busy,submit,host,lifecycle,usageMode,pluginReview,ownerReady,qqReady,snowOffline,snowReady,platforms}) {
       const [selected,setSelected]=useState(null);
       const configured=platforms?.configured || [];
       const selection=selected ?? platforms?.enabled ?? [];
@@ -409,6 +768,7 @@ window.__ModuleLoader__.load({
               snowOffline?"SnowLuma 不在运行中。可以单独启动 SnowLuma，或勾选 QQ 后启动。":
               values?.chat?(ownerReady?"肥鱼助手已运行，主人私聊可用。":"肥鱼助手已运行，正在等待主人私聊。"):
               "肥鱼助手尚未就绪或已关闭。"),
+          lifecycle?.memoryMessage ? h("p",{className:"fb-muted",role:"status"},lifecycle.memoryMessage) : null,
           h("fieldset",{className:"fb-platform-picker",disabled:operating||!platforms},
             h("legend",null,"随肥鱼助手启动的平台"),
             ...launchPlatforms.map(([key,title])=>h("label",{key},h("input",{type:"checkbox",
@@ -427,13 +787,17 @@ window.__ModuleLoader__.load({
             ...[["snowluma-start","后台启动 SnowLuma"],["astrbot","打开 AstrBot 设置"],["snowluma","打开 SnowLuma 设置"]]
               .map(([action,title])=>h("button",{key:action,type:"button",className:"fb-btn",disabled:operating,
                 onClick:()=>host(action)},title)))),
+        h(PluginReviews,{latest:pluginReview,operating}),
         h(WorkPanel,{work:state?.work,busy,submit}),
         h(PlatformAccess,{state,busy,submit}),
         !state?h("p",{className:"fb-note"},"更新肥鱼助手后，可在这里修改全局聊天设置。"):null,
         h(Card,{title:"聊天时查阅网页",hint:"设置普通聊天能否按需查阅网页。",
           action:toggle("聊天时查阅网页",state?.features?.webresearch===true,busy||!state,flag=>submit("chat",flag?"web-on":"web-off"))}),
-        h(Card,{title:"自然语言指令",hint:"允许直接用一句话提出操作请求。",
-          action:toggle("自然语言指令",state?.features?.naturalcommand===true,busy||!state,flag=>submit("chat",flag?"commands-on":"commands-off"))}),
+        h("div",{style:{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(min(100%,290px),1fr))",gap:"12px"}},
+          h(CommandsCard,{state,usageMode,busy,submit}),
+          h(Card,{title:"开发者模式",hint:"关闭后使用日常模式，精简帮助并始终开启自然语言指令。",
+            action:toggle("开发者模式",usageMode==="developer",busy||operating||!usageMode,
+              flag=>host(flag?"mode-developer":"mode-daily"))})),
         h(Card,{title:"全局聊天偏好",hint:"适用于所有平台的聊天风格和表达偏好。"},
           h("form",{onSubmit:async e=>{e.preventDefault();if(await submit("chat","persona",[value.trim()]))setPersona(null);}},
             label("聊天偏好",h("textarea",{rows:3,maxLength:300,disabled:busy||!state,value,onChange:e=>setPersona(e.target.value)}),true),
@@ -448,7 +812,7 @@ window.__ModuleLoader__.load({
     }
 
     const healthLabels = {
-      ready:"正常", degraded:"部分可用", offline:"未连接", unknown:"待确认", disabled:"已停用",
+      ready:"正常", starting:"启动中", unavailable:"不可用", degraded:"部分可用", offline:"未连接", unknown:"待确认", disabled:"已停用",
     };
 
     function HealthPanel({health, title="健康检查", connectionError, loading, reloadRequired, refreshing, refresh}) {
@@ -481,8 +845,7 @@ window.__ModuleLoader__.load({
       const {section, action, values:[value, kind, id]} = change;
       const current = settings[section];
       if (section==="chat" && current) {
-        const toggles = {"web-on":["webresearch",true],"web-off":["webresearch",false],
-          "commands-on":["naturalcommand",true],"commands-off":["naturalcommand",false]};
+        const toggles = {"web-on":["webresearch",true],"web-off":["webresearch",false]};
         if (Object.hasOwn(toggles,action)) {
           const [key, enabled] = toggles[action];
           return {...settings,chat:{...current,features:{...current.features,[key]:enabled}}};
@@ -534,7 +897,7 @@ window.__ModuleLoader__.load({
       if (current.settings_pending) {
         return "肥鱼助手仍有一条设置待处理，当前状态暂不可用。页面会自动刷新，请勿重复保存。";
       }
-      if (core?.status==="degraded") return "肥鱼助手进程已运行，核心设置服务暂未响应。页面会自动重试。";
+      if (core?.status==="degraded") return "肥鱼助手进程已运行，核心尚未完全就绪。页面会自动重试。";
       if (core?.status==="ready") return "肥鱼助手核心已就绪，设置状态暂未更新。页面会自动刷新。";
       return "暂时无法确认肥鱼助手核心状态。页面会自动重试。";
     }
@@ -554,7 +917,8 @@ window.__ModuleLoader__.load({
       const read = (refreshHost=false) => {
         if (!request.current) {
           request.current=api(endpoint,undefined,7000,refreshHost).then(current=>{
-            setData(current);
+            // Host actions invalidate the probe until the next health refresh.
+            setData(previous=>({...current,usageMode:current.usageMode ?? previous?.usageMode}));
             setConnectionError(settingsConnectionError(current));
             return current;
           }).finally(()=>{request.current=null;});
@@ -645,15 +1009,28 @@ window.__ModuleLoader__.load({
         reloadRequired:!!data && !data.health && !data.state?.health && !connectionError, refreshing,refresh:refreshHealth});
       if (chat) return h("div",{className:"fb-page"},h("style",null,styles),
         h("header",{className:"fb-head"},h("h2",null,"聊天"),h("p",{className:"fb-muted"},"管理肥鱼助手在各平台共用的聊天设置。")),
-        notice,h(ChatPanel,{values,busy,submit,lifecycle:data?.lifecycle,ownerReady:!!data?.state?.status&&!data.state.status.owner,qqReady:data?.health?.components?.some(item=>item.name==="QQ"&&item.status==="ready"),
+        notice,h(ChatPanel,{values,busy,submit,pluginReview:data?.pluginReview,usageMode:pending?.usageMode ?? data?.usageMode,lifecycle:data?.lifecycle,ownerReady:!!data?.state?.status&&!data.state.status.owner,qqReady:data?.health?.components?.some(item=>item.name==="QQ"&&item.status==="ready"),
           platforms:data?.platforms,snowOffline:snowOffline&&qqExpected,snowReady:snowStatus==="ready",host:async (action,values=[])=>{
+          const mode=action==="mode-developer"?"developer":action==="mode-daily"?"daily":null;
+          if (mode) {
+            if (sent.current) return false;
+            sent.current=true;
+            setPending({section:"host",action,values,usageMode:mode});
+          }
           setError("");setReceipt("");
           try {
             const requestAction=["start","restart"].includes(action)?action+"-selected":action;
             const result=await api(endpoint,{section:"host",action:requestAction,values});
-            setReceipt(result.message); return true;
+            if (mode) {
+              if (request.current) await request.current.catch(()=>null);
+              setData(previous=>({...previous,usageMode:mode}));
+            }
+            setReceipt(display(result.message)); return true;
           }
           catch(err) { setError(err.message); return false; }
+          finally {
+            if (mode) { sent.current=false;setPending(null); }
+          }
         }}),healthPanel);
       const tabs=[["account","账号"],["interests","兴趣"],["schedules","日程"],["interaction","互动"]];
       const interactionMode=values?.interaction?.mode || (values?.interaction?.enabled?"restricted":"off");

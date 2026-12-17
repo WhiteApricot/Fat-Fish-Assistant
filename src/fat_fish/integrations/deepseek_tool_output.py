@@ -97,6 +97,15 @@ def enforce_offered_tools(response, offered, event):
     logger.info("FFA ignored %d unoffered native tool names", len(unavailable))
 
 
+def _history_text(text):
+    if DSML_MARKER.search(text):
+        text = clean_reply(text)
+    # A previous turn's capability boundary is not a current tool manifest.
+    if text.strip() in {"本轮无法使用该工具，请求未执行。", "本轮无法使用该工具，请求未能执行。"}:
+        return "上次请求未执行，当时没有提供所需工具。"
+    return text
+
+
 def clean_assistant_history(messages):
     """Normalize assistant protocol and omit empty tool arrays."""
     clean = []
@@ -105,14 +114,14 @@ def clean_assistant_history(messages):
         if message.role != "assistant":
             clean.append(message)
             continue
-        if isinstance(content, str) and DSML_MARKER.search(content):
-            content = clean_reply(content)
+        if isinstance(content, str):
+            content = _history_text(content)
         elif isinstance(content, list):
             parts = []
             for part in content:
-                if part.type != "text" or not DSML_MARKER.search(part.text):
+                if part.type != "text":
                     parts.append(part)
-                elif body := clean_reply(part.text):
+                elif body := _history_text(part.text):
                     parts.append(part.model_copy(update={"text": body}))
             content = parts
         calls = message.tool_calls or None

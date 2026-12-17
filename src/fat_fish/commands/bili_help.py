@@ -49,6 +49,7 @@ _OWNER_HELP = {
         ("revise delete <动态链接>", "预览删除自己的动态。用 revise reconcile 核对提交结果。"),
     )),
     "interact": ("评论与互动", (
+        ("login-status", "只读核实肥鱼助手的 B 站登录状态和账号是否匹配。"),
         ("interact [full|restricted|off]", "查看或设置完全、受限或禁用模式。"),
         ("access <UID> [refresh]", "查看账号当前互动身份。"),
         ("comment draft <已读任务编号> <正文>", "创建公开评论预览。"),
@@ -70,7 +71,7 @@ _ALIASES = {
     "subtitles": "read", "frames": "read", "media": "read", "vision": "read", "transcribe": "read",
     "daily-recommendation": "recommend", "interest": "recommend", "revise": "publish",
     "comment": "interact", "like": "interact", "like-dynamic": "interact", "favorite": "interact",
-    "favorite-status": "interact", "reply-policy": "interact", "access": "interact",
+    "favorite-status": "interact", "reply-policy": "interact", "access": "interact", "login-status": "interact",
 }
 
 

@@ -16,6 +16,7 @@
 ## 查看画面和播放彩蛋
 
 - `/work screenshot shared` 取已共享的画面。主人可用 `/work status` 看设备状态，`/work screens` 列屏幕，`/work screenshot primary` 截主屏，也可换成显示器编号或窗口别名。`/work screenshot primary describe` 请求解读画面。
+- 主人私聊可直接说「截一下 Typora 窗口，告诉我里面写了什么」，或发 `/work screenshot window:Typora describe`。也可直接写应用名，如 `/work screenshot Typora`。不加 `describe` 时只截图。匹配到多个窗口时，引用提问回复序号，或发 `/work answer 任务号 序号`。无法确认目标时不会改截主屏。
 - `/work effect fireworks --seconds 5` 放五秒烟花，换成 `hearts` 显示爱心。`/work effect floating --text "周末快乐" --position center` 居中显示文字。`/work effect danmaku --theme "毕业" --count 12` 生成滚动弹幕，也可重复传 `--text` 自填文字。主人可选 `primary`、`all` 或 `display:N` 指定屏幕。
 - 在 QQ 或飞书发 `/work effect popup --text "现在开始吗？" --button 开始 --button 稍后`，让电脑前的人点选。最多四个按钮，默认等待 45 秒，超时不会自动选择。
 - 主人用 `/work effects status` 查看总开关，`/work effects on` 开启，`/work effects off` 暂停并保留分项设置。单项用 `/work effects popup off`，也可换成 `on` 或 `status`。
@@ -48,6 +49,12 @@
 
 在主人私聊用 `/work project find 项目 [筛选] [关键词]` 查文件，想拿原件就把 `find` 换成 `get`。没有项目名时填 `-`，只在电脑已授权的目录中查找。筛选写在关键词前面。
 
+在主人私聊里，`project find` 只列结果。引用结果时，可以用自己的话描述想要哪一份、是否要发原件或同时说明内容。若需要澄清，接下来两分钟内可在同一私聊用下一条消息补充目标。无法核验旧列表时，请重新查找。自然语言重试只复用同一会话、同一台电脑十分钟内可核对的项目取件失败记录。
+
+取回文件时，助手会先核对平台是否受理发送。如果仍在处理，约六秒后会提示进度。平台受理并不代表你已下载。短文本会标明已读范围，较长的文件可以先给出节选。请在同一主人私聊直接引用文件，或在十分钟内追问内容。可用的原件将按聊天附件流程重新读取，过期或校验失败时请重新取件。
+
+模型无法判断取件意图时不会自动发送文件。可用 `/work project get` 显式指定项目和文件。
+
 | 要查什么 | 示例 |
 | --- | --- |
 | 昨天修改的实验日志 | `/work project find 实验 --type log,out --date yesterday` |
@@ -65,12 +72,16 @@
 用 `/work models` 看两个引擎的模型和思考强度，也可用 `/work models codex` 或 `/work models dsh`。例如 `/work agent codex --new demo 检查日志` 发起新任务。继续时用 `/work agent codex --continue 12ab34cd demo 解释第二处错误`。引擎后可选 `app` 或 `background`，工作区名前可加 `--model 模型名 --effort 强度`。
 ### 编辑项目和操作窗口
 
+QQ 主人私聊可直接描述要操作的应用和目标，或发 `/work computer --native 操作要求`。核对原文预览，发 `/confirm` 后由官方 DSH Computer Use 处理，发 `/cancel` 放弃。Work 将任务交给 DSH 桌面端的 Computer Use 工作区，模型请求次数、上下文管理和重试由 DSH 处理。无需登记工作区或指定项目引擎。桌面桥不可用时不会自动改用后台重跑。应用访问授权由官方组件发起，请引用对应问题按序号选择。关闭应用可能涉及未保存的内容，遇到保存提示时先核对再决定。
+
+原生任务使用独立的临时目录和官方文件沙箱。Windows 下文件沙箱只提供部分隔离，应用内容可能交给模型处理。仅在可信电脑上启用。模型通路接受文字和辅助功能树，图片不转成文本发给模型。需要直接查看画面时使用截图命令。
+
+
 需要改文件时用 `/work edit dsh demo 修正标题`。默认在应用会话中编辑，可以在引擎名后加 `--background` 选择后台编辑，或用 `--app` 明确在应用中编辑。需要人工应用时，用 `/work fetch 来源任务号` 取补丁，发送 `/work apply 来源任务号`，看完完整改动后再确认。
 
-操作已登记窗口用 `/work computer demo editor 填写测试表单`，先确认预览，改变窗口的操作还可能单独请求批准。`/work computer --full demo editor 填写测试表单` 需要本机允许完全模式，会直接提交，使用前请核对目标。
 ### 查询和回答任务
 
 用 `/work tasks` 看任务，`/work show 任务号` 看详情。`/work cancel 任务号` 请求停止，`/work fetch 任务号` 重取附件。
-引用提问直接回答，或发 `/work answer 任务号 选择第一项`。需要审批时引用对应提示回复「同意」或「拒绝」。仅一项待审批时也可发 `/confirm` 或 `/cancel`。收到转交回执后，继续等电脑返回执行结果。
+单独发送选项序号不会授权电脑操作。请引用提问直接回答，或发 `/work answer 任务号 选择第一项`。需要审批时引用对应提示回复「同意」或「拒绝」。仅一项待审批时也可发 `/confirm` 或 `/cancel`。收到转交回执后，继续等电脑返回执行结果。
 
 [返回指令目录](../COMMAND_REFERENCE.md)

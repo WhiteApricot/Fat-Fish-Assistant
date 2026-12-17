@@ -23,7 +23,10 @@ DEFAULT_MODEL = "deepseek-flash"
 DEFAULT_EFFORT = "high"
 _MODELS = {"deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro"}
 _EFFORTS = ("off", "low", "high", "max")
-_LIMIT = 128 * 1024
+# Transport safety only. DSH owns context, message history and model parameters.
+# JSON-encoded SDK bodies may double in size when embedded in JSON-RPC.
+_BODY_BYTES = 16 * 1024 * 1024
+_FRAME_BYTES = 2 * _BODY_BYTES + 4096
 _QUESTION_TOOL = "ask_user_question"
 
 
@@ -32,17 +35,15 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def _model_http(payload, key, *, timeout=24):
-    body = json.dumps(payload, ensure_ascii=False).encode()
+def _model_http(body, key, *, timeout=120):
     request = Request(_ENDPOINT, data=body, headers={
         "Content-Type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01",
     })
     try:
         with build_opener(ProxyHandler({}), _NoRedirect()).open(request, timeout=timeout) as reply:
-            raw = reply.read(512 * 1024 + 1)
-            content_type = "text/event-stream" if payload.get("stream") else "application/json"
-            if (reply.status == 200 and reply.headers.get_content_type() == content_type
-                    and len(raw) <= 512 * 1024):
+            raw = reply.read(_BODY_BYTES + 1)
+            if (reply.status == 200 and reply.headers.get_content_type() == "text/event-stream"
+                    and len(raw) <= _BODY_BYTES):
                 return 200, raw
     except HTTPError as error:
         error.close()
@@ -52,56 +53,29 @@ def _model_http(payload, key, *, timeout=24):
     return 502, b"{}"
 
 
-def _content(value, permitted=()):
-    if isinstance(value, str):
-        return value
-    if not isinstance(value, list) or not 0 < len(value) <= 64:
-        raise EngineError("invalid_model_request")
-    blocks = []
-    for block in value:
-        if not isinstance(block, dict):
-            raise EngineError("invalid_model_request")
-        kind = block.get("type")
-        if kind == "text" and isinstance(block.get("text"), str):
-            blocks.append({"type": "text", "text": block["text"]})
-        elif (kind == "thinking" and isinstance(block.get("thinking"), str)
-              and ("signature" not in block or isinstance(block["signature"], str))):
-            blocks.append({key: block[key] for key in ("type", "thinking", "signature") if key in block})
-        elif kind == "redacted_thinking" and isinstance(block.get("data"), str):
-            blocks.append({"type": kind, "data": block["data"]})
-        elif (permitted and kind == "tool_use" and block.get("name") in permitted
-              and isinstance(block.get("id"), str) and isinstance(block.get("input"), dict)):
-            blocks.append({key: block[key] for key in ("type", "name", "id", "input")})
-        elif permitted and kind == "tool_result" and isinstance(block.get("tool_use_id"), str):
-            blocks.append({"type": kind, "tool_use_id": block["tool_use_id"],
-                           "content": _content(block.get("content")), "is_error": block.get("is_error") is True})
-        else:
-            raise EngineError("invalid_model_request")
-    return blocks
-
-
 class ModelRelay:
-    def __init__(self, key, model, context, send=_model_http, permitted=(), effort="off"):
+    def __init__(self, key, model, context, send=_model_http, permitted=()):
         self.key = key
         self.model = model
         self.context = context
         self.send = send
         self.count = 0
         self.permitted = permitted
-        self.effort = effort
 
     async def handle(self, frame):
-        limit = 9 if self.permitted else 4
-        if (frame.get("method") != "worker/model" or self.count >= limit
+        if (frame.get("method") != "worker/model"
                 or frame.get("id") != f"worker-model:{self.count + 1}" or not self.context.authorized()):
             raise EngineError("model_relay_denied")
         params = frame.get("params")
         raw = params.get("body") if isinstance(params, dict) else None
-        if not isinstance(raw, str) or len(raw.encode()) > _LIMIT:
+        if not isinstance(raw, str):
             raise EngineError("invalid_model_request")
         try:
+            request = raw.encode()
+            if len(request) > _BODY_BYTES:
+                raise EngineError("invalid_model_request")
             value = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             raise EngineError("invalid_model_request") from None
         if not isinstance(value, dict) or value.get("model") != self.model or value.get("stream") is not True:
             raise EngineError("invalid_model_request")
@@ -110,27 +84,16 @@ class ModelRelay:
                 or any(not isinstance(tool, dict) or tool.get("name") not in self.permitted
                        or not isinstance(tool.get("input_schema"), dict) for tool in tools)):
             raise EngineError("invalid_model_request")
-        messages = value.get("messages")
-        if not isinstance(messages, list) or not 0 < len(messages) <= 24:
+        if not isinstance(value.get("messages"), list) or not value["messages"]:
             raise EngineError("invalid_model_request")
-        mapped = []
-        for item in messages:
-            if not isinstance(item, dict) or item.get("role") not in ("user", "assistant"):
-                raise EngineError("invalid_model_request")
-            mapped.append({"role": item["role"], "content": _content(item.get("content"), self.permitted)})
-        request = {"model": self.model, "messages": mapped, "stream": True,
-                   "max_tokens": 4096, "thinking": {"type": "disabled" if self.effort == "off" else "enabled"}}
-        if self.effort != "off":
-            request["output_config"] = {"effort": self.effort}
-        if "system" in value:
-            request["system"] = _content(value["system"])
-        if tools:
-            request["tools"] = [{key: tool[key] for key in ("name", "description", "input_schema") if key in tool}
-                                for tool in tools]
+        # Validate the envelope only. Forward DSH's exact body, including native
+        # tool history, thinking signatures, sampling settings and token budget.
         self.count += 1
         status, body = await asyncio.to_thread(self.send, request, self.key)
         if not self.context.authorized():
             raise EngineError("permission_denied")
+        if status == 401:
+            raise EngineError("dsh_api_key_rejected")
         return {"status": status, "body": base64.b64encode(body).decode("ascii")}
 
 
@@ -142,12 +105,11 @@ class DshSession:
         self.context = context
         self.sequence = 0
         self.events = []
-        self.questions_asked = 0
+        self.turn_result = None
 
     async def _question(self, params):
         if (_QUESTION_TOOL not in self.relay.permitted or not isinstance(params, dict) or
-                params.get("sessionId") != self.session or not self.context.live() or
-                self.questions_asked >= 3):
+                params.get("sessionId") != self.session or not self.context.live()):
             return {"cancelled": True}
         try:
             request_id = params.get("requestId")
@@ -156,7 +118,7 @@ class DshSession:
         except ValueError:
             return {"cancelled": True}
         source = params.get("questions")
-        if not isinstance(source, list) or not 1 <= len(source) <= 3 - self.questions_asked:
+        if not isinstance(source, list) or not 1 <= len(source) <= 3:
             return {"cancelled": True}
 
         def visible(text, limit):
@@ -182,14 +144,13 @@ class DshSession:
                       if isinstance(item, dict)]
             if len(labels) != len(options) or any(not label or len(raw) > 256 for raw, label in labels):
                 return {"cancelled": True}
-            body = "DSH 需要补充信息。\n" + question
+            body = "DeepSeek Harness 需要补充信息。\n" + question
             if labels:
                 body += "\n" + "\n".join(f"{i}. {label}" for i, (_, label) in enumerate(labels, start=1))
                 body += "\n可回复选项编号或自己的答案。"
                 if row.get("multiSelect") is True:
                     body += "多选时用逗号分隔编号。"
             prompts.append((key, body, labels, row.get("multiSelect") is True))
-        self.questions_asked += len(prompts)
         answers = []
         for key, body, labels, multiple in prompts:
             try:
@@ -218,8 +179,11 @@ class DshSession:
         ident = self.sequence
         await self.send({"id": ident, "method": method, "params": params})
         while True:
-            line = await self.process.stdout.readline()
-            if not line or len(line) > 1024 * 1024:
+            try:
+                line = await self.process.stdout.readline()
+            except ValueError:
+                raise EngineError("invalid_engine_event") from None
+            if not line or len(line) > _FRAME_BYTES:
                 raise EngineError("invalid_engine_event")
             try:
                 frame = json.loads(line)
@@ -246,9 +210,12 @@ class DshSession:
                     notice = frame.get("params")
                     if isinstance(notice, dict) and notice.get("sessionId") == self.session:
                         event = notice.get("event")
-                        if not isinstance(event, dict) or len(self.events) == 256:
+                        if not isinstance(event, dict):
                             raise EngineError("invalid_engine_event")
-                        self.events.append(event)
+                        if self.turn_result is None:
+                            self.events.append(event)
+                        else:
+                            self.turn_result.consume(event)
                         if event.get("type") in ("turn/start", "turn/end", "tool/call", "tool/result"):
                             await self.context.progress({"engine": "dsh", "stage": event["type"]})
                 continue
@@ -268,49 +235,68 @@ class DshSession:
         queued = await self.call("session/prompt", {**params, "contentBlocks": [{"type": "text", "text": goal}]})
         if not isinstance(queued.get("messageId"), str):
             raise EngineError("invalid_engine_event")
+        # Once DSH acknowledges the prompt, consume events without retaining
+        # the full session's tool output or imposing a turn/event budget.
+        self.turn_result = _TurnResult(queued["messageId"], self.relay.permitted)
+        for event in self.events:
+            self.turn_result.consume(event)
+        self.events.clear()
         await self.call("session/wait", params)
-        result = result_from_events(self.events, self.session, queued["messageId"], self.relay.permitted)
+        result = self.turn_result.finish(self.session)
         await self.call("shutdown", {})
         return result
 
 
-def result_from_events(events, session, message, permitted=()):
-    turn = None
-    seen = False
-    answer = None
-    ended = False
-    for event in events:
+class _TurnResult:
+    def __init__(self, message, permitted):
+        self.message = message
+        self.permitted = permitted
+        self.turn = None
+        self.seen = False
+        self.answer = None
+        self.ended = False
+
+    def consume(self, event):
         kind, data = event.get("type"), event.get("data")
         if not isinstance(data, dict):
-            continue
+            return
         if kind == "turn/start":
-            if turn is not None or type(data.get("turn")) is not int:
+            if self.turn is not None or type(data.get("turn")) is not int:
                 raise EngineError("invalid_engine_event")
-            turn = data["turn"]
-        elif kind == "user/message" and turn is not None and data.get("id") == message:
-            seen = True
-        elif kind == "assistant/message" and seen and data.get("turn") == turn:
-            if ended or data.get("interrupted"):
+            self.turn = data["turn"]
+        elif kind == "user/message" and self.turn is not None and data.get("id") == self.message:
+            self.seen = True
+        elif kind == "assistant/message" and self.seen and data.get("turn") == self.turn:
+            if self.ended or data.get("interrupted"):
                 raise EngineError("invalid_engine_event")
             value = data.get("message")
             blocks = value.get("content") if isinstance(value, dict) else None
             if not isinstance(blocks, list) or any(
                 not isinstance(block, dict) or block.get("type") not in ("text", "reasoning", "thinking", "tool-call")
-                or (block["type"] == "tool-call" and block.get("name") not in permitted) for block in blocks
+                or (block["type"] == "tool-call" and block.get("name") not in self.permitted) for block in blocks
             ):
                 raise EngineError("invalid_engine_event")
             if all(block.get("type") != "tool-call" for block in blocks):
                 reply = "\n".join(block["text"] for block in blocks
                                   if block.get("type") == "text" and isinstance(block.get("text"), str)).strip()
                 if reply:
-                    answer = reply
-        elif kind == "turn/end" and seen and data.get("turn") == turn:
-            ended = data.get("reason") == {"kind": "completed"}
-        elif kind in ("tool/call", "tool/result") and not permitted:
+                    self.answer = reply
+        elif kind == "turn/end" and self.seen and data.get("turn") == self.turn:
+            self.ended = data.get("reason") == {"kind": "completed"}
+        elif kind in ("tool/call", "tool/result") and not self.permitted:
             raise EngineError("computer_use_unavailable")
-    if not ended or not answer or len(answer) > 16_000:
-        raise EngineError("agent_execution_failed")
-    return EngineResult(answer, session)
+
+    def finish(self, session):
+        if not self.ended or not self.answer or len(self.answer) > 16_000:
+            raise EngineError("agent_execution_failed")
+        return EngineResult(self.answer, session)
+
+
+def result_from_events(events, session, message, permitted=()):
+    result = _TurnResult(message, permitted)
+    for event in events:
+        result.consume(event)
+    return result.finish(session)
 
 
 def dsh_selection(options):
@@ -345,6 +331,29 @@ async def dsh_models(options, state):
             for name in (DEFAULT_MODEL, "deepseek-v4-pro", "deepseek-v4-flash")]
 
 
+def background_api_key(options):
+    """Only the local Worker relay sees this key. Never inherit it into DSH or a tool."""
+    from .files import _safe_read
+
+    try:
+        if "api_key_file" in options:
+            source = Path(options["api_key_file"])
+            if not source.is_absolute() or str(source).startswith(("\\\\", "//")) or not source.is_file():
+                raise ValueError
+            with _safe_read(source) as f:
+                data = f.read(4097)
+            if len(data) > 4096:
+                raise ValueError
+            key = data.decode("utf-8-sig").strip()
+        else:
+            key = os.environ.get("FFA_WORK_DEEPSEEK_API_KEY", "").strip()
+        if not re.fullmatch(r"[!-~]{1,4096}", key):
+            raise ValueError
+        return key
+    except (OSError, ValueError, TypeError, WorkError):
+        raise EngineError("dsh_api_key_missing") from None
+
+
 async def run_dsh(options, workspace, goal, mode, context, state, *, process_factory=None,
                   credentials=None, send=_model_http, tools=None, app_workspace=None):
     model, effort = dsh_selection(options)
@@ -353,7 +362,13 @@ async def run_dsh(options, workspace, goal, mode, context, state, *, process_fac
         async with desktop_host(options, state):
             if tools is None and app_workspace is None:
                 return await run_desktop_dsh(options, workspace, goal, context, model=model, effort=effort)
-            if tools is None or not tools.edit_files or tools.cwd != workspace or app_workspace is None:
+            from .official_cua import OfficialCUA
+            cua = isinstance(tools, OfficialCUA)
+            if cua:
+                if (workspace != state.resolve(strict=True) / "Computer Use" or app_workspace != workspace
+                        or context.role != "owner" or options.get("_workspace_id") != "@official-cua"):
+                    raise EngineError("permission_denied")
+            elif tools is None or not tools.edit_files or tools.cwd != workspace or app_workspace is None:
                 raise EngineError("engine_edit_scope_required")
             if not context.live():
                 raise EngineError("permission_denied")
@@ -361,17 +376,21 @@ async def run_dsh(options, workspace, goal, mode, context, state, *, process_fac
                 address = urlsplit(url)
                 if address.scheme != "http" or address.hostname != "127.0.0.1" or address.path != "/mcp":
                     raise EngineError("engine_unavailable")
-                result = await run_desktop_dsh(options, app_workspace, goal, context, model=model, effort=effort,
-                                               edit={"port": address.port, "token": token})
+                endpoint = {"port": address.port, "token": token}
+                try:
+                    result = await run_desktop_dsh(options, app_workspace, goal, context,
+                                                   model=model, effort=effort,
+                                                   **{"cua" if cua else "edit": endpoint})
+                finally:
+                    if cua and (tools.uncertain or tools.mutation_active):
+                        raise EngineError("outcome_unknown")
             return replace(result, tool_receipts=tuple(tools.receipts))
     if process_factory is None:
         from .scripts import process_stream
         process_factory = process_stream
-    if credentials is None:
-        credentials = lambda: os.environ.get("FFA_WORK_DEEPSEEK_API_KEY")
-    key = credentials()
+    key = credentials() if credentials is not None else await asyncio.to_thread(background_api_key, options)
     if not isinstance(key, str) or not key.strip():
-        raise EngineError("engine_login_required")
+        raise EngineError("dsh_api_key_missing")
     executable, archive = await asyncio.to_thread(verified_installation, options, archive=True)
     task = task_key(context)
     home = Path(state) / "dsh" / task
@@ -394,7 +413,6 @@ async def run_dsh(options, workspace, goal, mode, context, state, *, process_fac
             entries.extend([{"id": "worker-user-questions", "name": "@deepseek-ai/dsh-user-questions"},
                             {"id": "worker-ask-user", "name": "@deepseek-ai/dsh-tool-ask-user"}])
             permitted.add(_QUESTION_TOOL)
-            env["FFA_WORK_INTERACTIVE"] = "1"
         if tools is not None and tools.names:
             url, token = await stack.enter_async_context(tools.serve())
             config = {"serverName": "worker_project", "transport": "streamable-http", "url": url,
@@ -408,8 +426,8 @@ async def run_dsh(options, workspace, goal, mode, context, state, *, process_fac
             await asyncio.to_thread(patch.write_text, json.dumps(definition), encoding="utf-8")
             stack.callback(patch.unlink, missing_ok=True)
             argv.extend(["--patch", str(patch)])
-        relay = ModelRelay(key, model, context, send, permitted=permitted, effort=effort)
-        process = await stack.enter_async_context(process_factory(argv, cwd=cwd, env=env))
+        relay = ModelRelay(key, model, context, send, permitted=permitted)
+        process = await stack.enter_async_context(process_factory(argv, cwd=cwd, env=env, limit=_FRAME_BYTES))
         async def drain_errors():
             if process.stderr is not None:
                 while await process.stderr.read(16384):

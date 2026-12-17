@@ -47,7 +47,7 @@
   {
     "path": "astrbot/core/pipeline/context_utils.py",
     "before": "55f64c4cc05781ba792f91641976e1ee3e2808888b0948932dc15e794ca245ed",
-    "after": "9e2024575de2bee83b10d7ade4ae2e13cc902fba50817eceaaf7379daf5c552e",
+    "after": "55b38d8e32965b19768b71149462bb7a7102d47b41028f5d3a6ddc7aaf5d60cd",
     "edits": [
       {
         "start": 0,
@@ -65,6 +65,16 @@
         "new": [
           "        except asyncio.CancelledError:\n",
           "            raise\n"
+        ]
+      },
+      {
+        "start": 153,
+        "end": 153,
+        "old": [],
+        "new": [
+          "    if hook_type == EventType.OnLLMRequestEvent and args:\n",
+          "        from fat_fish.commands.native_tools import finalize_request\n",
+          "        await finalize_request(event, args[0])\n"
         ]
       }
     ]
@@ -185,7 +195,7 @@
   {
     "path": "astrbot/core/pipeline/waking_check/stage.py",
     "before": "d880be8a1e23561f86c3883cedad65c7e7be34fc2eeccec647bd2ddfc1b55a65",
-    "after": "cecdb297f87c519a038a14fb3bba4509cb3321299b4a0b076bdcc20c9e233613",
+    "after": "b1a557f4e6105735d468f0cc8a3b73e9efe06d8be18d728470d5ad9a3db85ece",
     "edits": [
       {
         "start": 0,
@@ -239,13 +249,113 @@
         ]
       },
       {
+        "start": 155,
+        "end": 155,
+        "old": [],
+        "new": [
+          "        from fat_fish.permissions.native_plugins import command_allowed, filter_matches, prefer_specific_commands, reserved_command, visible_plugins\n",
+          "        event.plugins_name = visible_plugins(event, event.plugins_name)\n",
+          "        fallback = event.get_extra(\"_ffa_native_command_fallback\", False)\n",
+          "        command_only = fallback or event.get_extra(\"_ffa_native_command_only\", False)\n",
+          "        native_command = None\n"
+        ]
+      },
+      {
+        "start": 157,
+        "end": 161,
+        "old": [
+          "        for handler in star_handlers_registry.get_handlers_by_event_type(\n",
+          "            EventType.AdapterMessageEvent,\n",
+          "            plugins_name=event.plugins_name,\n",
+          "        ):\n"
+        ],
+        "new": [
+          "        candidates = star_handlers_registry.get_handlers_by_event_type(\n",
+          "            EventType.AdapterMessageEvent,\n",
+          "            plugins_name=event.plugins_name,\n",
+          "        )\n",
+          "        for handler in prefer_specific_commands(event, candidates, star_map, CommandFilter):\n"
+        ]
+      },
+      {
         "start": 161,
         "end": 161,
         "old": [],
         "new": [
-          "            if event.get_extra('_ffa_platform_admission', None) is not None:\n",
-          "                if any(isinstance(f, (CommandFilter, CommandGroupFilter)) for f in handler.event_filters):\n",
-          "                    continue\n"
+          "            plugin_name = star_map[handler.handler_module_path].name\n",
+          "            command = [f for f in handler.event_filters if isinstance(f, (CommandFilter, CommandGroupFilter))]\n",
+          "            if command and reserved_command(event, plugin_name, command):\n",
+          "                command_only = True\n",
+          "            if command and not command_allowed(event, plugin_name):\n",
+          "                continue\n",
+          "            if command_only and not command:\n",
+          "                continue\n"
+        ]
+      },
+      {
+        "start": 178,
+        "end": 179,
+        "old": [
+          "                        if not filter.filter(event, self.ctx.astrbot_config):\n"
+        ],
+        "new": [
+          "                        if not filter_matches(event, plugin_name, filter, self.ctx.astrbot_config):\n"
+        ]
+      },
+      {
+        "start": 181,
+        "end": 182,
+        "old": [
+          "                    elif not filter.filter(event, self.ctx.astrbot_config):\n"
+        ],
+        "new": [
+          "                    elif not filter_matches(event, plugin_name, filter, self.ctx.astrbot_config):\n"
+        ]
+      },
+      {
+        "start": 221,
+        "end": 221,
+        "old": [],
+        "new": [
+          "                if command and not is_group_cmd_handler and event.get_extra(\"_ffa_platform_admission\") is not None:\n",
+          "                    if native_command is not None:\n",
+          "                        event.stop_event()\n",
+          "                        return\n",
+          "                    native_command = handler\n"
+        ]
+      },
+      {
+        "start": 236,
+        "end": 236,
+        "old": [],
+        "new": [
+          "        if command_only and native_command is None:\n",
+          "            if not fallback or event.is_stopped():\n",
+          "                event.stop_event()\n",
+          "                return\n",
+          "            # A live native dialog may accept slash input without registering a command.\n",
+          "            # ProcessStage owns dispatch after the usual safety checks.\n",
+          "            for session_filter in tuple(FILTERS):\n",
+          "                session = USER_SESSIONS.get(session_filter.filter(event))\n",
+          "                if session and not session.session_controller.future.done():\n",
+          "                    event.message_str = message_str\n",
+          "                    is_wake = event.is_wake = True\n",
+          "                    activated_handlers = []\n",
+          "                    handlers_parsed_params = {}\n",
+          "                    event.call_llm = True  # Never fall through to chat if the waiter expires.\n",
+          "                    break\n",
+          "            else:\n",
+          "                event.set_extra(\"_ffa_native_command_missing\", True)\n",
+          "                event.stop_event()\n",
+          "                return\n",
+          "        if native_command is not None:\n",
+          "            if native_command not in activated_handlers:\n",
+          "                event.stop_event()\n",
+          "                return\n",
+          "            activated_handlers = [native_command]\n",
+          "            event.call_llm = True\n",
+          "        if event.get_extra(\"_ffa_native_participation\", False):\n",
+          "            event.is_at_or_wake_command = False\n"
         ]
       }
     ]
@@ -296,7 +406,7 @@
   {
     "path": "astrbot/core/platform/sources/aiocqhttp/aiocqhttp_platform_adapter.py",
     "before": "ea37f7677a08aa7ebcc982d9ac1b132d80b75d398d140a2531dcbc9c40f2387d",
-    "after": "aa94ebc30eed71322fed7ed459676baaceb59e755ca6372d6adb1d068aae27b3",
+    "after": "f275b39d0daae203c966bd0c547818f1247c48230a6766d0b689630e3c04db6a",
     "edits": [
       {
         "start": 87,
@@ -322,6 +432,298 @@
         "new": [
           "                from astrbot.core.fat_fish_gateway import gateway\n",
           "                await gateway.queue_onebot(self, event)\n"
+        ]
+      },
+      {
+        "start": 113,
+        "end": 113,
+        "old": [],
+        "new": [
+          "        from fat_fish.integrations.native_delivery import route_session\n",
+          "        routed = await route_session(self, session, message_chain)\n",
+          "        if routed is not None:\n",
+          "            if not routed:\n",
+          "                raise PermissionError(\"Native session delivery rejected\")\n",
+          "            return\n"
+        ]
+      }
+    ]
+  },
+  {
+    "path": "astrbot/core/pipeline/process_stage/method/star_request.py",
+    "before": "3c08414eb8c824be672683df9c32e45bc2760b6f95b7be104b579a9f1f721d3a",
+    "edits": [
+      {
+        "start": 74,
+        "end": 75,
+        "old": [
+          "                async for ret in wrapper:\n"
+        ],
+        "new": [
+          "                from fat_fish.permissions.native_plugins import call_scoped\n",
+          "                async for ret in call_scoped(event, md.name, wrapper, handler.handler_name, handler_category):\n"
+        ]
+      }
+    ],
+    "after": "0c09dfc1fdf6d86316340e6a784ab389352302c1a43f25a6c363a7412d6b6b55"
+  },
+  {
+    "path": "astrbot/core/platform/sources/lark/lark_adapter.py",
+    "before": "6b959ccdae15e3097917d3ed2256ef1bdad2bb33763b52dd6c4d6ec40c5fdc7b",
+    "edits": [
+      {
+        "start": 547,
+        "end": 547,
+        "old": [],
+        "new": [
+          "        from fat_fish.integrations.native_delivery import route_session\n",
+          "        routed = await route_session(self, session, message_chain)\n",
+          "        if routed is not None:\n",
+          "            if not routed:\n",
+          "                raise PermissionError(\"Native session delivery rejected\")\n",
+          "            return\n"
+        ]
+      }
+    ],
+    "after": "fc73484abca24da4f7b533d446e1410ce78f54e79212bce8c67efea60833182c"
+  },
+  {
+    "path": "astrbot/core/star/star_manager.py",
+    "before": "6146ef6162716a6aa64cae5bf13bd93bcdd6c681a45e35ffd017f690715255fd",
+    "after": "8694220bc13497766dca21102b531a50970f8bd399be01d68447cba542f45b05",
+    "edits": [
+      {
+        "start": 2,
+        "end": 2,
+        "old": [],
+        "new": [
+          "# Modified for Fat-Fish-Assistant managed plugins on 2026-12-14.\n",
+          "from fat_fish_management import plugin_transaction as market\n"
+        ]
+      },
+      {
+        "start": 357,
+        "end": 357,
+        "old": [],
+        "new": [
+          "        if market.check_import(plugin_label, plugin_dir_path, activate=False):\n",
+          "            return\n"
+        ]
+      },
+      {
+        "start": 443,
+        "end": 443,
+        "old": [],
+        "new": [
+          "        if not reserved:\n",
+          "            market.check_import(root_dir_name, Path(requirements_path).parent)\n"
+        ]
+      },
+      {
+        "start": 778,
+        "end": 778,
+        "old": [],
+        "new": [
+          "        market.remove_web_handlers(self.context, module_prefix)\n"
+        ]
+      },
+      {
+        "start": 1383,
+        "end": 1383,
+        "old": [],
+        "new": [
+          "                aliases = {}\n",
+          "                if not reserved and root_dir_name not in market.PROTECTED:\n",
+          "                    aliases = market.plugin_overlay.aliases(market.live_root(self), root_dir_name, module)\n"
+        ]
+      },
+      {
+        "start": 1387,
+        "end": 1387,
+        "old": [],
+        "new": [
+          "                    if aliases:\n",
+          "                        from astrbot.core.star.filter.command import CommandFilter\n",
+          "                        market.plugin_overlay.apply_aliases(handler, aliases, CommandFilter)\n"
+        ]
+      },
+      {
+        "start": 1619,
+        "end": 1619,
+        "old": [],
+        "new": [
+          "    @market.repository\n"
+        ]
+      },
+      {
+        "start": 1694,
+        "end": 1695,
+        "old": [
+          "        async with self._pm_lock:\n"
+        ],
+        "new": [
+          "        async with self._pm_lock, market.transaction(\n",
+          "            self, expected=plugin_name, remove=True, delete_config=delete_config, delete_data=delete_data\n",
+          "        ) as removal:\n"
+        ]
+      },
+      {
+        "start": 1729,
+        "end": 1730,
+        "old": [
+          "            await self._cleanup_plugin_optional_artifacts(\n"
+        ],
+        "new": [
+          "            await removal.cleanup(\n",
+          "                sp,\n"
+        ]
+      },
+      {
+        "start": 1744,
+        "end": 1745,
+        "old": [
+          "        async with self._pm_lock:\n"
+        ],
+        "new": [
+          "        async with self._pm_lock, market.transaction(\n",
+          "            self, expected=dir_name, remove=True, delete_config=delete_config, delete_data=delete_data\n",
+          "        ) as removal:\n"
+        ]
+      },
+      {
+        "start": 1787,
+        "end": 1788,
+        "old": [
+          "            await self._cleanup_plugin_optional_artifacts(\n"
+        ],
+        "new": [
+          "            await removal.cleanup(\n",
+          "                sp,\n"
+        ]
+      },
+      {
+        "start": 1807,
+        "end": 1807,
+        "old": [],
+        "new": [
+          "        market.remove_web_handlers(self.context, plugin_module_path)\n"
+        ]
+      },
+      {
+        "start": 1890,
+        "end": 1890,
+        "old": [],
+        "new": [
+          "        if os.environ.get(\"FEIYU_RUNTIME_ROOT\"):\n",
+          "            return await market.update(self, plugin, proxy, download_url, repo_url)\n"
+        ]
+      },
+      {
+        "start": 1910,
+        "end": 1910,
+        "old": [],
+        "new": [
+          "        if plugin_name == \"fat_fish_core\":\n",
+          "            raise ValueError(\"肥鱼助手核心需通过受管维护入口停用\")\n"
+        ]
+      },
+      {
+        "start": 1929,
+        "end": 1929,
+        "old": [],
+        "new": [
+          "            market.remove_web_handlers(self.context, plugin.module_path)\n"
+        ]
+      },
+      {
+        "start": 2036,
+        "end": 2036,
+        "old": [],
+        "new": [
+          "    @market.installation\n"
+        ]
+      }
+    ]
+  },
+  {
+    "path": "astrbot/dashboard/services/plugin_service.py",
+    "before": "705f201812ce7d5bcb81ec1f53fbec55f27e7b61bf0cba2687f0e32a87ec5663",
+    "after": "710f28fd9d4eb2337555e6b9d5f4b2b531432e04f5c434a6705429d7428d745f",
+    "edits": [
+      {
+        "start": 183,
+        "end": 184,
+        "old": [
+          "            pages = await discover_pages(plugin)\n"
+        ],
+        "new": [
+          "            # Modified by FFA: keep the desktop login bridge out of dashboard navigation.\n",
+          "            pages = [] if plugin.name == \"fat_fish_core\" else await discover_pages(plugin)\n"
+        ]
+      },
+      {
+        "start": 693,
+        "end": 694,
+        "old": [
+          "        pages = await serialize_pages(plugin)\n"
+        ],
+        "new": [
+          "        # Modified by FFA: keep the desktop login bridge out of dashboard navigation.\n",
+          "        pages = [] if plugin.name == \"fat_fish_core\" else await serialize_pages(plugin)\n"
+        ]
+      },
+      {
+        "start": 1793,
+        "end": 1794,
+        "old": [
+          "    async def update_plugin(self, data: object) -> tuple[None, str]:\n"
+        ],
+        "new": [
+          "    async def update_plugin(self, data: object) -> tuple[dict | None, str]:\n"
+        ]
+      },
+      {
+        "start": 1802,
+        "end": 1803,
+        "old": [
+          "        await self.plugin_manager.update_plugin(\n"
+        ],
+        "new": [
+          "        receipt = await self.plugin_manager.update_plugin(\n"
+        ]
+      },
+      {
+        "start": 1812,
+        "end": 1813,
+        "old": [
+          "        return None, \"更新成功。\"\n"
+        ],
+        "new": [
+          "        notice = receipt.get(\"ffa_notice\") if isinstance(receipt, dict) else None\n",
+          "        return ({\"ffa_notice\": notice} if notice else None), \"更新成功。\"\n"
+        ]
+      },
+      {
+        "start": 1833,
+        "end": 1834,
+        "old": [
+          "                    await self.plugin_manager.update_plugin(\n"
+        ],
+        "new": [
+          "                    receipt = await self.plugin_manager.update_plugin(\n"
+        ]
+      },
+      {
+        "start": 1843,
+        "end": 1844,
+        "old": [
+          "                    return {\"name\": name, \"status\": \"ok\", \"message\": \"更新成功\"}\n"
+        ],
+        "new": [
+          "                    result = {\"name\": name, \"status\": \"ok\", \"message\": \"更新成功\"}\n",
+          "                    if isinstance(receipt, dict) and receipt.get(\"ffa_notice\"):\n",
+          "                        result[\"ffa_notice\"] = receipt[\"ffa_notice\"]\n",
+          "                    return result\n"
         ]
       }
     ]

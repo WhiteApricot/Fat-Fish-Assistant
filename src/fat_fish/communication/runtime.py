@@ -1,5 +1,6 @@
 """FFA ingress and outbound dispatch. Each registered connection owns its lifecycle."""
 import asyncio
+from pathlib import Path
 from functools import partial
 import logging
 import json
@@ -51,6 +52,7 @@ class CommunicationRuntime:
     def __init__(self, identities, dedup_path, *, on_delivery=None, on_retraction=None, on_context_delivery=None):
         self.identities = identities
         self.permissions = PermissionService(identities)
+        self.mode_directory = Path(dedup_path).parent
         self.seen = SeenMessages(dedup_path)
         self.reply_outbox = ReplyOutbox(dedup_path)
         self._reply_recovery_lock = asyncio.Lock()
@@ -319,6 +321,10 @@ class CommunicationRuntime:
                 authorize=lambda: slot.enabled and slot.provider.bot == bot and available(),
                 acknowledge=acknowledge)
 
+    async def _daily_mode(self):
+        from fat_fish.commands.usage_mode import read_mode
+        return await asyncio.to_thread(read_mode, self.mode_directory) == "daily"
+
     async def send_binding_receipts(self, provider, bot, context, *, available, receipt):
         slot = self.connections.get(provider)
         if slot is None:
@@ -349,7 +355,7 @@ class CommunicationRuntime:
         state = "unknown"
         try:
             if await allowed():
-                state = "completed" if await receipt(account, "【系统】" + IDENTITY_VERIFIED, allowed) else "unknown"
+                state = "completed" if await receipt(account, IDENTITY_VERIFIED if await self._daily_mode() else "【系统】" + IDENTITY_VERIFIED, allowed) else "unknown"
             else:
                 state = "terminal"
         except NotSubmitted:
@@ -518,6 +524,8 @@ class CommunicationRuntime:
     async def send(self, actor: Account, target: Conversation, message: Outgoing, operation_id, *,
                    proactive=False, recheck=None, after_submit=None):
         identifier(operation_id)
+        # SystemText reaching the transport is an explicit receipt, including
+        # worker questions and approvals. Only the command router may defer it.
         slot = self.connections.get(target.provider)
         if not slot:
             raise LookupError("Unknown communication provider")

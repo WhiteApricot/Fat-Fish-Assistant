@@ -123,7 +123,7 @@ async def desktop_host(options, state):
                 await asyncio.gather(*drains, return_exceptions=True)
 
 
-async def run_desktop_dsh(options, workspace, goal, context, *, edit=None, model=None, effort=None):
+async def run_desktop_dsh(options, workspace, goal, context, *, edit=None, cua=None, model=None, effort=None):
     desktop, port = desktop_settings(options)
     token = await asyncio.to_thread(read_desktop_token, desktop)
     task = task_key(context)
@@ -153,6 +153,24 @@ async def run_desktop_dsh(options, workspace, goal, context, *, edit=None, model
                 pass
             raise EngineError("outcome_unknown")
 
+        async def observe(start=None):
+            # A lost HTTP reply does not mean the desktop rejected the prompt.
+            # Recover by task ID without replaying /start, /respond or /cancel.
+            for attempt in range(3):
+                if attempt:
+                    await asyncio.sleep(0.25 * attempt)
+                if not context.live() or not context.authorized():
+                    if attempt or start is None:
+                        await stop()
+                    raise EngineError("permission_denied")
+                try:
+                    if start is not None and not attempt:
+                        return await call("start", start)
+                    return await call("status", {"task_id": task})
+                except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, TimeoutError):
+                    if attempt == 2:
+                        raise
+
         async def interact(pending):
             request_id, kind, prompt = (pending.get(key) for key in ("id", "kind", "prompt"))
             if (not isinstance(request_id, str) or kind not in ("waiting_input", "waiting_approval")
@@ -177,7 +195,7 @@ async def run_desktop_dsh(options, workspace, goal, context, *, edit=None, model
                         return await call("respond", {"task_id": task, "request_id": request_id,
                             **({"approved": decision is True} if kind == "waiting_approval" else
                                {"answer": decision if isinstance(decision, str) else ""})})
-                    update = await call("status", {"task_id": task})
+                    update = await observe()
                     current = update.get("pending")
                     if not isinstance(current, dict) or current.get("id") != request_id:
                         return update
@@ -191,13 +209,17 @@ async def run_desktop_dsh(options, workspace, goal, context, *, edit=None, model
         try:
             sent = True
             request = {"task_id": task, "cwd": str(workspace), "goal": goal}
+            if cua is not None:
+                if edit is not None:
+                    raise EngineError("permission_denied")
+                request["cua"] = cua
             if edit is not None:
                 request["edit"] = edit
             if options.get("_resume"):
                 request["session_id"] = expected
             if model is not None:
                 request.update(model=model, effort=effort)
-            result = await call("start", request)
+            result = await observe(request)
             while True:
                 if result.get("session_id") == expected and not bound:
                     if callable(getattr(context, "bind_native", None)):
@@ -214,7 +236,7 @@ async def run_desktop_dsh(options, workspace, goal, context, *, edit=None, model
                     result = await interact(result["pending"])
                     continue
                 await asyncio.sleep(0.5)
-                result = await call("status", {"task_id": task})
+                result = await observe()
             summary, ident = result.get("summary"), result.get("session_id")
             if result.get("state") == "waiting_input":
                 await stop()

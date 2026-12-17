@@ -68,6 +68,13 @@ class WorkLarkDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 await provider.send_checked(origin_event.conversation, reply, lambda: False)
             send.assert_awaited_once()
 
+            report = task_reply({"origin": "{}"}, origin_event.sender, origin_event.conversation, "Agent回复：青松")
+            receipt = await provider.send_checked(origin_event.conversation, report, lambda: True)
+            self.assertTrue(receipt.verified)
+            self.assertEqual(receipt.message_id, "om_receipt")
+            self.assertEqual({"text": report.text}, json.loads(send.await_args.args[0].request_body.content))
+            quote.assert_awaited_once()
+
 
 @unittest.skipIf(LarkPlatformAdapter is None, "Requires pinned AstrBot test runtime")
 class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
@@ -265,6 +272,20 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cleaned[1], history[1])
         self.assertEqual(cleaned[2].model_dump(), {"role": "assistant", "content": "已存的普通答复"})
         self.assertEqual(cleaned[3], history[-1])
+
+    def test_history_marks_capability_refusals_as_past_only(self):
+        from astrbot.core.agent.message import Message, TextPart
+        from fat_fish.integrations.deepseek_tool_output import clean_assistant_history
+
+        text = "本轮无法使用该工具，请求未执行。"
+        user = Message(role="user", content=text)
+        history = [user, Message(role="assistant", content=text),
+                   Message(role="assistant", content=[TextPart(text=text)])]
+        cleaned = clean_assistant_history(history)
+        self.assertIs(cleaned[0], user)
+        self.assertIn("上次请求未执行", cleaned[1].content)
+        self.assertEqual(cleaned[1].content, cleaned[2].content[0].text)
+        self.assertEqual(history[1].content, text)
 
     async def test_agent_capabilities_are_independent_at_native_tool_boundary(self):
         from astrbot.core import astr_main_agent
@@ -547,8 +568,9 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
                   "server_tool_calls": [{"calls": [{"kind": "read_link", "status": "completed",
                                                    "page": {"url": url, "title": "Fixture"}}]}]}
 
-        async def call(text, name, *, proactive=False, sources=True):
+        async def call(text, name, *, proactive=False, sources=True, intent="read"):
             event = NativeEvent(text=text)
+            event.set_extra("_ffa_external_scope", intent)
             event.set_extra("_ffa_websearch_show_sources", sources)
             event.set_extra("_ffa_platform_admission", SimpleNamespace(principal_id="fixture"))
             event.set_extra("_ffa_message_event", convert(event))
@@ -564,7 +586,7 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
 
         with patch("fat_fish.integrations.web_search.DeepSeekChatBot.web", new=AsyncMock(return_value=result)):
             await call("Search for papers related to " + url, "ffa_web_search")
-            await call("Search for papers related to " + url, "ffa_read_url")
+            await call("Search for papers related to " + url, "ffa_read_url", intent="external")
             await call(url, "ffa_read_url")
             callback.assert_not_awaited()
             reply = await call("Please read " + url, "ffa_read_url")
@@ -603,6 +625,26 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
             result["content"] = json.dumps({"answer": "No usable body", "source_summary": None})
             await call(question, "ffa_read_url")
             self.assertEqual(callback.await_args.args[:4], (url, "Fixture", None, ()))
+
+            root = "https://example.com"
+            result["content"] = json.dumps({"answer": "Yes", "source_summary": "Verified root summary"})
+            for target, reported in ((root + "/", root), (root, root + "/"), (root + "/", root + "/")):
+                callback.reset_mock()
+                page_call["page"]["url"] = reported
+                await call("请完整阅读这个网页，并用一句话概括它是干什么的 " + target, "ffa_read_url", proactive=True)
+                callback.assert_awaited_once()
+                self.assertEqual(callback.await_args.args[:4], (root, "Fixture", "Verified root summary", ()))
+            for target, reported in ((url + "/", url), (root + "/", root + "?v=1"),
+                                     (root + "/", root + "#other"), (root + "/", root + ".org"),
+                                     (root + "//", root), (root + "/", "http://example.com")):
+                callback.reset_mock()
+                page_call["page"]["url"] = reported
+                await call("Please read " + target, "ffa_read_url", proactive=True)
+                callback.assert_not_awaited()
+            page_call["page"]["url"] = root
+            del page_call["signature"]
+            await call("Please read " + root + "/", "ffa_read_url", proactive=True)
+            self.assertEqual(callback.await_args.args[:4], (root, "Fixture", None, ()))
 
 
     async def test_native_web_failure_is_reported_without_repeat(self):
@@ -955,7 +997,9 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
             path.write_bytes(payload)
             send.return_value = SimpleNamespace(success=lambda: True, data=SimpleNamespace(message_id="om_report"))
             media = Media("file", str(path), "text/markdown", "agent-reply.md")
-            receipt = await provider.send_checked(room, Outgoing("", (media,)), lambda: True)
+            from fat_fish.work.context import WorkFileReply
+            receipt = await provider.send_checked(room, WorkFileReply("context", (media,)), lambda: True)
+            send.assert_awaited_once()
             request = send.await_args.args[0]
             self.assertEqual(request.receive_id_type, "open_id")
             self.assertEqual(json.loads(request.request_body.content), {"file_key": "file_report"})
@@ -1159,6 +1203,9 @@ class NativeLarkTests(unittest.IsolatedAsyncioTestCase):
         message = convert(event)
         self.assertEqual(message.reply_to, "om_target")
         context = await quote_context(event, message, lambda author: author != "ou_blocked")
+        ident, current = event.get_extra("_ffa_verified_text_quote")
+        self.assertEqual(ident, "om_target")
+        self.assertTrue(current())
         self.assertIn("<explicit_quote>用户：explicit reference</explicit_quote>", context)
         self.assertIn("previous reference", context)
         self.assertIn("上游引用未完整取得", context)

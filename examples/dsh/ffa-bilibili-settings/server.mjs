@@ -11,11 +11,11 @@ async function localDirectory() {
     ?? JSON.parse(await fs.promises.readFile(instanceFile, 'utf8')).directory;
   if (typeof value !== 'string' || !path.isAbsolute(value)
       || path.basename(value) !== 'ffa-dsh-bili-settings' || path.basename(path.dirname(value)) !== 'private') {
-    throw new Error('Unconfigured FFA settings directory');
+    throw new Error('尚未配置肥鱼助手的设置目录。');
   }
   const stat = await fs.promises.lstat(value);
   if (!stat.isDirectory() || stat.isSymbolicLink() || await fs.promises.realpath(value) !== path.normalize(value)) {
-    throw new Error('FFA settings directory is not a local directory');
+    throw new Error('请为肥鱼助手选择本机上的设置目录。');
   }
   return value;
 }
@@ -163,17 +163,46 @@ export function biliHealthView(probe, snapshot) {
   ]};
 }
 
+const memoryDetails = Object.freeze({
+  ready: "长期记忆已就绪。",
+  starting: "长期记忆正在启动，尚未就绪。",
+  unavailable: "长期记忆暂不可用，请检查记忆配置和向量服务。",
+  disabled: "长期记忆已停用。",
+  unknown: "长期记忆状态待确认。"
+});
+
+export function lifecycleResult(action, code, output) {
+  const detail = hostResult(output);
+  const result = { action, state: code === 0 ? "done" : "failed", detail, detailMessage: hostErrors[detail] };
+  if (action === "start" || action === "restart") {
+    const marker = output.match(/^DESKTOP_MEMORY:([a-z_]+)\s*$/m)?.[1];
+    if (Object.hasOwn(memoryDetails, marker)) {
+      result.memoryMessage = (action === "start" ? "上次启动检查时，" : "上次重启检查时，") + memoryDetails[marker];
+    }
+  }
+  return result;
+}
+
 export function healthView(probe, snapshot) {
   const host = probe?.data;
   const running = host && Number.isInteger(host.pid) && host.pid > 0;
   const current = running && snapshot?.pid === host.pid ? snapshot : null;
+  const reportsMemory = running && Object.hasOwn(host, "memory_status");
+  const memory = reportsMemory && typeof host.memory_status === "string" && Object.hasOwn(memoryDetails, host.memory_status)
+    ? host.memory_status : "unknown";
+  const settingsReady = current && host.dashboard !== false;
+  const coreReady = settingsReady && (!Object.hasOwn(host, "core_ready") || host.core_ready === true)
+    && (!reportsMemory || memory === "ready" || memory === "disabled");
+  const coreDetail = settingsReady ? (coreReady ? "核心设置服务和管理端口已就绪。" : "设置服务已响应，核心尚未完全就绪。")
+    : running ? "进程已启动，等待核心状态。" : host ? "核心未运行。" : "暂未取得本机状态。";
   const row = (name, status, detail) => ({name, status, detail});
   const enabled = host?.platforms?.enabled;
   const platform = (id, name, status, detail) => Array.isArray(enabled) && !enabled.includes(id)
     ? row(name, "disabled", "未选择启动。") : row(name, status, detail);
   return {checked_at: probe?.checkedAt ?? null, components: [
-    row("肥鱼助手核心", current && host.dashboard !== false ? "ready" : running ? "degraded" : host ? "offline" : "unknown",
-        current && host.dashboard !== false ? "核心设置服务和管理端口已就绪。" : running ? "进程已启动，等待核心状态。" : host ? "核心未运行。" : "暂未取得本机状态。"),
+    row("肥鱼助手核心", coreReady ? "ready" : running ? "degraded" : host ? "offline" : "unknown",
+        coreDetail + (reportsMemory ? memoryDetails[memory] : "")),
+    row("长期记忆", memory, memoryDetails[memory]),
     platform("qq", "QQ", current?.qq_configured === false ? "disabled" : host?.qq ?? "unknown",
         current?.qq_configured === false ? "未启用。" : host?.qq === "ready" ? "QQ 已连接，机器人账号核验通过。"
           : host?.qq === "offline" ? "QQ 当前未连接。" : "等待近期连接和账号核验。"),
@@ -191,10 +220,128 @@ export function healthView(probe, snapshot) {
   ]};
 }
 
+const pluginActions = new Set(["plugin-reviews", "plugin-feedback", "plugin-feedback-source", "plugin-feedback-apply", "plugin-feedback-dismiss", "plugin-dialog-on", "plugin-dialog-off", "plugin-adapt", "plugin-draft-allow", "plugin-draft-deny", "plugin-analyze", "plugin-approve", "plugin-reject", "plugin-revoke", "plugin-tools-on", "plugin-tools-global", "plugin-tools-off"]);
+const reviewsInProgress = new Set();
+
+function reviewTarget(name, digest) {
+  return typeof name === "string" && /^[_\p{ID_Start}][_\p{ID_Continue}]*$/u.test(name)
+    && typeof digest === "string" && /^[a-f0-9]{64}$/.test(digest);
+}
+
+function publicFeedback(report, name) {
+  if (report == null) return;
+  if (!report || !reviewTarget(name,report.id)
+      || !["source","proposal","active","native","conflict","existing","uncertain"].includes(report.status)
+      || typeof report.summary !== "string" || typeof report.impact !== "string"
+      || ![report.files,report.tests].every(arr=>Array.isArray(arr)&&arr.every(v=>typeof v==="string"))) {
+    throw new Error("Invalid feedback");
+  }
+  const {id,status,summary,impact,files,tests}=report;
+  return {id,status,summary,impact,files,tests};
+}
+
+function publicReview(item) {
+  if (!item || !reviewTarget(item.plugin, item.sha256)
+      || !["pending", "approved", "installed"].includes(item.status)
+      || typeof item.analysis !== "string"
+      || ["display_name","author","suggestion","impact_summary","approval_summary"].some(k=>item[k]!==undefined && typeof item[k]!=="string")
+      || ["guided_advice","risk_override","high_risk"].some(k=>item[k]!==undefined && typeof item[k]!=="boolean")
+      || (item.risk_notes!==undefined && (!Array.isArray(item.risk_notes)||item.risk_notes.some(k=>typeof k!=="string")))
+      || (item.warnings!==undefined && (!Array.isArray(item.warnings)||item.warnings.some(k=>typeof k!=="string")))
+      || (item.capabilities!==undefined && (!Array.isArray(item.capabilities)||item.capabilities.some(k=>typeof k!=="string")))
+      || !["issues", "permissions", "adaptations"].every(key =>
+        Array.isArray(item[key]) && item[key].every(line => typeof line === "string"))
+      || (item.tools !== undefined && (!Array.isArray(item.tools) || !item.tools.every(name => typeof name === "string" && name.trim())))
+      || (item.link_dialog_available !== undefined && typeof item.link_dialog_available !== "boolean")
+      || (item.link_dialog_enabled !== undefined && typeof item.link_dialog_enabled !== "boolean")
+      || (item.owner_tools !== undefined && typeof item.owner_tools !== "boolean")
+      || (item.tool_sha256 !== undefined && !reviewTarget(item.plugin,item.tool_sha256))
+      || (item.tool_scope !== undefined && !["off","owner","global"].includes(item.tool_scope))
+      || (item.review_level !== undefined && !["notice","confirm","blocked"].includes(item.review_level))
+      || typeof item.can_analyze !== "boolean"
+      || (item.source_id!==undefined&&!reviewTarget(item.plugin,item.source_id))
+      || (item.draft_only!==undefined&&typeof item.draft_only!=="boolean")
+      || typeof item.requires_alias_verification !== "boolean"
+      || typeof item.can_approve !== "boolean" || typeof item.can_revoke !== "boolean") {
+    throw new Error("Invalid plugin review");
+  }
+  const {plugin, sha256, status, issues, analysis, permissions, adaptations, can_approve, can_revoke, can_analyze, requires_alias_verification} = item;
+  return {plugin, sha256, status, issues, analysis, permissions, adaptations, can_approve, can_revoke, can_analyze, requires_alias_verification,
+    feedback:publicFeedback(item.feedback,item.plugin), source_id:item.source_id, draft_only:item.draft_only, display_name:item.display_name, author:item.author, capabilities:item.capabilities, suggestion:item.suggestion, warnings:item.warnings,
+    guided_advice:item.guided_advice, impact_summary:item.impact_summary, approval_summary:item.approval_summary,
+    risk_notes:item.risk_notes, risk_override:item.risk_override, high_risk:item.high_risk,
+    review_level:item.review_level, tool_scope:item.tool_scope, tool_sha256:item.tool_sha256,
+    link_dialog_available:item.link_dialog_available, link_dialog_enabled:item.link_dialog_enabled,
+    tools:item.tools ?? [], owner_tools:item.owner_tools ?? false};
+}
+
+// Offline controls use the same local instance as lifecycle actions. Never pass arbitrary CLI options.
+async function pluginAction(dir, body, res) {
+  const {action, values} = body;
+  const listing = action === "plugin-reviews";
+  const reporting = action === "plugin-feedback";
+  const feedbackAction = ["plugin-feedback-source","plugin-feedback-apply","plugin-feedback-dismiss"].includes(action);
+  const globalReport = reporting && values[0] === "" && values[1] === "";
+  const accepted = action === "plugin-approve" && ["accept-risk","alias-verified-risk"].includes(values[2]);
+  const verified = action === "plugin-approve" && ["alias-verified","alias-verified-risk"].includes(values[2]);
+  const sourceAction=["plugin-adapt","plugin-draft-allow","plugin-draft-deny"].includes(action);
+  const catalog = (sourceAction || feedbackAction || action==="plugin-tools-on" || action==="plugin-tools-global")
+    && reviewTarget(values[0], values[2]);
+  if (reporting && (typeof values[2] !== "string" || !values[2].trim()
+      || [...values[2]].length > 800 || /[\x00-\x08\x0b-\x1f\x7f]/.test(values[2]))) {
+    return respond(res, 400, {ok:false, error:"请用 1 到 800 个字描述遇到的问题。"});
+  }
+  if (((sourceAction||feedbackAction)&&!catalog)||!pluginActions.has(action) || (listing ? values.length !== 0
+      : values.length !== (reporting || verified || accepted || catalog ? 3 : 2) || (!globalReport && !reviewTarget(values[0], values[1])))) {
+    return respond(res, 400, {ok:false, error:"插件标识、操作或包摘要无效，请刷新审核列表。"});
+  }
+  const key = JSON.stringify([dir, values[0]]);
+  if (!listing && reviewsInProgress.has(key)) {
+    return respond(res, 409, {ok:false, error:"正在处理此插件，请稍后刷新。"});
+  }
+  if (!listing) reviewsInProgress.add(key);
+  try {
+    const {python, argv} = await hostCommand(dir, action);
+    if (!listing && !globalReport) argv.push("--plugin", values[0], "--sha256", values[1]);
+    if (accepted) argv.push("--accept-risk");
+    if (verified) argv.push("--alias-verified");
+    if (catalog) argv.push(sourceAction||feedbackAction?"--source-id":"--tool-sha256", values[2]);
+    const {error, stdout} = await new Promise((resolve,reject) => {
+      const child = execFile(python, ["-X", "utf8", ...argv],
+        {windowsHide:true, timeout:reporting||feedbackAction?300000:sourceAction||action==="plugin-dialog-on"?200000:action === "plugin-analyze" ? 110000 : 30000, maxBuffer:2 * 1024 * 1024},
+        (error, stdout) => resolve({error, stdout}));
+      // Never expose the problem text on the child process command line.
+      if (reporting) {
+        child.stdin.on("error",reject);
+        child.stdin.end(JSON.stringify({problem:values[2].trim()}),"utf8");
+      }
+    });
+    const result = JSON.parse(stdout);
+    if (result?.ok === false && typeof result.message === "string" && result.message) {
+      return respond(res, 409, {ok:false, error:result.message});
+    }
+    if (error) throw error;
+    if (listing && Array.isArray(result?.reviews)) {
+      return respond(res, 200, {ok:true, reviews:result.reviews.map(publicReview)});
+    }
+    if (listing || result?.ok !== true || typeof result.message !== "string" || !result.message) {
+      throw new Error("Missing receipt");
+    }
+    hostProbe = null;
+    return respond(res, 200, {ok:true, message:result.message});
+  } catch {
+    return respond(res, 503, {ok:false, error:listing
+      ? "读取插件审核列表失败，请检查本机控制入口和肥鱼助手版本。"
+      : "未能确认操作结果，请刷新审核列表核对后再试。"});
+  } finally {
+    if (!listing) reviewsInProgress.delete(key);
+  }
+}
+
 async function hostAction(directory, requestAction, values) {
   const selected = ["start-selected", "restart-selected"].includes(requestAction);
   const action = selected ? requestAction.slice(0, -"-selected".length) : requestAction;
-  if (!["start", "restart", "stop", "astrbot", "snowluma", "snowluma-start"].includes(action)) throw new Error("Unknown local action");
+  if (!["mode-developer", "mode-daily", "start", "restart", "stop", "astrbot", "snowluma", "snowluma-start"].includes(action)) throw new Error("Unknown local action");
   const set = new Set(values);
   if (set.size !== values.length || values.some(item => !["qq", "lark", "bilibili"].includes(item))
       || (values.length && !selected)) throw new Error("Invalid platform selection");
@@ -208,9 +355,7 @@ async function hostAction(directory, requestAction, values) {
     child.stdout.on("data", chunk => { output = (output + chunk).slice(-2048); });
     child.on("error", () => { lifecycle = { action, state: "failed" }; hostProbe = null; });
     child.on("close", code => {
-      const state = code === 0 ? "done" : "failed";
-      const detail = hostResult(output);
-      lifecycle = { action, state, detail, detailMessage: hostErrors[detail] };
+      lifecycle = lifecycleResult(action, code, output);
       hostProbe = null;
     });
     return "已提交服务操作。页面会显示启动、重启或关闭结果。";
@@ -222,6 +367,7 @@ async function hostAction(directory, requestAction, values) {
     else if (error) reject(error);
     else resolve();
   }));
+  if (action === "mode-daily" || action === "mode-developer") return "已更新肥鱼助手使用模式。";
   return action === "snowluma-start" ? "SnowLuma 已在后台运行。" : "已在浏览器打开本机管理页。";
 }
 
@@ -249,7 +395,7 @@ export default {
             const bili_health = biliHealthView(probe, state?.health);
             const settings = state && {status: state.status, features: state.features, settings: state.settings};
             respond(res, 200, { ok: true, state: settings, settings_pending: pending, lifecycle, health, bili_health,
-              platforms: probe?.data?.platforms ?? null, result });
+              pluginReview: probe?.data?.plugin_review, usageMode: probe?.data?.usage_mode, platforms: probe?.data?.platforms ?? null, result });
             setImmediate(()=>{ void refreshHostHealth(dir, req.headers['x-ffa-refresh-health'] === '1'); });
             return;
           }
@@ -265,6 +411,9 @@ export default {
           if (!body || Object.keys(body).length !== 3 || typeof body.section !== 'string'
               || typeof body.action !== 'string' || !Array.isArray(body.values)) {
             return respond(res, 400, { ok: false, error: '设置请求无效。' });
+          }
+          if (body.section === "host" && body.action.startsWith("plugin-")) {
+            return await pluginAction(dir, body, res);
           }
           if (body.section === "host" && body.values.length <= 3) {
             try {

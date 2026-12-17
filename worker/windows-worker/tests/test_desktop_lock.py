@@ -40,13 +40,20 @@ class DesktopLockTests(TestCase):
             self.assertFalse(device.desktop_ready())
             self.assertTrue(device.desktop_ready())
 
-    def test_lock_after_ocr_does_not_publish_screenshot_or_text(self):
+    def test_lock_after_encoding_does_not_publish_screenshot(self):
         artifacts = Mock()
         with patch.object(device, "desktop_ready", side_effect=[True, True, False]), \
-                patch.object(ImageGrab, "grab", return_value=Image.new("RGB", (64, 32))), \
-                patch.object(device, "foreground_window", return_value=(1, (0, 0, 64, 32), "fixture")), \
-                patch.object(device, "inspect_foreground", return_value={"visible_text": ["synthetic"]}) as inspect:
+                patch.object(ImageGrab, "grab", return_value=Image.new("RGB", (64, 32))):
             with self.assertRaisesRegex(WorkError, "desktop_locked"):
                 device.capture({}, {"target": "primary", "describe": True}, artifacts)
-        inspect.assert_called_once()
         artifacts.publish.assert_not_called()
+
+    def test_describe_returns_only_primary_image_and_dimensions(self):
+        artifacts = Mock()
+        artifacts.publish.return_value = "screen.jpg"
+        with patch.object(device, "desktop_ready", return_value=True), \
+                patch.object(ImageGrab, "grab", return_value=Image.new("RGB", (2880, 1800))) as grab, \
+                patch("subprocess.run", side_effect=AssertionError):
+            result = device.capture({}, {"target": "primary", "describe": True}, artifacts)
+        grab.assert_called_once_with(all_screens=False)
+        self.assertEqual(result, {"artifact": "screen.jpg", "width": 1440, "height": 900})

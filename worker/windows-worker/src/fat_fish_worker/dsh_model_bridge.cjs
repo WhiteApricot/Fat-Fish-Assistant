@@ -35,13 +35,12 @@ globalThis.fetch = async (resource, options) => {
   if (request.method !== "POST" ||
       url.origin + url.pathname !== "https://worker-model.invalid/anthropic/v1/messages" ||
       !["", "?beta=true"].includes(url.search) || pending ||
-      sequence >= (process.env.FFA_WORK_MCP_URL || process.env.FFA_WORK_INTERACTIVE ? 9 : 4) ||
       !request.headers.get("content-type")?.startsWith("application/json")) {
     throw new TypeError("Model request is outside the Worker relay");
   }
   request.signal.throwIfAborted();
   const body = await request.text();
-  if (Buffer.byteLength(body) > 131072) throw new TypeError("Oversized model request");
+  if (Buffer.byteLength(body) > 16 * 1024 * 1024) throw new TypeError("Oversized model request");
   request.signal.throwIfAborted();
   const id = "worker-model:" + ++sequence;
   return new Promise((resolve, reject) => {

@@ -394,6 +394,13 @@ await fetch('https://api.bilibili.com/x/dynamic/feed/create/dyn', {method: 'POST
             proof = verified_text_dynamic(public, dynamic_id="111", account="42", body="approved",
                                           anonymous=True, submitted_at=99, checked_at=101)
             self.assertIn("public_page_plain_text", proof.evidence)
+            session = {**public, "transport_authentication": "verified_bot"}
+            with self.assertRaises(ValueError):
+                verified_text_dynamic(session, dynamic_id="111", account="42", body="approved",
+                                      anonymous=True, submitted_at=99, checked_at=101)
+            proof = verified_text_dynamic({**session, "visibility": "public"}, dynamic_id="111", account="42",
+                                          body="approved", anonymous=False, submitted_at=99, checked_at=101)
+            self.assertIn("verified_bot", proof.evidence)
             self.assertEqual(fallback.call_count, 1)
             with self.assertRaises(ValueError):
                 verified_text_dynamic(public, dynamic_id="111", account="42", body="different",
@@ -446,7 +453,7 @@ await fetch('https://api.bilibili.com/x/dynamic/feed/create/dyn', {method: 'POST
             with patch("fat_fish.external_platform.bili_comment_post._run_read_process", side_effect=run):
                 self.assertIsNone(asyncio.run(publisher.read_public(intent, "99")))
 
-    def test_owner_dynamic_fallback_never_upgrades_private_body_to_public_evidence(self):
+    def test_owner_dynamic_login_first_never_upgrades_private_body_to_public_evidence(self):
         import asyncio
         import json
         import tempfile
@@ -473,7 +480,9 @@ await fetch('https://api.bilibili.com/x/dynamic/feed/create/dyn', {method: 'POST
                 self.assertEqual(public_result["authentication"], "anonymous")
                 self.assertFalse(public_result["body_available"])
                 authenticated.assert_not_awaited()
-                owner_result = json.loads(asyncio.run(read_target(target, owner_dynamic=True)))
+                with patch("fat_fish.external_platform.bili_read_access.read_access", return_value="authenticated"):
+                    owner_result = json.loads(asyncio.run(read_target(target, owner_dynamic=True)))
+                    self.assertEqual(reader.return_value.read.await_count, 1)
                 authenticated.assert_awaited_once_with("1234", profile=root, account="42")
                 self.assertEqual(owner_result["authentication"], "verified_bot")
                 self.assertEqual(owner_result["status"], "partial")

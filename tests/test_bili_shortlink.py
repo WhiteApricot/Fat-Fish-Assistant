@@ -10,6 +10,18 @@ from fat_fish.integrations import bili_shortlink, web_search
 
 
 class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
+    def test_share_domain_is_claimed_before_generic_web_and_validated(self):
+        url = "https://bili2233.cn/Example"
+        self.assertEqual(bili_shortlink.canonical_shortlink(url + "/?tracking=1#share"), url)
+        route = web_search.platform_read_gateway().route(url, public_only=True)
+        self.assertEqual(route.platform, "bilibili")
+        self.assertIsNone(route.reference)
+        for invalid in ("http://bili2233.cn/First", "https://user@bili2233.cn/First",
+                        "https://bili2233.cn:8080/First", "https://bili2233.cn/a/b",
+                        "https://bili2233.cn.invalid/First"):
+            self.assertIsNone(bili_shortlink.canonical_shortlink(invalid))
+        self.assertFalse(web_search.bilibili_read.claims("https://bili2233.cn.invalid/First"))
+
     async def test_expansion_keeps_credentials_and_destination_out_of_transport(self):
         resolver = SimpleNamespace(close=AsyncMock())
         calls = []
@@ -95,6 +107,7 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
         module.FunctionTool = FunctionTool
         module.ToolSet = list
         short = "https://b23.tv/First"
+        shared = "https://bili2233.cn/First"
         canonical = "https://www.bilibili.com/opus/123"
         evidence = json.dumps({
             "source": {"url": canonical}, "status": "partial", "text": "", "metadata": {},
@@ -102,6 +115,7 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
         direct = "https://www.bilibili.com/video/BV1K3s66sEaw"
         for mode, text in (
             ("accepted", f"请阅读 {short}"),
+            ("shared", f"【示例标题-哔哩哔哩】 {shared}\n请阅读"),
             ("revoked", f"请阅读 {short}"),
             ("unresolved", f"请阅读 {short}"),
             ("coalesced", f"{direct}\n这是个啥啊"),
@@ -114,8 +128,13 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
             event = SimpleNamespace(message_str=source.text, get_extra=state.get, set_extra=state.__setitem__)
             request = SimpleNamespace(func_tool=None, system_prompt="")
 
+            if mode == "coalesced":
+                event.set_extra("_ffa_bili_video_intent", ("content", frozenset(), False))
+            elif mode not in {"bare", "search"}:
+                event.set_extra("_ffa_external_scope", "read")
+
             async def expand(url, allowed):
-                self.assertEqual(url, short)
+                self.assertEqual(url, shared if mode == "shared" else short)
                 self.assertTrue(allowed())
                 if mode == "revoked":
                     state["_ffa_reply_superseded"] = True
@@ -130,8 +149,8 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
                 tool = web_search.offer_search(event, request, {}, may_search=lambda: True, resolved_key="fixture")
                 await web_search.read_requested_page(event, request, tool)
                 generic_web.assert_not_called()
-            if mode in {"accepted", "coalesced", "explicit"}:
-                target = canonical if mode == "accepted" else direct
+            if mode in {"accepted", "shared", "coalesced", "explicit"}:
+                target = canonical if mode in {"accepted", "shared"} else direct
                 read.assert_awaited_once_with(bili_shortlink.resolve(target), include_comments=False,
                                               owner_dynamic=False, public_only=True)
             elif mode in {"revoked", "unresolved"}:
@@ -140,8 +159,6 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
             else:
                 self.assertIsNone(tool)
                 read.assert_not_awaited()
-            self.assertEqual(web_search.explicit_link_read(text),
-                             mode not in {"coalesced", "bare", "search"})
 
     def test_qq_card_followup_expires_and_cannot_reuse_an_intervening_turn(self):
         from fat_fish.integrations.qq_bili_card import RecentCardReads
@@ -208,11 +225,13 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
         evidence = json.dumps({"source": {"url": url}, "status": "partial",
                                "metadata": {"title": "指定视频"}, "danmaku": {"status": "sampled"}}, ensure_ascii=False)
 
-        def entry(text, **extras):
+        def entry(text, *, intent="content", **extras):
             room = SimpleNamespace(kind=ChatKind.PRIVATE, storage_key="scope", provider=SimpleNamespace(platform="qq"))
             state = {"_ffa_message_event": SimpleNamespace(text=text, conversation=room),
                      "_ffa_platform_admission": SimpleNamespace(principal_id="principal", role=Role.OWNER), **extras}
             event = SimpleNamespace(message_str=text, get_extra=state.get, set_extra=state.__setitem__)
+            event.set_extra("_ffa_bili_video_intent",
+                            (intent, frozenset({"comments"}) if intent == "evidence" else frozenset(), False))
             request = SimpleNamespace(func_tool=None, system_prompt=f"另一视频 {old} 的上下文。")
             return event, request, state
 
@@ -254,7 +273,7 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("只回答这条视频", request.system_prompt)
                     self.assertNotIn("上次留存的字幕", request.system_prompt)
             expand.assert_awaited_once()
-            event, request, state = entry("重新看一下，看看评论区最好笑的评论是啥",
+            event, request, state = entry("重新看一下，看看评论区最好笑的评论是啥", intent="evidence",
                                           _ffa_qq_previous_card_read=linked)
             with patch("fat_fish.integrations.bili_chat_video.focused_video_read",
                        new=AsyncMock(return_value=evidence)) as focused:
@@ -267,7 +286,7 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
             comments = json.dumps({"source": {"url": url}, "status": "partial",
                                    "comments": {"status": "sampled", "items": [{"text": "新热评"}]}},
                                   ensure_ascii=False)
-            event, request, state = entry("重新看一下，评论区最好笑的评论是哪条",
+            event, request, state = entry("重新看一下，评论区最好笑的评论是哪条", intent="evidence",
                                           _ffa_verified_qq_quote_card=(short, linked[1]))
             with patch("fat_fish.integrations.bili_chat_video.focused_video_read",
                        new=AsyncMock(return_value=comments)) as focused:
@@ -281,7 +300,7 @@ class ShortLinkTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(request.system_prompt.count("像平时聊天一样先回答用户问的内容"), 1)
                 self.assertEqual(state["_ffa_qq_card_read_receipt"], (url, False, None))
             for question in ("晚安", "请再搜一下这个梗", "其他视频的评论区最好笑的评论是啥"):
-                event, request, _ = entry(question, _ffa_qq_previous_card_read=linked)
+                event, request, _ = entry(question, intent="chat", _ffa_qq_previous_card_read=linked)
                 self.assertIsNone(web_search.offer_search(event, request, {}, may_search=lambda: True, resolved_key=""))
             event, request, state = entry("求笑点解析", _ffa_qq_previous_card_read=linked)
             tool = web_search.offer_search(event, request, {}, may_search=lambda: True, resolved_key="")

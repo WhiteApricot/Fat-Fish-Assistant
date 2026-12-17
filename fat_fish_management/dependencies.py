@@ -255,13 +255,88 @@ def apply_patches(target,spec):
         if hashlib.sha256(data).hexdigest()!=change['after']:raise ValueError('Patch result hash mismatch')
         path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(data)
 
+def selected_sources(sources, plugins):
+    """Allow explicit opt-in only for reviewed, pinned plugin source entries."""
+    names = set(DEFAULT_PLUGINS if plugins is None else plugins)
+    optional = names.difference(DEFAULT_PLUGINS)
+    for name in optional:
+        matches = [entry for entry in sources if entry['name'] == name]
+        if (len(matches) != 1 or not name.isascii() or not name.isidentifier()
+                or name.lower().startswith('fat_fish_')
+                or name.casefold() in {x.casefold() for x in (*DEFAULT_PLUGINS, 'astrbot_plugin_livingmemory')}
+                or matches[0].get('target') != 'plugins/' + name
+                or matches[0].get('optional_plugin') is not True
+                or len(matches[0].get('archive_sha256', '')) != 64):
+            raise ValueError('Unknown plugin selection')
+    if len({name.casefold() for name in names}) != len(names):
+        raise ValueError('Conflicting plugin names')
+    names.update(('astrbot', 'selfreply-decision', 'astrbot_plugin_livingmemory'))
+    return [entry for entry in sources if entry['name'] in names]
+
+
+def patch_market_notice(dashboard):
+    """Use the pinned dashboard's dismissible operation dialog for FFA decisions."""
+    asset = dashboard / "assets/ExtensionPage-D3XSZnUj.js"
+    source = asset.read_bytes()
+    original = 'g=(e,t)=>{bt.value=e,Je.value=!0,Sa.value=t}'
+    updated = (
+        'g=(e,t)=>{if(typeof e==="string"&&/^肥鱼助手(?:暂停安装|已阻止安装)：/.test(e)){'
+        'const review=e.startsWith("肥鱼助手暂停安装：");'
+        'Je.value=!1;N.title=review?"等待 DeepSeek Harness 审核":"插件安装已阻止";'
+        'N.show=!0;Se(review?3:2,e,-1);return}bt.value=e,Je.value=!0,Sa.value=t}'
+    )
+    # A pending timer from another completed operation must not dismiss a review.
+    edits = [(original, updated),
+             ("l!==-1&&setTimeout(Yt,l)", "l!==-1&&setTimeout(()=>{N.result===t&&N.statusCode===e&&Yt()},l)")]
+    for prop, value in [("color", "warning"), ("icon", "mdi-shield-alert-outline")]:
+        prefix = prop + ":a(ue).statusCode===1?"
+        edits.append((prefix, prop + ':a(ue).statusCode===3?"' + value + '":a(ue).statusCode===1?'))
+    # Keep native success, refresh and readme handling. The notice also works
+    # when upgrading from the earlier dashboard without success warnings.
+    old_success = "ra({name:e.data.name,repo:e.data.repo||null}),await ct()},Vl="
+    prior_success = old_success.replace("await ct()", 'await ct(),e.data.ffa_notice&&(Je.value=!1,N.title="已安装，请留意",N.show=!0,Se(3,e.data.ffa_notice,15000))')
+    new_success = prior_success.replace("ffa_notice,15000", "ffa_notice,-1")
+    base_edits = len(edits)
+    edits.extend([
+        (old_success, new_success),
+        ('ao={class:"text-h4 font-weight-bold"}',
+         'ao={class:"text-body-1",style:{"white-space":"pre-wrap","overflow-wrap":"anywhere","max-height":"42vh","overflow-y":"auto"}}'),
+        ('Object.assign(A,n.data),Se(1,n.data.message),setTimeout',
+         'Object.assign(A,n.data),n.data.data?.ffa_notice?(N.title="已更新，请留意",Se(3,n.data.data.ffa_notice,-1)):Se(1,n.data.message),setTimeout'),
+        ('if(L.length===0)Se(1,i("messages.updateAllSuccess"));else{',
+         'const notices=(v.data.data?.results||[]).filter(x=>x.status==="ok"&&x.ffa_notice)'
+         '.map(x=>x.name+"\\n"+x.ffa_notice).join("\\n\\n");'
+         'if(L.length===0)notices?(N.title="批量更新完成，请留意",Se(3,notices,-1)):Se(1,i("messages.updateAllSuccess"));else{'),
+        ('Se(2,`${q}\n${ne}`,-1)', 'Se(2,`${q}\n${ne}`+(notices?"\\n\\n已更新的插件还有以下变化\\n"+notices:""),-1)'),
+    ])
+    # Previous sealed releases are accepted only as complete, known variants.
+    previous = updated.replace("肥鱼助手", "FFA ").replace("DeepSeek Harness", "DSH")
+    raw = source.replace(previous.encode(), updated.encode()).replace(prior_success.encode(), old_success.encode())
+    for old, new in reversed(edits):
+        raw = raw.replace(new.encode(), old.encode())
+    if hashlib.sha256(raw).hexdigest() != "8638b7064938f92fe21f8b1d55166c79ec82a6dae9e26e4ce2c2208816cdb2ef":
+        raise ValueError("Unrecognized AstrBot extension page")
+    result = raw
+    for index, (old, new) in enumerate(edits):
+        if index == base_edits:
+            prior = result
+        if result.count(old.encode()) != 1:
+            raise ValueError("Unexpected dashboard notice selector")
+        result = result.replace(old.encode(), new.encode())
+    if source == result:
+        return
+    if source not in (raw, prior, prior.replace(updated.encode(), previous.encode()),
+                      prior.replace(old_success.encode(), prior_success.encode())):
+        raise ValueError("Incomplete dashboard notice patch")
+    asset.write_bytes(result)
+
+
 def build_release(destination,cache,plugins=None,offline=False,progress=None,*,reuse=None):
     destination=external(destination)
     if destination.exists():raise ValueError('Release destination exists')
     plugins=DEFAULT_PLUGINS if plugins is None else plugins
-    if set(plugins)-set(DEFAULT_PLUGINS):raise ValueError('Unknown plugin selection')
     stage=destination.with_name(destination.name+'.staging-'+secrets.token_hex(5))
-    selected=[x for x in load('sources.json') if x['name'] in ['astrbot','selfreply-decision','astrbot_plugin_livingmemory',*plugins]]
+    selected=selected_sources(load('sources.json'), plugins)
     dashboard=load('dashboard.json')
     reusable_files=[]
     reusable_targets=set()
@@ -313,10 +388,8 @@ def build_release(destination,cache,plugins=None,offline=False,progress=None,*,r
             unpack(archive,target,dashboard['strip_prefix'])
         if (target/'assets/version').read_text(encoding='utf-8').strip()!=dashboard['version'] or not (target/'index.html').is_file():
             raise ValueError('Pinned dashboard version/content mismatch')
-        shutil.copytree(PROJECT/'plugins/fat_fish_guard',stage/'plugins/fat_fish_guard',ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
-        shutil.copytree(PROJECT/'plugins/fat_fish_health',stage/'plugins/fat_fish_health',ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
-        for plugin in ('fat_fish_forwards','fat_fish_reminders'):
-            shutil.copytree(PROJECT/'plugins'/plugin,stage/'plugins'/plugin,ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
+        patch_market_notice(target)
+        shutil.copytree(PROJECT/'plugins/fat_fish_core',stage/'plugins/fat_fish_core',ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
         if 'meme_manager' in plugins:
             catalog=load('starter-memes.json')
             resources=stage/'resources/starter-memes';resources.mkdir(parents=True)

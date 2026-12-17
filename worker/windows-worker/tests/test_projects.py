@@ -40,7 +40,7 @@ class ProjectRegistry(IsolatedAsyncioTestCase):
                     with self.assertRaisesRegex(EngineError, "permission_denied"):
                         await engines.run(dict(request, edit_workspace=True), ctx)
             write_settings(path, {})
-            with self.assertRaisesRegex(EngineError, "engine_unavailable"):
+            with self.assertRaisesRegex(EngineError, "engine_workspace_unavailable"):
                 await engines.run(request, ctx)
 
     def test_static_alias_cannot_be_redirected(self):

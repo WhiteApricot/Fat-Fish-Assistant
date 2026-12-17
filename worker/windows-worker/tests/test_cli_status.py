@@ -91,7 +91,7 @@ class WorkerCLIStatusTests(unittest.TestCase):
     def test_dsh_handoff_prints_the_registered_native_session(self):
         code, stdout, stderr = self.call_cli("--open", self.dsh_task)
         self.assertEqual((code, stderr), (0, ""))
-        self.assertIn("DSH 原生会话编号：" + self.session, stdout)
+        self.assertIn("DeepSeek Harness 原生会话编号：" + self.session, stdout)
         self.assertIn("已登记工作区", stdout)
 
     def test_invalid_command_has_a_chinese_hint(self):

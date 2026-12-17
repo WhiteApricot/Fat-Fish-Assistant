@@ -17,6 +17,7 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+from fat_fish_management.plugin_inventory import inventory, verified_files
 from fat_fish_management.lifecycle_lock import exclusive
 from fat_fish_management.external_restore import external_scratch, suspend_external_authority
 from fat_fish_management.dependencies import link_or_copy
@@ -72,7 +73,7 @@ def require_platform_gateway_release(release):
         raise ValueError('The installed release uses the retired gateway. Install the current release before starting.')
 
 def verify_plugins(instance,release):
-    expected=set()
+    expected=verified_files(instance, instance/'data/plugins', release)
     for row in json.loads((release/'payload-manifest.json').read_text()):
         if not row['path'].startswith('plugins/'):continue
         relative=Path(row['path']).relative_to('plugins')
@@ -83,15 +84,22 @@ def verify_plugins(instance,release):
     for path in (instance/'data/plugins').rglob('*.py'):
         if path.relative_to(instance/'data/plugins').as_posix() not in expected:raise ValueError('Unmanaged plugin code; refusing launch')
 
-def copy_plugin_resources(source,destination,release):
+def copy_plugin_resources(source,destination,release,instance):
     """Retain user resources when locked plugin programs are replaced or recovered."""
     locked={row['path'][len('plugins/'):]:row['sha256'] for row in json.loads((release/'payload-manifest.json').read_text()) if row['path'].startswith('plugins/')}
+    market = verified_files(instance, source, release)
+    existing = {p.name.casefold() for p in destination.iterdir()}
+    for plugin in inventory(instance):
+        if plugin.casefold() in existing:
+            raise ValueError("市场插件与新发行组件重名")
+        shutil.copytree(source/plugin, destination/plugin, ignore=shutil.ignore_patterns('__pycache__'))
     for name,sha in locked.items():
         if name not in PLUGIN_MUTABLE_CONFIGS and digest(source/name)!=sha and plugin_program(Path(name)):raise ValueError('Previous plugin code differs from its locked release')
     for path in source.rglob('*'):
         if path.is_symlink() or path.is_junction():raise ValueError('Linked plugin resources need an explicit adapter')
         if not path.is_file():continue
         relative=path.relative_to(source)
+        if relative.as_posix() in market:continue
         if '__pycache__' in relative.parts or path.suffix=='.pyc':continue
         if relative.as_posix() in locked and digest(path)==locked[relative.as_posix()]:continue
         if path.suffix.lower() in {'.py','.js','.mjs','.exe','.dll','.pyd','.so'} or path.name.casefold() in {'requirements.txt','pyproject.toml','package.json','package-lock.json','uv.lock'}:raise ValueError('Unmanaged plugin code requires compatibility review')
@@ -157,6 +165,7 @@ def _backup_locked(instance, destination):
     verify_release(release);verify_plugins(instance,release)
     from fat_fish_management.data_integrity import validate
     integrity=validate(instance,release)
+    market=verified_files(instance, instance/'data/plugins', release)
     locked_plugins={row['path'][len('plugins/'):]:row['sha256'] for row in json.loads((release/'payload-manifest.json').read_text()) if row['path'].startswith('plugins/')}
     fixed_assets={row['path']:row['sha256'] for row in json.loads((PROJECT/'manifests/model-runtime-lock.json').read_text())}
     environment={'private','data','persona','logs','bin','engines','models','instance.json','.fat-fish-assistant-private','.feiyu-private-boundary'}
@@ -193,11 +202,11 @@ def _backup_locked(instance, destination):
                 if plugin_relative in locked_plugins and plugin_relative not in PLUGIN_MUTABLE_CONFIGS:
                     if digest(path)==locked_plugins[plugin_relative]:continue
                     if plugin_program(Path(plugin_relative)):raise ValueError('Modified locked plugin program cannot be migrated')
-                if path.suffix.lower() in {'.py','.js','.mjs','.exe','.dll','.pyd','.so'}:raise ValueError('Unmanaged plugin code cannot be migrated')
+                if plugin_relative not in market and path.suffix.lower() in {'.py','.js','.mjs','.exe','.dll','.pyd','.so'}:raise ValueError('Unmanaged plugin code cannot be migrated')
             if parts[:2]==('data','temp'):continue
             if parts[:4]==('data','plugin_data','meme_manager','temp'):continue
             if path.name.endswith(('-wal','-shm')):continue
-            if len(parts)==2 and parts[0]=='private' and path.name.casefold() in {'.instance-lock','.start-lock','running','stop','stopped','dirty','previous-release.json','embedding.pid','migrated-out.json'}:continue
+            if len(parts)==2 and parts[0]=='private' and path.name.casefold() in {'.instance-lock','.plugin-lock','.start-lock','running','stop','stopped','dirty','previous-release.json','embedding.pid','migrated-out.json'}:continue
             path.resolve().relative_to(instance.resolve())
             target=destination/'payload'/rel
             target.parent.mkdir(parents=True,exist_ok=True)

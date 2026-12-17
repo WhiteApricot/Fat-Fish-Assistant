@@ -25,26 +25,6 @@ VIDEO_DESCRIPTION_PROVENANCE = (
 )
 _MAX_DESCRIPTION_BYTES = 1600
 
-_FIELDS = {
-    "subtitles": re.compile(r"字幕|\b(?:subtitles?|captions?)\b", re.I),
-    "comments": re.compile(r"评[论論](?:[区區])?|热评|熱評|\bcomments?\b", re.I),
-    "thread": re.compile(r"楼中楼|樓中樓|评[论論]的?回复|評論回覆|\b(?:comment threads?|replies)\b", re.I),
-    "danmaku": re.compile(r"弹幕|彈幕|\bdanmaku\b", re.I),
-    "hotspots": re.compile(r"(?:弹幕|彈幕).{0,8}(?:热区|熱區|高峰|密集|密度)|danmaku hotspots", re.I),
-    "cover": re.compile(r"封面|\b(?:cover|thumbnail)\b", re.I),
-    "frames": re.compile(r"视频画面|抽帧|截帧|画面内容|\b(?:video frames|visual scenes)\b", re.I),
-    "storyboard": re.compile(r"视频分镜|分镜图|画面拼图|分鏡|storyboard", re.I),
-    "subtitle_strip": re.compile(r"硬字幕|烧录字幕|內嵌字幕|内嵌字幕|hardcoded subtitles", re.I),
-    "audio": re.compile(r"音轨|音频|原声|口播|配乐|视频声音|\b(?:audio|soundtrack)\b", re.I),
-}
-_ACTION = re.compile(
-    r"请|只要|看|读|听|查|发|找|取|转写|辨认|分开说|分别说|列出|挑选|挑出|选出|[挑选][一两三几\d]|说说|说了|有什|了什|什么|啥|哪些|有哪些|有没有|总结|概括|讲|翻译|分析|怎么样|內容|内容|"
-    r"哪(?:一|几)?(?:条|个|句|段|位|次|部分)|"
-    r"\b(?:read|show|analyze|summari[sz]e|what|which|how)\b", re.I,
-)
-_ELLIPTICAL_FOCUS = re.compile(r"最[\u3400-\u9fff]{1,8}的(?:[一两三1-3]?条|部分|片段|一句)?(?:呢|吧)?[！!？?]?$")
-_NEGATED = re.compile(r"不要|不用|无需|不需要|不用看|别|別|不看|不读|跳过|略过|忽略|\b(?:without|ignore)\b", re.I)
-_PART = re.compile(r"(?:第\s*([1-9][0-9]?)\s*[pP]|(?<![a-zA-Z0-9])[pP]\s*([1-9][0-9]?)(?![0-9]))")
 _SCREENSHOT_TIME = re.compile(
     r"(?<![\d:])(?:(?P<clock>[0-9]{1,2}[:：][0-5][0-9])(?:\.[0-9]{1,2})?"
     r"|(?:(?P<minutes>[0-9]{1,2})\s*分\s*)?(?P<seconds>[0-9]{1,3}(?:\.[0-9]{1,2})?)\s*(?:秒|secs?\b|seconds?\b)"
@@ -54,43 +34,6 @@ _SCREENSHOT_RANGE = re.compile(
     r"(?:[0-9\d秒:：])\s*(?:到|至|–|—|~|～|-)\s*(?:第\s*)?[0-9]"
 )
 _SCREENSHOT_DIGITS = {digit: value for value, digit in enumerate("零一二三四五六七八九")} | {"两": 2}
-
-
-_CLAUSE_BREAK = re.compile(r"[，,。；;\n]|(?=但是|但|而是|只要|只看)")
-_CORRECTION = re.compile(
-    r"^(?:(?:我|这次|这回)\s*)?"
-    r"(?:是\s*(?:说|问|指)|(?:说|问|指|想(?:说|看|读|问)|要(?:看|读|问)|关心)\s*的\s*[是事])\s*"
-)
-_EVIDENCE_INTRO = re.compile(
-    r"^(?:(?:那(?:么)?|等下|对了|另外|也|还有|然后|以及|再加上|而是|只要)\s*)?"
-    r"(?:(?:请|再|重新|帮我|继续|我想)\s*)*"
-    r"(?:(?:看|瞧|读|听|说|查|问)(?:一?[看瞧读听说查问下遍句])?|解释(?:一下)?)?\s*"
-)
-_REFERRED_VIDEO = re.compile(
-    r"^(?:(?:这个|这条|这段|刚才(?:这|那)[个条段]|刚才的)(?:\s*(?:B\s*站)?\s*(?:视频|片段))?的?)\s*",
-    re.I,
-)
-
-
-def _evidence_object(clause):
-    phrasing = clause.strip().rstrip("呢吧呀啊嘛吗呗么！？!?").rstrip()
-    for prefix in (_CORRECTION, _EVIDENCE_INTRO, _REFERRED_VIDEO):
-        phrasing = prefix.sub("", phrasing, count=1)
-    return phrasing
-
-
-def video_focus(question):
-    fields = set()
-    for clause in _CLAUSE_BREAK.split(question):
-        evidence = _evidence_object(clause)
-        for name, pattern in _FIELDS.items():
-            if (match := pattern.search(clause)) and not _NEGATED.search(clause[:match.start()]):
-                if (_ACTION.search(clause) or "?" in clause or "？" in clause
-                        or pattern.fullmatch(evidence)
-                        or _ELLIPTICAL_FOCUS.search(clause[match.end():].strip())):
-                    fields.add(name)
-    part = _PART.search(question)
-    return frozenset(fields), int(part[1] or part[2]) if part else 1
 
 
 def video_screenshot_timestamp(question):
@@ -115,14 +58,6 @@ def video_screenshot_timestamp(question):
         else:
             times.add(60 * int(match["minutes"] or 0) + float(match["seconds"]))
     return times.pop() if len(times) == 1 else None
-
-
-def video_evidence_followup(question, fields):
-    """Match a scoped evidence request with no independent subject of its own."""
-    if not fields or len(question) > 100:
-        return False
-    clauses = [subject for clause in _CLAUSE_BREAK.split(question) if (subject := _evidence_object(clause))]
-    return bool(clauses and all(any(_FIELDS[field].match(clause) for field in fields) for clause in clauses))
 
 
 def media_fallback_for_unsubtitled_video(document, *, part_number):
@@ -177,8 +112,8 @@ def _public_media(reference, kind, part, *, hotspots=False, expanded=False):
         argv.append(part["cid"])
     with tool_scratch("ffa-bili-chat-evidence-") as directory:
         run = bilibili_read._run_read_process(argv, cwd=directory,
-                                              env=bilibili_read.whale_public_tool_environment(directory))
-    if run.returncode == 5:
+                                              env=bilibili_read.video_read_environment(directory))
+    if run.returncode in (4, 5):
         raise bilibili_read.BiliTrafficPaused("Public video media restricted")
     if run.returncode or not 0 < len(run.stdout) <= (3_200_000 if kind == "danmaku" else 360_000):
         return None
@@ -265,13 +200,13 @@ def _read_throttled(result):
 
 def _public_video_document(document, reference):
     if not _matches_video(document, reference) or document.get("authentication") != "anonymous":
-        raise ValueError("Preloaded Bilibili video must match the anonymous source")
+        raise ValueError("Preloaded Bilibili video must match the public source")
     return dict(document)
 
 
 async def video_overview(target, *, account_reads, allowed=None, authorize=None, public=None,
                          extended=False) -> tuple[BiliEvidence, BiliEvidence]:
-    """Read the anonymous overview first and retain it separately from account-only evidence."""
+    """Read the public overview using the selected session and retain it separately from account-only evidence."""
     await _check_video_read(allowed, authorize)
     reference = bilibili_read.resolve(target)
     if reference is None or reference.kind != "video":
@@ -281,7 +216,7 @@ async def video_overview(target, *, account_reads, allowed=None, authorize=None,
                                                           read_subtitles=not extended))
         await _check_video_read(allowed, authorize)
         if not _matches_video(public, reference):
-            raise ValueError("Anonymous video overview identity changed")
+            raise ValueError("Public video overview identity changed")
     else:
         public = _public_video_document(public, reference)
     if extended and public.get("status") == "partial":
@@ -311,7 +246,7 @@ async def video_overview(target, *, account_reads, allowed=None, authorize=None,
 
 async def read_video_subtitle_part(reference, part, *, authorize, account_reads=False, include_incomplete=True,
                                    public_attempt=None, extended=False):
-    """Share one part's public-first subtitle lookup without promoting Bot samples to public evidence."""
+    """Share one part's public-scope subtitle lookup without promoting Bot samples to public evidence."""
     await _check_video_read(authorize=authorize)
     result = public_attempt
     if result is None:
@@ -344,7 +279,9 @@ async def read_video_subtitle_part(reference, part, *, authorize, account_reads=
                 {"from": cue["start_seconds"], "to": cue["end_seconds"], "content": cue["text"]}
                 for cue in track["sample"]
             ]}
-            reading = bilibili_read.project_public_video_reading(reference, {"parts": [part]}, payload, extended=True)
+            from .bili_chat_card import redact_track
+            reading = (bilibili_read.project_public_video_reading(reference, {"parts": [part]}, payload, extended=True)
+                       if redact_track(payload["body"]) else {"subtitle_read": "incomplete"})
             if reading["subtitle_read"] == "complete":
                 return {**reading, **public, "subtitles": track, "authentication": "verified_bot",
                         "reading_mode": "account_subtitles",
@@ -382,7 +319,7 @@ async def _read_video_danmaku(reference, part, *, hotspots=False, expanded=False
 
 async def focused_video_read(target, fields, part_number, *, account_reads, allowed=None, cover_attachment=None,
                              authorize=None, preloaded=None, expanded=False):
-    """Read selected categories, optionally using separately verified anonymous metadata."""
+    """Read selected categories, optionally using separately verified public metadata."""
     async def check():
         await _check_video_read(allowed, authorize)
         return True

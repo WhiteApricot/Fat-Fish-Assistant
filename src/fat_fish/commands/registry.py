@@ -7,6 +7,11 @@ from fat_fish.persona.persona_settings import PERSONA_ROUTES
 from fat_fish.work.effects import DANMAKU_ARGUMENT_LIMIT, DANMAKU_JSON_LIMIT
 
 
+ALIASES = {"remind": "reminder", "comfirm": "confirm", "webresearch": "websearch"}
+GROUP_MODES = {"mention": "mention", "@": "mention", "@触发": "mention",
+               "smart": "smart", "智能": "smart", "智能插话": "smart"}
+
+
 def platform_name(value):
     """Translate public command arguments to the stored platform identifiers."""
     value = value.lower()
@@ -17,6 +22,7 @@ def platform_name(value):
 
 # Allowed argument counts include the subcommand itself.
 ROUTES = {
+    'mode': {'': {0}, 'help': {1}, 'daily': {1}, 'developer': {1}},
     'help': {'': {0}, 'bili': {1, 2}, 'work': {1, 2, 3, 4}, '*': {1}},
     'role': {'': {0}, 'help': {1}, 'list': {1, 2}, 'add': {2, 3}, 'remove': {2, 3},
              'set': {3, 4}, 'grant': {5}, 'moderator-add': {2}, 'moderator-remove': {2}, 'global': {2, 3}, 'undo': {1}},
@@ -29,30 +35,30 @@ ROUTES = {
     'bili': {'': {0}, 'interest': set(range(2, 83)), 'access': {2, 3}, 'interact': {1, 2}, 'policy': {1, 2, 5, 6, 7, 8}, 'publish': set(range(1, 1504)), 'comment': set(range(2, 1006)), 'share': {2, 3, 4}, 'read': {2}, 'explore': {1, 2, 3}, 'recommend': {1, 2, 6}, 'schedule': {1, 2, 6, 7, 8}, 'search': set(range(2, 122)), 'results': {1, 2}, 'related': {2}, 'creator': {2}, 'comments': {3, 4}, 'thread': {4}, 'subtitles': {4}, 'status': {1, 2}, 'cancel': {2}},
     'naturalcommand': {'': {0}, 'on': {1}, 'off': {1}, 'global': {1, 2}},
     'websearch': {'': {0}, 'on': {1}, 'off': {1}, 'global': {1, 2}, 'sources': {1, 2}},
-    'memory': {'': {0}, 'help': {1}, 'reset': {1}, 'search': {2}, 'update': {3}, 'delete': {2},
+    'memory': {'': {0}, 'help': {1}, 'reset': {1}, 'remember': {2}, 'search': {2}, 'update': {3}, 'delete': {2},
                'status': {1}, 'on': {1}, 'off': {1}},
-    'groupmemory': {'': {0}, 'help': {1}, 'reset': {1}, 'search': {2}, 'update': {3}, 'delete': {2},
+    'groupmemory': {'': {0}, 'help': {1}, 'reset': {1}, 'remember': {2}, 'search': {2}, 'update': {3}, 'delete': {2},
                     'status': {1}, 'on': {1}, 'off': {1}},
     'reminder': {'': {0}, 'help': {1}, 'add': {3}, 'addto': {4}, 'add-exact': {4}, 'addto-exact': {5},
                  'list': {1}, 'show': {2},
                  'delete': {2}, 'pause': {2}, 'resume': {2}, 'time': {3}, 'text': {3},
                  'select': {2, 3}, 'audio': {1}},
-    'groupmode': {'': {0}, 'help': {1}, 'mention': {1}, 'smart': {1}},
+    'groupmode': {'': {0}, 'help': {1}, **dict.fromkeys(GROUP_MODES, {1})},
     'groupsettings': {'': {0}, 'help': {1}, 'cooldown': {2}},
     'whitelist': {'': {0}, 'help': {1}, 'add': {2}, 'remove': {2}, 'list': {1}, 'trust': {2, 3}},
     'blacklist': {'': {0}, 'help': {1}, 'add': {2}, 'remove': {2}, 'list': {1}},
     'persona': PERSONA_ROUTES,
     'globalpersona': PERSONA_ROUTES,
-    'privatepersona': {'': {0}, 'help': {1}, 'set': {2}, 'reset': {1}, 'undo': {1}},
-    'grouppersona': {'': {0}, 'help': {1}, 'set': {2}, 'reset': {1}},
+    'privatepersona': PERSONA_ROUTES,
+    'grouppersona': PERSONA_ROUTES,
     'personal': {'': {0}, 'help': {1}, '简短': {1}, '标准': {1}, '详细': {1}},
-    'work': {'': {0}, 'help': {1}, 'status': {1}, 'screens': {1}, 'screenshot': {1, 2, 3},
+    'work': {'': {0}, 'help': {1}, 'status': {1}, 'screens': {1}, 'screenshot': set(range(1, 13)),
              'list': {2, 3}, 'find': {3}, 'get': {3}, 'save': {2, 3}, 'overwrite': {2, 3}, 'run': {2, 3},
              'agent': {5}, 'effects': {2, 3}, 'effect': set(range(2, 13)), 'tasks': {1},
-             'computer': {4, 5}, 'edit': {3, 4, 5}, 'apply': {2}, 'show': {2}, 'cancel': {2}, 'fetch': {2}, 'answer': {3}},
+             'computer': {3}, 'edit': {3, 4, 5}, 'apply': {2}, 'show': {2}, 'cancel': {2}, 'fetch': {2}, 'answer': {3}},
 }
 ROUTES["bili"].update({
-    "help": {1}, "policy": set(range(1, 11)), "recommend": set(range(1, 11)),
+    "help": {1}, "login-status": {1}, "reply-policy": {1}, "policy": set(range(1, 11)), "recommend": set(range(1, 11)),
     "schedule": set(range(1, 12)), "daily-recommendation": set(range(1, 12)),
     "comments": {2, 3, 4}, "thread": {3, 4}, "subtitles": {2, 3, 4, 6},
 })
@@ -61,10 +67,11 @@ ROUTES["work"].update({"agent": set(range(3, 15)), "edit": set(range(3, 15)),
                        "models": {1, 2}, "project": set(range(2, 25))})
 
 LOOKUP_ACTIONS = {
+    "mode": {"", "help"},
     "help": {"", "*"}, "history": {"", "all"}, "reminder": {"", "list", "show", "audio"},
-    "persona": {"", "list"}, "globalpersona": {"", "list"},
+    "persona": {"", "list"}, "privatepersona": {"", "list"}, "grouppersona": {"", "list"}, "globalpersona": {"", "list"},
     "role": {"", "list"}, "globaladmin": {"list"}, "blacklist": {"", "list"}, "whitelist": {"", "list"},
-    "memory": {"search", "status"}, "groupmemory": {"search", "status"},
+    "memory": {"", "search", "status"}, "groupmemory": {"", "search", "status"},
     "personal": {""}, "groupmode": {""}, "groupsettings": {""},
     "naturalcommand": {""}, "websearch": {""},
     "work": {"", "tasks", "show"},
@@ -76,11 +83,9 @@ def is_lookup(command):
         return False
     if command.args == ("help",) or command.name == "help":
         return True
-    if command.name == "bili" and ((len(command.args) == 2 and command.args[1] == "help")
-                                   or command.args in {(), ("interact",), ("policy",), ("schedule",),
-                                                     ("recommend", "status"), ("results",)} or command.args[:1] == ("status",)
-                                    or len(command.args) == 2 and command.args[0] in {"access", "interest"}):
-        return True
+    if command.name == "bili":
+        from fat_fish.commands.bili_queries import is_bili_lookup
+        return is_bili_lookup(command.args)
     if command.name == "work" and command.args[:1] == ("effects",) and command.args[-1:] == ("status",):
         return True
     if command.name == "websearch" and command.args == ("sources",):
@@ -116,7 +121,7 @@ class CommandRegistry:
 
     def register(self, name, *, routes, help, authorize, handle):
         if (not name.isascii() or not name.isalnum() or name != name.lower()
-                or name in {"chat", "comfirm", "remind", "webresearch"} or name in self.routes()):
+                or name == "chat" or name in ALIASES or name in self.routes()):
             raise ValueError("Invalid or duplicate command name")
         self.registrations[name] = CommandRegistration(routes, handle, help, authorize)
 
@@ -128,7 +133,7 @@ class CommandRegistry:
                 if entry.authorize is not None and entry.authorize(admission)}
 
     def find(self, name):
-        return self.registrations.get({"remind": "reminder", "comfirm": "confirm", "webresearch": "websearch"}.get(name, name))
+        return self.registrations.get(ALIASES.get(name, name))
 
     def proposal(self, name, args):
         if not isinstance(name, str) or name not in self.registrations or not isinstance(args, list):

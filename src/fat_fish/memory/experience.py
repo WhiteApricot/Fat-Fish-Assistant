@@ -34,6 +34,20 @@ def sensitive_information(text):
     return contains_secret(text) or bool(_SENSITIVE_PERSONAL.search(text))
 
 
+def fit_summary(text, budget=1024):
+    """Keep valid long answers within the card's UTF-8 budget, preferring complete sentences."""
+    value = text.strip()
+    if len(value.encode()) <= budget:
+        return value
+    if budget < 6:
+        return ""
+    head = value.encode()[:budget - 3].decode(errors="ignore").rstrip()
+    stops = list(re.finditer(r"[。！？!?\n]|\.(?=\s)", head))
+    if stops and stops[-1].end() >= len(head) // 3:
+        return head[:stops[-1].end()].rstrip()
+    return head + "…"
+
+
 def meme_intent(text):
     requested = bool(re.search(r'(?:发|来|给|用|要|想看).{0,12}(?:表情|动图)', text) or text.strip()=='表情包')
     # '不要只用文字描述' requests an image; it does not forbid memes.

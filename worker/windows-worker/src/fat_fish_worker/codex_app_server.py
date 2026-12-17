@@ -310,7 +310,7 @@ async def open_server(binary, workspace, env, context=None, *, edit=False, revie
     if edit:
         argv.extend(["-c", "mcp_servers={}",
                      "-c", "sandbox_workspace_write.network_access=false"])
-    argv.extend(["app-server", "--stdio"])
+    argv.extend(["app-server", "--listen", "stdio://"])
     async with process_factory(argv, cwd=workspace, env=env) as process:
         async def drain():
             while process.stderr is not None and await process.stderr.read(16384):

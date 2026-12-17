@@ -69,6 +69,7 @@ async def quote_context(event, message, author_allowed, allowed=lambda: True, *,
     from lark_oapi.api.im.v1 import ListMessageRequest
 
     event.set_extra("_ffa_publication_quote", None)
+    event.set_extra("_ffa_verified_text_quote", None)
     chat = getattr(event.message_obj.raw_message, "chat_id", None)
     if not isinstance(chat, str) or not chat.startswith("oc_"):
         return ""
@@ -103,6 +104,8 @@ async def quote_context(event, message, author_allowed, allowed=lambda: True, *,
         return (allowed() and author_allowed(parent.sender.id)
                 and (image_visible is None or image_visible(chat, parent.message_id)))
 
+    if parent.msg_type == "text" and own_quote and excerpt(own_quote):
+        event.set_extra("_ffa_verified_text_quote", (message.reply_to, quote_allowed))
     images = ()
     if (event.is_private_chat() and parent.sender.id == message.sender.subject
             and event.get_extra("_ffa_publication_current_images") is not None):

@@ -51,7 +51,12 @@ PRE_NORMALIZATION_PATCHES = {'astrbot': '690344201ffa2b36c23a67e612eb3eaeb3ce6ff
 
 # Previously shipped descriptors for these same pinned upstream revisions.
 P3_PATCH_TRANSITIONS = {
+    'astrbot_plugin_livingmemory': {
+        'db7e9353b6d2318a523e5e4549b320f696b600f0cf1f3813e7f41a3cb4213f63': 1,
+    },
     'astrbot': {
+        '27b5931f90f522b1f96e935cce6d7ceffe473bd2775b97d11b7e2f1f28ae1386': 15,
+        'ae286686fadeed52c38c4576eaa0893a42e79079d5e701189e8f62f8d1a6fdf1': 15,
         'dd56fd48672960996e2354068f9bc1b18cf19b251051bad21c74039607e853cf': 10,
         '4ceaa69c97a195cd093de050e9b247025672d45197aad61d7f523add71773183': 11,
         '4af65c9b77e2bd124bdfdf46d5934a287f2e14aa5a5bc1d16058eef4917fcdc6': 11,
@@ -458,9 +463,10 @@ def component_status(root,record,name):
         result['program_present']=resolve(root,result['path']).is_dir()
     elif name=='core' and record.get('instance'):
         chat=component_status(root,record,'astrbot')
+        health=communication_health(read_protocol(root,record))
         result.update(running=chat['running'],dirty=chat.get('dirty',False),
                       maintenance_pending=chat.get('maintenance_pending',False),
-                      ready=read_protocol(root,record).get('core_loaded'))
+                      memory_status=health['memory_status'],ready=health['core_ready'])
         if result['running'] and result['ready'] is False:result['health_failed']=True
     elif name in {'embedding'}:
         if not record.get('instance'):
@@ -524,7 +530,12 @@ def operate(root,record,action,selected=None,*,include_external=True):
         results.append({'id':name,**result})
     if default_selection and include_external:
         results.append(official_operation(record,action))
-    return {'operations':results,'complete':not (default_selection and include_external)}
+    outcome={'operations':results,'complete':not (default_selection and include_external)}
+    if action=='start' and 'astrbot' in selected:
+        health=communication_health(read_protocol(root,record))
+        outcome.update(core_ready=health['core_ready'],memory_status=health['memory_status'])
+        outcome['complete'] &= health['core_ready']
+    return outcome
 
 def official_operation(record,action):
     status=snowluma_status(record)
@@ -587,8 +598,8 @@ def daily_start(root,record):
     if not connection['onebot']['connected']:
         operations.append(official_operation(record,'start'))
     return {'operations':operations,'dashboard':dashboard,'connection':connection,'warnings':warnings,
-            'core_ready':connection['core_loaded'],
-            'complete':connection['onebot']['connected'] and connection['core_loaded'] is True}
+            'core_ready':connection['core_ready'],'memory_status':connection['memory_status'],
+            'complete':connection['onebot']['connected'] and connection['core_ready']}
 
 def health_check(root,record,*,diagnose=False):
     result={'components':component_inventory(root,record)}

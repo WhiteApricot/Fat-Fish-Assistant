@@ -37,14 +37,17 @@ class ArtifactUpload:
 
 class WorkService:
     def __init__(self, path, settings, *, recheck=None, event=None, progress=None, config_path=None,
-                 outbound_receipt_id=None):
+                 outbound_receipt_id=None, progress_voice=None):
         self.path = path
         self.settings = settings
         self.config_path = config_path
         self.recheck = recheck
         self.event = event
         self.progress_event = progress
+        self.progress_voice = progress_voice
         self.outbound_receipt_id = outbound_receipt_id
+        self.observed_files = set()
+        self.deferred_screens = set()
         self.progress_tasks = set()
         self.cancel_requests = {}
         self.store = WorkStore(path / "work.sqlite3")
@@ -126,6 +129,10 @@ class WorkService:
         if action not in ACTIONS or upload is not None and action not in {"file.put", "file.stat"}:
             raise ValueError("Unknown Work action")
         args = authorize(requester, action, params)
+        if action == "agent.run" and args.get("computer_use") and (origin.platform != "qq" or origin.kind != "private"):
+            raise PermissionError("Computer Use requires the owner's QQ private chat")
+        if action == "screen.capture" and requester.role == "owner" and origin.kind != "private":
+            raise PermissionError("Owner screenshots require a private chat")
         if action == "effect.play":
             from .effects import check_enabled
 
@@ -157,6 +164,11 @@ class WorkService:
             timeout = {"agent.run": 3600, "script.run": 1800, "screen.capture": 10,
                        "file.get": 30, "file.stat": 30, "file.put": 1800, "workspace.apply": 60,
                        "project.lookup": 1800, "agent.models": 30}.get(action, 10)
+            if action == "screen.capture":
+                from .screens import window_target
+
+                if window_target(args.get("target")):
+                    timeout = 330  # Up to five minutes for window selection, then capture and OCR.
             if action == "effect.play" and interactive_popup(args):
                 timeout = args.get("seconds", 45) + 8
             deadline = datetime.now(timezone.utc) + timedelta(seconds=15 if action == "effect.play" else 30)
@@ -177,12 +189,15 @@ class WorkService:
             Path(upload["path"]).unlink(missing_ok=True)
         return row
 
-    async def owned(self, requester, task_id):
+    async def owned(self, requester, task_id, *, history_only=False):
         row = await asyncio.to_thread(self.store.get, uuid_text(task_id))
         if row is None or any(row[key] != getattr(requester, key)
                               for key in ("principal", "account", "conversation", "role")):
             raise PermissionError("Task is outside actor's scope")
-        authorize(requester, row["action"], json.loads(row["params"]))
+        # Archived Agent receipts may predate the current submission schema.
+        # Only the original owner's read-only detail view may skip that schema.
+        if not (history_only and requester.role == "owner" and row["action"] == "agent.run"):
+            authorize(requester, row["action"], json.loads(row["params"]))
         return row
 
     async def control(self, requester, task_id, kind, **fields):
@@ -370,14 +385,25 @@ class WorkService:
         self._schedule(self._pending_progress(key, started_at + PROGRESS_DELAY))
 
     async def _pending_progress(self, key, deadline):
+        from fat_fish.commands.progress import discard_voice, prepare_voice
+
         task_id, cancelling = key
+        voice = None
+        if factory := getattr(self, "progress_voice", None):
+            voice = prepare_voice(lambda: factory(task_id, cancelling), remaining=deadline - time.time())
         try:
             await asyncio.sleep(max(0, deadline - time.time()))
-            if cancelling:
-                await self.progress_event(task_id, cancelling=True)
-            else:
-                await self.progress_event(task_id)
+            row = await asyncio.to_thread(self.store.get, task_id)
+            if not row or row["state"] in TERMINAL:
+                return
+            if not cancelling and task_id in getattr(self, "observed_files", ()):
+                return
+            options = {"cancelling": True} if cancelling else {}
+            if voice is not None:
+                options["voice"] = voice
+            await self.progress_event(task_id, **options)
         finally:
+            discard_voice(voice)
             self.progress_tasks.discard(key)
 
     def _schedule(self, coroutine):

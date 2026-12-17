@@ -277,3 +277,137 @@ test("the first native or Work decision closes the other offer", async () => {
     await rm(folder, { recursive: true, force: true });
   }
 });
+
+test("CUA catalog and calls are scoped to the approved native turn", { timeout: 15000 }, async () => {
+  const task_id = "af5aefb9-9750-4bb0-8bfb-f0139d8de721";
+  const folder = await realpath(process.cwd());
+  const token = "c".repeat(43);
+  const catalog = ["cua_get_api_reference", "cua_run_code", "cua_reset"].map(name => ({
+    name, description: name + "文".repeat(4000),
+    inputSchema: { type: "object", properties: name === "cua_run_code" ? { code: { type: "string" } } : {} },
+  }));
+  const long = "长".repeat(160000);
+  const requests = [];
+  let catalogOverride;
+  const local = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const rpc = JSON.parse(Buffer.concat(chunks));
+    requests.push({ auth: req.headers.authorization, rpc });
+    const result = rpc.method === "tools/list" ? { tools: catalogOverride ?? catalog } :
+      { content: [{ type: "text", text: long }, { type: "text", text: "end" }] };
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result }));
+  });
+  await new Promise(resolve => local.listen(0, "127.0.0.1", resolve));
+  try {
+    const tools = new Map();
+    const events = [];
+    const agent = { session: { id: "ffa-work-" + task_id, snapshotEvents: () => events },
+      ctx: { tools: { register(definition, options) {
+        tools.set(definition.name, { definition, ...options });
+        return () => tools.delete(definition.name);
+      } } } };
+    let finish;
+    const gate = new Promise(resolve => { finish = resolve; });
+    const controller = {
+      async create(request) { return request; },
+      async resolveAgent() { return { agent }; },
+      async prompt() { events.push({ type: "turn/start", data: { turn: 1 } }); },
+      async wait() { await gate; return { reason: "idle" }; },
+      async cancel() { finish(); },
+    };
+    const body = { task_id, cwd: folder, goal: "observe", cua: { port: local.address().port, token } };
+    const policy = { workspaceId: "fixture", preset: "restricted", allowEdit: true };
+    const bridge = makeBridge(controller, new Map([[folder.toLowerCase(), policy]]));
+    await assert.rejects(bridge("start", body));
+    policy.allowCua = true;
+    await assert.rejects(bridge("start", { ...body, edit: body.cua }));
+    await assert.rejects(bridge("start", { ...body, cua: { ...body.cua, token: "" } }));
+    await bridge("start", body);
+    for (let i = 0; i < 1000 && !events.length; i++) await new Promise(resolve => setTimeout(resolve, 3));
+    assert.deepEqual([...tools.keys()], catalog.map(row => row.name));
+    const exec = { agent, signal: AbortSignal.timeout(10000) };
+    const run = tools.get("cua_run_code");
+    await assert.rejects(run.definition.execute({}, exec));
+    events.push({ type: "user/message", data: { source: { rpcId: task_id } } });
+    await assert.rejects(run.definition.execute({}, { ...exec, agent: { ...agent } }));
+    for (const row of catalog) {
+      const tool = tools.get(row.name);
+      assert.deepEqual(tool.definition.parameters, row.inputSchema);
+      assert.equal(tool.definition.description, row.description);
+      assert.equal(tool.when({ agent }), true);
+      const args = row.name === "cua_run_code" ? { code: "sample" } : {};
+      assert.equal(await tool.definition.execute(args, exec), long + "\nend");
+      assert.deepEqual(requests.at(-1).rpc.params, { name: row.name, arguments: args });
+    }
+    assert.equal(requests.every(req => req.auth === "Bearer " + token), true);
+    assert.equal(requests[0].rpc.method, "tools/list");
+    await assert.rejects(bridge("start", { ...body, cua: { ...body.cua, token: "x".repeat(43) } }));
+    const status = await bridge("status", { task_id });
+    assert.equal(status.state, "running");
+    assert.ok(!JSON.stringify(status).includes(token));
+    await bridge("cancel", { task_id });
+    await setImmediate();
+    assert.equal(run.when({ agent }), false);
+    await assert.rejects(run.definition.execute({}, exec));
+    assert.equal(tools.size, 0);
+    assert.equal((await bridge("status", { task_id })).state, "cancelled");
+    catalogOverride = [...catalog, { ...catalog[0], name: "read_file" }];
+    const other = "af5aefb9-9750-4bb0-8bfb-f0139d8de722";
+    await bridge("start", { ...body, task_id: other });
+    for (let i = 0; i < 1000 && (await bridge("status", { task_id: other })).state === "starting"; i++) {
+      await new Promise(resolve => setTimeout(resolve, 3));
+    }
+    assert.equal((await bridge("status", { task_id: other })).state, "failed");
+    assert.equal(tools.size, 0);
+  } finally {
+    local.closeAllConnections();
+    await new Promise(resolve => local.close(resolve));
+  }
+});
+
+test("native CUA commits a long turn even when its task prompt precedes the last history page", async () => {
+  const task_id = "af5aefb9-9750-4bb0-8bfb-f0139d8de723";
+  const folder = await realpath(process.cwd());
+  const toolNames = ["cua_get_api_reference", "cua_run_code", "cua_reset"];
+  const local = createServer((_request, response) => {
+    response.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { tools: toolNames.map(name => ({
+      name, description: name, inputSchema: { type: "object", properties: {} },
+    })) } }));
+  });
+  await new Promise(resolve => local.listen(0, "127.0.0.1", resolve));
+  try {
+    const session = { id: "ffa-work-" + task_id, snapshotEvents: () => [] };
+    const agent = { session, ctx: { tools: { register: () => () => {} } } };
+    let calls = 0;
+    const bridge = makeBridge({
+      async create(request) { return request; },
+      async resolveAgent() { return { agent }; },
+      async prompt() {},
+      async wait() { return { reason: "idle" }; },
+      async events({ beforeSeq, throughSeq }) {
+        calls++;
+        if (beforeSeq === undefined) return { cursor: 104, hasMore: true, records: [
+          { event: { type: "assistant/message", seq: 103, data: { turn: 1, message: {
+            content: [{ type: "text", text: "confirmed" }],
+          } } } },
+          { event: { type: "turn/end", seq: 104, data: { turn: 1, reason: { kind: "completed" } } } },
+        ] };
+        assert.equal(beforeSeq, 103);
+        assert.equal(throughSeq, 104);
+        return { hasMore: false, records: [
+          { event: { type: "turn/start", seq: 1, data: { turn: 1 } } },
+          { event: { type: "user/message", seq: 2, data: { source: { rpcId: task_id } } } },
+        ] };
+      },
+    }, new Map([[folder.toLowerCase(), { workspaceId: "w", preset: "restricted", allowCua: true }]]));
+    await bridge("start", { task_id, cwd: folder, goal: "observe", cua: { port: local.address().port, token: "x".repeat(43) } });
+    for (let i = 0; i < 500 && calls < 2; i++) await new Promise(resolve => setTimeout(resolve, 4));
+    assert.equal((await bridge("status", { task_id })).summary, "confirmed");
+    assert.equal(calls, 2);
+  } finally {
+    local.closeAllConnections();
+    await new Promise(resolve => local.close(resolve));
+  }
+});

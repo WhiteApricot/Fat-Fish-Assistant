@@ -135,7 +135,7 @@ def needs_image_observation(instruction):
 async def publication_context(context, origin, *, filter_recalled=None):
     """Project the current conversation's recent public-draft material."""
     from fat_fish.integrations.bilibili_read import resolve
-    from fat_fish.integrations.web_search import URL, explicit_link_read
+    from fat_fish.integrations.web_search import URL, verified_link_read
 
     manager = getattr(context, "conversation_manager", None)
     if manager is None:
@@ -197,14 +197,15 @@ async def publication_context(context, origin, *, filter_recalled=None):
                          and not _OPAQUE_CONTEXT.search(part) and not sensitive_information(part))
         if not text or sensitive_information(text):
             continue
-        if role == "user" and explicit_link_read(text):
+        if role == "user" and URL.search(text):
             links = URL.findall(text)
             reference = resolve(links[0]) if len(links) == 1 else None
-            source = reference.url if reference is not None else None
+            source = (reference.url, text) if reference is not None else None
         text = URL.sub("[链接]", text).strip()
         if text:
             selected.append({"说话方": "主人" if role == "user" else "肥鱼助手", "文字": text[:360]})
-    return tuple(selected[-10:]), source, getattr(conversation, "persona_id", None)
+    verified = source[0] if source and await verified_link_read(context, origin, source[1]) else None
+    return tuple(selected[-10:]), verified, getattr(conversation, "persona_id", None)
 
 
 async def publication_history(context, origin):

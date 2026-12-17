@@ -146,6 +146,8 @@ def format_bili_task_status(snapshot):
         source = (result.get("source") or {}).get("url")
         if isinstance(source, str) and (reference := resolve(source)) and reference.url == source:
             lines.append(source)
+        if result.get("recommendation_skipped") == "expired":
+            lines.append("推荐计划已到期，本次未推送。可发送 /bili recommend status 查看。")
         return "\n".join(lines)
     lines = [f"{subject}{labels.get(kind, '已完成')}。" + (f"《{title}》" if title else "")]
     if kind == "tracks_listed":

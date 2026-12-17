@@ -469,7 +469,7 @@ class LarkCommunication(AstrBotCommunication):
         return True
 
     async def send_checked(self, target, message, allowed):
-        from fat_fish.work.context import WorkAgentReply
+        from fat_fish.work.context import WorkAgentReply, WorkFileReply
 
         if isinstance(message, WorkAgentReply):
             return await self._send_work_reply(target, message, allowed)
@@ -494,7 +494,9 @@ class LarkCommunication(AstrBotCommunication):
         adapter = self.context.platform_instance()
         client = adapter.lark_api
         if any(media.kind == "file" for media in message.media):
-            if len(paths) != 1 or message.text or message.mentions:
+            # Work keeps a context caption separately. Submit only the file, just like QQ.
+            caption = isinstance(message, WorkFileReply) and target.kind is ChatKind.PRIVATE
+            if len(paths) != 1 or (message.text and not caption) or message.mentions:
                 raise NotSubmitted("Send one Lark file as a standalone message")
             file_key = await _upload_file(client, paths[0], message.media[0].filename)
             msg_type, content = "file", {"file_key": file_key}

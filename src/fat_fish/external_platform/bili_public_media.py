@@ -1,4 +1,4 @@
-"""Acquire a bounded anonymous Bilibili video and consume it in private scratch."""
+"""Acquire a bounded public Bilibili video and consume it in private scratch."""
 
 import json
 import logging
@@ -13,7 +13,7 @@ from fat_fish.external_platform.bili_media import (
     PUBLIC_MEDIA_DOWNLOAD_SECONDS, _pinned_path, media_tools_configured, private_media_directory,
 )
 from fat_fish.external_platform.tool_scratch import tool_scratch
-from fat_fish.integrations.bilibili_read import BiliTrafficPaused, _run_read_process, resolve, whale_public_tool_environment
+from fat_fish.integrations.bilibili_read import BiliTrafficPaused, _run_read_process, resolve, video_read_environment as whale_public_tool_environment
 
 
 _REDIRECT_FLAGS = {"https", "safe_cdn", "official_backup", "same_path", "same_query", "exact_response", "followed"}
@@ -24,7 +24,7 @@ PUBLIC_MEDIA_FAILURES = {
     "metadata_unavailable": "这次没能读取视频的公开信息，截图未生成。",
     "source_changed": "视频的分 P 或时长与已核验来源不一致，截图未生成。",
     "platform_restricted": "B 站当前限制了这次公开媒体读取，截图未生成。",
-    "playback_unavailable": "B 站未返回这个视频的匿名播放地址，截图未生成。",
+    "playback_unavailable": "B 站未返回这个视频的可用播放地址，截图未生成。",
     "preview_only": "B 站只提供试看片段，无法确认请求时刻的截图。",
     "progressive_unavailable": "B 站没有提供可直接下载的单个视频文件，截图未生成。",
     "over_budget": "视频文件超过本次截图的 12 MiB 下载上限，截图未生成。",
@@ -87,6 +87,8 @@ def capture_public_media(reference, cid, duration, workspace, consume):
             raise PublicMediaUnavailable("platform_restricted") from None
         except subprocess.TimeoutExpired:
             raise PublicMediaUnavailable("download_timeout") from None
+        if result.returncode == 4:
+            raise PublicMediaUnavailable("platform_restricted")
         if not 0 < len(result.stdout) <= 1024:
             raise PublicMediaUnavailable("download_unavailable")
         try:

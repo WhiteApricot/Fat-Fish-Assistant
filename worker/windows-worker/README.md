@@ -8,6 +8,8 @@
 
 使用登记的 64 位 Python 3.12 和已核验的离线 wheelhouse 执行 `scripts/Build-Worker.ps1`。使用发布包的 `Install-Worker.ps1`。安装器按发布清单核对 wheel，无需联网。配对由肥鱼助手的本机管理入口完成。设备凭据使用当前用户 DPAPI 保存。
 
+后台 DSH 和官方 Computer Use 由 Worker 调用 DeepSeek。可在本机 Worker 配置中设置 `engines.dsh.api_key_file`，填写仅当前用户可读、仅包含一行密钥的本机绝对路径。Worker 每次任务重新读取，配置的文件缺失时会明确报错。未指定文件时沿用启动进程的 `FFA_WORK_DEEPSEEK_API_KEY`。请勿把密钥写入工作区、任务文本或仓库。修改配置后重启 Worker。
+
 在当前 Windows 用户的 PowerShell 中运行 `./Start-Worker.ps1 -Config <配置文件> -State <状态目录>`。Worker 默认隐藏窗口并在后台运行，启动命令返回后可以关闭终端。每次后台启动分别把标准输出与错误写入状态目录的 `logs`。需要在当前终端看诊断输出时，加 `-Foreground`。
 
 运行 `./Worker.ps1 --help` 查看配对、任务查询、暂停、继续和取消命令。用 `./Worker.ps1 --state <状态目录> --shutdown` 请求停止 Worker。每个已登记脚本提供绝对解释器路径、脚本路径、SHA-256、工作目录和受限参数。配置、凭据、暂存与任务记录留在本机。
@@ -16,7 +18,7 @@
 
 ## 窗口操作、代码编辑和引擎选择
 
-Computer Use 默认逐步确认。要让主人通过 `/work computer --full <工作区> <窗口> <任务>` 直接执行，可在 `computer_windows` 对应窗口的配置中将 `approval_mode` 改为 `"full"`。这个命令仍只允许操作该工作区登记的窗口。使用普通 `/work computer` 时继续逐步确认。
+Computer Use 仅使用官方 DSH 组件。按 [Windows 配置说明](../../docs/WORK_WINDOWS.md) 配置桌面桥和官方运行时。主人私聊核对预览并确认后，应用授权由官方服务发起。
 
 代码编辑默认使用可续聊的原生会话。用 `/work edit codex <工作区> <修改要求>` 或 `/work edit dsh <工作区> <修改要求>` 开始，可显式加 `--app`。需要独立后台编辑时改用 `--background`。首轮在隔离副本中编辑并生成补丁。完成后用 `Worker.ps1 --state <状态目录> --open <任务号>` 打开 Codex 原线程，或取得 DSH 原会话编号。
 

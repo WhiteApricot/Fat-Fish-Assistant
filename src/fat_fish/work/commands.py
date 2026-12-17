@@ -6,7 +6,7 @@ import shlex
 import time
 
 from .context import WorkClarification, WorkFileArgumentError, WorkInputQuestion
-from .project_intent import project_search, workspace_alias, _natural_project_search, _project_remember, _recent_project
+from .project_intent import project_search, workspace_alias, natural_file_intent, _project_remember, _recent_project
 
 from . import effects
 from .presentation import (
@@ -23,6 +23,7 @@ WORK_MENU = (
     ("screens", "列出显示器"),
     ("screenshot [对象]", "截取画面"),
     ("screenshot primary describe", "解读主屏画面"),
+    ("screenshot window:应用名 [describe]", "截指定窗口，可解读文字"),
     ("list 目录 [子目录]", "浏览登记目录"),
     ("find 目录 关键词", "按名称查找文件"),
     ("get 目录 文件", "领取原文件"),
@@ -34,7 +35,7 @@ WORK_MENU = (
     ("models [dsh|codex]", "查看模型和思考强度"),
     ("edit [dsh|codex] 工作区 要求", "修改隔离副本"),
     ("apply 任务编号", "预览并确认应用补丁"),
-    ("computer [--full] 工作区 窗口 要求", "操作登记窗口"),
+    ("computer --native 操作要求", "委托 DeepSeek Harness 操作桌面应用"),
     ("effect 类型 [对象]", "播放彩蛋"),
     ("effects [开关名] on|off|status", "管理彩蛋开关"),
     ("tasks", "列出任务"),
@@ -80,7 +81,8 @@ TASK_TYPE_TEXT = {
 
 
 def system_text(text):
-    return "【系统】" + text.removeprefix("【系统】")
+    from fat_fish.commands.usage_mode import system_text as notice
+    return notice(text)
 
 
 class DeferredWorkReceipt(str):
@@ -100,24 +102,11 @@ def submission_receipt(service, row):
     action = row["action"]
     params = json.loads(row.get("params") or "{}")
     hint = None
-    if action == "screen.capture" and params.get("describe") is True:
+    if action == "screen.capture":
         hint = "screen_description"
     if action == "project.lookup" and params.get("operation") in {"get", "find", "run", "remember"}:
         hint = "project_result"
     return DeferredWorkReceipt(row["id"], action, hint)
-
-
-def exact_delivery_request(text, args):
-    """Correct a search proposal only when the user's exact transfer target is stated."""
-    match = re.fullmatch(
-        r"(?:请\s*|麻烦\s*)?(?:把|将)\s*([A-Za-z0-9_-]{1,64})\s*"
-        r"(?:目录里的|目录中的|目录下的)\s*(.+?)\s*(?:发送给我|发给我|传给我)[。！!]?",
-        text.strip(),
-    )
-    if match is None or len(args) < 3:
-        return False
-    path = match[2].strip().strip('"“”')
-    return match[1] == args[1] and path == " ".join(args[2:])
 
 
 def task_type_text(row):
@@ -131,7 +120,7 @@ def task_type_text(row):
         elif action == "file.put":
             if params.get("overwrite") is True:
                 label = "覆盖同名文件"
-        elif (engine := {"dsh": "DSH", "codex": "Codex"}.get(params.get("engine"))) is not None:
+        elif (engine := {"dsh": "DeepSeek Harness", "codex": "Codex"}.get(params.get("engine"))) is not None:
             if params.get("computer_use") is True:
                 label = f"{engine} 操作本机应用"
             elif params.get("edit_workspace") is True:
@@ -191,6 +180,8 @@ def describe(row, *, details=False, show_type=False):
                             if (label := screen_target_text(name))]
                 if displays:
                     reply += "\n显示器：" + "、".join(displays)
+            return reply
+        if row["action"] == "screen.capture" and row["state"] == "succeeded":
             return reply
         if row["action"] == "screen.list" and isinstance(result.get("targets"), list):
             targets = [label for name in result["targets"][:32] if (label := screen_target_text(name))]
@@ -262,7 +253,7 @@ def agent_parameters(args, *, edit=False, natural=False):
         if natural and option == "--continue" and (not args or args[0].startswith("--")):
             options["resume_requested"] = True
             continue
-        if not args:
+        if not args or natural and args[0].startswith("--"):
             raise WorkFileArgumentError(f"请在 {option} 后填写对应的值。")
         value = args.pop(0)
         key = {"--continue": "resume_task_id", "--model": "model", "--effort": "effort"}[option]
@@ -271,6 +262,8 @@ def agent_parameters(args, *, edit=False, natural=False):
         elif not re.fullmatch(r"[\w./:-]{1,100}", value):
             raise WorkFileArgumentError(f"{option} 的值含有不支持的字符或超出长度限制。")
         options[key] = value
+    if natural and any(arg.startswith("--") for arg in args):
+        raise WorkFileArgumentError("不支持该引擎选项或顺序。请在工作区前使用 app、background、--new、--continue、--model 或 --effort。")
     if natural and len(args) == 1:
         workspace, goal = "", args[0]
     elif len(args) >= 2 and (natural or workspace_alias(args[0])):
@@ -290,12 +283,43 @@ def agent_parameters(args, *, edit=False, natural=False):
             **({"edit_workspace": True} if edit else {})}
 
 
-async def _route_agent(service, requester, message, params, *, original_text=None):
+async def _route_agent(service, requester, message, params, **routing):
     from .session_router import SessionChoiceError, choose_session
     try:
-        return await choose_session(service, requester, message, params, original_text=original_text)
+        return await choose_session(service, requester, message, params, **routing)
     except SessionChoiceError as exc:
         raise WorkFileArgumentError(str(exc)) from exc
+
+
+async def validate_agent_proposal(service, requester, message, args, *, context=None, event=None):
+    """Only read session state here. Dispatch rechecks it before creating the task."""
+    from .session_router import session_intent
+
+    if tuple(args[:2]) == ("computer", "--native") and len(args) == 3:
+        if requester.role != "owner" or message.conversation.provider.platform != "qq":
+            return "仅支持 QQ 主人私聊。"
+        intent = await session_intent(context, event.unified_msg_origin, message.text)
+        if not intent or intent["action"] != "desktop":
+            return "请明确要操作的桌面应用与目标，单纯截图请用 work screenshot。"
+        return None
+    if args and args[0] == "computer":
+        return "操作普通应用请使用 work computer --native 操作要求。项目任务才使用 work agent。"
+    if args[:1] not in {("agent",), ("edit",)}:
+        return None
+    if requester.role != "owner":
+        return "当前身份无权执行此操作。"
+    try:
+        params = agent_parameters(args[1:], edit=args[0] == "edit", natural=True)
+        origin = getattr(event, "unified_msg_origin", None)
+        intent = await session_intent(context, origin, message.text, quoted=bool(message.reply_to))
+        await _route_agent(service, requester, message, params, original_text=message.text,
+                           intent=intent, context=context, origin=origin)
+        if event is not None:
+            event.set_extra("_ffa_work_session_intent", (message.text, tuple(args), intent))
+    except (WorkFileArgumentError, TaskNumberError) as error:
+        return str(error)
+    except PermissionError:
+        return "无法核对这个聊天中的原任务。"
 
 
 def direct(args, *, command_text=None, natural=False):
@@ -308,10 +332,9 @@ def direct(args, *, command_text=None, natural=False):
     if sub == "screens" and len(args) == 1:
         return "screen.list", {}
     if sub == "screenshot":
-        if tuple(args[1:]) in (("describe",), ("primary", "describe")):
-            return "screen.capture", {"target": "primary", "describe": True}
-        if len(args) in {1, 2}:
-            return "screen.capture", {"target": args[1]} if len(args) == 2 else {}
+        from .screens import capture_params
+
+        return "screen.capture", capture_params(args[1:], natural=natural)
     if sub == "list" and len(args) >= 2:
         return "file.list", _file_argument(args, command_text)
     if sub in {"find", "get"} and len(args) >= 3:
@@ -344,7 +367,7 @@ _WORK_EXAMPLES = {
     "apply": f"/work apply {_EXAMPLE_TASK}",
     "answer": f"/work answer {_EXAMPLE_TASK} 选择第一项",
     "cancel": f"/work cancel {_EXAMPLE_TASK}",
-    "computer": "/work computer reports editor 检查当前文档",
+    "computer": "/work computer --native 打开计算器并计算 18 乘 7",
     "edit": "/work edit codex lab-codex 修正文档标题",
     "effect": '/work effect danmaku --theme "周末" --count 12',
     "fetch": f"/work fetch {_EXAMPLE_TASK}",
@@ -403,7 +426,7 @@ def _invalid_work_argument(sub, args, error):
     if sub in {"status", "screens", "tasks"}:
         return f"/work {sub} 不需要附加参数。"
     if sub == "screenshot":
-        return "请提供一个截图目标。需要解读主屏时使用 /work screenshot primary describe。"
+        return "请指定截图目标，例如 /work screenshot window:Typora describe 或 /work screenshot primary describe。"
     if sub == "list":
         return "请提供已登记的目录别名。"
     if sub in {"find", "get"}:
@@ -418,7 +441,7 @@ def _invalid_work_argument(sub, args, error):
     if sub == "models":
         return "查询模型时可省略引擎，或填写 dsh 或 codex。"
     if sub == "computer":
-        return "请提供已登记的工作区别名、窗口别名，以及要执行的操作。"
+        return "请用 /work computer --native 指定要操作的应用和具体要求。"
     if sub == "project":
         return {
             "forget": "请提供要移除的项目别名。",
@@ -471,9 +494,9 @@ def work_help(role, path):
                 f"[--model 模型] [--effort 强度] 工作区或项目别名 任务内容 — {verb}。"
                 "接续原会话请使用 app。含空格的别名请用英文双引号括起。")
     if sub == "screenshot" and role == "owner":
-        return "/work screenshot [primary|shared|显示器编号|窗口别名] — 截图。用 /work screenshot primary describe 解读主屏。"
+        return "/work screenshot [primary|shared|显示器编号|窗口别名|window:应用名] [describe] — 截图。主屏或指定窗口可加 describe 解读，例如 /work screenshot window:Typora describe。"
     if sub == "computer":
-        return "/work computer [--full] 工作区别名 窗口别名 要求 — 完全模式需本机允许。"
+        return "/work computer --native 操作要求 — QQ 主人私聊中委托 DeepSeek Harness 操作桌面应用，核对预览后发送 /confirm。"
     if sub == "project":
         rows = [row for row in PROJECT_MENU if not tail or row[0].split()[1] == tail[0]]
         body = render_help("work", rows or PROJECT_MENU)
@@ -490,7 +513,8 @@ def work_help(role, path):
 
 
 async def handle(service, runtime, message, admission, args, *, resend=None, event=None,
-                 pending_actions=None, effect_generate=None, natural=None, original_text=None, project_drafts=None):
+                 pending_actions=None, effect_generate=None, natural=None, original_text=None, project_drafts=None,
+                 intent_context=None, intent_origin=None, verified_selection=False):
     requester = Requester.from_admission(admission, message)
     if service is None:
         return WorkClarification("电脑任务入口尚未启用。")
@@ -502,6 +526,11 @@ async def handle(service, runtime, message, admission, args, *, resend=None, eve
     if requester.role != "owner" and sub not in {"screenshot", "effect", "fetch"}:
         raise PermissionError("Work action denied")
     try:
+        if sub == "answer" and natural is True:
+            # The management model must not supply a task ID or decision from chat history.
+            if (len(args) < 3 or not original_text or args[1] not in original_text
+                    or " ".join(args[2:]) not in original_text.replace(args[1], "")):
+                return WorkClarification("请引用电脑任务提问直接回答，或发送 /work answer 任务号 回答。")
         if sub in {"apply", "show", "fetch", "answer", "cancel"} and len(args) >= 2:
             args = [sub, await resolve_number(service.store, requester, args[1]), *args[2:]]
         if sub == "effects":
@@ -518,24 +547,14 @@ async def handle(service, runtime, message, admission, args, *, resend=None, eve
                 raise ValueError("Invalid patch source")
             return await preview_patch(service, runtime, pending_actions, message, admission, args[1])
         if sub == "computer":
-            from .approvals import preview_computer, submit_computer
+            from .approvals import preview_computer
 
-            if pending_actions is None:
-                return "请在原私聊直接发送 /work computer [--full] 工作区别名 窗口别名 操作要求。"
-            full = args[1:2] == ["--full"]
-            inputs = args[2:] if full else args[1:]
-            if (len(inputs) < 3 or any(not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", alias) for alias in inputs[:2])):
-                raise ValueError("Invalid Work computer selectors")
-            goal = " ".join(inputs[2:])
-            if not 0 < len(goal.strip()) <= 1200 or "\x00" in goal:
-                raise ValueError("Invalid Work computer goal")
-            selectors = (*inputs[:2], goal)
-            if full:
-                if message.conversation.provider.platform != "qq":
-                    return "请在 QQ 主人私聊使用本机应用的完全模式。"
-                return await submit_computer(service, runtime, message, admission, message.event_id, selectors,
-                                             Origin.quote_message_id(message), full=True)
-            return await preview_computer(runtime, pending_actions, message, admission, selectors)
+            if pending_actions is None or message.conversation.provider.platform != "qq":
+                return "请在 QQ 主人私聊发送 /work computer --native 操作要求。"
+            if len(args) < 3 or args[1] != "--native" or natural and len(args) != 3:
+                raise ValueError("Invalid native computer command")
+            goal = original_text if natural else " ".join(args[2:])
+            return await preview_computer(runtime, pending_actions, message, admission, goal, natural=natural)
         if sub in {"save", "overwrite"} and event is not None:
             from pathlib import Path
             from fat_fish.adapters.onebot_files import receive_private_file
@@ -599,7 +618,7 @@ async def handle(service, runtime, message, admission, args, *, resend=None, eve
             return "\n".join(describe(row, show_type=True) for row in rows[:10]) or "当前会话没有电脑任务。"
         if sub in {"show", "cancel", "fetch"} and len(args) == 2:
             task_id = args[1]
-            row = await service.owned(requester, task_id)
+            row = await service.owned(requester, task_id, history_only=sub == "show")
             if sub == "show":
                 if row["state"] == "outcome_unknown":
                     await service.refresh(row)
@@ -639,9 +658,28 @@ async def handle(service, runtime, message, admission, args, *, resend=None, eve
             action, params = "agent.run", agent_parameters(args[1:], edit=True, natural=natural is True)
         else:
             action, params = direct(args, command_text=message.text, natural=natural is True)
+        if action == "screen.capture" and natural is True and requester.role == "owner":
+            from .screens import resolve_application
+
+            params = await resolve_application(params, original_text, intent_context, intent_origin)
+            allowed = event.get_extra("_ffa_platform_authorize") if hasattr(event, "get_extra") else None
+            if allowed and not await asyncio.to_thread(allowed):
+                return WorkClarification("当前会话权限已变化，未提交截图。")
+        summary_segments = None
         if action == "agent.run":
+            intent = None
+            text = original_text if natural is True else None
+            if text is not None:
+                from .session_router import session_intent
+                cached = event.get_extra("_ffa_work_session_intent") if hasattr(event, "get_extra") else None
+                if cached and cached[:2] == (text, tuple(args)):
+                    intent = cached[2]
+                else:
+                    intent = await session_intent(intent_context, intent_origin, text, quoted=bool(message.reply_to))
+                summary_segments = (intent or {}).get("segments")
             _, session_source, session_reason = await _route_agent(
-                service, requester, message, params, original_text=original_text if natural is True else None)
+                service, requester, message, params, original_text=text,
+                intent=intent, context=intent_context, origin=intent_origin)
             link = getattr(getattr(service, "transport", None), "link", None)
             if (link is not None and params.keys() & {"model", "effort", "reuse_model", "resume_task_id"}
                     and "agent.sessions" not in link.capabilities):
@@ -649,16 +687,21 @@ async def handle(service, runtime, message, admission, args, *, resend=None, eve
         project_delivery = None
         if action == "project.lookup":
             if params["operation"] == "remember":
-                params = _project_remember(params, original_text if natural is True else None, requester, project_drafts)
+                params = await _project_remember(params, original_text if natural is True else None, requester,
+                                                 project_drafts, intent_context, intent_origin)
                 if isinstance(params, WorkInputQuestion):
                     return params if natural is True else WorkInputQuestion(_work_usage(str(params), args))
+            elif params["operation"] == "run" and not params["project"]:
+                params["project"] = await _recent_project(service, requester, message)
+        if natural is True and original_text and (action in {"file.get", "file.find"}
+                or action == "project.lookup" and params["operation"] in {"get", "find"}):
+            if verified_selection:
+                if action == "project.lookup":
+                    params["search_text"] = original_text.strip()[:1200]
+                    project_delivery = params["operation"] == "get"
             else:
-                if natural is True:
-                    params, project_delivery = await _natural_project_search(service, requester, params, original_text)
-                if (params["operation"] in {"get", "find", "run"} and not params["project"]
-                        and (params["operation"] == "run" or natural is True and not params.get("location")
-                             and re.search(r"这个项目|该项目|刚才|上次|接着|继续|还有|另外", original_text or ""))):
-                    params["project"] = await _recent_project(service, requester, message)
+                action, params, project_delivery = await natural_file_intent(
+                    service, requester, action, params, original_text, intent_context, intent_origin, event)
         if action == "effect.play":
             await asyncio.to_thread(effects.check_enabled, service, params["effect"])
             if effects.interactive_popup(params) and message.conversation.provider.platform not in {"qq", "lark"}:
@@ -666,7 +709,7 @@ async def handle(service, runtime, message, admission, args, *, resend=None, eve
             if requester.role != "owner" and params.get("target", "primary") != "primary":
                 raise PermissionError("Only primary display effects are allowed")
             if natural is True:
-                params = effects.bind_danmaku_count(params, original_text)
+                params = await effects.bind_danmaku_count(params, original_text, intent_context, intent_origin)
             if "theme" in params or (params["effect"] == "popup" and "title" not in params):
                 if requester.role == TRUSTED_GROUP:
                     await verify_group_member(runtime, message.sender, message.conversation)
@@ -675,17 +718,10 @@ async def handle(service, runtime, message, admission, args, *, resend=None, eve
                     raise PermissionError("Work effect authorization changed")
         if action == "agent.run" and natural is None:
             natural = not message.text.lstrip().startswith("/")
-        summary_segments = None
-        if action == "agent.run" and natural and original_text:
-            layout = re.search(r"([一二两三四五1-5])\s*句.{0,24}(?:每句单独|每句一段|分别.{0,4}一段)", original_text)
-            if layout:
-                summary_segments = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5}.get(layout[1])
-                if summary_segments is None:
-                    summary_segments = int(layout[1])
         origin = Origin.from_message(message, trust_revision=requester.trust_revision,
                                      native_quote=(action in {"agent.run", "project.lookup"}
                                                    or (requester.role == TRUSTED_GROUP and effects.interactive_popup(params))),
-                                     natural=natural if action == "agent.run" else project_delivery,
+                                     natural=natural if action in {"agent.run", "screen.capture"} else project_delivery,
                                      summary_segments=summary_segments)
         if action == "agent.run" and params.get("mode") == "app":
             from dataclasses import replace
@@ -698,6 +734,10 @@ async def handle(service, runtime, message, admission, args, *, resend=None, eve
             if Requester.from_conversation(current, actor, room) != requester:
                 raise PermissionError("Work group authorization changed")
         revision = await asyncio.to_thread(runtime.identities.authorization_revision)
+        if action == "agent.run" and hasattr(event, "get_extra"):
+            allowed = event.get_extra("_ffa_platform_authorize")
+            if allowed and not await asyncio.to_thread(allowed):
+                return WorkClarification("当前会话权限已变化，未提交电脑任务。")
         row = await service.submit(requester, message.event_id, action, params, origin, policy_revision=revision)
         if project_drafts is not None and action == "project.lookup" and params["operation"] == "remember":
             project_drafts.pop(requester, None)

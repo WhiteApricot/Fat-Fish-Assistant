@@ -244,6 +244,20 @@ class DshEvidenceSummarizer(BiliPublicText):
         return CandidateBatchChoice(urls) if urls else CandidateBatchChoice(reason="no_suitable_candidate")
 
     async def _complete(self, scope, prompt, authorize, *, evidence=None):
+        if scope.instance != "market" or scope.principal != "local":
+            return await self._run_turn(scope, prompt, authorize, evidence=evidence)
+        from fat_fish.external_platform.dsh_model_broker import MarketLimit, MarketTurn, market_turn
+        budget = MarketTurn(scope.conversation)
+        budget.check(len(prompt.encode()))
+        token = market_turn.set(budget)
+        try:
+            return await self._run_turn(scope, prompt, authorize, evidence=evidence)
+        finally:
+            market_turn.reset(token)
+            if budget.error:
+                raise MarketLimit(budget.error)
+
+    async def _run_turn(self, scope, prompt, authorize, *, evidence=None):
         if not await authorize():
             raise PermissionError("DSH evidence scope revoked")
 

@@ -1,6 +1,8 @@
 """File references and bounded plain-text excerpts for same-chat Work context."""
 from dataclasses import dataclass
+import hashlib
 import json
+import re
 from pathlib import Path
 
 from fat_fish.communication.model import Account, Outgoing
@@ -16,6 +18,7 @@ class ReceivedWorkFile:
 @dataclass(frozen=True)
 class WorkFileReply(Outgoing):
     excerpt: str = ""
+    file_scope: str = ""
 
 
 @dataclass(frozen=True)
@@ -53,17 +56,69 @@ def public_agent_artifact(result):
         return artifact
 
 
-def artifact_excerpt(result, stored):
-    """Use a Worker excerpt only for the matching delivered file."""
+_AGENT_FOOTER = re.compile(
+    r"\n---\n\n- 模型 `([A-Za-z0-9_.-]{1,120})`\n- 思考强度 `([A-Za-z0-9_.-]{1,120})`\n?\Z"
+)
+
+
+def inline_agent_report(artifact, stored):
+    """Read the verified public answer, never a truncated summary or an edit patch."""
+    if (not stored or stored.get("filename") != "agent-reply.md"
+            or any(stored.get(k) != artifact.get(k) for k in ("filename", "size", "sha256"))
+            or not isinstance(stored.get("size"), int) or not 0 < stored["size"] <= 65536):
+        return None
+    try:
+        with Path(stored["path"]).open("rb") as stream:
+            raw = stream.read(stored["size"] + 1)
+        if len(raw) != stored["size"] or hashlib.sha256(raw).hexdigest() != stored.get("sha256"):
+            return None
+        body = raw.decode("utf-8-sig").replace("\r\n", "\n")
+    except (OSError, UnicodeError):
+        return None
+    footer = _AGENT_FOOTER.search(body)
+    metadata = ""
+    if footer:
+        body = body[:footer.start()]
+        metadata = f"\n\n模型：{footer[1]}\n思考强度：{footer[2]}"
+    body = body.rstrip("\n")
+    if not body.strip() or len(body) > 1500 or "\x00" in body:
+        return None
+    return "Agent回复：" + body + metadata
+
+
+def artifact_evidence(result, stored):
+    """Bind reading coverage to the same artifact that is being delivered."""
     artifact = result.get("artifact") if isinstance(result, dict) else None
-    if (isinstance(artifact, dict) and "file_excerpt" in result
-            and stored.get("sha256") and all(artifact.get(key) == stored.get(key)
-                                            for key in ("artifact_id", "filename", "sha256", "size"))):
-        text = result["file_excerpt"]
-        if isinstance(text, str) and len(text) <= 600 and "\x00" not in text and not sensitive_information(text):
-            return text.strip()
-        return ""
-    return text_excerpt(stored["filename"], stored["path"])
+    if (not isinstance(artifact, dict) or not stored.get("sha256")
+            or any(artifact.get(k) != stored.get(k) for k in ("artifact_id", "filename", "sha256", "size"))):
+        return {}
+    size = stored["size"]
+    complete = False
+    chars = lines = None
+    text = result.get("file_excerpt")
+    if "file_excerpt" not in result:
+        text = text_excerpt(stored["filename"], stored["path"])
+    elif type(result.get("file_complete")) is bool:
+        chars, lines = result.get("file_chars"), result.get("file_lines")
+        if type(chars) is not int or chars < 0 or type(lines) is not int or not 0 <= lines <= chars:
+            chars = lines = None
+        complete = (result["file_complete"] and isinstance(text, str) and chars == len(text)
+                    and lines == len(text.splitlines()))
+    elif not isinstance(text, str) or len(text) > 600:
+        return {}
+    if not isinstance(text, str) or not text or len(text) > 4096 or "\x00" in text or sensitive_information(text):
+        return {}
+    scope = "已读取全部可提取文本" if complete else "仅有部分文本，不能据此断定其余内容"
+    if chars is not None:
+        scope += f"。全文共 {chars} 字符、{lines} 行"
+    return dict(file_excerpt=text, file_complete=complete, file_chars=chars, file_lines=lines,
+                file_bytes=size, file_scope=scope)
+
+
+def artifact_excerpt(result, stored):
+    if not stored.get("sha256") and "file_excerpt" not in result:
+        return text_excerpt(stored["filename"], stored["path"])
+    return artifact_evidence(result, stored).get("file_excerpt", "")
 
 
 def text_excerpt(filename, path):

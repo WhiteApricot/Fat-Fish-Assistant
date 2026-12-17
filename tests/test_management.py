@@ -837,7 +837,7 @@ class RuntimeHealthHeartbeatTests(unittest.IsolatedAsyncioTestCase):
         import threading
         from unittest.mock import Mock
 
-        path = Path(__file__).resolve().parents[1] / 'plugins/fat_fish_health/main.py'
+        path = Path(__file__).resolve().parents[1] / 'src/fat_fish/integrations/core/health.py'
         spec = importlib.util.spec_from_file_location('health_heartbeat_fixture', path)
         health = importlib.util.module_from_spec(spec)
         api = SimpleNamespace(logger=Mock())

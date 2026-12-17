@@ -20,6 +20,7 @@ async def resolve_quote_thread(event, reply, formatter=None, *, author_allowed=N
     direct_images = 0
     publication_quote = None
     if not direct_only:
+        event.set_extra("_ffa_verified_text_quote", None)
         event.set_extra("_ffa_verified_qq_quote_card", None)
         event.set_extra("_ffa_publication_quote", None)
     # The adapter resolves only the immediate parent; nested Reply has an ID.
@@ -101,16 +102,24 @@ async def resolve_quote_thread(event, reply, formatter=None, *, author_allowed=N
             if sensitive_information(raw_text):
                 return False
             if direct_only:
+                if (event.is_private_chat() and sender == str(event.get_self_id()) and len(chain) == 1
+                        and isinstance(chain[0], dict) and chain[0].get("type") == "file"
+                        and isinstance(chain[0].get("data"), dict)):
+                    event.set_extra("_ffa_verified_bot_file_id", ident)
                 if event.is_private_chat() and sender == str(event.get_self_id()) and raw_text and not images:
                     event.set_extra("_ffa_verified_bot_quote", (ident, quote_text_digest(raw_text)))
                 return False  # This probe does not publish quote context or fetch neighboring messages.
-            if depth == 0 and event.is_private_chat() and author_allowed is not None and message_allowed is not None:
+            if depth == 0 and author_allowed is not None and message_allowed is not None:
                 def still_allowed(quote_id=ident, quote_sender=sender):
                     return author_allowed(quote_sender) and message_allowed(quote_id, quote_sender)
 
                 # Only the directly quoted, authenticated owner's images can become publication assets.
-                photo_refs = tuple(dict.fromkeys(images)) if sender == str(event.get_sender_id()) else ()
-                publication_quote = PublicationQuote(ident, raw_text[:1200], photo_refs, still_allowed)
+                if event.is_private_chat():
+                    photo_refs = tuple(dict.fromkeys(images)) if sender == str(event.get_sender_id()) else ()
+                    publication_quote = PublicationQuote(ident, raw_text[:1200], photo_refs, still_allowed)
+                if raw_text and all(isinstance(part, (Plain, Reply)) or isinstance(part, dict)
+                                    and part.get("type") in {"text", "reply", "at"} for part in chain):
+                    event.set_extra("_ffa_verified_text_quote", (ident, still_allowed))
             if depth == 0 and event.is_private_chat() and sender == str(event.get_sender_id()):
                 own_quote = raw_text[:2500]
                 if author_allowed is not None and message_allowed is not None:

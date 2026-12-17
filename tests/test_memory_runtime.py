@@ -96,6 +96,21 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
         finally:
             await runtime.close()
 
+    async def test_policy_read_retries_transient_locks_without_assuming_access(self):
+        read = self.runtime._db
+        busy = sqlite3.OperationalError("busy")
+        busy.sqlite_errorcode = sqlite3.SQLITE_BUSY_RECOVERY
+        with patch.object(self.runtime, "_db", side_effect=[busy, read()]):
+            self.assertTrue(await self.runtime.enabled(self.scope))
+        with patch.object(self.runtime, "_db", side_effect=busy) as blocked:
+            with self.assertRaises(sqlite3.OperationalError):
+                await self.runtime.enabled(self.scope)
+            self.assertEqual(blocked.call_count, 3)
+        with patch.object(self.runtime, "_db", side_effect=sqlite3.OperationalError("schema")) as broken:
+            with self.assertRaises(sqlite3.OperationalError):
+                await self.runtime.enabled(self.scope)
+            broken.assert_called_once()
+
     async def test_public_card_snapshot_retries_only_sqlite_locks(self):
         from contextlib import contextmanager
 
@@ -195,6 +210,63 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
                            role="confirmed", source_ref=url, delivery_ref=origin,
                            authorization_ref="verified", card=ContentCard("Article", summary, url, expires))
 
+    async def test_url_keyword_finds_card_when_summary_index_misses(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+
+        self.runtime.authorize_source = lambda ref, principal: ref == "verified"
+        event = self.content_event("link-search", "介绍图书馆的活动")
+        url = "https://www.bilibili.com/opus/1234567890123456789"
+        await self.runtime.submit(replace(event, source_ref=url, card=replace(event.card, url=url)))
+        await self.evidence("Article\n介绍图书馆的活动\n" + url)
+        with patch.object(self.backend, "search_keywords", return_value=[]):
+            for query in ("1234567890123456789", "1234567890123456"):
+                hits = await self.runtime.recall(query, (self.scope,), require_keywords=True)
+                self.assertEqual([h.source_ref for h in hits], [url])
+            self.runtime.authorize_source = lambda *_: False
+            self.assertFalse(await self.runtime.recall("1234567890123456", (self.scope,), require_keywords=True))
+
+    async def test_private_card_replaces_only_matching_public_read_receipt(self):
+        from dataclasses import replace
+
+        self.runtime.authorize_source = lambda ref, principal: ref == "verified"
+        origin = self.content_event("read-card", "松塔的介绍")
+        url = origin.source_ref
+        origin = replace(origin, card=replace(origin.card, excerpts=("松塔成熟时会张开鳞片。",)))
+        await self.runtime.submit(origin)
+        await self.evidence("Article\n松塔的介绍\n" + url)
+        public = Scope("tenant", "bot", "public", "principal")
+        await self.runtime.set_enabled(public, True)
+        await self.runtime.set_grant(public, "principal", "principal", allowed=True, authorize=lambda *_: True)
+        receipt = "已阅读公开网页：松塔 " + url
+        for event, text, ref in (("receipt", receipt, url), ("comment", "松塔的公开评论", url),
+                                 ("second", receipt + "2", url + "2")):
+            self.assertEqual(await self.runtime.submit(SourceEvent(
+                event, public, text, "principal", source_kind="public_activity", source_ref=ref,
+                role="confirmed", authorization_ref="verified")), "accepted")
+        for _ in range(100):
+            if len(await self.runtime.recall("松塔", (public,), require_keywords=True)) == 3:
+                break
+            await asyncio.sleep(.02)
+        self.assertEqual(len(self.backend.points), 4)
+        params = dict(principal="principal", purpose="private_chat")
+        hits = await self.runtime.recall("松塔", (self.scope,), require_keywords=True, **params)
+        self.assertEqual([hit.event_id for hit in hits], ["read-card", "comment", "second"])
+        self.assertTrue(await self.runtime.evidence_active(hits))
+        for _, point in self.backend.points.values():
+            point["score_details"] = {"semantic_score": .85}
+        hits = await self.runtime.recall("刚刚看的内容具体说了什么？", (self.scope,), automatic=True, **params)
+        self.assertEqual([hit.event_id for hit in hits], ["read-card", "comment", "second"])
+        self.assertIn("摘录：松塔成熟时会张开鳞片。", hits[0].text)
+        self.assertLessEqual(sum(len(hit.text.encode()) for hit in hits), self.runtime.token_budget)
+        card = next(point for _, point in self.backend.points.values() if point.get("metadata", {}).get("card_id"))
+        card["score_details"]["semantic_score"] = .1
+        fallback = await self.runtime.recall("松塔", (self.scope,), automatic=True, **params)
+        self.assertEqual(fallback[0].event_id, "receipt")
+        self.runtime.allow_cards = False
+        fallback = await self.runtime.recall("松塔", (self.scope,), require_keywords=True, **params)
+        self.assertEqual(fallback[0].event_id, "receipt")
+
     async def test_private_feedback_uses_card_source_without_changing_card_anchor(self):
         self.runtime.authorize_source = lambda ref, principal: ref == "verified" and principal == "principal"
         origin = self.content_event("read", "已读正文")
@@ -260,15 +332,20 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
         repaired = await self.evidence("Article\nfirst\nhttps://example.org/article")
         self.assertEqual(repaired[0].card_id, first[0].card_id)
 
-    def test_card_intent_requires_link_and_excludes_search(self):
-        from fat_fish.integrations.web_search import explicit_link_read
+    async def test_card_intent_requires_link_and_excludes_search(self):
+        from unittest.mock import AsyncMock
+        from fat_fish.integrations.web_search import verified_link_read
 
         url = "https://example.org/article"
-        self.assertTrue(explicit_link_read("Please read " + url))
-        self.assertTrue(explicit_link_read("\u8bf7\u9605\u8bfb " + url))
-        self.assertFalse(explicit_link_read(url))
-        self.assertFalse(explicit_link_read("Search for pages related to " + url))
-        self.assertFalse(explicit_link_read("Search for more and read " + url))
+        with patch("fat_fish.commands.contextual_intent.classify_scoped_intent",
+                   AsyncMock(side_effect=["read", "read", "other", None])) as model:
+            self.assertFalse(await verified_link_read(None, "origin", url))
+            self.assertFalse(await verified_link_read(None, "origin", "请读 " + url + " " + url))
+            model.assert_not_called()
+            self.assertTrue(await verified_link_read(None, "origin", "Please read " + url))
+            self.assertTrue(await verified_link_read(None, "origin", "请阅读 " + url))
+            self.assertFalse(await verified_link_read(None, "origin", "Search for pages related to " + url))
+            self.assertFalse(await verified_link_read(None, "origin", "Search for more and read " + url))
 
     async def test_recall_uses_persisted_platform_and_leaves_legacy_origin_unknown(self):
         from fat_fish.communication.model import key
@@ -438,6 +515,31 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.runtime.evidence_active([old]))
         self.assertEqual(await self.runtime.correct(self.scope, old.memory_id, replacement), "duplicate")
 
+    async def test_explicit_search_waits_for_scoped_keyword_results(self):
+        import time
+
+        text = "project violet"
+        await self.runtime.submit(SourceEvent("entry", self.scope, text, "principal"))
+        await self.evidence(text)
+        shared = Scope("tenant", "bot", "public", "channel")
+        await self.runtime.set_enabled(shared, True)
+        await self.runtime.set_grant(shared, "owner", "principal", allowed=True, authorize=lambda *_: True)
+        calls = []
+
+        def slow_search(query, scope, limit):
+            calls.append(scope)
+            time.sleep(.15)
+            return self.backend.search(query, scope, limit)
+
+        options = dict(principal="principal", purpose="private_chat", require_keywords=True)
+        with patch.object(self.backend, "search_keywords", slow_search):
+            rows = await self.runtime.recall("violet", (self.scope,), **options)
+            self.assertEqual(calls, [self.scope.namespace, shared.namespace])
+            self.assertEqual([row.text for row in rows], [text])
+        with patch.object(self.backend, "search_keywords", side_effect=TimeoutError):
+            with self.assertRaises(TimeoutError):
+                await self.runtime.recall("violet", (self.scope,), **options)
+
     async def test_public_and_work_only_recalled_under_current_verified_grants(self):
         scopes = (Scope("tenant", "bot", "public", "channel"),
                   Scope("tenant", "bot", "work", "project"))
@@ -463,6 +565,25 @@ class MemoryRuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row.source_kind for row in rows], ["work"])
         self.assertEqual(await self.runtime.recall("query", (self.scope,), principal="another", purpose="private_chat"), [])
         self.assertEqual(await self.runtime.recall("query", (self.scope,), principal="principal", purpose="group_chat"), [])
+
+    async def test_whitelisted_group_defaults_on_and_respects_explicit_off(self):
+        room = Scope("local", "ffa", "group", "room")
+        other = Scope("local", "ffa", "group", "other")
+        allowed = set()
+        self.runtime.group_default = lambda scope: scope.owner in allowed
+        self.assertFalse(await self.runtime.enabled(room))
+        allowed.add("room")
+        self.assertTrue(await self.runtime.enabled(room))
+        self.assertFalse(await self.runtime.enabled(other))
+        await self.runtime.set_enabled(room, False)
+        allowed.clear()
+        self.assertFalse(await self.runtime.enabled(room))
+        allowed.add("room")
+        self.assertFalse(await self.runtime.enabled(room))
+        await self.runtime.set_enabled(room, True)
+        self.assertTrue(await self.runtime.enabled(room))
+        allowed.clear()
+        self.assertFalse(await self.runtime.enabled(room))
 
     async def test_groups_opt_in_and_untrusted_roles_are_rejected(self):
         group = Scope("tenant", "bot", "group", "group")

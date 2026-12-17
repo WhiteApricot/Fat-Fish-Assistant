@@ -92,8 +92,12 @@ def comment_result(response, *, go, exit_code, target, account, checked_at, mess
 
 
 def verified_text_dynamic(detail, *, dynamic_id, account, body, anonymous, submitted_at, checked_at):
-    """Verify a public text publication from a separate, anonymous detail response."""
-    if (anonymous is not True or not isinstance(detail, dict) or type(detail.get("code")) is not int
+    """Verify a public text publication from a separately checked detail response."""
+    verified_session = (isinstance(detail, dict) and detail.get("transport_authentication") == "verified_bot"
+                        and detail.get("visibility") == "public")
+    anonymous_read = (anonymous is True and isinstance(detail, dict)
+                      and detail.get("transport_authentication", "anonymous") == "anonymous")
+    if (not (anonymous_read or verified_session) or type(detail.get("code")) is not int
             or detail["code"] != 0 or not isinstance(body, str) or not body
             or any(not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]{0,31}", value)
                    for value in (dynamic_id, account))
@@ -119,6 +123,8 @@ def verified_text_dynamic(detail, *, dynamic_id, account, body, anonymous, submi
         raise ValueError("Dynamic outcome requires matching public read-back")
     evidence = {"dynamic": dynamic_id, "account": account, "checked_at": checked_at,
                 "published_at": published_at, "body_sha256": hashlib.sha256(body.encode()).hexdigest()}
+    if verified_session:
+        evidence["transport_authentication"] = "verified_bot"
     source = detail.get("readback_source")
     if source in ("public_page_plain_text", "public_page_canonical_links"):
         evidence["readback_source"] = source

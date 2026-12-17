@@ -11,20 +11,6 @@ from fat_fish.integrations.bilibili_read import resolve
 
 _SHORT = re.compile(r"/[A-Za-z0-9]{2,32}/?")
 _BV = re.compile(r"BV[0-9A-Za-z]{10}")
-_FOLLOWUP = re.compile(
-    r"(?:(?:请|求|帮我|再|继续)\s*)*"
-    r"(?:(?:说说|讲讲|解释(?:一下)?|分析(?:一下)?|解析(?:一下)?|拆解(?:一下)?|解读(?:一下)?)\s*)?"
-    r"(?:(?:这个|这条|这段|刚才的|刚看过的)(?:视频|片段)?\s*(?:的)?)?"
-    r"(?:笑点(?:解析|在哪(?:儿|里)?|是什么)?|梗(?:解析|是什么|在哪(?:儿|里)?)?|"
-    r"看点(?:是什么|在哪(?:儿|里)?)?|为什么(?:好笑|搞笑)|哪里好笑)(?:啊|呢|吗|呀)?",
-)
-
-
-def is_card_followup(question, focus=()):
-    from fat_fish.integrations.bili_chat_video import video_evidence_followup
-
-    return ((len(question) <= 48 and _FOLLOWUP.fullmatch(question) is not None)
-            or video_evidence_followup(question, focus))
 
 
 @dataclass(frozen=True)
@@ -34,6 +20,7 @@ class CardRead:
     expires: float
     source_allowed: Callable[[], bool] | None = None
     retry_scope: tuple | None = None
+    comments: tuple = ()
 
 
 class RecentCardReads:
@@ -54,10 +41,10 @@ class RecentCardReads:
     def current(self, read):
         return self.clock() < read.expires and (read.source_allowed is None or read.source_allowed())
 
-    def remember(self, scope, turn, url, inputs, previous=None, *, source_allowed=None, retry_scope=None):
+    def remember(self, scope, turn, url, inputs, previous=None, *, source_allowed=None, retry_scope=None, comments=()):
         reference = resolve(url)
         if (self.entries.get(scope, (None,))[0] is not turn or reference is None
-                or reference.kind != "video" or not inputs):
+                or reference.kind != ("dynamic" if comments else "video") or not inputs):
             return
         if previous:
             if reference.url != previous.url or not self.current(previous):
@@ -72,18 +59,22 @@ class RecentCardReads:
                 read = previous
         else:
             lifetime = 900 if retry_scope is not None else 120
-            read = CardRead(reference.url, tuple(inputs), self.clock() + lifetime, source_allowed, retry_scope)
+            read = CardRead(reference.url, tuple(inputs), self.clock() + lifetime, source_allowed, retry_scope, comments)
         self.entries[scope] = (turn, read)
 
 
 def _public_url(value):
     if not isinstance(value, str) or len(value) > 2048:
         return None
+    from fat_fish.integrations.bili_shortlink import canonical_shortlink
+
+    if short := canonical_shortlink(value):
+        return short
     try:
         url = urlsplit(value)
         if url.scheme not in {"http", "https"} or url.username or url.password or url.port:
             return None
-        if url.hostname == "b23.tv" and _SHORT.fullmatch(url.path):
+        if url.scheme == "http" and url.hostname == "b23.tv" and _SHORT.fullmatch(url.path):
             return "https://b23.tv" + url.path.rstrip("/")
     except ValueError:
         return None

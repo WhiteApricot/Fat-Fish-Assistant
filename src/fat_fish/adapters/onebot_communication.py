@@ -379,6 +379,16 @@ class OneBotCommunication(AstrBotCommunication):
                 present = {getattr(part, "url", None) or getattr(part, "file", None) for part in parts}
                 parts.extend(Image(file=ref, url=ref) for ref in dict.fromkeys(images) if ref not in present)
 
+    async def verify_private_file_quote(self, event, message):
+        room = message.conversation
+        if (room.kind is not ChatKind.PRIVATE or room.provider != self.address or room.bot != self.bot
+                or message.sender.subject != room.peer or not signed_id(message.reply_to)
+                or room.peer != str(event.get_sender_id()) or self.bot != str(event.get_self_id())):
+            return False
+        event.set_extra("_ffa_verified_bot_file_id", None)
+        await self.quote_context(event, message, lambda sender: sender == self.bot, direct_only=True)
+        return event.get_extra("_ffa_verified_bot_file_id") == message.reply_to
+
     async def verify_private_bot_quote(self, event, message):
         if message.conversation.kind is not ChatKind.PRIVATE:
             return None

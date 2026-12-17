@@ -11,8 +11,9 @@ import unicodedata
 from fat_fish.integrations.bilibili_read import (
     BiliTrafficPaused, MAX_PUBLIC_SUBTITLE_TOTAL_SECONDS, _check_bili_cooldown, _finish_blocking_read,
     _run_read_process, read_public_video, resolve,
-    whale_public_tool_environment, whale_tool_environment,
+    whale_tool_environment,
 )
+from fat_fish.external_platform.bili_read_access import VerificationError, discovery_environment, read_access
 from fat_fish.external_platform.tool_scratch import tool_scratch
 from fat_fish.memory.experience import contains_secret
 
@@ -31,6 +32,53 @@ _SEARCH_FAILURES = {
 }
 
 
+async def login_status(authorize):
+    """Return only a fixed status. The profile and platform response stay inside BiliWhale."""
+    unknown = "这次无法核实肥鱼助手的 B 站登录状态。"
+    limited = "B 站读取暂时受限，未能核实登录状态。"
+
+    def settings():
+        return tuple(os.getenv(k, "") for k in ("FFA_BILI_WHALE_CLI", "FFA_BILI_WHALE_PROFILE_DIR",
+                                                "FFA_BILI_BOT_UID", "FFA_BILI_RUNTIME_DISABLED"))
+
+    def check():
+        if not authorize():
+            raise PermissionError
+        before = settings()
+        executable, home, account, disabled = before
+        cli, profile = Path(executable), Path(home)
+        if disabled == "1":
+            return "Bilibili 未启动，未核实登录状态。"
+        if (not re.fullmatch(r"[1-9][0-9]{0,23}", account) or not profile.is_absolute()
+                or not cli.is_absolute() or cli.name != "bili.mjs" or not cli.is_file()):
+            return "肥鱼助手的 B 站账号或读取工具尚未配置完整，无法核实登录状态。"
+        if not (profile / ".bili-ai" / "credentials.json").is_file():
+            return "肥鱼助手当前没有可用的 B 站登录凭据。"
+        try:
+            run = _run_read_process(["node", str(Path(__file__).with_suffix(".mjs")), str(cli.parent),
+                                     account, "login-status"], cwd=cli.parent,
+                                    env=whale_tool_environment(profile), timeout=10)
+        except BiliTrafficPaused:
+            return limited
+        except subprocess.TimeoutExpired:
+            return "B 站登录核验超时，暂时无法确认登录状态。"
+        except (OSError, ValueError):
+            return unknown
+        if not authorize():
+            raise PermissionError
+        if before != settings() or run.returncode:
+            return unknown
+        return {
+            b"verified": "已实时核实，肥鱼助手的 B 站账号已登录，且与配置的账号一致。",
+            b"bot_auth": "肥鱼助手的 B 站登录凭据不可用或登录已失效。",
+            b"bot_mismatch": "当前登录的 B 站账号与肥鱼助手配置的账号不一致。",
+            b"rate_limited": limited,
+            b"action_required": "B 站要求重新登录或验证账号，暂时无法核实登录状态。",
+        }.get(run.stdout, unknown)
+
+    return await _finish_blocking_read(check)
+
+
 def search_failure_message(error):
     default = "暂时没有可展示的 B 站搜索结果。"
     return _SEARCH_FAILURES.get(error, default) if isinstance(error, str) else default
@@ -38,14 +86,6 @@ def search_failure_message(error):
 
 def _search_unavailable(error="tool_unavailable"):
     return {"status": "unavailable", "error": error, "reason": _SEARCH_FAILURES[error]}
-_SEARCH_REQUEST = re.compile(
-    r"^(?:请|麻烦)?\s*(?:帮我|替我|给我)?\s*(?:在|去)?\s*(?:B\s*站|哔哩哔哩)"
-    r"\s*(?:搜索|搜一搜|搜一下|搜)\s*[:：]?\s*(.+)$", re.I)
-
-
-def natural_search_query(text):
-    match = _SEARCH_REQUEST.fullmatch(text.strip())
-    return match[1].strip() if match else None
 
 
 def format_search_result(result):
@@ -171,6 +211,12 @@ async def discover_videos(query, seen):
         return project_candidates(json.loads(result.stdout), 1)
 
     try:
+        if await _finish_blocking_read(read_access) == "anonymous":
+            # The personal feed requires authentication. Use only public search candidates.
+            result = await search_videos(query)
+            if result.get("items"):
+                result["items"] = [item for item in result["items"] if resolve(item["url"]).native_id not in seen]
+            return result
         result = await _finish_blocking_read(discover)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         result = None
@@ -205,16 +251,14 @@ async def search_videos(query, page=1):
 
     def search():
         cli = Path(os.getenv("FFA_BILI_WHALE_CLI") or "")
-        profile = Path(os.getenv("FFA_BILI_WHALE_PROFILE_DIR") or "")
-        account = os.getenv("FFA_BILI_BOT_UID", "")
-        if (cli.name != "bili.mjs" or not cli.is_absolute() or not cli.is_file()
-                or not profile.is_absolute() or not re.fullmatch(r"[1-9][0-9]{0,23}", account)):
+        if cli.name != "bili.mjs" or not cli.is_absolute() or not cli.is_file():
             return None
-        if not (profile / ".bili-ai" / "credentials.json").is_file():
-            return _search_unavailable("bot_auth")
         bridge = Path(__file__).with_name("bili_search.mjs")
-        run = _run_read_process(["node", str(bridge), str(cli.parent), account, str(page), query],
-                                cwd=cli.parent, env=whale_tool_environment(profile), timeout=SEARCH_TIMEOUT_SECONDS)
+        with tool_scratch("ffa-bili-search-") as folder:
+            env = discovery_environment(folder)
+            account = env.get("FFA_DISCOVERY_READER_UID", "anonymous")
+            run = _run_read_process(["node", str(bridge), str(cli.parent), account, str(page), query],
+                                    cwd=folder, env=env, timeout=SEARCH_TIMEOUT_SECONDS)
         if run.returncode or not 0 < len(run.stdout) < 65536:
             return None
         document = json.loads(run.stdout)
@@ -228,6 +272,10 @@ async def search_videos(query, page=1):
 
     try:
         result = await _finish_blocking_read(search)
+    except VerificationError as exc:
+        return _search_unavailable(exc.code)
+    except BiliTrafficPaused:
+        return _search_unavailable("rate_limited")
     except subprocess.TimeoutExpired:
         return _search_unavailable("tool_timeout")
     except (OSError, ValueError):
@@ -242,7 +290,7 @@ def _read_related(reference):
     bridge = Path(__file__).with_name("bili_related_videos.mjs")
     with tool_scratch("ffa-bili-related-") as folder:
         result = _run_read_process(["node", str(bridge), str(cli.parent), reference.native_id],
-                                   cwd=folder, env=whale_public_tool_environment(folder))
+                                   cwd=folder, env=discovery_environment(folder))
     if result.returncode or not 0 < len(result.stdout) <= 65_536:
         raise OSError("Related video candidates unavailable")
     document = json.loads(result.stdout)

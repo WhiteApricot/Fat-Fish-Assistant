@@ -105,6 +105,8 @@ def main():
             if any((instance / 'private' / name).exists() for name in ('RUNNING', 'DIRTY')):
                 raise ValueError('Resolve dirty or stale lifecycle marker before launch')
             require_platform_gateway_release(release)
+            from fat_fish_management.instance import verify_plugins
+            verify_plugins(instance, release)
         startup_environment(instance, os.environ)
         run_instance(instance, release)
 

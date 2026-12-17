@@ -2,26 +2,39 @@
 
 import asyncio
 import logging
-import random
-import time
 
+from fat_fish.commands.progress import compose, discard_voice, prepare_voice, voice_now, waiting_messages
 from fat_fish.gateway.reply_schedule import WEB_PROGRESS_TYPE
 from fat_fish.integrations.deepseek_tool_output import clean_reply
 from fat_fish.memory.experience import contains_secret
 
 _log = logging.getLogger(__name__)
-PROGRESS_JITTER = 0.5
 PROGRESS_SECONDS = 6
-def start_web_progress(event, proposed):
-    managed = event.get_extra('_ffa_platform_admission') is not None
-    if not managed or event.get_extra('_ffa_web_progress_task'):
+
+
+def start_web_progress(event, proposed=None):
+    """One timer across intent detection, prefetch and model-driven reads."""
+    if (event.get_extra('_ffa_platform_admission') is None
+            or not event.get_extra('_ffa_platform_authorize')
+            or event.get_extra('_ffa_web_progress_closed')
+            or event.get_extra('_ffa_web_progress_task')):
         return
-    text = _progress_text(proposed)
-    if not text:
-        return
-    latest = event.get_extra('_ffa_latest_arrival', time.monotonic())
-    deadline = max(time.monotonic(), latest + PROGRESS_SECONDS) + random.uniform(0, PROGRESS_JITTER)
-    task = asyncio.create_task(_send_web_progress(event, deadline, text))
+    loop = asyncio.get_running_loop()
+    arrived = event.get_extra('_ffa_latest_arrival', loop.time())
+    deadline = arrived + PROGRESS_SECONDS
+    context = event.get_extra("_ffa_wait_context")
+    voice = None
+    if context is not None:
+        async def compose_web():
+            if (event.is_stopped() or event.get_extra("_ffa_reply_superseded")
+                    or not await asyncio.to_thread(event.get_extra("_ffa_platform_authorize"))):
+                return None
+            return await compose(context, event.unified_msg_origin, event.get_platform_name(),
+                                 event.get_extra("_ffa_persona_notes", ""), "web")
+
+        voice = prepare_voice(compose_web, remaining=deadline - loop.time())
+    task = loop.create_task(_send_web_progress(event, deadline, _progress_text(proposed), voice))
+    task.add_done_callback(lambda _: discard_voice(voice))
     event.set_extra('_ffa_web_progress_task', task)
 
 
@@ -32,18 +45,31 @@ def _progress_text(text):
     return text if len(text) <= 80 and '://' not in text and not contains_secret(text) else ''
 
 
-async def _send_web_progress(event, deadline, text):
+async def _send_web_progress(event, deadline, text, voice=None):
     try:
+        await asyncio.sleep(max(0, deadline - asyncio.get_running_loop().time()))
+        allowed = event.get_extra('_ffa_platform_authorize')
+        web = event.get_extra('_ffa_webresearch')
+        if (not allowed or not await asyncio.to_thread(allowed)
+                or web is not None and not await asyncio.to_thread(web)
+                or event.is_stopped() or event.get_extra('_ffa_web_progress_closed')
+                or event.get_extra('_ffa_reply_superseded') or event.get_extra('_ffa_file_progress')
+                or event.get_extra('_ffa_mutating_tool_started')):
+            return
         from astrbot.api.event import MessageChain
 
-        await asyncio.sleep(max(0, deadline - time.monotonic()))
-        allowed = event.get_extra('_ffa_platform_authorize')
-        if (event.is_stopped() or event.get_extra('_ffa_web_progress_closed', False)
-                or event.get_extra('_ffa_platform_admission') is not None and (not allowed or not allowed())
-                or event.get_extra('_ffa_reply_superseded', False)):
-            return
+        persona = voice_now(voice, event.get_extra("_ffa_persona_notes", ""), "web", text)
+        developer = not event.get_extra('_ffa_daily_natural', False)
         event.set_extra('_ffa_web_progress_sending', True)
-        await event.send(MessageChain(type=WEB_PROGRESS_TYPE).message(text))
+        for index, line in enumerate(waiting_messages(developer, "联网查询仍在进行，完成后会发送结果。", persona)):
+            if index and (event.is_stopped() or event.get_extra('_ffa_reply_superseded')
+                          or not await asyncio.to_thread(allowed)
+                          or web is not None and not await asyncio.to_thread(web)):
+                break
+            try:
+                await event.send(MessageChain(type=WEB_PROGRESS_TYPE).message(line))
+            except Exception as exc:
+                _log.info('Web progress send unavailable: %s', type(exc).__name__)
     except Exception as exc:
         _log.info('Web progress unavailable: %s', type(exc).__name__)
     finally:
@@ -52,7 +78,7 @@ async def _send_web_progress(event, deadline, text):
 
 async def finish_web_progress(event):
     task = event.get_extra('_ffa_web_progress_task')
-    if task is None:
+    if task is None or task is asyncio.current_task():
         return
     event.set_extra('_ffa_web_progress_closed', True)
     if not task.done():

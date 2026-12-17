@@ -71,6 +71,10 @@ class WorkFileCommandTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_natural_structured_get_retains_selector_without_shell_escaping(self):
         message = self.message("请发送登记目录里的那份文档")
+        self.event.unified_msg_origin = "fixture"
+        provider = SimpleNamespace(text_chat=AsyncMock(return_value=SimpleNamespace(
+            completion_text=json.dumps({"action": "get"}))))
+        self.gateway.context = SimpleNamespace(get_using_provider_async=AsyncMock(return_value=provider))
         for path in (r"研究\验收  文档.txt", r'"研究\验收  文档.txt"'):
             with self.subTest(path=path):
                 command = self.gateway.commands.proposal("work", ["get", "reports", path])

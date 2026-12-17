@@ -66,6 +66,27 @@ class ProjectSearchTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await lookup(runtime, context, 1000))["artifact"], b"lesson nine")
             context.request.assert_not_awaited()
 
+    async def test_module_filename_hint_preserves_type_and_number_boundaries(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            state, project = base / "state", base / "Course"
+            state.mkdir()
+            project.mkdir()
+            (project / "module_009_iterator.js").write_bytes(b"module nine")
+            (project / "module90.js").write_bytes(b"module ninety")
+            (project / "module9.md").write_bytes(b"notes only")
+            (project / "第九单元.md").write_bytes(b"readme only")
+            runtime = SimpleNamespace(
+                config={"project_search": {"projects": {"course": str(project)}, "semantic_search": True}},
+                state=state, _thread=asyncio.to_thread,
+                artifacts=SimpleNamespace(publish_stream=lambda stream, *_: stream.read()),
+            )
+            context = SimpleNamespace(live=lambda: True, request=AsyncMock(), params={
+                "operation": "get", "project": "course", "query": "第九单元", "filename_hint": "module9.js",
+            })
+            self.assertEqual((await lookup(runtime, context, 1000))["artifact"], b"module nine")
+            context.request.assert_not_awaited()
+
     async def test_single_new_script_supports_direct_approval(self):
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)

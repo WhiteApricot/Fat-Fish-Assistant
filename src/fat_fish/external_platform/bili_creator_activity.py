@@ -8,10 +8,11 @@ import re
 import subprocess
 from urllib.parse import urlsplit
 
+from fat_fish.external_platform.bili_read_access import discovery_environment
 from fat_fish.external_platform.tool_scratch import tool_scratch
 from fat_fish.memory.experience import contains_secret
 from fat_fish.integrations.bilibili_read import (
-    BiliTrafficPaused, _finish_blocking_read, _run_read_process, resolve, whale_public_tool_environment,
+    BiliTrafficPaused, _finish_blocking_read, _run_read_process, resolve,
 )
 
 
@@ -65,7 +66,7 @@ def _read(creator, offset=None):
         command = ["node", str(bridge), str(cli.parent), creator]
         if offset is not None:
             command.append(offset)
-        result = _run_read_process(command, cwd=directory, env=whale_public_tool_environment(directory))
+        result = _run_read_process(command, cwd=directory, env=discovery_environment(directory))
     if result.returncode or not 0 < len(result.stdout) <= 4096:
         raise OSError("Creator activity unavailable")
     value = json.loads(result.stdout)

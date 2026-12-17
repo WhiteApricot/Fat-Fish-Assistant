@@ -23,6 +23,7 @@ _SECTIONS = {
     "platform-access": {"add": (3, 3), "remove": (3, 3)},
     "chat": {"work-start": (0, 0), "work-stop": (0, 0), "work-restart": (0, 0), "effects-on": (0, 1), "effects-off": (0, 1),
              "web-on": (0, 0), "web-off": (0, 0), "commands-on": (0, 0), "commands-off": (0, 0),
+             "owner-commands-on": (0, 0),
              "persona": (1, 1), "persona-reset": (0, 0)},
     "schedule": {"status": (0, 0), "off": (0, 0), "on": (4, 6)},
     "daily-recommendation": {"status": (0, 0), "off": (0, 0), "on": (8, 8)},
@@ -88,6 +89,8 @@ class SettingsRequest:
                 if values and effects.switch_name(values[0]) not in effects.EFFECT_SWITCHES:
                     raise ValueError("Unknown effect")
                 command = ("work", "effects", *values, action.split("-")[1])
+            elif action == "owner-commands-on":
+                command = ("naturalcommand", "on")
             elif action.startswith(("web-", "commands-")):
                 feature, enabled = action.split("-")
                 command = ("webresearch" if feature == "web" else "naturalcommand", "global", enabled)
