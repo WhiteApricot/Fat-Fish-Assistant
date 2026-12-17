@@ -120,8 +120,10 @@ def review_summary(instance):
         if (not isinstance(row["checks"], list) or type(row["aliases"]) is not int
                 or not all(isinstance(k, str) and k.isidentifier() for k in row["checks"])):
             return None
-        release = Path(json.loads((instance / "instance.json").read_bytes())["release"])
-        if row["release"] != hashlib.sha256((release / "payload-manifest.json").read_bytes()).hexdigest():
+        # The last notification survives uninstall. Only a live request is actionable.
+        from fat_fish_management.plugin_review import _request
+        proposal = _request(instance, row["plugin"], row["sha256"])["proposal"]
+        if row["release"] != proposal["release"]:
             return None
         if approval_path(instance, {"name": row["plugin"], "sha256": row["sha256"]}).exists():
             return None

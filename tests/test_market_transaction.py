@@ -398,6 +398,14 @@ def render(uid):
             self.assertNotIn(path, error.public_message)
             self.assertNotIn("untrusted_expression", error.public_message)
 
+    async def test_uninstalled_review_does_not_prompt_again(self):
+        self.code.write_text("asyncio.create_task(job())")
+        with self.assertRaisesRegex(ValueError, "plugin-approve"):
+            await self.install()
+        self.assertIsNotNone(market.plugin_overlay.review_summary(self.root))
+        market.plugin_overlay.forget(self.root, "demo")
+        self.assertIsNone(market.plugin_overlay.review_summary(self.root))
+
     async def test_review_and_revocation(self):
         self.code.write_text("asyncio.create_task(job())")
         row = market.inspect_offline(self.root, self.package)
