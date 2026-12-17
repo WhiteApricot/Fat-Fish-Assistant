@@ -1,6 +1,8 @@
 """Bound a Windows SDK model exchange to the trusted DeepSeek endpoint."""
 
 import asyncio
+from contextvars import ContextVar
+import logging
 import base64
 import json
 import re
@@ -15,6 +17,63 @@ MODELS = {"deepseek-flash", "deepseek-v4-flash"}
 MAX_REQUEST = 128 * 1024
 MAX_RESPONSE = 512 * 1024
 MAX_CALLS = 4
+
+# The SDK opens its broker in the current turn context. Never share a meter
+# between tasks or accept limits from the plugin, prompt or provider.
+market_turn = ContextVar("market_turn", default=None)
+
+
+market_usage = ContextVar("market_usage", default=None)
+
+
+class MarketLimit(RuntimeError):
+    pass
+
+
+class MarketTurn:
+    def __init__(self, purpose):
+        self.purpose = purpose
+        self.limit, self.output = {
+            "feedback": (18000, 768),
+            "source-feedback": (64000, 4096),
+            "adapter-draft": (64000, 4096),
+        }.get(purpose, (8000, 768))
+        self.sent = False
+        self.error = None
+
+    def check(self, size):
+        # Conservative reservation for UTF-8 text, envelopes and output.
+        if self.sent or size + 256 + self.output > self.limit:
+            self.error = "已达本次插件分析预算，已停止请求。请缩小排查范围后再试。"
+            raise MarketLimit(self.error)
+
+    def prepare(self, payload):
+        self.check(len(payload))
+        body = json.loads(payload)
+        body["max_tokens"] = self.output
+        self.sent = True
+        return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
+
+    def record(self, content):
+        usage = {}
+        for line in content.splitlines():
+            if not line.startswith(b"data:"):
+                continue
+            try:
+                event = json.loads(line[5:])
+                for data in (event.get("message", {}).get("usage"), event.get("usage")):
+                    if isinstance(data, dict):
+                        for key in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
+                            value = data.get(key)
+                            if type(value) is int and value >= 0:
+                                usage[key] = max(value, usage.get(key, 0))
+            except (AttributeError, ValueError, RecursionError):
+                continue
+        collected = market_usage.get()
+        if collected is not None:
+            collected.append(usage)
+        logging.getLogger(__name__).info("Market DSH %s usage=%s", self.purpose, usage or "unavailable")
+
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -79,6 +138,7 @@ class ModelBroker:
         self.authorize = authorize
         self.send = send
         self.calls = 0
+        self.market = market_turn.get()
 
     async def __call__(self, frame):
         params = frame.get("params")
@@ -93,6 +153,8 @@ class ModelBroker:
         if (self.calls >= MAX_CALLS or frame["id"] != f"ffa-model:{self.calls + 1}"
                 or not self.key or self.authorize is None or not await self.authorize()):
             raise PermissionError("Model relay is not authorized")
+        if self.market is not None:
+            payload = self.market.prepare(payload)
         self.calls += 1
         try:
             status, result = await asyncio.to_thread(self.send, payload, self.key)
@@ -102,4 +164,6 @@ class ModelBroker:
             raise PermissionError("Model relay authorization changed")
         if not isinstance(result, bytes) or len(result) > MAX_RESPONSE or status not in {200, *range(400, 600)}:
             status, result = 502, b"{}"
+        if self.market is not None and status == 200:
+            self.market.record(result)
         return {"status": status, "body": base64.b64encode(result).decode("ascii")}

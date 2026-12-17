@@ -324,7 +324,7 @@ for (const [index, folder] of reviewSources.entries()) {
     assert.match(copy(),/批准后只生成草稿/);
     await draw().button("拒绝本次申请").onClick();
     assert.equal(calls.at(-2).action,"plugin-draft-deny");
-    await draw().button("允许发送列出的源码并生成草稿").onClick();
+    await draw().button("继续生成旧版申请的草稿").onClick();
     assert.equal(calls.at(-2).action,"plugin-draft-allow");
     row={...priorRow,review_level:"notice",adaptations:["hello → hello1"]};
     await refresh();
@@ -429,11 +429,11 @@ for (const [index, folder] of reviewSources.entries()) {
       await refresh();
       assert.match(copy(),/分析结果.*说明影响.*测试结果/);
       assert.ok(!copy().includes(id));
-      assert.equal(!!draw().button("同意发送源码并分析"),status==="source");
+      assert.equal(!!draw().button("重试排查"),status==="source");
       assert.equal(!!draw().button("批准并启用此方案"),status==="proposal");
       if (status==="source") {
         assert.match(copy(),/main\.py/);
-        await draw().button("同意发送源码并分析").onClick();
+        await draw().button("重试排查").onClick();
         assert.equal(calls.at(-2).action,"plugin-feedback-source");
       }
       if (status==="proposal") {

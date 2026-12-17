@@ -43,16 +43,27 @@ def _load(instance, row):
     ticket = data.pop("id")
     if (ticket != model.digest(data) or data["plugin"] != row["name"]
             or data["sha256"] != row["sha256"]
-            or ("routing" in data and "files" in row and data["routing"] != _routing(row))):
+            or ("routing" in data and any(key in row for key in ("files", "host", "aliases"))
+                and data["routing"] != _routing(row))):
         return None
     return dict(data, id=ticket)
+
+
+def _usage_summary(data):
+    result = {k: data[k] for k in ("id", "status", "summary", "impact", "tests", "files")}
+    usage = data.get("usage", [])
+    if usage and all("input_tokens" in u and "output_tokens" in u for u in usage):
+        total = sum(u["input_tokens"] + u["output_tokens"] + u.get("cache_read_input_tokens", 0)
+                    + u.get("cache_creation_input_tokens", 0) for u in usage)
+        result["summary"] += f"（模型回报 {len(usage)} 次请求，共 {total:,} Token）"
+    return result
 
 
 def state(instance, row):
     try:
         data = _load(instance, row)
         if data:
-            return {k: data[k] for k in ("id", "status", "summary", "impact", "tests", "files")}
+            return _usage_summary(data)
     except (ValueError, KeyError, TypeError, RecursionError, OSError):
         pass
     return None
@@ -70,8 +81,9 @@ def active_adapter(instance, row):
     return None
 
 
-def _save(instance, row, data, previous):
-    with exclusive(instance, ".plugin-lock"):
+def _save(instance, row, data, previous, *, locked=False):
+    from contextlib import nullcontext
+    with (nullcontext() if locked else exclusive(instance, ".plugin-lock")):
         if _resolve(instance, row["name"], row["sha256"]) != row or state(instance, row) != previous:
             raise ValueError("审核期间安装状态或方案已改变")
         _check(instance, row)
@@ -96,7 +108,71 @@ def _result(result, allowed):
     return dict(status=result["status"], summary=summary, impact="", files=[], tests=[])
 
 
+def propose_source(instance, row, problem, *, directory=None, files=None, locked=False):
+    """Prepare a version-bound audit; only run it after successful installation."""
+    row = _resolve(instance, row["name"], row["sha256"])
+    previous = state(instance, row)
+    if previous and previous.get("status") in {"active", "source", "proposal"}:
+        return None
+    problem = _text(problem, 800)
+    _check(instance, row)
+    try:
+        if directory is not None:
+            sources, hooks = model.source_bundle_from(directory, row, files, problem)
+        else:
+            sources, hooks = model.source_bundle(instance, row, problem)
+        if not hooks:
+            return None
+        data = dict(status="source",
+                    summary="指令改名后，插件的帮助或回复文字仍可能显示旧指令。将自动核对相关源码片段，只检查提示文字。",
+                    impact="", tests=[],
+                    files=[key + "（入口文件或相关函数节选）" for key in sources],
+                    problem=problem, source_hash=model.digest(sources))
+    except (SyntaxError, OSError, ValueError, RecursionError):
+        return None
+    _save(instance, row, data, previous, locked=locked)
+    return data
+
+
+async def analyze_source(instance, row, data, previous):
+    """Audit verified excerpts. Generated changes to handler behavior always need approval."""
+    try:
+        result = await _audit(instance, row, data, previous)
+    except (OSError, TimeoutError, RuntimeError, ValueError, SyntaxError, RecursionError):
+        # No repeated automatic calls on refresh. Keep a manual retry path.
+        result = dict(data, summary="自动排查未完成，暂未更改插件。可稍后重试或缩小问题范围。")
+    from fat_fish.external_platform.dsh_model_broker import market_usage
+    result["usage"] = list(market_usage.get() or [])
+    result["report_key"] = data.get("report_key")
+    _save(instance, row, result, previous)
+    return result
+
+
+async def after_install(instance, name, digest):
+    row = _resolve(instance, name, digest)
+    if row.get("staged"):
+        return
+    data = _load(instance, row)
+    if data and data["status"] == "source" and not data.get("attempted"):
+        from fat_fish.external_platform.dsh_model_broker import market_usage
+        token = market_usage.set([])
+        try:
+            await analyze_source(instance, row, dict(data, attempted=True), state(instance, row))
+        finally:
+            market_usage.reset(token)
+
+
 def submit(instance, name, digest, problem):
+    from fat_fish.external_platform.dsh_model_broker import market_usage
+    token = market_usage.set([])
+    try:
+        return _submit(instance, name, digest, problem)
+    finally:
+        market_usage.reset(token)
+
+
+def _submit(instance, name, digest, problem):
+    from fat_fish.external_platform.dsh_model_broker import market_usage
     problem = _text(problem, 800)
     records = {name: _resolve(instance, name, digest)} if name else inventory(instance)
     if name:
@@ -113,6 +189,13 @@ def submit(instance, name, digest, problem):
         return inventory(instance) == records
 
     listing = model.catalog(instance, records)
+    report_key = model.digest([model.TRIAGE, model.AUDIT, problem, name, listing,
+                               sorted((k, r["sha256"]) for k, r in records.items())])
+    for key, record in records.items():
+        if (before[key] or {}).get("status") in {"existing", "native", "conflict"}:
+            cached = _load(instance, record)
+            if cached and cached.get("report_key") == report_key:
+                return {"ok": True, "message": "已复用同一版本的分析，未再次调用模型。" + cached["summary"]}
     if len(json.dumps(listing, ensure_ascii=False)) > 11500:
         return {"ok": True, "message": "插件列表过大，请从列表中选择一个可能相关的插件后再排查。"}
     result = asyncio.run(model.ask(instance, "feedback", model.TRIAGE,
@@ -133,16 +216,20 @@ def submit(instance, name, digest, problem):
         if result.get("plugin") not in (None, "", target):
             raise ValueError("无法确定涉及的插件")
     data = _result(result, "source")
+    data.update(report_key=report_key, usage=list(market_usage.get() or []))
     if data["status"] == "source":
         try:
-            sources, hooks = model.source_bundle(instance, row)
-            if not hooks:
+            sources, hooks = model.source_bundle(instance, row, problem)
+            if not sources:
                 raise ValueError("没有适合的入口")
             data.update(problem=problem, files=[key + "（入口文件或相关函数节选）" for key in sources],
                         source_hash=model.digest(sources))
         except (SyntaxError, OSError, ValueError, RecursionError):
             data.update(status="uncertain", summary="无法安全提取可核验的消息入口，未发送源码。请检查插件版本或联系作者。")
-    _save(instance, row, data, before[target])
+    if data["status"] == "source":
+        data = asyncio.run(analyze_source(instance, row, dict(data, attempted=True), before[target]))
+    else:
+        _save(instance, row, data, before[target])
     from fat_fish_management.plugin_labels import enrich_labels
     item = {"plugin": target, "sha256": row["sha256"]}
     enrich_labels(instance, {} if row.get("staged") else records, [item])
@@ -175,7 +262,7 @@ def _trial(result, hooks):
 
 
 async def _audit(instance, row, data, previous):
-    sources, hooks = model.source_bundle(instance, row)
+    sources, hooks = model.source_bundle(instance, row, data.get("problem", ""))
     if model.digest(sources) != data["source_hash"]:
         raise ValueError("源码已改变")
 
@@ -190,14 +277,8 @@ async def _audit(instance, row, data, previous):
             result = await model.ask(instance, "source-feedback", model.AUDIT, payload, current)
             answer = _result(result, "proposal")
             if answer["status"] == "proposal":
-                if (result.get("phase") == "guard" and payload["plugin"]["link_dialog"]
-                        and not row.get("staged")):
-                    from fat_fish_management.plugin_dialog import candidates
-                    if result.get("handler") in candidates(instance, row):
-                        return dict(status="existing", summary="请先在市场插件审核页核对链接智能分流。"
-                                    "同一入口不能重复添加拦截规则。", impact="", tests=[], files=[])
                 adapter = _trial(result, hooks)
-                answer.update(adapter=adapter, impact=_text(result["impact"]), cases=result["tests"],
+                answer.update(problem=data["problem"], adapter=adapter, impact=_text(result["impact"]), cases=result["tests"],
                               source_hash=data["source_hash"], files=data["files"],
                               tests=[f"已用 {len(result['tests'])} 条模拟消息验证变化和不变的情况，尚未在真实聊天中运行。"])
             return answer
@@ -221,10 +302,15 @@ def decide(instance, name, digest, token, action):
         return {"ok": True, "message": "已撤销适配。" if data["status"] == "active" else "已清除本次反馈。"}
     _check(instance, row)
     if action == "source" and data["status"] == "source":
-        data = asyncio.run(_audit(instance, row, data, previous))
-        message = "审核完成，尚未应用任何变更。"
+        from fat_fish.external_platform.dsh_model_broker import market_usage
+        marker = market_usage.set([])
+        try:
+            result = asyncio.run(analyze_source(instance, row, data, previous))
+        finally:
+            market_usage.reset(marker)
+        return {"ok": True, "message": result["summary"]}
     elif action == "apply" and data["status"] == "proposal":
-        sources, hooks = model.source_bundle(instance, row)
+        sources, hooks = model.source_bundle(instance, row, data.get("problem", ""))
         if model.digest(sources) != data["source_hash"]:
             raise ValueError("源码已改变")
         _trial(dict(data["adapter"], tests=data["cases"]), hooks)

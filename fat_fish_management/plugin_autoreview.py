@@ -48,7 +48,22 @@ async def _select_patch(instance, proposal):
         return plan
 
 
-async def review_install(instance, manager, row, package, source, expected):
+def _propose_issue(instance, row, proposal, directory, help_warnings):
+    if not help_warnings or directory is None:
+        return
+    from fat_fish_management import plugin_feedback
+    try:
+        plugin_feedback.propose_source(
+            instance, review._as_row(proposal),
+            "指令改名后，插件的帮助或回复文字可能仍显示旧指令，用户按旧提示操作会失败。"
+            "请只修正这些提示文字，不改变指令名称、权限和实际功能。",
+            directory=directory, files=row.get("files"), locked=True)
+    except (OSError, RuntimeError, TypeError, ValueError, KeyError):
+        log.warning("Proactive market issue unavailable")
+
+
+async def review_install(instance, manager, row, package, source, expected, *,
+                         directory=None, help_warnings=()):
     try:
         overlay.request_review(instance, row)
         return
@@ -60,23 +75,16 @@ async def review_install(instance, manager, row, package, source, expected):
     plan = None
     numbered = review.numbered(proposal)
     local = numbered and proposal["adjustment"] == "command_conflict"
-    if proposal.get("data_bindings"):
-        # Source assistance requires an explicit, version-bound desktop decision.
-        await asyncio.to_thread(cache, instance, package, proposal, source, expected)
-        record = review._request(instance, row["name"], row["sha256"])
-        atomic_json(review._path(instance, row["name"]), {
-            **record, "numbered": numbered,
-            "analysis": "尚未发送源码，也未安装。需要先确认数据保存方案。",
-        })
-        raise pending
     if local:
         plan = {"decision": "adapt", "patches": ["command_alias"],
                 "summary": "原有指令保持不变，新插件的重名指令已加数字后缀。"}
-    elif proposal.get("adjustment") in ("managed_storage", "stale_receipt"):
-        # These fixed, previously validated plans preserve user-visible behavior.
+    elif proposal.get("adjustment") in ("managed_storage", "stale_receipt", "source_data"):
+        # Deterministic local plans preserve user-visible behavior and need no model.
         patch = review.ADJUSTMENTS[proposal["adjustment"]]
-        plan = {"decision": "adapt", "patches": [patch],
-                "summary": "临时图片存入插件数据目录。" if patch == "data_directory" else "保留现有指令名。"}
+        summary = {"data_directory": "临时图片存入插件数据目录。",
+                   "respect_native_name": "保留现有指令名。",
+                   "data_bindings": "插件记录改存到自己的数据目录，用法不变。"}[patch]
+        plan = {"decision": "adapt", "patches": [patch], "summary": summary}
     elif proposal.get("adjustment"):
         try:
             plan = await _select_patch(instance, proposal)
@@ -92,6 +100,9 @@ async def review_install(instance, manager, row, package, source, expected):
     allowed = level == "notice"
     if allowed:
         result = {"summary": "保留插件原有功能。"}
+    elif plan and proposal.get("adjustment") == "managed_service":
+        # Already reviewed once by the selector. Use the verified local notice.
+        result = {"summary": review.SERVICE_NOTICE}
     else:
         try:
             result = await asyncio.wait_for(review.analyze_decision(instance, proposal), timeout=80)
@@ -107,6 +118,7 @@ async def review_install(instance, manager, row, package, source, expected):
         "analysis": f"{label}。{result['summary']}" + (plan["summary"] if plan else ""),
         "suggestion": result.get("suggestion", ""),
     })
+    await asyncio.to_thread(_propose_issue, instance, row, proposal, directory, help_warnings)
     if allowed:
         overlay.approve(instance, row, proposal["sha256"])
         overlay.require_review(instance, row)

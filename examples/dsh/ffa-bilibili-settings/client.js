@@ -493,7 +493,7 @@ window.__ModuleLoader__.load({
         return item.status==="pending"&&item.can_approve&&(!item.review_level||item.review_level==="confirm");
       }
       const feedbackLabels={
-        source:"需要你同意发送源码",proposal:"适配方案待确认",active:"已启用适配",
+        source:"自动排查未完成",proposal:"适配方案待确认",active:"已启用适配",
         native:"插件本来的行为",conflict:"存在严重冲突",existing:"可用已有方案",uncertain:"还需要更多信息"
       };
       function feedbackPanel(item) {
@@ -510,18 +510,18 @@ window.__ModuleLoader__.load({
           impact?h("p",null,display(impact)):null,
           status==="conflict"?h("p",{className:"fb-note"},"建议先不要安装。若已安装，请考虑停用冲突的插件。"):null,
           item.status==="pending"&&(source||ready||enabled)?h("p",{className:"fb-note"},"此插件还在等待安装审核。批准适配不会批准安装，请分别确认。"):null,
-          source?lines("将发送这些源码文件",files,"没有可供审核的文件。"):null,
-          source?h("p",{className:"fb-muted"},"只在已有方案无法解决时，才把问题和这些文件交给 DeepSeek Harness 分析。它可以编写并隔离测试适配方案。启用前还会再问你。"):null,
+          source?lines("排查涉及的文件",files,"没有可供审核的文件。"):null,
+          source?h("p",{className:"fb-muted"},"重试会核对所列文件中的相关代码。改变插件行为的方案需要你确认后才生效。"):null,
           tests.length?lines("验证情况",tests,""):null,
           ready?h("p",null,"仅适用于这次审核的版本。你随时可以撤销。"):null,
           h("div",{className:"fb-actions"},
             source&&files.length?h("button",{type:"button",className:"fb-btn",disabled,
-              onClick:()=>run("plugin-feedback-source",item)},"同意发送源码并分析"):null,
+              onClick:()=>run("plugin-feedback-source",item)},"重试排查"):null,
             ready?h("button",{type:"button",className:"fb-btn fb-primary",disabled,
               onClick:()=>run("plugin-feedback-apply",item)},"批准并启用此方案"):null,
             h("button",{type:"button",className:"fb-btn",disabled,
               onClick:()=>run("plugin-feedback-dismiss",item)},
-              enabled?"撤销此适配":source?"不发送源码":ready?"拒绝此方案":"关闭反馈结果")));
+              enabled?"撤销此适配":source?"取消排查":ready?"拒绝此方案":"关闭反馈结果")));
       }
       function feedbackForm() {
         if (!targets.length) return null;
@@ -542,7 +542,7 @@ window.__ModuleLoader__.load({
               placeholder:"说说你做了什么、期待什么、实际发生了什么。请勿粘贴密钥或私人聊天。",
               onChange:e=>setProblem(e.target.value)})),
             h("p",{className:"fb-muted"},targetKey?"只检查所选插件。":"先从市场插件列表中定位可能的原因。",
-              "将向 DeepSeek Harness 发送你填写的问题和插件公开说明、功能及指令信息。此次不发送源码，也不会改变插件。"),
+              "将向 DeepSeek Harness 发送你填写的问题和插件公开说明、功能及指令信息。已有方案无法解决时，会自动分析相关插件的代码片段。不会修改插件源码。"),
             pending?h("p",null,"请先处理下方已有申请或撤销已启用的适配。"):null,
             h("button",{type:"button",className:"fb-btn fb-primary",
               disabled:disabled||stale||pending||!problem.trim(),
@@ -604,7 +604,7 @@ window.__ModuleLoader__.load({
           add_job:"可以定时执行操作，请核对执行时间。",
           create_task:"可以在后台运行。",
           service_guard:"独立面板可能与电脑上的其他程序争用同一端口。",
-          data_bindings:"插件要在安装目录保存使用记录，可能影响下次启动。",
+          data_bindings:"插件的使用记录由本机保存在独立数据目录。",
           platform_adapter:"新增一个可选的消息平台，安装时不会自动连接。",
           data_directory:"插件原本会把临时图片放在安装目录。",
           respect_native_name:"沿用你在 AstrBot 中设置的指令名。",
@@ -653,7 +653,7 @@ window.__ModuleLoader__.load({
             steps.length&&pending&&!canApprove(item)&&!blocked?details:null,
             lines("代码中出现的位置数，与实际执行次数无关",item.issues,"未发现需要列出的调用。"),
             lines("权限范围",item.permissions,"未列出额外权限。"),
-            h("p",null,"分析会对照肥鱼助手和已安装插件的功能。常规分析和本机图片目录调整不发送源码。需要新方案时会先列出发送范围，只有你批准后才会交给模型处理。")));
+            h("p",null,"分析会对照肥鱼助手和已安装插件的功能。常规分析和本机图片目录调整不发送源码。需要新方案时会自动检查相关源码片段。改变插件行为的适配需要你确认。")));
       }
       const states={pending:"待审核",approved:"已批准，请刷新查看安装结果",installed:"已安装"};
       return h(Card,{title:"市场插件审核",hint:"已有方案带来的用法变化会直接提醒。需要编写新方案时，先由你确认。",
@@ -692,7 +692,7 @@ window.__ModuleLoader__.load({
                 onClick:()=>run("plugin-analyze",item)},"用 DeepSeek Harness 分析"):null,
               can_approve?h("button",{type:"button",className:"fb-btn fb-primary",
                 disabled:!allow||!pairs||(aliases&&!verified[plugin+sha256]),onClick:()=>run(item.draft_only?"plugin-draft-allow":item.source_id?"plugin-adapt":"plugin-approve",item)},
-                item.draft_only?"允许发送列出的源码并生成草稿":item.source_id?"批准适配并安装":"批准此插件包"):null,
+                item.draft_only?"继续生成旧版申请的草稿":item.source_id?"批准适配并安装":"批准此插件包"):null,
               can_revoke?h("button",{type:"button",className:"fb-btn",disabled:!allow,
                 onClick:()=>run(item.draft_only?"plugin-draft-deny":"plugin-revoke",item)},status==="installed"?"撤销并隔离插件":item.source_id?"拒绝本次申请":"撤销批准"):null));
         }));

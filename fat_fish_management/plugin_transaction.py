@@ -309,20 +309,22 @@ async def transaction(manager, *, staged=None, source="", expected=None, remove=
             raise ValueError("插件来源变化，请先卸载原版本并复核授权")
         if candidate:
             from fat_fish_management.plugin_autoreview import review_install
+            from fat_fish_management.plugin_features import alias_help_warnings
             if candidate.get("pending_patterns"):
                 from fat_fish_management import plugin_source_adapter
                 await plugin_source_adapter.prepare(instance, directory, candidate, records.get(name))
             plugin_resume.validate_resume(instance, candidate)
-            await review_install(instance, manager, candidate, Path(staged), source, expected)
+            help_notes = await asyncio.to_thread(alias_help_warnings, directory, candidate)
+            await review_install(instance, manager, candidate, Path(staged), source, expected,
+                                 directory=directory, help_warnings=help_notes)
             if candidate.get("data_bindings"):
                 from fat_fish_management.plugin_data_plan import attach
                 attach(instance, candidate, records.get(name))
             if receipt is not None:
                 from fat_fish_management.plugin_review import installation_notice
-                from fat_fish_management.plugin_features import alias_help_warnings, interactions, profiles, warnings
+                from fat_fish_management.plugin_features import interactions, profiles, warnings
                 installed = await asyncio.to_thread(profiles, instance, records)
                 matches = interactions(name, candidate.get("features"), installed)
-                help_notes = await asyncio.to_thread(alias_help_warnings, directory, candidate)
                 message = installation_notice(candidate, help_notes + warnings(matches))
                 if message:
                     receipt["ffa_notice"] = message
@@ -364,6 +366,14 @@ async def transaction(manager, *, staged=None, source="", expected=None, remove=
             plugin_wheels.deactivate(instance / "data/plugins" / name)
             plugin_overlay.forget(instance, name)
             removal.discard()
+    # A failed optional diagnosis must never roll back a working native install.
+    if candidate and help_notes:
+        from fat_fish_management.plugin_feedback import after_install
+        try:
+            await after_install(instance, name, candidate["sha256"])
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).warning("Post-install review unavailable (%s)", type(exc).__name__)
 
 
 def quarantine(instance, name):

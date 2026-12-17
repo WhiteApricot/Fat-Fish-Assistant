@@ -51,26 +51,21 @@ async def reply(event):
         fb.decide(self.root, "alpha", self.row["sha256"],
                   ticket or fb.state(self.root, self.row)["id"], op)
 
-    def test_global_locates_then_two_consents_and_revoke(self):
+    def test_global_locates_then_auto_audit_and_revoke(self):
         self.responses(SOURCE, PLAN)
         self.submit(True)
-        first = self.worker._complete.await_args.args[1]
+        first = self.worker._complete.await_args_list[0].args[1]
         self.assertIn("beta", first)
         self.assertNotIn("old alpha", first)
         self.assertIsNone(fb.state(self.root, self.rows["beta"]))
-        source = fb.state(self.root, self.row)
-        self.assertEqual(source["status"], "source")
-        with self.assertRaises(ValueError):
-            self.decide("apply")
-        self.assertEqual(self.worker._complete.await_count, 1)
-        self.decide("source")
+        self.assertEqual(self.worker._complete.await_count, 2)
         prompt = self.worker._complete.await_args.args[1]
         self.assertIn("old alpha", prompt)
         self.assertNotIn("beta", prompt)
         self.assertNotIn("code", fb.state(self.root, self.row))
         self.assertIsNone(fb.active_adapter(self.root, self.row))
         with self.assertRaises(ValueError):
-            self.decide("apply", source["id"])
+            self.decide("apply", "stale")
         self.decide("apply")
         self.assertEqual(fb.active_adapter(self.root, self.row)["handler"], "reply")
         self.assertIsNone(fb.active_adapter(self.root, dict(self.row, sha256="2"*64)))
@@ -87,6 +82,14 @@ async def reply(event):
             self.assertEqual(fb.state(self.root, self.row)["status"], status)
             with self.assertRaises(ValueError):
                 self.decide("source")
+            self.decide("dismiss")
+
+    def test_repeated_identical_question_reuses_only_the_advice(self):
+        self.responses(dict(SOURCE, status="native"))
+        self.submit()
+        self.submit()
+        self.worker._complete.assert_awaited_once()
+        self.assertIsNone(fb.active_adapter(self.root, self.row))
 
     def test_unknown_plugin_no_scan_and_wrong_target_rejected(self):
         self.responses(dict(SOURCE, plugin=""), dict(SOURCE, plugin="beta"))
@@ -95,20 +98,18 @@ async def reply(event):
             self.submit()
         self.assertIsNone(fb.state(self.root, self.row))
 
-    def test_source_change_fails_before_upload(self):
-        self.responses(SOURCE)
+    def test_source_change_fails_before_apply(self):
+        self.responses(SOURCE, PLAN)
         self.submit()
         (self.root / "data/plugins/alpha/main.py").write_text("# altered")
         with self.assertRaises(ValueError):
-            self.decide("source")
-        self.assertEqual(self.worker._complete.await_count, 1)
+            self.decide("apply")
+        self.assertEqual(self.worker._complete.await_count, 2)
         self.decide("dismiss")
 
-    def test_reject_unsupported_action_and_retry_only_when_approved(self):
+    def test_reject_unsupported_action_after_single_retry(self):
         self.responses(SOURCE, dict(PLAN, phase="guard"), dict(PLAN, handler="unknown"))
         self.submit()
-        with self.assertRaises(ValueError):
-            self.decide("source")
         self.assertIsNone(fb.active_adapter(self.root, self.row))
         self.assertEqual(fb.state(self.root, self.row)["status"], "source")
         self.assertEqual(self.worker._complete.await_count, 3)
@@ -129,10 +130,25 @@ async def reply(event):
         self.assertEqual(hooks, {"reply": ["command"]})
         self.assertLess(len(json.dumps(sources)), 1024)
 
+    def test_large_plugin_related_lifecycle_code_read_only(self):
+        path = self.root / "data/plugins/alpha"
+        (path / "main.py").write_text("#" * 18000 + """
+@filter.on_llm_request()
+async def observe(event):
+    # observe mode skips this step
+    return False
+@filter.command("alpha")
+async def reply(event):
+    yield event.plain_result("ok")
+""")
+        self.row["files"] = fingerprint(path)
+        sources, hooks = fb.model.source_bundle(self.root, self.row, "observe mode")
+        self.assertIn("async def observe", sources["main.py"])
+        self.assertNotIn("observe", hooks)
+
     def test_activation_revalidates_integrity(self):
         self.responses(SOURCE, PLAN)
         self.submit()
-        self.decide("source")
         file = fb.path_for(self.root, "alpha", self.row["sha256"])
         plan = json.loads(file.read_bytes())
         plan["status"] = "active"
@@ -144,7 +160,6 @@ async def reply(event):
 
         self.responses(SOURCE, PLAN, SOURCE, PLAN)
         self.submit()
-        self.decide("source")
         self.decide("apply")
         (self.root / "instance.json").write_text(json.dumps({"release": str(self.root)}))
         (self.root / "payload-manifest.json").write_text("test")
@@ -157,7 +172,7 @@ async def reply(event):
         proposal = plugin_overlay.draft(self.root, draft)
         plugin_autoreview.cache(self.root, staged, proposal, "", "alpha")
         fb.submit(self.root, "alpha", draft["sha256"], "report")
-        for step in ("source", "apply"):
+        for step in ("apply",):
             fb.decide(self.root, "alpha", draft["sha256"], fb.state(self.root, draft)["id"], step)
         with self.assertRaises(ValueError):
             plugin_overlay.require_review(self.root, draft)
@@ -168,6 +183,5 @@ async def reply(event):
     def test_same_version_other_alias_no_reuse(self):
         self.responses(SOURCE, PLAN)
         self.submit()
-        self.decide("source")
         self.decide("apply")
         self.assertIsNone(fb.active_adapter(self.root, dict(self.row, aliases={"alpha":"alpha1"})))

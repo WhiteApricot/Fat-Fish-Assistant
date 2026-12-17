@@ -43,7 +43,7 @@ def candidates(instance, row):
         calls = {_leaf(n) for n in ast.walk(fn) if isinstance(n, ast.Call)}
         symbols = calls | {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)}
         if "stop_event" not in calls or not any(
-            re.search(r"(?:^|_)(?:urls?|links?|uri|bvid)(?:_|$)", symbol, re.I) for symbol in symbols
+            re.search(r"(?:^|_)(?:urls?|links?|uri)(?:_|$)", symbol, re.I) for symbol in symbols
         ):
             continue
         result.append(fn.name)

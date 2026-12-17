@@ -33,8 +33,6 @@ def forget(instance, name):
     from fat_fish_management.plugin_review import _advice, _path
     _path(instance, name).unlink(missing_ok=True)
     _advice(instance, name).unlink(missing_ok=True)
-    from fat_fish_management.plugin_dialog import path_for
-    path_for(instance, name).unlink(missing_ok=True)
     for feedback in (instance / "private").glob(f"plugin-feedback-{identifier(name)}-*.json"):
         feedback.unlink()
     for path in (instance / "private").glob(f"plugin-review-{identifier(name)}-*.json"):
@@ -76,9 +74,7 @@ class PendingReview(ValueError):
     def __init__(self, row):
         from fat_fish_management.plugin_review import SERVICE_NOTICE
 
-        if row.get("data_bindings"):
-            reason = "插件会把使用记录写入安装目录，重启时可能加载失败。需先授权生成单独的数据保存方案。"
-        elif row.get("adjustment") == "managed_service":
+        if row.get("adjustment") == "managed_service":
             reason = "为了避免关闭电脑上正在运行的程序，" + SERVICE_NOTICE
         elif row.get("aliases"):
             reason = "有指令与现有功能重名，请核对更改后的用法。"
@@ -86,8 +82,7 @@ class PendingReview(ValueError):
             reason = "请查看这个版本的安装说明。"
         self.public_message = (f"肥鱼助手暂停安装：{reason}请在 DeepSeek Harness → 肥鱼助手设置 → 聊天 → "
                                "市场插件审核中确认。批准后自动继续安装。")
-        cli = "" if row.get("data_bindings") else " 也可使用 plugin-inspect 和 plugin-approve。"
-        super().__init__(self.public_message + cli)
+        super().__init__(self.public_message + " 也可使用 plugin-inspect 和 plugin-approve。")
 
 
 def request_review(instance, row):

@@ -325,12 +325,16 @@ if __name__=='__main__':
         if a.command == 'plugin-list':
             print(json.dumps(market.inventory(root)))
         elif a.command == 'plugin-draft':
-            from fat_fish_management.plugin_adapter_draft import request_draft
+            import asyncio
+            from fat_fish_management.plugin_adapter_draft import write_draft
+            from fat_fish_management.plugin_normalize import normalized_package
+            from fat_fish_management.plugin_diagnosis import safe
             if not (a.package and a.sha256 and a.source_file and a.problem):
                 p.error('--package, --sha256, --source-file and --problem are required')
             sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
-            request_draft(root, a.package, a.sha256, a.source_file, a.problem)
-            print(json.dumps({'pending_desktop_review': True, 'activated': False}))
+            with normalized_package(a.package, root / "private") as staged:
+                draft = asyncio.run(write_draft(root, staged, a.sha256, a.source_file, safe(a.problem)))
+            print(json.dumps({'draft_created': bool(draft), 'activated': False}))
         elif a.command == 'plugin-inspect':
             if not a.package:
                 p.error('--package is required')

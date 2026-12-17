@@ -131,13 +131,13 @@ class Signals:
             "profile": request and has(r"profile_manager|profile_store|save_user_profile|update_user_profile|build_user_profile|profile_service"),
             "persona": bool(calls & {"update_persona", "delete_persona", "create_persona", "switch_persona"})
                        or has("auto_apply_persona|apply_persona_update|persona_evolution|update_persona_prompt"),
-            "context": request and has("trim_context|truncate_history|context_limit|compress_history|restore_ltm_records|trim_history|context_compress"),
+            "context": request and has("trim_context|truncate_history|context_limit|compress_history|trim_history|context_compress"),
             "group": messages and has("should_reply|reply_decision|reply_probability|reply_chance|should_respond|interject"),
             "intercept": self.stops,
             "model": self.routing or (request and has("switch_provider|route_model|apply_context_limit_provider")),
             "reminder": has("schedule_reminder|save_reminders|add_reminder|create_reminder"),
             "proactive": has("proactive_chat|proactive_message|proactive_reply|proactive_config|enable_proactive"),
-            "bili": messages and has("bilibili_url|bilibili_link|bili_link|bili_url_in_text|parse_bili|bvid_to|resolve_bili|get_bili_video|extract_bvid"),
+            "bili": messages and has(r"bilibili|bvid|bili_(?:url|link|video)|parse_bili|resolve_bili|extract_bvid"),
             "format": "on_decorating_result" in hooks and has("strip_markdown|split_message|split_reply|split_sentences|remove_markdown"),
             "screen": bool(calls & {"capture_screen", "take_screenshot", "grab_screen"}) or has("remote_screenshot|screen_capture|screenshot_command"),
             "tools": request and has("filter_bot_tools|filter_tools|remove_llm_tools|disable_tools"),
@@ -294,8 +294,6 @@ def interactions(name, features, installed):
 
 def warnings(matches, labels=None):
     notes = []
-    if "intercept" in matches and "bili" in matches:
-        notes.append("提问时如果附上视频链接，可能只收到视频卡片。可在安装后开启智能分流，或关闭插件的自动解析。")
     for key in sorted(matches, key=lambda k: k not in {"external", "memory", "sessions", "delegate", "screen"}):
         peers = matches[key]
         if not peers and key in PEER_ONLY:

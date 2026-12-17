@@ -20,11 +20,16 @@ class NoticeTest(unittest.IsolatedAsyncioTestCase):
                    review=[{"capability": "data_directory"}])
         text = installation_notice(row)
         self.assertIn("/hello1", text)
-        self.assertIn("\n临时图片", text)
+        self.assertNotIn("临时图片", text)
         self.assertNotIn("DeepSeek Harness", text)
+        silent = dict(aliases={}, route_digest="1", route_local=True,
+                      review=[{"capability": "data_directory"}])
+        self.assertEqual(installation_notice(silent), "")
         row.update(data_bindings={"output": "target"}, review=[{"capability": "data_bindings"}])
-        self.assertIn("你批准", installation_notice(row))
-        self.assertNotIn("其他操作", installation_notice(row))
+        text = installation_notice(row)
+        self.assertIn("/hello1", text)
+        self.assertNotIn("你批准", text)
+        self.assertNotIn("其他操作", text)
 
     async def test_update_forwards_install_receipt(self):
         notice = {"ffa_notice": "指令变化"}

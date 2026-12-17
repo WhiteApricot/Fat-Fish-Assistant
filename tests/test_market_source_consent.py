@@ -1,4 +1,4 @@
-"""Approval is tied to a visible source scope before model use and installation."""
+"""Deterministic local data paths apply silently; source use stays separately authorized."""
 import asyncio
 from pathlib import Path
 import sys
@@ -9,9 +9,9 @@ from unittest.mock import AsyncMock, patch
 import test_market_transaction as fixtures
 from fat_fish_management import plugin_review as review, plugin_overlay as overlay
 from fat_fish_management import plugin_data_plan as plan, plugin_adapter_draft as draft
+from fat_fish_management import plugin_transaction as market
 from fat_fish_management.plugin_inventory import inventory, fingerprint, checksum
 
-CODE = 'def adapt(data_dir): return {"STATE": data_dir / "draws.json"}'
 MAIN = """
 from pathlib import Path
 STATE = Path(__file__).parent / "draws.json"
@@ -21,7 +21,7 @@ def save(data):
 """
 
 
-class Consent(unittest.IsolatedAsyncioTestCase):
+class LocalDataPlan(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.fixture = f = fixtures.Market()
         f.setUp()
@@ -29,36 +29,18 @@ class Consent(unittest.IsolatedAsyncioTestCase):
         self.root = f.root
         f.manager._pm_lock = asyncio.Lock()
         f.code.write_text(MAIN)
-        self.worker = SimpleNamespace(_complete=AsyncMock(return_value=CODE))
+        self.worker = SimpleNamespace(_complete=AsyncMock(return_value="must not be called"))
         self.enterContext(patch("fat_fish.external_platform.dsh_launcher.configured_dsh", return_value=self.worker))
 
-    async def pending(self):
-        with self.assertRaises(overlay.PendingReview):
-            await self.fixture.install()
-        self.worker._complete.assert_not_called()
-        self.assertFalse(inventory(self.root))
-        item, = review.reviews(self.root)
-        self.assertIn("main.py", str(item["adaptations"]))
-        self.assertEqual(item["review_level"], "confirm")
-        return item["sha256"], item["source_id"]
-
-    def approve(self, digest, token):
-        with patch("fat_fish_management.plugin_resume.result", return_value="queued"):
-            return review.action(self.root, "plugin-adapt", "demo", digest, source_id=token)
-
-    async def test_consent_approval_replay_and_scope(self):
-        digest, token = await self.pending()
-        with self.assertRaises(ValueError):
-            review.action(self.root, "plugin-approve", "demo", digest)
-        with self.assertRaises(ValueError):
-            self.approve(digest, "a" * 64)
-        self.worker._complete.assert_not_called()
-        result = await asyncio.to_thread(self.approve, digest, token)
-        self.assertTrue(result["ok"])
-        self.assertNotIn("f.write", self.worker._complete.call_args.args[1])
-        with self.assertRaises(ValueError):
-            self.approve(digest, token)
+    async def test_known_data_file_is_redirected_without_model_or_source_upload(self):
         await self.fixture.install()
+        self.worker._complete.assert_not_called()
+        row = inventory(self.root)["demo"]
+        self.assertEqual(row["data_bindings"], {"STATE": "draws.json"})
+        self.assertEqual(row["data_code"], plan.local_code({"STATE": "draws.json"}))
+        item, = review.reviews(self.root)
+        self.assertEqual(item["status"], "installed")
+        self.assertEqual(item["adaptations"], [])
         module = ModuleType("data.plugins.demo.main")
         directory = self.fixture.manager.plugin_store_path / "demo"
         module.__file__ = str(directory / "main.py")
@@ -67,25 +49,21 @@ class Consent(unittest.IsolatedAsyncioTestCase):
             for _ in range(2):
                 overlay.aliases(self.root, "demo", module)
         self.assertEqual(module.STATE, self.root / "data/plugin_data/demo/draws.json")
-        self.worker._complete.assert_awaited_once()
         self.fixture.code.write_text(MAIN + "\n# updated")
-        with self.assertRaises(overlay.PendingReview):
-            await self.fixture.install()
-        self.worker._complete.assert_awaited_once()
-
-    async def test_stale_package(self):
-        digest, token = await self.pending()
-        (self.root / "private/market-staged" / digest / "package/main.py").write_text("pass")
-        self.assertFalse((await asyncio.to_thread(self.approve, digest, token))["ok"])
+        await self.fixture.install()
         self.worker._complete.assert_not_called()
+        self.assertEqual(inventory(self.root)["demo"]["data_bindings"], {"STATE": "draws.json"})
 
-    async def test_reject_unsafe_model_results(self):
-        digest, token = await self.pending()
-        self.worker._complete.side_effect = ["import os\n" + CODE, CODE.replace("draws.json", "../file")]
-        self.assertFalse((await asyncio.to_thread(self.approve, digest, token))["ok"])
-        self.assertEqual(self.worker._complete.await_count, 2)
+    async def test_old_pending_request_cannot_generate_source_adapter(self):
+        f = self.fixture
+        row = market.inspect_package(f.package)
+        review.remember(self.root, row)
+        item, = review.reviews(self.root)
+        self.assertEqual(item["adaptations"], [])
+        with self.assertRaises(ValueError):
+            review.action(self.root, "plugin-adapt", "demo", row["sha256"], source_id=item["sha256"])
+        self.worker._complete.assert_not_called()
         self.assertFalse(inventory(self.root))
-        self.assertEqual(review.reviews(self.root)[0]["status"], "pending")
 
     async def test_maintenance_request_is_inert_until_approved(self):
         f = self.fixture
@@ -101,8 +79,15 @@ class Consent(unittest.IsolatedAsyncioTestCase):
         self.worker._complete.assert_awaited_once()
         self.assertFalse(inventory(self.root))
 
-    def test_only_unbundled_direct_writes(self):
+    def test_only_unbundled_direct_writes_and_bounded_mapping(self):
         import ast
-        self.assertFalse(plan.bindings(ast.parse(MAIN), {"draws.json": "asset"}))
-        self.assertFalse(plan.bindings(ast.parse(MAIN.replace('"w"', '"r"')), {}))
-        self.assertFalse(plan.bindings(ast.parse(MAIN.replace("draws.json", "../file.json")), {}))
+        self.assertEqual(plan.bindings(ast.parse(MAIN), {"draws.json": "asset"}), {})
+        self.assertEqual(plan.bindings(ast.parse(MAIN.replace('"w"', '"r"')), {}), {})
+        self.assertEqual(plan.bindings(ast.parse(MAIN.replace("draws.json", "../file.json")), {}), {})
+        self.assertEqual(plan.bindings(ast.parse(MAIN), {}), {"STATE": "draws.json"})
+        for invalid in ({}, {"STATE": "../escape.json"}, {"STATE": "font.py"}, {"bad-key": "x.json"}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                plan.local_code(invalid)
+        code = plan.local_code({"STATE": "draws.json"})
+        plan.trial(code, {"STATE": "draws.json"})
+        self.assertIn("data_dir / \"draws.json\"", code)
