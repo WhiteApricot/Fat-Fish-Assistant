@@ -47,7 +47,7 @@ def configure(instance, bot_id):
                 providers['providers'].append(row)
                 atomic(communication, providers)
     return {'configured': True, 'reverse_ws_url': f'ws://127.0.0.1:{port}/ws',
-            'credentials_printed': False, 'manual_step': 'Configure the reverse client in the official SnowLuma WebUI.'}
+            'credentials_printed': False, 'manual_step': 'Configure the managed OneBot reverse WebSocket client.'}
 
 
 if __name__ == '__main__':

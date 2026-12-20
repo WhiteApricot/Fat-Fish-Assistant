@@ -1,6 +1,6 @@
 # 快速开始：双击操作
 
-在 Windows 10/11 x64 上准备好源码、DeepSeek API Key 和机器人 QQ 号。**当前 Windows 向导在首次安装时必填机器人 QQ 号**，即使计划先接入飞书也会要求填写。请使用准备交给 SnowLuma 登录的账号。先阅读[依赖与许可](DEPENDENCIES.md)。
+在 Windows 10/11 x64 上准备好源码、DeepSeek API Key 和机器人 QQ 号。**当前 Windows 向导在首次安装时必填机器人 QQ 号**，即使计划先接入飞书也会要求填写。请使用准备交给 LLBot 登录的账号。先阅读[依赖与许可](DEPENDENCIES.md)。
 
 已有实例请直接查看 [Windows 一键启停](../Windows/README.md)。本页的安装、修复和迁移步骤记录旧版流程，暂不维护。
 
@@ -14,7 +14,7 @@
 
 ## 接入平台并开始聊天
 
-1. 按[QQ 接入](SNOWLUMA_WINDOWS.md)登录并设置反向连接，或按[飞书接入](LARK.md)发布应用并登记机器人。两个平台都要用时，先完成一个平台的验证。
+1. 按[QQ 接入](LLBOT.md)登录并设置反向连接，或按[飞书接入](LARK.md)发布应用并登记机器人。两个平台都要用时，先完成一个平台的验证。
 2. 在新实例的机器人私聊发送 `/owner`，按照回复完成验证码验证。已有主人时按[双平台绑定](DUAL_PLATFORM.md)操作。
 3. 发送 `/help` 检查指令回复，再发「你好」检查模型回复。若只有前者成功，检查 AstrBot 的默认模型和凭据。
 4. 按需查看[功能总览](FEATURES.md)、[开通群聊](PERMISSIONS.md)或发送 `/memory status` 检查[长期记忆](MEMORY.md)。
@@ -23,7 +23,7 @@
 
 进入 [Windows 目录](../Windows/)，双击 **Start-Fat-Fish-Assistant.cmd**，成功后窗口自动退出。绑定方法见[一键启停](../Windows/README.md)。未绑定时从当前用户的本地安装登记读取。已有服务直接复用，未安装的可选组件跳过。可选服务失败会单独报告，聊天服务会继续尝试启动。若上次异常退出导致记忆索引需要恢复且所需 Embedding 不可用，聊天服务会暂停启动，直到检索服务恢复。
 
-需要重新扫码时，从 SnowLuma 启动窗口进入官方 WebUI。双击同目录的 **Stop-Fat-Fish-Assistant.cmd** 停止肥鱼助手后，按 SnowLuma 官方方式单独停止通信服务。不要同时在两台主机启动同一个机器人身份。失败窗口会保留。按屏幕显示到安装根 logs 和 instance/logs 查看诊断，不要直接上传私人日志。
+需要重新扫码时，从 LLBot 管理入口进入官方 WebUI。双击同目录的 **Stop-Fat-Fish-Assistant.cmd** 停止受管服务并核对 QQ 已离线。不要同时在两台主机启动同一个机器人身份。失败窗口会保留。按屏幕显示到安装根 logs 和 instance/logs 查看诊断，不要直接上传私人日志。
 
 ## 重复安装与修复
 
@@ -33,6 +33,6 @@
 
 ## 迁移到新主机
 
-**Migrate-Fat-Fish-Assistant.cmd** 处理肥鱼助手自有数据。SnowLuma 由用户在源端通过官方方式停止，并在目标端通过官方流程重新接入。操作范围和源实例暂停要求见 [迁移指南](MIGRATION.md)。
+**Migrate-Fat-Fish-Assistant.cmd** 处理肥鱼助手自有数据。LLBot 由用户在源端通过官方方式停止，并在目标端通过官方流程重新接入。操作范围和源实例暂停要求见 [迁移指南](MIGRATION.md)。
 
 已安装 DeepSeek Harness 本机设置插件时，也可在「设置 → 肥鱼助手 → 运行总览」启动肥鱼助手及打开本机控制台。双击脚本的启动方式继续可用。 [运维指南](OPERATIONS.md#deepseek-harness-桌面管理)

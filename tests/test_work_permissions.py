@@ -578,7 +578,7 @@ class WorkFileTurnTests(unittest.IsolatedAsyncioTestCase):
 
 
 class NativeFileAdapterTests(unittest.IsolatedAsyncioTestCase):
-    def test_native_snowluma_http_endpoint_is_strict_and_does_not_weaken_general_https(self):
+    def test_native_onebot_http_endpoint_is_strict_and_does_not_weaken_general_https(self):
         native = "http://8.8.8.8:8080/ftn_handler/token?auth=x%2Bz&isthumb=0"
         self.assertEqual(native, str(native_private_file_endpoint({"url": native})))
         with self.assertRaises(NotSubmitted):

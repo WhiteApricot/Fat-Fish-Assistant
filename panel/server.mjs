@@ -25,7 +25,7 @@ const fail = (status,error) => { throw Object.assign(new Error(error),{status});
 
 export function unitArgs(action,unit) {
   if (typeof unit!=="string" || !["start","restart","stop","is-active"].includes(action) ||
-      !/^fat-fish-core(?:@[a-z0-9_-]+)?\.service$/.test(unit)) fail(403,"服务或操作不可用。");
+      (unit!=="ffa-llbot.service" && !/^fat-fish-core(?:@[a-z0-9_-]+)?\.service$/.test(unit))) fail(403,"服务或操作不可用。");
   return ["--user","--no-ask-password",action,unit];
 }
 async function systemd(action,unit) {
@@ -66,6 +66,8 @@ export function panel(config,{admin,viewer,now=Date.now,run=systemd}) {
   if (typeof alias!=="string" || !/^[\p{L}\d _-]{1,32}$/u.test(alias??"") || !path.isAbsolute(directory) ||
       path.basename(directory)!=="ffa-dsh-bili-settings" || path.basename(path.dirname(directory))!=="private" ||
       path.relative(directory,fs.realpathSync.native(directory))!=="") throw Error("实例配置无效。");
+  const {llbotUnit}=config;
+  if (unit==="ffa-llbot.service" || (llbotUnit!==undefined && (!unit || llbotUnit!=="ffa-llbot.service"))) fail(403,"QQ 服务配置无效。");
   if (unit!==undefined) unitArgs("is-active",unit);
   const bridge=!!(config.python && config.controls);
   configureStandalone(config);
@@ -87,8 +89,8 @@ export function panel(config,{admin,viewer,now=Date.now,run=systemd}) {
     if (item.id && item.alias===alias) recent.set(item.id,item);
   }
   const publicEntry=({at,alias,role,action,result,id})=>({at,alias,role,action,result,id});
-  async function serviceStatus() {
-    try {return (await run("is-active",unit)).stdout.trim()==="active"?"ready":"offline";}
+  async function serviceStatus(target=unit) {
+    try {return (await run("is-active",target)).stdout.trim()==="active"?"ready":"offline";}
     catch(e) {return e.code===3?"offline":"unknown";}
   }
   async function currentState() {
@@ -167,6 +169,11 @@ export function panel(config,{admin,viewer,now=Date.now,run=systemd}) {
           const status=await serviceStatus();
           if (status!=="ready") data.state=null;
           data.health.checked_at=now();
+          const qqService=data.health.components.find(row=>row.name==="LLBot 控制台");
+          if (qqService && llbotUnit) {
+            qqService.status=await serviceStatus(llbotUnit);
+            qqService.detail="服务状态由 systemd 提供，请另行核对 QQ 在线状态。";
+          }
           data.health.components[0]={name:"肥鱼助手核心",status:status==="ready"&&!data.state?"degraded":status,
             detail:status==="ready"?"systemd 服务运行中，请核对设置快照。":"请核对用户服务状态。"};
         }
@@ -185,7 +192,7 @@ export function panel(config,{admin,viewer,now=Date.now,run=systemd}) {
         const desktop=bridge && !unit;
         data.panel={alias,role,source:"mailbox",awaitingOwner:canManage && !!data.state?.status?.owner && !data.state?.settings,
           capabilities:{settings:canManage && !!data.state?.settings,lifecycle:canManage && (!!unit || desktop),
-            desktop:canManage && desktop,plugins:canManage && bridge,platforms:canManage && bridge,maintenance:canManage && bridge},
+            llbot:canManage && (!!llbotUnit || desktop),desktop:canManage && desktop,plugins:canManage && bridge,platforms:canManage && bridge,maintenance:canManage && bridge},
           host:unit?"Linux":process.platform==="win32"?"Windows":"Linux",
           version:sourceVersion,revision:revision(data.state),sampled:stat?.mtimeMs,systemd:!!unit,
           history:[...recent.values()].slice(-12).reverse().map(publicEntry)};
@@ -232,15 +239,17 @@ export function panel(config,{admin,viewer,now=Date.now,run=systemd}) {
         if (req.headers["if-match"]!==revision(state)) fail(409,"设置已更改，请刷新后核对。");
         if (body.section!=="host" && !state?.settings) fail(409,state?.status?.owner?"请先在聊天平台核验主人身份。":"核心离线或快照过期。");
         if (!unit && body.section==="host" && (!config.python || !config.controls)) fail(403,"尚未配置桌面控制。");
-        const service=unit && body.section==="host" && ["start","stop","restart"].includes(body.action);
+        const qqService=llbotUnit && body.section==="host" && ["llbot-start","llbot-stop"].includes(body.action);
+        const service=qqService || (unit && body.section==="host" && ["start","stop","restart"].includes(body.action));
         if (service && body.values.length) fail(400,"服务操作无需附加参数。");
         if (unit && body.section==="host" && !service &&
-            (!bridge || ["astrbot","snowluma","snowluma-start"].includes(body.action)))
+            (!bridge || ["astrbot","llbot","llbot-start","llbot-stop"].includes(body.action)))
           fail(403,"此宿主不支持桌面操作。");
         if (!sessions.has(token) || session.until<=now()) fail(401,"请重新登录。");
         log(role,action,"pending",operation);
         if (service) {
-          await run(body.action,unit);
+          if (qqService) await run(body.action.slice(6),llbotUnit);
+          else await run(body.action,unit);
           log(role,action,"completed",operation);
           return send(200,{ok:true,id,message:"服务操作完成，请核对最新状态。"});
         }

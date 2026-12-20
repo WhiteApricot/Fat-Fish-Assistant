@@ -33,7 +33,7 @@ bash Linux/ffa.sh status
 
 - 面板位于 `127.0.0.1:6210`，AstrBot 默认监听 `127.0.0.1:6185`。在自己的电脑执行 `ssh -N -L 127.0.0.1:6210:127.0.0.1:6210 登录用户@主机`，打开 http://127.0.0.1:6210/ 。无需给公网放行管理端口。
 - 以授权账户私下读取 `/var/lib/fat-fish-assistant/panel.env` 中 `FFA_PANEL_PASSWORD` 的值。请勿在日志、工单或仓库中保存口令。换密后执行 `bash Linux/ffa.sh panel-restart`。面板的宿主配置保存在实例的 `private/panel.json`。
-- 核心、面板独立运行。`bash Linux/ffa.sh stop` 仅停止核心，`restart` 重启核心。`panel-stop`、`panel-start` 和 `panel-restart` 只操作面板。`enable` 或 `disable` 分别启用或取消两服务的开机自启，不改变当前运行状态。首装不自动启动。
+- 核心、面板独立运行。`bash Linux/ffa.sh stop` 停止核心及已登记的 LLBot，`restart` 重启两者。`panel-stop`、`panel-start` 和 `panel-restart` 只操作面板。`enable` 或 `disable` 分别启用或取消受管服务的开机自启，不改变当前运行状态。首装不自动启动。
 - `status` 显示 systemd 状态、当前用量和运行标记。服务进程启动与聊天平台就绪分开核对。`diagnose` 进一步核对发行校验、SQLite、运行路径和磁盘空间。必要时用 `journalctl --user -u fat-fish-core.service -n 80` 检查本地日志，避免外传私人内容。
 - 无账号启动时可管理服务、查看资源、审核插件和执行维护。按[平台指南](../docs/DUAL_PLATFORM.md)配置并核验主人身份后才开放个人设置。更换运行中平台须点击「重启所选」。Linux 不调用 Windows 桌面控制台。需要额外登录或运行环境的第三方平台、模型、插件和外部工具须分别验证。
 
@@ -56,7 +56,7 @@ bash Linux/ffa.sh recover-upgrade
 
 ## 部署顺序和单实例约束
 
-先阅读[系统前置](BOOTSTRAP.md)，再按本页安装。可选的[本地向量模型、DeepSeek Harness、SnowLuma 预检和 HTTPS](OPTIONAL.md)、[媒体处理](MEDIA.md)、[跨平台迁移演练](TRANSFER.md)分别验收。日常仅支持一个活动实例。切换主机前先停止旧核心及其自启动，核对无活跃平台连接与待发任务，再在新端启用平台。实例锁只覆盖本机，不能防止另一主机同时上线。
+先阅读[系统前置](BOOTSTRAP.md)，再按本页安装。可选的[本地向量模型、DeepSeek Harness、QQ 独立协议和 HTTPS](OPTIONAL.md)、[媒体处理](MEDIA.md)、[跨平台迁移演练](TRANSFER.md)分别验收。日常仅支持一个活动实例。切换主机前先停止旧核心及其自启动，核对无活跃平台连接与待发任务，再在新端启用平台。实例锁只覆盖本机，不能防止另一主机同时上线。
 
 服务运行中可用以下命令核对资源及恢复证据。无主人身份时，个人设置不可写。平台连接、核心运行、记忆就绪和服务托管须逐项核实。
 

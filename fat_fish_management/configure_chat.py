@@ -48,7 +48,7 @@ def configure(root,port=6199,model=DEFAULT_CHAT_MODEL):
         (history/'cmd_config.json').write_bytes(before)
         if not token_path.exists():token_path.write_text(token,encoding='utf-8')
         pending=path.with_suffix('.pending');pending.write_text(json.dumps(cfg,ensure_ascii=False),encoding='utf-8');pending.replace(path)
-    return {'configured':True,'secret_values_printed':False,'group_permissions_changed':False,'onebot_loopback_port':port,'api_key_required':'private/deepseek-key.txt','manual_step':'Configure the reverse WebSocket in the official SnowLuma WebUI using the private OneBot credential.'}
+    return {'configured':True,'secret_values_printed':False,'group_permissions_changed':False,'onebot_loopback_port':port,'api_key_required':'private/deepseek-key.txt','manual_step':'Configure the reverse WebSocket in the selected OneBot client using the private OneBot credential.'}
 
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--instance',type=Path,required=True);p.add_argument('--onebot-port',type=int,default=6199);p.add_argument('--model',default=DEFAULT_CHAT_MODEL);args=p.parse_args()

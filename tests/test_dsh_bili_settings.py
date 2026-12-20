@@ -236,22 +236,6 @@ class DesktopPlatformSelectionTests(unittest.TestCase):
                     self.assertEqual(loaded["FFA_BILI_ENABLE_PRIVATE_CHAT"],
                                      "1" if "bilibili" in desired else "0")
 
-    @unittest.skipUnless(__import__("os").name == "nt", "Windows launcher")
-    def test_background_snowluma_keeps_official_entry_and_no_console(self):
-        import subprocess
-        from unittest.mock import patch
-        from fat_fish_management import windows
-
-        root = Path(self.enterContext(TemporaryDirectory()))
-        with patch("subprocess.Popen") as launch:
-            windows.launch_snowluma(root, "launcher.bat", 5099, background_log=root / "launcher.log")
-        args, options = launch.call_args
-        self.assertEqual(args[0][1:], ["/d", "/c", "launcher.bat"])
-        self.assertEqual(options["creationflags"], subprocess.CREATE_NO_WINDOW)
-        self.assertEqual(options["stdin"], subprocess.DEVNULL)
-        self.assertEqual(options["stderr"], subprocess.STDOUT)
-
-
 
 class ExternalActivityPolicyTests(unittest.TestCase):
     def test_slots_keep_separate_windows_and_accept_full_day(self):

@@ -28,6 +28,27 @@ class DiscoveryAccessTests(unittest.IsolatedAsyncioTestCase):
         }))
         self.enterContext(patch.object(access, "_cached", None))
 
+    def test_required_login_rejects_missing_invalid_and_cached_logout(self):
+        from fat_fish.integrations.bilibili_read import video_read_environment
+
+        with patch("fat_fish.integrations.bilibili_read._run_read_process") as run:
+            with patch.dict(os.environ, FFA_BILI_REQUIRE_AUTHENTICATED="1"):
+                with self.assertRaises(access.VerificationError):
+                    access.discovery_environment(self.root)
+                run.assert_not_called()
+                self.credentials.touch()
+                run.return_value = SimpleNamespace(returncode=0, stdout=b"bot_auth")
+                with self.assertRaises(access.VerificationError) as failed:
+                    video_read_environment(self.root)
+                self.assertEqual(failed.exception.code, "bot_auth")
+                with self.assertRaises(access.VerificationError):
+                    access.read_access()
+                run.assert_called_once()
+                self.assertFalse((self.root / "public").exists())
+                self.credentials.write_text("changed")
+                run.return_value.stdout = b"verified"
+                self.assertEqual(access.read_access(), "authenticated")
+
     def test_only_missing_or_confirmed_logout_can_select_public_transport(self):
         with patch("fat_fish.integrations.bilibili_read._run_read_process") as run:
             self.assertEqual(access.read_access(), "anonymous")

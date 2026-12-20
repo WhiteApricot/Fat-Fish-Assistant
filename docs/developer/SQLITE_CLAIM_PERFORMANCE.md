@@ -76,7 +76,7 @@ QQ 原生回复使用独立的 `*.reply-outbox` SQLite 文件，发送前提交�
 可将对应的遗留记录结算为 `uncertain`，期间不会重新发送。其余散列记录保留原有去重语义。
 
 OneBot v11 的 `echo` 用于关联 WebSocket 请求与响应，`get_msg` 需要已知
-`message_id`。SnowLuma 的群聊和私聊历史接口存在，但目前没有验证可用稳定
+`message_id`。LLBot 的群聊和私聊历史接口存在，但目前没有验证可用稳定
 操作 ID 查询发送结果。平台提交和回执落盘之间仍可能崩溃，这类记录进入
 `uncertain` 后可能最终没有回复。无法在该窗口保证严格的 exactly-once。
 参见 [OneBot WebSocket](https://github.com/botuniverse/onebot-11/blob/master/communication/ws.md)

@@ -91,21 +91,21 @@ function enqueue(dir, request, id = randomBytes(16).toString("hex")) {
 
 let lifecycle = null;
 const hostErrors = Object.freeze({
-  snow_port_blocked: "Windows 无法绑定 SnowLuma 管理端口，请检查本机端口限制。",
-  snow_port_conflict: "SnowLuma 管理端口正由其他服务使用，请检查端口设置。",
-  snow_unconfigured: "SnowLuma 不在运行中，且当前实例未登记可后台启动的 SnowLuma 安装。",
-  snow_launch_failed: "SnowLuma 启动失败，请检查官方发行包和本机启动日志。",
-  snow_unavailable: "SnowLuma 管理页暂未就绪，请检查本机启动日志。",
+  llbot_port_blocked: "Windows 无法绑定 LLBot 管理端口，请检查本机端口限制。",
+  llbot_port_conflict: "LLBot 管理端口正由其他服务使用，请检查端口设置。",
+  llbot_unconfigured: "请先为当前实例配置 LLBot 安装目录和客户端令牌。",
+  llbot_launch_failed: "LLBot 启动失败，请检查官方发行包和本机启动日志。",
+  llbot_unavailable: "LLBot 管理页暂未就绪，请检查本机启动日志。",
 });
 
 function hostResult(output) {
   const marker = typeof output === "string" ? output.match(/^DESKTOP_RESULT:([a-z_]+)\s*$/m)?.[1] : undefined;
-  return marker === "dashboard_port" || marker === "snow_login" || Object.hasOwn(hostErrors, marker) ? marker : undefined;
+  return marker === "dashboard_port" || marker === "llbot_login" || Object.hasOwn(hostErrors, marker) ? marker : undefined;
 }
 
 async function hostCommand(directory, action, values = null) {
-  const { python, controls, snowlumaPort = 5099, snowlumaRoot } = await instanceConfig();
-  const port = Number(snowlumaPort);
+  const { python, controls, llbotPort = 3080, llbotRoot } = await instanceConfig();
+  const port = Number(llbotPort);
   if (![python, controls].every(value => typeof value === "string" && path.isAbsolute(value)) ||
       path.basename(controls) !== "desktop_controls.py" || !Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error("Unconfigured local controls");
@@ -117,9 +117,9 @@ async function hostCommand(directory, action, values = null) {
   if (pinned?.unit) {
     argv.unshift("-I");
     argv.push("--systemd-unit", pinned.unit);
-  } else argv.push("--snowluma-port", String(port));
-  if (!pinned?.unit && ["snowluma", "snowluma-start", "health", "start", "restart"].includes(action) && typeof snowlumaRoot === "string" && path.isAbsolute(snowlumaRoot)) {
-    argv.push("--snowluma-root", snowlumaRoot);
+  } else argv.push("--llbot-port", String(port));
+  if (!pinned?.unit && ["llbot", "llbot-start", "llbot-stop", "health", "start", "restart", "stop"].includes(action) && typeof llbotRoot === "string" && path.isAbsolute(llbotRoot)) {
+    argv.push("--llbot-root", llbotRoot);
   }
   if (values !== null) {
     for (const platform of values) argv.push("--platform", platform);
@@ -236,9 +236,9 @@ export function healthView(probe, snapshot) {
     })[current?.bilibili] ?? "暂无近期账号回执。"),
     row("DeepSeek Harness 任务环境", current?.runtime ?? "unknown", runtimeHealthDetail(current)),
     row("Work APP", current?.work ?? "unknown", current?.work_detail ?? "等待核心上报设备状态。"),
-    row("SnowLuma 控制台", host?.snowluma ?? "unknown", ({
-      ready: "本机管理页已响应。", offline: "SnowLuma 不在运行中。", degraded: "本机管理端口不可用。"
-    })[host?.snowluma] ?? "暂未核验本机管理页。")
+    row("LLBot 控制台", host?.llbot ?? "unknown", ({
+      ready: "本机管理页已响应。", offline: "LLBot 不在运行中。", degraded: "本机管理端口不可用。"
+    })[host?.llbot] ?? "暂未核验本机管理页。")
   ]};
 }
 
@@ -247,7 +247,7 @@ const maintenanceActions = new Set(["model-select","segments-on","segments-off",
 export function supportsHostAction(action) {
   if (maintenanceActions.has(action)) return true;
   return pluginActions.has(action) || ["start", "restart", "stop", "start-selected", "restart-selected",
-    "mode-developer", "mode-daily", "astrbot", "snowluma", "snowluma-start"].includes(action);
+    "mode-developer", "mode-daily", "astrbot", "llbot", "llbot-start", "llbot-stop"].includes(action);
 }
 const pluginActions = new Set(["plugin-reviews", "plugin-feedback", "plugin-feedback-source", "plugin-feedback-apply", "plugin-feedback-dismiss", "plugin-dialog-on", "plugin-dialog-off", "plugin-adapt", "plugin-draft-allow", "plugin-draft-deny", "plugin-analyze", "plugin-approve", "plugin-reject", "plugin-revoke", "plugin-tools-on", "plugin-tools-global", "plugin-tools-off"]);
 const reviewsInProgress = new Set();
@@ -393,7 +393,7 @@ async function hostAction(directory, requestAction, values, operationId) {
   if (maintenanceActions.has(requestAction)) return maintenanceAction(directory,requestAction,values);
   const selected = ["start-selected", "restart-selected"].includes(requestAction);
   const action = selected ? requestAction.slice(0, -"-selected".length) : requestAction;
-  if (!["mode-developer", "mode-daily", "start", "restart", "stop", "astrbot", "snowluma", "snowluma-start"].includes(action)) throw new Error("Unknown local action");
+  if (!["mode-developer", "mode-daily", "start", "restart", "stop", "astrbot", "llbot", "llbot-start", "llbot-stop"].includes(action)) throw new Error("Unknown local action");
   const set = new Set(values);
   if (set.size !== values.length || values.some(item => !["qq", "lark", "bilibili"].includes(item))
       || (values.length && !selected)) throw new Error("Invalid platform selection");
@@ -415,15 +415,16 @@ async function hostAction(directory, requestAction, values, operationId) {
   await new Promise((resolve, reject) => execFile(python, argv, { windowsHide: true, timeout: 40000 }, (error, stdout) => {
     hostProbe = null;
     const hint = hostErrors[hostResult(stdout)];
-    if (error && hint) reject(new SnowLumaHostError(hint));
+    if (error && hint) reject(new LLBotHostError(hint));
     else if (error) reject(error);
     else resolve();
   }));
   if (action === "mode-daily" || action === "mode-developer") return "已更新肥鱼助手使用模式。";
-  return action === "snowluma-start" ? "SnowLuma 已在后台运行。" : "已在浏览器打开本机管理页。";
+  if (action === "llbot-stop") return "LLBot 已停止，QQ 收发已暂停。";
+  return action === "llbot-start" ? "LLBot 已启动，请核对 QQ 在线状态。" : "已在浏览器打开本机管理页。";
 }
 
-class SnowLumaHostError extends Error {}
+class LLBotHostError extends Error {}
 
 // A mailbox is shared by the panel and desktop. Never return a private receipt
 // to another page, session or process, including after a management restart.
@@ -520,7 +521,7 @@ export default {
               const message=await hostAction(dir, body.action, body.values, pinned ? req.operationId : undefined);
               return respond(res, 200, {ok:true,message,completed:maintenanceActions.has(body.action)});
             } catch (error) {
-              return respond(res, 409, {ok: false, error: maintenanceActions.has(body.action) ? "操作未确认，请核对最新状态、停机标记与恢复点。" : error instanceof SnowLumaHostError ? error.message
+              return respond(res, 409, {ok: false, error: maintenanceActions.has(body.action) ? "操作未确认，请核对最新状态、停机标记与恢复点。" : error instanceof LLBotHostError ? error.message
                 : "本机操作未完成。请确认服务或桌面启动入口已配置。"});
             }
           }

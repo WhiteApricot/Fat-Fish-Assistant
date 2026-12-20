@@ -7,7 +7,7 @@
 Ubuntu 24.04 x86-64 用户请看 [Linux 单机部署](Linux/README.md)。日常使用仅支持一个运行中的业务实例，换机前先停用旧主机上的核心和自动启动。
 
 1. Windows 10/11 x64 用户请看 [Windows 一键启停](Windows/README.md)。[旧版安装说明](docs/QUICK_START.md)保留供查阅，安装和迁移向导暂不维护。
-2. 根据需要接入 [QQ](docs/SNOWLUMA_WINDOWS.md)、[飞书](docs/LARK.md)，也可以[同时使用两个平台](docs/DUAL_PLATFORM.md)。
+2. 根据需要接入 [QQ](docs/LLBOT.md)、[飞书](docs/LARK.md)，也可以[同时使用两个平台](docs/DUAL_PLATFORM.md)。
 3. 在机器人私聊发 `/role` 看身份，发 `/help` 看当前能用的指令。需要管理权限时，按[账号与权限](docs/PERMISSIONS.md)验证主人身份。
 
 | 想做的事 | 从这里开始 |

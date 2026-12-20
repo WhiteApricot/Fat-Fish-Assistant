@@ -479,7 +479,7 @@
       const ready=status?.components?.find(row=>row.name===platform);
       const configured=platforms?.configured?.includes(key);
       const instructions={
-        qq:["通过 SnowLuma 登录预定的机器人 QQ，核对账号后再建立反向连接。","在 AstrBot 消息平台核对 OneBot 实例与连接地址。","在运行总览中选择 QQ，启动后核对 QQ 连接与账号状态。"],
+        qq:["在 Lucky Lillia Bot 的 NTQQ 协议页选择独立协议，用机器人账号扫码登录。","在 AstrBot 消息平台核对 OneBot 实例与连接地址。","在运行总览中选择 QQ，启动后核对 QQ 连接与账号状态。"],
         lark:["在飞书开放平台创建企业自建应用，添加机器人能力。","在 AstrBot 消息平台登记飞书应用，选择 socket 长连接。在开放平台订阅 im.message.receive_v1 并发布版本。","核对飞书实例 ID 与机器人 open_id，登记到通信配置。启动飞书后检查长连接。"],
         bilibili:["在「账号与连接」通过受信任的授权入口登录 B 站机器人。","在已有主人私聊发送 /invite bili 本人UID，用该账号私信机器人 /link 邀请码。","核对账号和互动权限，再选择需要开启的日程。"],
       };
@@ -488,7 +488,7 @@
           h("span",null,configured===false?"未配置":healthLabels[ready?.status]||"待确认")),
         h("ol",{className:"fb-list"},...instructions[key].map((text,i)=>h("li",{key:i},text))),
         desktop&&key!=="bilibili"?h("div",{className:"fb-actions"},
-          key==="qq"?h("button",{type:"button",className:"fb-btn",disabled:operating,onClick:()=>host("snowluma")},"打开 SnowLuma 设置"):null,
+          key==="qq"?h("button",{type:"button",className:"fb-btn",disabled:operating,onClick:()=>host("llbot")},"打开 LLBot 设置"):null,
           h("button",{type:"button",className:"fb-btn",disabled:operating,onClick:()=>host("astrbot")},"打开 AstrBot 设置")):null);
     }
 
@@ -968,7 +968,7 @@
           : daily||saved?.owner===true?"主人私聊已开启。":"主人私聊状态请用 /naturalcommand 核对。"));
     }
 
-    function ChatPanel({tab,panel,health,maintenance,refresh,hostPending,values,busy,submit,host,lifecycle,usageMode,pluginReview,ownerReady,qqReady,snowOffline,snowReady,platforms}) {
+    function ChatPanel({tab,panel,health,maintenance,refresh,hostPending,values,busy,submit,host,lifecycle,usageMode,pluginReview,ownerReady,qqReady,llbotOffline,qqExpected,llbotReady,platforms}) {
       const [selected,setSelected]=useState(null);
       const configured=platforms?.configured || [];
       const selection=selected ?? platforms?.enabled ?? [];
@@ -983,9 +983,9 @@
             lifecycle?.state==="running"?"正在处理服务操作…":
               lifecycle?.detail==="dashboard_port"?"AstrBot 管理端口不可绑定，请检查本机端口设置。":
               lifecycle?.state==="failed"?"服务操作未完成，请检查实例日志。":
-              lifecycle?.detail==="snow_login"&&!qqReady?"肥鱼助手已运行，请在 SnowLuma 管理页连接 QQ。":
-              lifecycle?.detailMessage&&!snowReady?lifecycle.detailMessage:
-              snowOffline?"QQ 尚未连接，请检查 SnowLuma 设置。":
+              lifecycle?.detail==="llbot_login"&&!qqReady?"肥鱼助手已运行，请在 LLBot 管理页连接 QQ。":
+              lifecycle?.detailMessage&&!llbotReady?lifecycle.detailMessage:
+              llbotOffline&&qqExpected?"QQ 尚未连接，请检查 LLBot 设置。":
               panel?.awaitingOwner?"核心已运行，正在等待主人身份核验。":
               values?.chat?(ownerReady?"肥鱼助手已运行，主人私聊可用。":"肥鱼助手已运行，正在等待主人私聊。"):
               "肥鱼助手尚未就绪或已关闭。"),
@@ -1005,11 +1005,17 @@
                 if(await host("start",[key]))setSelected([key]);
               }},"仅启动 "+title)))):null,
           !panel?.systemd&&h("div",{className:"fb-console"},
-            ...[["astrbot","打开 AstrBot 设置"],["snowluma","打开 SnowLuma 设置"]]
-              .map(([action,title])=>h("button",{key:action,type:"button",className:"fb-btn",disabled:operating,
-                onClick:()=>host(action)},title)))):tab==="overview"?h(Card,{title:"核心服务",hint:"仅控制已登记的 Linux 用户服务。"},
+            h("button",{type:"button",className:"fb-btn",disabled:operating,onClick:()=>host("astrbot")},"打开 AstrBot 设置"))):tab==="overview"?h(Card,{title:"核心服务",hint:"仅控制已登记的 Linux 用户服务。"},
           h("div",{className:"fb-actions"},...[["start","启动"],["restart","重启"],["stop","停止"]].map(([key,text])=>
             h("button",{type:"button",className:key==="start"?"fb-btn fb-primary":"fb-btn",key,onClick:()=>host(key)},text)))):null,
+        tab==="overview"&&(!panel||panel.capabilities?.llbot)?h(Card,{title:"Lucky Lillia Bot",kind:"control",
+          hint:panel?.systemd?"QQ 独立协议服务。管理页通过 SSH 转发访问。":"QQ 独立协议服务。首次登录请在管理页扫码。"},
+          h("p",{className:"fb-service-status",role:"status"},qqReady?"QQ 已连接，账号核验通过。":
+            llbotReady?"服务已启动，等待 QQ 连接。":llbotOffline?"服务已停止。":"暂时无法确认服务状态。"),
+          h("div",{className:"fb-actions"},
+            h("button",{type:"button",className:"fb-btn",disabled:operating||llbotReady||qqReady,onClick:()=>host("llbot-start")},"启动 LLBot"),
+            h("button",{type:"button",className:"fb-btn",disabled:operating||llbotOffline,onClick:()=>host("llbot-stop")},"停止 LLBot"),
+            !panel?.systemd&&h("button",{type:"button",className:"fb-btn",disabled:operating,onClick:()=>host("llbot")},"打开 LLBot 设置"))):null,
         tab==="plugins"?(panel&&!panel.capabilities?.plugins?h("p",{className:"fb-note"},"当前宿主或角色没有插件审核权限。"):h(PluginReviews,{latest:pluginReview,operating})):null,
         tab==="maintenance"?h(Maintenance,{info:maintenance,host,locked:operating,alias:instanceName(panel?.alias),refresh}):null,
         tab==="work"?h(TaskQueue,{work:state?.work,busy,submit}):null,
@@ -1502,10 +1508,10 @@
       }
       const saved=data?.state?.settings;
       const values=previewSettings(saved,pending);
-      const snowStatus=data?.health?.components?.find(item=>item.name==="SnowLuma 控制台")?.status;
-      const snowOffline=snowStatus==="offline";
+      const llbotStatus=data?.health?.components?.find(item=>item.name==="LLBot 控制台")?.status;
+      const llbotOffline=llbotStatus==="offline";
       const qqExpected=data?.platforms?.enabled?.includes("qq");
-      const readiness=(chat&&snowOffline&&qqExpected ? "SnowLuma 不在运行中，QQ 暂未连接。"
+      const readiness=(chat&&llbotOffline&&qqExpected ? "LLBot 不在运行中，QQ 暂未连接。"
         : display(data?.state?.status?.owner)) || (!data?"正在连接设置服务…":!values&&tab!=="overview"?"设置快照不可用，请检查核心和主人身份。":"");
       const busy=!!pending || !!connectionError || !!data?.settings_pending || !values;
       const recommendationOutcome=display(data?.state?.status?.["daily-recommendation"] || data?.state?.status?.recommend).split("\n")
@@ -1539,7 +1545,7 @@
       if (chat) return wrap(
 
         notice,h(ChatPanel,{tab,health,maintenance:data?.maintenance,refresh:refreshHealth,hostPending:pending?.section==="host",panel:data?.panel,values,busy,submit,pluginReview:data?.pluginReview,usageMode:pending?.usageMode ?? data?.usageMode,lifecycle:data?.lifecycle,ownerReady:!!data?.state?.status&&!data.state.status.owner,qqReady:data?.health?.components?.some(item=>item.name==="QQ"&&item.status==="ready"),
-          platforms:data?.platforms,snowOffline:snowOffline&&qqExpected,snowReady:snowStatus==="ready",host:async (action,values=[])=>{
+          platforms:data?.platforms,llbotOffline,qqExpected,llbotReady:llbotStatus==="ready",host:async (action,values=[])=>{
           const mode=action==="mode-developer"?"developer":action==="mode-daily"?"daily":null;
           if (sent.current) return false;
           sent.current=true;
@@ -1550,6 +1556,7 @@
                 JSON.stringify([...values].sort())!==JSON.stringify([...(data.platforms?.enabled||[])].sort())) {
               setError("请点击「重启所选」以应用新的平台选择。"); return false;
             }
+            if (action==="llbot-stop" && !window.confirm("停止「"+instanceName(data?.panel?.alias)+"」的 LLBot 将中断 QQ 收发，其他平台不受影响。确定停止？")) return false;
             if (["stop","restart"].includes(action) && !window.confirm((action==="stop"?"关闭":"重启")+"「"+instanceName(data?.panel?.alias)+"」将中断聊天连接。可从运行总览重新启动，确定继续？")) return false;
             const requestAction=(!data?.panel?.systemd||data.panel.capabilities?.platforms)&&["start","restart"].includes(action)?action+"-selected":action;
             const result=await api(endpoint,{section:"host",action:requestAction,values});
@@ -1557,7 +1564,9 @@
               if (request.current) await request.current.catch(()=>null);
               setData(previous=>({...previous,usageMode:mode}));
             }
-            setReceipt(display(result.message)); return true;
+            setReceipt(display(result.message));
+            if (["llbot","llbot-start","llbot-stop"].includes(action)) await refreshHealth();
+            return true;
           }
           catch(err) { setError(err.message); return false; }
           finally {

@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "version": "9.0.13",
+  "platform": "windows-x64",
+  "source_commit": "a104932861d51830bf0f35f99f21888fb3024219",
+  "release": "https://github.com/LuckyLilliaDev/LuckyLilliaBot/releases/tag/v9.0.13",
+  "url": "https://github.com/LuckyLilliaDev/LuckyLilliaBot/releases/download/v9.0.13/LuckyLillia-CLI-win-x64.zip",
+  "filename": "LuckyLillia-CLI-win-x64.zip",
+  "size": 3436446,
+  "sha256": "6c4a9891ff62583ab1793bdb26ccda16218834b711617c6de24fbf3deb633b6b",
+  "launcher": "bin/llbot/llbot.js",
+  "redistribute": false
+}

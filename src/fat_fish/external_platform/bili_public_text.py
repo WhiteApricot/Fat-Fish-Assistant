@@ -129,7 +129,7 @@ class BiliPublicText:
             "推荐语直接聊内容，省略工具限制、字幕轨道和证据覆盖的说明。不同句子用标点分隔，句间不要用空格。"
             "不读出证据报告、编号、系统术语或标题栏。写纯文本，无链接、账号提及或标签，不调用工具。"
             + _PUBLIC_VOICE +
-            "直接写要发给对方的话，最多130个字符。不加开场说明或格式标记。\n"
+            "直接写要发给对方的话，尽量在100字以内，最多125个字符，表情按两个字符计。不加开场说明或格式标记。\n"
         )
         result = await self._complete_recommendation(scope, guidance, material, authorize, private=private)
         if not isinstance(result, str) or not result.strip():

@@ -1,0 +1,25 @@
+[Unit]
+Description=肥鱼助手 QQ 通信服务 (LLBot)
+After=fat-fish-core.service
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=exec
+WorkingDirectory=/var/lib/fat-fish-assistant
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONPATH=/opt/fat-fish-assistant/source
+Environment=PYTHONNOUSERSITE=1
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+ExecStart=/usr/bin/python3 -B /opt/fat-fish-assistant/source/Linux/llbot.py start
+KillMode=control-group
+TimeoutStopSec=25
+Restart=on-failure
+RestartSec=8
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=default.target

@@ -62,7 +62,7 @@ QQ 和飞书收到并核验撤回通知后会取消关联的待发回复，并�
 
 ### 安装与运维
 
-[Windows 安装向导](QUICK_START.md)管理聊天服务和可选本地检索组件。QQ 登录请在 [SnowLuma](SNOWLUMA_WINDOWS.md) 官方界面完成。换机步骤见[迁移指南](MIGRATION.md)。
+[Windows 安装向导](QUICK_START.md)管理聊天服务和可选本地检索组件。QQ 登录请在 [LLBot](LLBOT.md) 官方界面完成。换机步骤见[迁移指南](MIGRATION.md)。
 
 有关文件工作、电脑控制和工作代理，请查看 [Windows 工作指南](WORK_WINDOWS.md)。
 

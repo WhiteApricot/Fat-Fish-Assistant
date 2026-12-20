@@ -67,7 +67,7 @@ print(json.dumps(dict(ok=True, data=dict(dashboard=dict(port=1234),dashboard_pas
         channel.mkdir(parents=True)
         panel = channel.parent / "panel.json"
         panel.write_text(json.dumps({"directory": str(channel), "python": sys.executable,
-                                     "snowlumaPort": 5231}))
+                                     "llbotPort": 5231}))
         binding = self.repo / "Windows/instance.txt"
         binding.write_text(str(panel), encoding="utf8")
         controller = self.repo / "fat_fish_management/desktop_controls.py"
@@ -85,4 +85,4 @@ with (Path(sys.argv[3]) / 'calls').open('a') as stream:
         self.invoke("Start", ok=False)
         self.assertFalse((self.root / "actions").exists())
         self.assertEqual((self.root / "instance/calls").read_text().splitlines(),
-                         ["start --snowluma-port 5231", "stop"])
+                         ["start --llbot-port 5231", "stop"])

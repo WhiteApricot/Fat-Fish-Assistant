@@ -1,6 +1,6 @@
 # 双平台运行
 
-按 [QQ 接入](SNOWLUMA_WINDOWS.md)和[飞书接入](LARK.md)把两个平台连到同一套肥鱼助手。检查 `instance/private/ffa-communication.json` 的 `providers` 数组，应分别有 `qq` 和 `lark` 记录，各用自己的平台实例 ID。平台登录凭据在 AstrBot 对应适配器里设置。
+按 [QQ 接入](LLBOT.md)和[飞书接入](LARK.md)把两个平台连到同一套肥鱼助手。检查 `instance/private/ffa-communication.json` 的 `providers` 数组，应分别有 `qq` 和 `lark` 记录，各用自己的平台实例 ID。平台登录凭据在 AstrBot 对应适配器里设置。
 
 ## 共享与作用域
 
@@ -16,7 +16,7 @@
 
 在 DeepSeek Harness 的「设置 → 肥鱼助手 → 运行总览」勾选 QQ 和飞书，点击「启动所选」。使用脚本时先[绑定实例](../Windows/README.md)，再双击 **Windows/Start-Fat-Fish-Assistant.cmd**。首次加载飞书组件可能较慢。等启动完成后分别私聊发送 `/help`。
 
-只有一个平台无回复时，先检查 AstrBot 中该平台的连接。QQ 还要核对 SnowLuma 登录和反向连接，飞书要核对已发布的事件订阅。重启核心会同时中断两个平台。[故障排查](TROUBLESHOOTING.md)
+只有一个平台无回复时，先检查 AstrBot 中该平台的连接。QQ 还要核对 LLBot 登录和反向连接，飞书要核对已发布的事件订阅。重启核心会同时中断两个平台。[故障排查](TROUBLESHOOTING.md)
 
 ## 提醒与主动投递
 

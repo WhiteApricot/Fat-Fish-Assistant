@@ -14,6 +14,8 @@ Windows 目录的一键启停若绑定本机配置，由 scripts/desktop/Invoke-
 
 `controller.owned_root` 与 `state` 核对受管安装身份和状态。安装、安装修复及换机由安装锁协调。`dependencies` 按包锁和外部源码清单取得依赖并应用具有前后哈希的固定补丁。`instance.initialize` 按锁定发布物创建实例、受管插件选项和原生人格。`seal_release` 和 `verify_release` 核验发布文件清单，`verify_plugins` 检查实例中的受管插件。安装修复先比较源版本、补丁和依赖指纹，再走受管切换流程。环境不匹配时返回问题与退出码。
 
+连续消息插件的自适应防抖提示由 `dependencies.patch_debounce_hint` 统一为平台无关的说明。新装与复用已验证发行物均在暂存目录执行，原始与已更新的配置文件按各自 SHA-256 区分，其他内容会中止构建。更新插件版本时复核字段与两份摘要。已有实例通过正常的停机升级同步该配置定义，保留用户设置。
+
 ### 桌面进程的输入与输出
 
 桌面和命令行通过 `Invoke-FfaManagedProcess` 采用同一套 Windows 参数规则。交互凭据以 JSON 从 stdin 发送，stdout 保留完整结果，stderr 可逐行接收状态，主进程读取真实退出码。桌面安装通过 stderr 的版本 1 安装阶段事件更新五步进度。普通命令行输出可读进度。
@@ -26,7 +28,11 @@ Windows 目录的一键启停若绑定本机配置，由 scripts/desktop/Invoke-
 2. `run_chat.py` 在运行中的 Python 循环预加载所需平台 SDK，启用受管 SQLite，再启动 AstrBot。原生管理页、QQ 与飞书连接、LivingMemory 和独立后台任务分别报告就绪。管理页已启动只能证明管理入口可响应，QQ 需要真实的已鉴权连接及账号匹配。
 3. 停止先通知宿主，让网关停止接受新工作，并等待调度器、工具进程、记忆工作线程和数据库完成收尾。旧运行标记存在时，`recover_stale` 校验 PID 和实例归属，确认旧进程退出后验证数据完整性，才允许恢复启动。
 
-`controller.daily_start` 复用实例归属和当前运行状态。Windows 的桌面选择限制本次启动的组件及平台。SnowLuma 使用登记的官方 Launcher 和 WebUI。DeepSeek Harness 管理插件的只读健康视图将宿主快照与本机进程对应后展示。 [桌面设置](../OPERATIONS.md#deepseek-harness-桌面管理) · [平台状态](ARCHITECTURE.md#deepseek-harness-桌面管理)
+`controller.daily_start` 复用实例归属和当前运行状态。Windows 的桌面选择限制本次启动的组件及平台。LLBot 使用独立协议、系统 Node.js 与回环 WebUI。DeepSeek Harness 管理插件的只读健康视图将宿主快照与本机进程对应后展示。 [桌面设置](../OPERATIONS.md#deepseek-harness-桌面管理) · [平台状态](ARCHITECTURE.md#deepseek-harness-桌面管理)
+
+绑定实例的一键脚本、独立面板和 DeepSeek Harness 通过 `desktop_controls` 共用实例的 `.desktop-platform-lock`。核心启停、平台切换和单独启停或打开 LLBot 互斥。完整停机遇到冷启动时最多等锁 120 秒，超时应重试。取得锁后先正常停止核心，再停止受管 LLBot，避免损坏的平台配置阻止核心退出。单独操作 LLBot 遇到忙碌状态会立即返回失败。
+
+旧安装登记的 `daily_start` 仅在启用 QQ 后检查通信端。已启动或复用受管 LLBot 时，最多等待 12 秒重新读取当前实例的连接状态。结果中的 `qq_enabled` 表示平台选择，在线情况以 `connection.onebot.connected` 为准。未启用 QQ 时，完成状态只取决于核心就绪情况。
 
 ## DeepSeek Harness 设置通道
 
@@ -96,3 +102,5 @@ Core 通过原子重命名领取到 `processing.json`，查找当前可用的主
 安装过可选依赖且已关闭依赖这些组件的适配器和文档工具后，可执行 `python -m fat_fish_management.rollback_optional_dependencies --root <安装目录> --confirm-optional-features-disabled`。该命令在安装锁内停止实例，移除已验证的可选依赖扩展，核对 Core 必需依赖，并将安装记录切回 Core 配置。随后使用常规入口启动。应用发布版本回退使用 `ffa.py rollback`。
 
 设置目录通过原生真实路径核对。按各平台路径规则比较，Windows 接受盘符或目录名大小写差异。目录结构和符号链接检查保持有效。
+
+Linux 平台选择仅联动本实例 private/panel.json 同时登记的核心与 LLBot 单元。同一用户会话存在其他 QQ 服务时，不依赖文件名推断归属。签名线路为实例级可选设置，读取规则见 [LLBot 指南](../LLBOT.md)。

@@ -105,6 +105,19 @@ class LinuxPanelControls(unittest.TestCase):
             self.assertEqual(run.call_args.args[0],
                              ["/usr/bin/systemctl", "--user", "--no-ask-password", "start", self.unit])
 
+    def test_llbot_follows_only_its_registered_core(self):
+        panel = self.instance / "private/panel.json"
+        with (patch.object(self.controls, "_unit_state", return_value="inactive"),
+              patch.object(self.controls, "_systemctl") as call):
+            for registered in ("fat-fish-core@other.service", self.unit):
+                panel.write_text(json.dumps(dict(unit=registered, llbotUnit="ffa-llbot.service")))
+                self.controls.select_service_platforms(self.instance, self.unit, "start", ["lark"])
+                expected = [(self.unit, "start")]
+                if registered == self.unit:
+                    expected.append(("ffa-llbot.service", "stop"))
+                self.assertEqual([r.args for r in call.call_args_list], expected)
+                call.reset_mock()
+
     def test_selection_requires_clean_stop_and_explicit_restart(self):
         select = self.controls.select_service_platforms
         with (patch.object(self.controls, "_unit_state", return_value="active") as state,

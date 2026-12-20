@@ -44,6 +44,8 @@ test("systemd controls only allow a fixed user service without a shell",()=>{
   for (const value of ["sshd.service","fat-fish-core;echo.service","-h",null,[unit]])
     assert.throws(()=>unitArgs("stop",value));
   assert.throws(()=>unitArgs("enable",unit));
+  assert.throws(()=>panel({alias,unit,llbotUnit:"sshd.service"},{admin}));
+  assert.throws(()=>panel({alias,unit:"ffa-llbot.service"},{admin}));
   assert.throws(()=>panel({alias},{admin:"weak"}));
   assert.throws(()=>panel({alias},{admin,viewer:admin}));
 });
@@ -59,7 +61,13 @@ test("management and mailbox in an isolated instance",async t=>{
   const state={status:{},settings:{chat:{persona:"original"}}};
   const calls=[];
   let time=Date.now(),active=true,release;
+  const llbotUnit="ffa-llbot.service", qqCalls=[];
+  let qqActive=false;
   const run=async(action,target)=>{
+    if(target===llbotUnit){
+      if(action==="is-active")return {stdout:qqActive?"active":"inactive"};
+      qqCalls.push(action);qqActive=action==="start";return;
+    }
     assert.equal(target,unit);
     if (action==="is-active") return {stdout:active?"active":"inactive"};
     calls.push(action);
@@ -67,7 +75,7 @@ test("management and mailbox in an isolated instance",async t=>{
     if (action==="stop") throw new Error("uncertain");
     active=true;
   };
-  const server=panel({directory,alias,unit},{admin,viewer,now:()=>time,run});
+  const server=panel({directory,alias,unit,llbotUnit},{admin,viewer,now:()=>time,run});
   t.after(async()=>{
     await new Promise(resolve=>server.close(resolve));
     fs.rmSync(tmp,{force:true,recursive:true});
@@ -108,6 +116,7 @@ test("management and mailbox in an isolated instance",async t=>{
     token=await login(viewer);
     assert.equal((await refresh()).panel.capabilities.lifecycle,false);
     assert.equal((await post(host("start"))).status,403);
+    assert.equal((await post(host("llbot-start"))).status,403);
     assert.equal((await request("/server.mjs",token)).status,404);
     assert.equal((await request("/logout",token,{})).status,200);
     assert.equal((await request(api,token)).status,401);
@@ -175,6 +184,11 @@ test("management and mailbox in an isolated instance",async t=>{
     assert.ok(!fs.readFileSync(path.join(directory,"panel.jsonl"),"utf8").includes(secret));
   });
   await t.test("offline start, active service lock and no retry after uncertain outcome",async()=>{
+    assert.equal((await refresh()).panel.capabilities.llbot,true);
+    assert.equal((await post(host("llbot-start"))).status,200);
+    assert.equal((await refresh()).health.components.find(x=>x.name==="LLBot 控制台").status,"ready");
+    assert.equal((await post(host("llbot-stop"))).status,200);
+    assert.deepEqual(qqCalls,["start","stop"]);
     active=false;
     assert.equal((await refresh()).state,null);
     assert.equal((await post(change)).status,409);
@@ -349,7 +363,7 @@ test("one DSH section renders the shared management navigation and owner setting
     assert.ok(markup.includes(expected),key);
   }
   for (const [key,labels] of Object.entries({
-    overview:["启动所选","打开 AstrBot 设置","关闭核心"],
+    overview:["启动所选","打开 AstrBot 设置","关闭核心","Lucky Lillia Bot","启动 LLBot","停止 LLBot","打开 LLBot 设置"],
     work:["请求取消","历史记录","执行中","截图"],access:["主人已绑定","群聊偏好","回复模式","插话冷却","群聊自然语言指令"],
     memory:["暂停记忆","开启记忆","检索范围","个人记忆","内容卡"],
     maintenance:["回滚到上一版","保存模型","原生分段回复","创建备份","已验证","运行诊断"],
@@ -357,7 +371,7 @@ test("one DSH section renders the shared management navigation and owner setting
     const view=render(key);
     for (const label of labels) assert.ok(view.includes(label),label);
   }
-  assert.doesNotMatch(render("overview"),/后台启动 SnowLuma|服务控制/);
+  assert.doesNotMatch(render("overview"),/后台启动 LLBot|服务控制/);
   data.panel={role:"viewer",host:"Windows"};
   assert.doesNotMatch(render("overview"),/启动所选|关闭核心/);
   for (const key of ["maintenance","memory","work","access","plugins"]) {
@@ -488,7 +502,7 @@ else:
   assert.equal(response.panel.capabilities.settings,false);
   assert.equal(response.panel.capabilities.desktop,false);
   assert.equal(response.panel.capabilities.plugins,true);
-  for (const key of ["snowluma","snowluma-start","astrbot"])
+  for (const key of ["llbot","llbot-start","llbot-stop","astrbot"])
     assert.equal((await post(host(key))).status,403);
   assert.equal((await post(change)).status,409);
   assert.deepEqual((await (await post(host("plugin-reviews"))).json()).reviews,[]);

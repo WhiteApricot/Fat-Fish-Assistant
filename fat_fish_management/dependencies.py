@@ -124,9 +124,9 @@ def acquire(spec,cache,offline=False,progress=None,*,official_release=False):
     target=cache/name;expected=spec.get('archive_sha256',spec.get('sha256'))
     if not expected or len(expected)!=64:raise ValueError('Missing pinned SHA-256')
     expected_size=spec.get('size')
-    if official_release and (not spec.get('url','').startswith('https://github.com/SnowLuma/SnowLuma/releases/download/')
+    if official_release and (not spec.get('url','').startswith('https://github.com/LuckyLilliaDev/LuckyLilliaBot/releases/download/')
                              or type(expected_size) is not int or expected_size<1):
-        raise ValueError('Expected a pinned official SnowLuma Release asset')
+        raise ValueError('Expected a pinned official LLBot Release asset')
     if target.exists():
         if (expected_size is not None and target.stat().st_size!=expected_size) or digest(target)!=expected:raise ValueError('Cached hash mismatch: '+name+'; quarantine it before retry')
         if progress:progress('cache-hit',name)
@@ -153,7 +153,7 @@ def acquire(spec,cache,offline=False,progress=None,*,official_release=False):
         except Exception:pass  # Official metadata remains available as fallback.
     if not official_release and url and url.startswith('https://huggingface.co/'):
         candidates.append(url.replace('https://huggingface.co/','https://hf-mirror.com/',1))
-    # Custom acceleration is opt-in for FFA dependencies. Official SnowLuma
+    # Custom acceleration is opt-in for FFA dependencies. Official LLBot
     # always uses its original URL, through the user's configured HTTPS proxy if any.
     accelerator=os.environ.get('FFA_GITHUB_TRANSFER_BASE','').rstrip('/')
     if not official_release and accelerator and url:
@@ -274,6 +274,30 @@ def selected_sources(sources, plugins):
     return [entry for entry in sources if entry['name'] in names]
 
 
+_DEBOUNCE_SCHEMA = (
+    '9d06511fa2ae1f0ed64fffa1ad06bb3aa8ea52ad2ba1374960a0493c8e24e962',
+    '632e366b9a38150079ffaf2a83c10144cfa52c0e72feabb74bd57135872fd787',
+)
+
+
+def patch_debounce_hint(plugin):
+    """Normalize the pinned continuous-message settings on fresh and reused builds."""
+    path = plugin / '_conf_schema.json'
+    raw = path.read_bytes()
+    original, patched = _DEBOUNCE_SCHEMA
+    checksum = hashlib.sha256(raw).hexdigest()
+    if checksum == patched:
+        return
+    if checksum != original:
+        raise ValueError('Unexpected continuous-message configuration schema')
+    hint = json.loads(raw)['debounce']['items']['enable_adaptive_debounce']['hint']
+    text = '根据消息长度、结尾标点和连续短句动态调整等待时间，适合不支持输入状态通知的平台。新增消息不会刷新单轮总等待上限。'
+    updated = raw.replace(hint.encode('utf-8'), text.encode('utf-8'), 1)
+    if hashlib.sha256(updated).hexdigest() != patched:
+        raise ValueError('Continuous-message hint patch result mismatch')
+    path.write_bytes(updated)
+
+
 def patch_market_notice(dashboard):
     """Use the pinned dashboard's dismissible operation dialog for FFA decisions."""
     asset = dashboard / "assets/ExtensionPage-D3XSZnUj.js"
@@ -382,6 +406,8 @@ def build_release(destination,cache,plugins=None,offline=False,progress=None,*,r
             unpack(archive,target,spec['strip_prefix'],selection)
             apply_patches(target,spec)
             if spec['name']=='selfreply-decision':(target/'__init__.py').write_text('"""Externally acquired GPL-3.0 decision subset; see LICENSE."""\n')
+        if 'astrbot_plugin_continuous_message' in plugins:
+            patch_debounce_hint(stage/'plugins/astrbot_plugin_continuous_message')
         target=safe_path(stage,dashboard['target'])
         if not target.exists() and not copy_verified_tree(dashboard['target']):
             archive=acquire(dashboard,cache,offline,progress)

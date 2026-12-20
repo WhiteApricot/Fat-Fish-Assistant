@@ -41,13 +41,13 @@
 
 ## 健康检查
 
-通用健康检查位于「肥鱼助手 → 运行总览」，展示核心、聊天平台、任务环境和 SnowLuma 的运行状态。Bilibili 健康检查位于「肥鱼助手 → 账号与连接」，展示账号连接、读取环境和近期私信状态。「刷新状态」读取运行状态，检查失败时页面会保留已有结果及时间。更新本插件后须从系统托盘完全退出 DeepSeek Harness 再打开。 [开发者实现](../../../docs/developer/MANAGEMENT_RUNTIME.md#deepseek-harness-设置通道)
+通用健康检查位于「肥鱼助手 → 运行总览」，展示核心、聊天平台、任务环境和 LLBot 的运行状态。Bilibili 健康检查位于「肥鱼助手 → 账号与连接」，展示账号连接、读取环境和近期私信状态。「刷新状态」读取运行状态，检查失败时页面会保留已有结果及时间。更新本插件后须从系统托盘完全退出 DeepSeek Harness 再打开。 [开发者实现](../../../docs/developer/MANAGEMENT_RUNTIME.md#deepseek-harness-设置通道)
 
 ## 本机控制配置
 
-即使环境变量已指定设置通道，本机控制仍需在插件副本的 `local-instance.json` 中配置。「运行总览」的启停和重启、AstrBot 与 SnowLuma 按钮需要在本机实例绑定文件加入 python（受管 Python 的绝对路径）、controls（本版本 fat_fish_management/desktop_controls.py 的绝对路径），并可选填写 snowlumaPort（默认为 5099）和 snowlumaRoot（登记了 SnowLuma 的肥鱼助手安装目录）。保存了启动记录时优先用其中的端口；配置安装目录后，按钮可以在打开前启动 SnowLuma。Core 离线时仍可提交启动请求。配置 QQ 和 SnowLuma 后，启动会先确保 SnowLuma 管理页可用。核心就绪后若 QQ 尚未连接，会打开 SnowLuma 管理页。Windows 若保留了配置的 AstrBot 管理端口，启动前会明确提示端口不可绑定。AstrBot 凭据由现有系统凭据管理器读取。
+即使环境变量已指定设置通道，本机控制仍需在插件副本的 `local-instance.json` 中配置。Windows 在本机实例绑定文件加入 python（受管 Python 的绝对路径）、controls（本版本 fat_fish_management/desktop_controls.py 的绝对路径）、llbotRoot（含 installation.json 的安装目录）和 llbotPort（默认 3080）。不要在此文件填写任何令牌或密码。
 
-在其它 Windows 安装中，可用受管 Python 执行 `fat_fish_management/desktop_controls.py snowluma-credential --instance <实例目录>` 并在本机提示中输入一次官方管理页密码。Windows 加密保存后，DeepSeek Harness 可尝试自动填写。额外验证由官方登录页处理。
+在运行总览启动 Lucky Lillia Bot，打开本机管理页，进入 NTQQ 协议完成扫码。确认 QQ 账号与反向连接就绪。停止 LLBot 会中断 QQ 收发，其他平台可继续运行。Linux 管理页通过 SSH 转发访问。
 
 后台启动若遇 Windows 绑定拒绝，只在系统只读端口列表确认原端口已被保留且不存在上次仍运行的 Launcher 时，使用操作系统分配的空闲回环端口。实际端口写入 Launcher 记录供健康检查和打开管理页复用。普通端口占用、未登记安装和启动失败通过设置页分别报告。
 

@@ -136,7 +136,7 @@ def export(root,record,destination,password):
                 c.atomic(snapshot/'manifest.json',manifest)
                 c.atomic(target/'private/MIGRATED-OUT.json',{'time':time.time(),'reason':'Migration export in progress; source suspended for safe host transfer'})
                 pack(snapshot,destination,password)
-                result={'path':str(destination),'bytes':destination.stat().st_size,'sha256':digest(destination),'files':len(manifest['files']),'encrypted':True,'source_stopped':True,'snowluma_managed_separately':True}
+                result={'path':str(destination),'bytes':destination.stat().st_size,'sha256':digest(destination),'files':len(manifest['files']),'encrypted':True,'source_stopped':True,'llbot_managed_separately':True}
                 c.atomic(target/'private/MIGRATED-OUT.json',{'time':time.time(),'sha256':result['sha256'],'reason':'Source suspended; activate only one host at a time'})
                 return result
 

@@ -21,17 +21,17 @@ def lifecycle(component, *, initialized=True):
     return {**component, 'state': state}
 
 
-def snowluma_status(record, protocol=None):
-    info = record.get('components', {}).get('snowluma', {})
-    lock_path = 'snowluma/windows-x64.json'
+def llbot_status(record, protocol=None):
+    info = record.get('components', {}).get('llbot', {})
+    lock_path = 'llbot/windows-x64.json'
     lock = load(lock_path)
     path = Path(info['path']) if info.get('path') else None
-    present = bool(path and path.is_absolute() and windows.snowluma_launcher(path, info.get('version')))
+    present = bool(path and path.is_absolute() and windows.llbot_launcher(path, info.get('version')))
     protocol = protocol or {}
     # A ready action channel demonstrates a peer is running. It cannot identify
     # an OS process or prove that peer was launched from the registered directory.
     result = lifecycle({
-        'id': 'snowluma', 'installed': bool(info.get('installed')),
+        'id': 'llbot', 'installed': bool(info.get('installed')),
         'program_present': present if info else None,
         'running': None, 'ownership': 'official-external', 'path': info.get('path'),
         'version': info.get('version'), 'pinned_version': lock['version'], 'depends': [],
@@ -40,7 +40,7 @@ def snowluma_status(record, protocol=None):
     result.update(manual_action=None, onebot_peer_ready=protocol.get('onebot_ready'))
     if not info or (present and not protocol.get('connected')):
         result['state'] = 'waiting_for_user'
-        result['manual_action'] = 'Use the official SnowLuma Launcher and WebUI, then verify the reverse connection.'
+        result['manual_action'] = 'Open LLBot WebUI to verify QQ login and the reverse connection.'
     return result
 
 

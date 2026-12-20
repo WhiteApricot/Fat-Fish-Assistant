@@ -6,7 +6,7 @@
 
 | 场景 | 阅读顺序 |
 | --- | --- |
-| 安装与首次连接 | [快速开始](QUICK_START.md) → [QQ](SNOWLUMA_WINDOWS.md) 或 [飞书](LARK.md) → [同时使用](DUAL_PLATFORM.md) |
+| 安装与首次连接 | [快速开始](QUICK_START.md) → [QQ](LLBOT.md) 或 [飞书](LARK.md) → [同时使用](DUAL_PLATFORM.md) |
 | 选择功能 | [功能总览](FEATURES.md) · [模型与聊天](DEEPSEEK_CHATBOT.md) · [所需组件](DEPENDENCIES.md) |
 | 查命令 | [分类索引](COMMAND_REFERENCE.md) · [账号和群管理](commands/ACCOUNT.md) · [聊天、提醒和记忆](commands/CHAT.md) · [B 站](commands/BILI.md) · [电脑](commands/WORK.md) |
 | 配置权限 | [账号与权限表](PERMISSIONS.md) · [数据与隐私](DATA_AND_PRIVACY.md) |

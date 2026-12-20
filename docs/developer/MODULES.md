@@ -366,7 +366,7 @@
 | [audit_release.py](../../fat_fish_management/audit_release.py) | 审核发布目录 | `audit` |
 | [authenticated_health.py](../../fat_fish_management/authenticated_health.py) | 已认证健康检查 | — |
 | [bilibili_media.py](../../fat_fish_management/bilibili_media.py) | 配置 B 站媒体工具 | `windows_media_environment` |
-| [components.py](../../fat_fish_management/components.py) | 安装组件选择 | `snowluma_status`、`lifecycle`、`communication_health` |
+| [components.py](../../fat_fish_management/components.py) | 安装组件选择 | `llbot_status`、`lifecycle`、`communication_health` |
 | [configure_chat.py](../../fat_fish_management/configure_chat.py) | 聊天服务配置 | `configure` |
 | [configure_experience.py](../../fat_fish_management/configure_experience.py) | 经历与偏好配置 | `configure`、`native_pack_modules` |
 | [configure_local_models.py](../../fat_fish_management/configure_local_models.py) | 本地模型配置 | — |
@@ -377,7 +377,7 @@
 | [data_integrity.py](../../fat_fish_management/data_integrity.py) | 实例数据检查 | `sqlite_checks`、`validate` |
 | [dependencies.py](../../fat_fish_management/dependencies.py) | 解析和安装依赖 | `OfficialReleaseRedirect`、`acquire`、`build_release` |
 | [desktop_maintenance.py](../../fat_fish_management/desktop_maintenance.py) | 模型、分段、备份、验证和发行切换 | `status`、`apply` |
-| [desktop_controls.py](../../fat_fish_management/desktop_controls.py) | 桌面控制请求 | `main`、`SnowLumaStartupError`、`ensure_snowluma` |
+| [desktop_controls.py](../../fat_fish_management/desktop_controls.py) | 桌面控制请求 | `main`、`LLBotStartupError`、`ensure_llbot` |
 | [desktop_platforms.py](../../fat_fish_management/desktop_platforms.py) | 选择启动平台 | `publish_json`、`save_selection`、`startup_environment` |
 | [doctor.py](../../fat_fish_management/doctor.py) | 诊断实例 | — |
 | [dsh_windows_setup.py](../../fat_fish_management/dsh_windows_setup.py) | 准备 Windows DSH | `main`、`register_windows_runtime` |
@@ -401,8 +401,8 @@
 | [seed_persona.py](../../fat_fish_management/seed_persona.py) | 初始化人格 | `main` |
 | [service_health.py](../../fat_fish_management/service_health.py) | 服务健康状态 | `probe` |
 | [setup_work.py](../../fat_fish_management/setup_work.py) | 电脑配对与凭据轮换 | `main`、`issue_invitation`、`provision` |
-| [snowluma.py](../../fat_fish_management/snowluma.py) | 管理 SnowLuma | `acquire_release`、`webui_state`、`launch` |
-| [snowluma_autofill.ps1](../../fat_fish_management/snowluma_autofill.ps1) | 协助填写 SnowLuma 配置 | — |
+| [llbot.py](../../fat_fish_management/llbot.py) | 双端连接配置 | `direct_environment`、`check_install` |
+| [llbot_runtime.py](../../fat_fish_management/llbot_runtime.py) | Windows 组件管理 | `acquire_release`、`launch` |
 | [windows.py](../../fat_fish_management/windows.py) | Windows 管理实现 | `running_process_creation`、`run_script`、`environment_checks` |
 
 ## 构建脚本

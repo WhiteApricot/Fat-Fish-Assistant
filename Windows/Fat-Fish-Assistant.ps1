@@ -1,6 +1,6 @@
 ﻿[CmdletBinding(PositionalBinding=$false)]
 param(
- [Parameter(Position=0)][ValidateSet('check','install','start','daily-start','stop','restart','status','components','health','diagnose','wizard','config','backup','restore','upgrade','rollback','component','recover-upgrade','resume-source','register-external','snowluma','migration-export','migration-import')][string]$Action='install',
+ [Parameter(Position=0)][ValidateSet('check','install','start','daily-start','stop','restart','status','components','health','diagnose','wizard','config','backup','restore','upgrade','rollback','component','recover-upgrade','resume-source','register-external','llbot','migration-export','migration-import')][string]$Action='install',
  [string]$Root=(Join-Path $env:LOCALAPPDATA 'Fat-Fish-Assistant'),
  [string]$Python,
  [switch]$Json,
@@ -58,7 +58,7 @@ try{
  else{
   $result=$resultText|ConvertFrom-Json
   if($result.ok){
-   if($result.data.complete -eq $false){'肥鱼助手已返回操作结果。请按指引完成 SnowLuma 操作，再检查连接状态。'}
+   if($result.data.complete -eq $false){'肥鱼助手已返回操作结果。请按指引完成 LLBot 操作，再检查连接状态。'}
    else{'肥鱼助手已完成操作。'}
    if($Action -eq 'install'){foreach($step in $result.data.next_steps){$step}}
    elseif($Action -eq 'wizard'){foreach($step in $result.data.manual_steps){$step}}

@@ -17,15 +17,15 @@ function Invoke-FfaBoundInstance([string]$Path,[string]$Action){
  }
  $controls=Join-Path $project 'fat_fish_management/desktop_controls.py'
  $arguments=@('-I','-B','-X','utf8',$controls,$Action.ToLowerInvariant(),'--instance',$instance)
- if($Action -eq 'Start'){
-  if($null -ne $settings.snowlumaPort){
-   $port=[int]$settings.snowlumaPort
-   if($port -lt 1 -or $port -gt 65535){throw 'SnowLuma 端口无效。'}
-   $arguments+=@('--snowluma-port',"$port")
+ if($Action -in @('Start','Stop','Restart')){
+  if($Action -ne 'Stop' -and $null -ne $settings.llbotPort){
+   $port=[int]$settings.llbotPort
+   if($port -lt 1 -or $port -gt 65535){throw 'LLBot 端口无效。'}
+   $arguments+=@('--llbot-port',"$port")
   }
-  if($settings.snowlumaRoot){
-   if($settings.snowlumaRoot -notmatch '^[a-z]:[\\/]'){throw 'SnowLuma 安装目录需要绝对路径。'}
-   $arguments+=@('--snowluma-root',$settings.snowlumaRoot)
+  if($settings.llbotRoot){
+   if($settings.llbotRoot -notmatch '^[a-z]:[\\/]'){throw 'LLBot 安装目录需要绝对路径。'}
+   $arguments+=@('--llbot-root',$settings.llbotRoot)
   }
  }
  Write-Host ('肥鱼助手实例：'+$instance)
@@ -34,8 +34,8 @@ function Invoke-FfaBoundInstance([string]$Path,[string]$Action){
  if($result.ExitCode -ne 0){throw '操作失败，请检查实例日志、运行环境和发行版本。'}
  if($Action -eq 'Stop'){
   Write-Host '肥鱼助手核心已停止。'
- }elseif($result.Output -match 'DESKTOP_RESULT:snow_'){
-  Write-Warning '核心已启动，QQ 连接还需检查。请打开 SnowLuma 确认登录和连接状态。'
+ }elseif($result.Output -match 'DESKTOP_RESULT:llbot_'){
+  Write-Warning '核心已启动，QQ 连接还需检查。请打开 LLBot 确认登录和连接状态。'
   if(-not [Console]::IsInputRedirected){[void](Read-Host '按回车关闭')}
  }else{Write-Host '肥鱼助手核心已启动。'}
 }

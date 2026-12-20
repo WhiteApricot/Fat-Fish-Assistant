@@ -27,8 +27,8 @@ from src.fat_fish.model_config import DEFAULT_CHAT_MODEL
 from fat_fish_management.install_progress import progress
 from fat_fish_management.dependencies import PROJECT,acquire,build_release,clean_environment,digest,external,install_environment,load,profile_fingerprint,run_logged,unpack,verify_environment_versions,link_or_copy,RELEASE_LAYOUT,extend_core_environment
 
-from fat_fish_management import snowluma, windows
-from fat_fish_management.components import lifecycle, snowluma_status, communication_health
+from fat_fish_management import llbot_runtime as llbot, windows
+from fat_fish_management.components import lifecycle, llbot_status, communication_health
 from fat_fish_management.errors import Fault
 from fat_fish_management.lifecycle_lock import file_lock
 
@@ -283,8 +283,8 @@ def environment_profile(root,record,role):
 
 def install(root,args):
     chosen=selection(args.components)
-    if chosen=={'snowluma'}:
-        raise Fault('needs_input','Install SnowLuma independently from the pinned official release','See manifests/snowluma/windows-x64.json and docs/QUICK_START.md.')
+    if chosen=={'llbot'}:
+        raise Fault('needs_input','Install LLBot independently from the pinned official release','See manifests/llbot/windows-x64.json and docs/QUICK_START.md.')
     root=owned_root(root,True)
     with installation_lock(root):
         from fat_fish_management.instance import protect_boundary
@@ -414,7 +414,7 @@ def install(root,args):
             from fat_fish_management.dependencies import prune_download_cache
             receipt=read(chat_python(root,record).parents[1]/'ffa-environment.json') if record.get('chat_python') else {}
             prune_download_cache(cache,receipt.get('locally_built',[]))
-        return {'components':sorted(chosen-{'snowluma'}),'snowluma':snowluma_status(record),'instance_initialized':bool(record.get('instance')),'next_steps':guidance(root,record),'repeated_install_preserves_instance':True}
+        return {'components':sorted(chosen-{'llbot'}),'llbot':llbot_status(record),'instance_initialized':bool(record.get('instance')),'next_steps':guidance(root,record),'repeated_install_preserves_instance':True}
 
 def prepare_instance_assets(root,record,runtime):
     for source,target in [('embedding-engine','engines/llama'),('embedding-model','models/embedding/bge-small-zh-v1.5-f16.gguf')]:
@@ -435,13 +435,13 @@ def guidance(root,record):
     target=instance(root,record);cfg=read(target/'data/cmd_config.json');port=cfg['dashboard']['port']
     return [f'肥鱼助手只在本机提供服务，地址为 http://127.0.0.1:{port}.',
             'Dashboard credentials are saved with Windows DPAPI; use the desktop launcher to securely update the saved password after changing it.',
-            'Use the official SnowLuma Launcher and WebUI for startup, QR login and reverse WebSocket settings. See docs/QUICK_START.md.',
+            'Use LLBot direct mode and open the local WebUI for QR login. See docs/QUICK_START.md.',
             'For a new instance, register a communication provider and start Owner setup with /owner in a verified private chat.',
             'No group is approved by default. Dagu, Work and the P6 GUI are not implemented in this stage.']
 
 def component_status(root,record,name):
-    if name=='snowluma':
-        return snowluma_status(record, read_protocol(root,record))
+    if name=='llbot':
+        return llbot_status(record, read_protocol(root,record))
     definition=COMPONENTS[name]
     info=dict(record.get('components',{}).get(name,{}))
     if name=='core' and record.get('release'):
@@ -490,15 +490,17 @@ def operate(root,record,action,selected=None,*,include_external=True):
     default_selection=selected is None
     if default_selection:
         selected=[x for x in ['embedding','astrbot'] if record.get('components',{}).get(x,{}).get('installed')]
-    if selected==['snowluma'] or (default_selection and include_external and not selected):
-        return {'operations':[official_operation(record,action)],'complete':False}
+    if selected==['llbot'] or (default_selection and include_external and not selected):
+        operation = official_operation(root,record,action)
+        return {'operations':[operation],'complete':operation.get('state') != 'waiting_for_user'}
     if not selected:raise Fault('needs_input','No service components are installed')
     if action=='restart':
         stopped=operate(root,record,'stop',selected)
         started=operate(root,record,'start',selected)
         if default_selection and include_external:
-            started['operations'].append(official_operation(record,'restart'))
-            started['complete']=False
+            operation = official_operation(root,record,'restart')
+            started['operations'].append(operation)
+            started['complete'] &= operation.get('state') != 'waiting_for_user'
         return {'stopped':stopped['operations'],**started}
     if action=='stop':selected=list(reversed(selected))
     results=[]
@@ -528,22 +530,43 @@ def operate(root,record,action,selected=None,*,include_external=True):
             result=windows.model_service(root,action,instance(root,record),name,port=port)
         else:raise Fault('incompatible','This component has no service lifecycle: '+name)
         results.append({'id':name,**result})
+    complete=True
     if default_selection and include_external:
-        results.append(official_operation(record,action))
-    outcome={'operations':results,'complete':not (default_selection and include_external)}
+        operation = official_operation(root,record,action)
+        results.append(operation)
+        complete=operation.get('state') != 'waiting_for_user'
+    outcome={'operations':results,'complete':complete}
     if action=='start' and 'astrbot' in selected:
         health=communication_health(read_protocol(root,record))
         outcome.update(core_ready=health['core_ready'],memory_status=health['memory_status'])
         outcome['complete'] &= health['core_ready']
     return outcome
 
-def official_operation(record,action):
-    status=snowluma_status(record)
-    return {'id':'snowluma','requested_action':action,'state':'waiting_for_user',
-            'program_present':status['program_present'],
-            'instruction':{'start':'Start the official Launcher and complete login in the official WebUI.',
-                           'stop':'Stop SnowLuma through its official controls.',
-                           'restart':'Stop and reopen SnowLuma through its official controls.'}[action]}
+def qq_enabled(target):
+    platform=read(target/'data/cmd_config.json').get('platform',[])
+    return any(row.get('enable') and row.get('id')=='feiyu-onebot' for row in platform)
+
+
+def official_operation(root,record,action):
+    info=record.get('components',{}).get('llbot',{})
+    result={'id':'llbot','requested_action':action}
+    if not info.get('installed') or not (root/'llbot-release.json').is_file():
+        return {**result,'state':'waiting_for_user','program_present':llbot_status(record)['program_present'],
+                'instruction':'未托管的 LLBot 需要单独操作。'}
+    if action in {'stop','restart'}:
+        stopped=llbot.stop(root)
+        if action=='stop':
+            return {**result,**stopped,'state':'stopped'}
+    if not record.get('instance'):
+        return {**result,'state':'waiting_for_user','instruction':'请先配置机器人实例。'}
+    target=instance(root,record)
+    if not qq_enabled(target):
+        return {**result,'state':'disabled'}
+    previous=llbot.launcher_record(root)
+    if llbot.tracked_launcher(previous):
+        return {**result,'state':'running','already_in_requested_state':True}
+    return {**result,**llbot.launch(root,info,previous.get('port',llbot.WEBUI_PORT),atomic,instance=target)}
+
 
 def verify_runtime_environment(root,record,profile):
     if not record.get(profile+'_python'):raise Fault('missing','Runtime environment is not installed: '+profile)
@@ -595,11 +618,17 @@ def daily_start(root,record):
     # A listening port alone does not establish dashboard identity or QQ login.
     dashboard=invoke(root,chat_python(root,record),'authenticated_health.py','--instance',instance(root,record),'--allow-login-required',json_output=True)
     connection=communication_health(dashboard['onebot_connection'])
-    if not connection['onebot']['connected']:
-        operations.append(official_operation(record,'start'))
-    return {'operations':operations,'dashboard':dashboard,'connection':connection,'warnings':warnings,
+    use_qq=qq_enabled(instance(root,record))
+    if use_qq and not connection['onebot']['connected']:
+        operation=official_operation(root,record,'start')
+        operations.append(operation)
+        if operation.get('webui_url') or operation.get('state')=='running':
+            protocol=llbot.wait_for_connection(lambda:read_protocol(root,record), 12)
+            dashboard['onebot_connection']=protocol
+            connection=communication_health(protocol)
+    return {'operations':operations,'dashboard':dashboard,'connection':connection,'warnings':warnings,'qq_enabled':use_qq,
             'core_ready':connection['core_ready'],'memory_status':connection['memory_status'],
-            'complete':connection['onebot']['connected'] and connection['core_ready']}
+            'complete':(not use_qq or connection['onebot']['connected']) and connection['core_ready']}
 
 def health_check(root,record,*,diagnose=False):
     result={'components':component_inventory(root,record)}
@@ -736,51 +765,49 @@ def parser():
     migration=sub.add_parser('migration-import');migration.add_argument('--package',required=True,type=Path);migration.add_argument('--confirm-source-offline',action='store_true');migration.add_argument('--cache',type=Path);migration.add_argument('--offline',action='store_true')
     resume=sub.add_parser('resume-source');resume.add_argument('--confirm-target-offline',action='store_true')
     register=sub.add_parser('register-external');register.add_argument('name',choices=list(COMPONENTS));register.add_argument('--path',required=True,type=Path);register.add_argument('--version',required=True)
-    transport=sub.add_parser('snowluma')
-    operations=transport.add_subparsers(dest='snowluma_action',required=True)
+    transport=sub.add_parser('llbot')
+    operations=transport.add_subparsers(dest='llbot_action',required=True)
     official=operations.add_parser('acquire')
     official.add_argument('--destination',required=True,type=Path)
     official.add_argument('--archive',type=Path)
     official.add_argument('--cache',type=Path)
     official.add_argument('--offline',action='store_true')
-    for action in ('launch','webui','guide','copy','status','verify','stop-guide'):
+    for action in ('launch','webui','open','guide','copy','status','verify','stop'):
         command=operations.add_parser(action)
         command.add_argument('--webui-port',type=int)
         if action=='copy':command.add_argument('field',choices=['url','token'])
         if action=='verify':command.add_argument('--timeout',type=int,default=60)
     return p
 
-def manage_snowluma(root,record,args):
-    action=args.snowluma_action
-    info=record.get('components',{}).get('snowluma',{})
+def manage_llbot(root,record,args):
+    action=args.llbot_action
+    info=record.get('components',{}).get('llbot',{})
     if action=='acquire':
         if info.get('installed') and Path(info['path']).resolve()!=args.destination.resolve():
-            raise Fault('read_only','已有 SnowLuma 登记，不能静默替换其路径。')
-        path=snowluma.acquire_release(root,args.destination,args.cache or root/'cache',
+            raise Fault('read_only','已有 LLBot 登记，不能静默替换其路径。')
+        path=llbot.acquire_release(root,args.destination,args.cache or root/'cache',
                                       args.archive,args.offline,progress,atomic)
-        version=load(snowluma.LOCK)['version']
-        record.setdefault('components',{})['snowluma']={
+        version=load(llbot.LOCK)['version']
+        record.setdefault('components',{})['llbot']={
             'installed':True,'ownership':'official-external','version':version,'path':str(path),
         }
         atomic(root/'installation.json',record)
         return {'registered':True,'version':version,'path':str(path),'state':'waiting_for_user'}
-    port=args.webui_port if args.webui_port is not None else snowluma.launcher_record(root).get('port',snowluma.WEBUI_PORT)
+    port=args.webui_port if args.webui_port is not None else llbot.launcher_record(root).get('port',llbot.WEBUI_PORT)
     target=instance(root,record) if record.get('instance') else None
     if action=='launch':
         if target and (target/'private/MIGRATED-OUT.json').exists():
             raise Fault('busy','源实例处于迁出暂停状态，请保持停止。')
-        return snowluma.launch(root,info,port,atomic)
-    if action=='webui':
-        return snowluma.open_webui(port,timeout=15)
+        return llbot.launch(root,info,port,atomic,instance=target)
+    if action in {'webui','open'}:
+        return llbot.open_webui(port,timeout=15)
     if action=='guide':
-        return snowluma.guidance(target,port)
+        return llbot.guidance(target,port)
     if action=='copy':
-        url,token=snowluma.connection_fields(target)
+        url,token=llbot.connection_fields(target)
         windows.copy_to_clipboard(url if args.field=='url' else token)
         return {'copied':args.field,'instruction':'粘贴到官方 WebUI 后清理剪贴板。'}
-    if action=='stop-guide':
-        return {'state':'waiting_for_user','webui_url':snowluma.webui_url(port),
-                'instruction':'切回官方 Launcher 窗口，按 Ctrl+C 并按窗口提示退出，再执行 snowluma status。'}
+    if action=='stop':return llbot.stop(root)
     def probe():
         try:
             return read_protocol(root,record)
@@ -790,21 +817,21 @@ def manage_snowluma(root,record,args):
         if target is None:
             raise Fault('needs_input','请先初始化并启动 AstrBot。')
         progress('waiting','正在等待机器人账号、QQ 在线及 OneBot 连接验证')
-        protocol=snowluma.wait_for_connection(probe,args.timeout)
+        protocol=llbot.wait_for_connection(probe,args.timeout)
     else:
         protocol=probe()
-    return {**snowluma.status(root,port,protocol),'component':snowluma_status(record,protocol),
+    return {**llbot.status(root,port,protocol),'component':llbot_status(record,protocol),
             'connection_verified':protocol.get('connected') is True}
 
 def dispatch(args):
     root=args.root.resolve()
     if args.command=='check':return inspect_environment(root,args.network)
     if args.command=='install':return install(root,args)
-    if args.command=='snowluma':
-        root=owned_root(root,create=args.snowluma_action=='acquire')
-        if args.snowluma_action in {'acquire','launch'}:
-            with installation_lock(root):return manage_snowluma(root,state(root),args)
-        return manage_snowluma(root,state(root),args)
+    if args.command=='llbot':
+        root=owned_root(root,create=args.llbot_action=='acquire')
+        if args.llbot_action in {'acquire','launch','stop'}:
+            with installation_lock(root):return manage_llbot(root,state(root),args)
+        return manage_llbot(root,state(root),args)
     root=owned_root(root);record=state(root)
     if args.command=='resume-source':
         if not args.confirm_target_offline:raise Fault('needs_input','Confirm the target host is stopped before resuming the source')
@@ -833,14 +860,14 @@ def dispatch(args):
             if COMPONENTS[args.name].get('reserved') or args.name=='core':raise Fault('incompatible','Component does not support external registration')
             if args.name in record.get('components',{}):raise Fault('read_only','Existing component record will not be replaced')
             path=args.path.resolve()
-            if args.name=='snowluma':
+            if args.name=='llbot':
                 if path==root or path.is_relative_to(root) or root.is_relative_to(path):
-                    raise Fault('read_only','SnowLuma must use a separate official installation directory')
-                if not windows.snowluma_launcher(path,args.version):
-                    raise Fault('incompatible','Select the pinned official Windows x64 SnowLuma directory')
+                    raise Fault('read_only','LLBot must use a separate official installation directory')
+                if not windows.llbot_launcher(path,args.version):
+                    raise Fault('incompatible','Select the pinned official Windows x64 LLBot directory')
             record.setdefault('components',{})[args.name]={
                 'installed':True,'ownership':COMPONENTS[args.name].get('ownership','external-readonly')
-                if args.name=='snowluma' else 'external-readonly',
+                if args.name=='llbot' else 'external-readonly',
                 'version':args.version,'path':str(path)}
             atomic(root/'installation.json',record)
         return {'registered_read_only':True,'id':args.name}
@@ -855,7 +882,7 @@ def dispatch(args):
         if args.action in {'status','version','dependencies'}:return component_status(root,record,args.name)
         if args.action in {'start','stop','restart'}:
             with installation_lock(root):return operate(root,state(root),args.action,[args.name])
-        if args.name=='snowluma':
+        if args.name=='llbot':
             return component_status(root,record,args.name)
         if args.name=='core':
             return (component_status(root,record,'core') if args.action=='health' else
@@ -920,3 +947,7 @@ def main(argv=None):
         except OSError:pass
     print(json.dumps(value,ensure_ascii=True))
     return value['code']
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

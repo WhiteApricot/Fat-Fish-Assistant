@@ -25,9 +25,29 @@ source Linux/common.sh
 "$python" Linux/register-dsh.py "$instance"
 ```
 
-## SnowLuma 登录前准备
+## QQ 独立协议
 
-服务账户执行 `python3 Linux/snow-preflight.py /绝对路径/SnowLuma-v2.4.2-linux-x64.tar.gz /新目录`。仅接受本轮固定摘要的 2.4.2 Linux x64 归档，检查归档路径、ELF 目标、Node 版本和启动器语法。不会启动 QQ、登录或执行注入。需另行核对用户许可、官方客户端、图形会话和管理员控制台。登录成功及真实消息回执应单独验收。
+在 Ubuntu 24.04 x86_64 上先完成[单机安装](README.md)。只在原实例、原 QQ 通信服务与其自启均已停用后切换。以下命令用 fatfish 账户从源码根目录执行。准备[客户端令牌](https://luckylillia.com/guide/config)，用安全文件传输将令牌作为单行文本存入 `/var/lib/fat-fish-assistant/instance/private/llbot-auth.txt`，权限设为 0600。
+
+从[官方 9.0.13 发行页](https://github.com/LuckyLilliaDev/LuckyLilliaBot/releases/tag/v9.0.13)取得 LuckyLillia-CLI-linux-x64.zip。使用绝对路径，安装会检查 SHA-256。默认目录为 `~/llbot-9.0.13`。脚本拒绝覆盖已有目录或同名用户服务。曾手动部署同名测试服务时，先停用该服务并备份服务文件与数据，把旧单元移出用户服务目录，再执行 `systemctl --user daemon-reload`。
+
+新实例先绑定机器人 QQ 号码。将下面示例号码换成机器人的账号，勿填主人号码。脚本在没有 QQ 适配器时生成独立令牌并建立回环监听 `127.0.0.1:6199`，保留飞书和模型配置。已有受管监听且已绑定账号的实例可以跳过绑定步骤。若运行总览中已取消勾选 QQ，先重新启用 QQ，再停止核心并安装。
+
+```bash
+bash Linux/ffa.sh stop
+bash Linux/ffa.sh llbot-bind 123456789
+bash Linux/ffa.sh llbot-install "$HOME/LuckyLillia-CLI-linux-x64.zip"
+bash Linux/ffa.sh start
+bash Linux/ffa.sh panel-restart
+```
+
+首次启动会联网安装 NTQQ 独立协议、OneBot 11 和 FFmpeg 插件。WebUI 只监听回环地址。管理页密码由安装器随机生成，只可通过可信的本机或 SSH 终端查看 `~/llbot-9.0.13/bin/llbot/data/webui_token.txt`。请勿发送密码、二维码或签名服务令牌。
+
+在自己的电脑执行 `ssh -N -L 127.0.0.1:13080:127.0.0.1:3080 用户名@主机`，打开 [LLBot 管理页](http://127.0.0.1:13080/)，用手机 QQ 确认机器人账号。执行 `bash Linux/ffa.sh llbot-check` 检查插件、反向连接、近期 Core 运行证据及账号匹配。再私聊机器人发送 `/help`。[聊天与权限](../docs/LLBOT.md#qq-聊天与媒体边界)
+
+- `llbot-start`、`llbot-stop`、`llbot-restart` 单独控制 QQ 服务。登记后 `start`、`stop`、`restart` 联动核心和 LLBot。需要自启时再执行 `enable`。运行总览中取消勾选 QQ 不会退出已登录的客户端，请另行停止 LLBot。停用 QQ 后再次启动将跳过 LLBot，重新启用后可单独启动。
+- 核心备份不包含独立 LLBot 数据目录。维护前先停止用户服务，另行保护该目录及其凭据。不要把登录数据拷贝到其他主机。
+- 回退时先执行 `bash Linux/ffa.sh llbot-remove` 停止并解除服务登记，再重启面板。安装目录和登录数据保留。重新登记原目录可用 `bash Linux/ffa.sh llbot-install --reuse`。返回旧主机前还需关闭新核心、自启和面板。
 
 ## 管理端
 

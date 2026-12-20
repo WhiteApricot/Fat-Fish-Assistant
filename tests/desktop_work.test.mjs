@@ -70,12 +70,12 @@ test("memory health gates core readiness while keeping legacy host support", () 
 
 test("service results keep login hints and independently report memory readiness", () => {
   for (const action of ["start","restart"]) {
-    const result = lifecycleResult(action, 0, "DESKTOP_RESULT:snow_login\r\nDESKTOP_MEMORY:unavailable\r\n");
-    assert.equal(result.detail, "snow_login");
+    const result = lifecycleResult(action, 0, "DESKTOP_RESULT:llbot_login\r\nDESKTOP_MEMORY:unavailable\r\n");
+    assert.equal(result.detail, "llbot_login");
     assert.equal(result.state, "done");
     assert.match(result.memoryMessage, /长期记忆暂不可用/);
     assert.match(lifecycleResult(action, 0, "DESKTOP_MEMORY:starting").memoryMessage, /尚未就绪/);
-    assert.equal(lifecycleResult(action, 0, "DESKTOP_RESULT:snow_login").memoryMessage, undefined);
+    assert.equal(lifecycleResult(action, 0, "DESKTOP_RESULT:llbot_login").memoryMessage, undefined);
     assert.equal(lifecycleResult(action, 1, "DESKTOP_MEMORY:ready").state, "failed");
   }
   assert.equal(lifecycleResult("stop", 0, "DESKTOP_MEMORY:ready").memoryMessage, undefined);
