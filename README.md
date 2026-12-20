@@ -21,6 +21,6 @@ Ubuntu 24.04 x86-64 用户请看 [Linux 单机部署](Linux/README.md)。日常�
 
 ## 开发与部署
 
-[开发者入口](docs/developer/README.md)按改动目标列出源码和测试。服务端可部署在 Ubuntu 24.04 x86_64，参见[依赖与安装](docs/DEPENDENCIES.md)。Windows Worker 目前使用同机配对。
+[开发者入口](docs/developer/README.md)按改动目标列出源码和测试。服务端可部署在 Ubuntu 24.04 x86_64，参见[依赖与安装](docs/DEPENDENCIES.md)。[Windows Work](docs/WORK_WINDOWS.md) 支持同机配对和远程实例连接。
 
 [全部文档](docs/README.md) · [后续方向](docs/ROADMAP.md) · [第三方声明](THIRD_PARTY_NOTICES.md) · [许可](LICENSE)

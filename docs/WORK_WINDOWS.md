@@ -2,7 +2,7 @@
 
 想在手机上拿到电脑里的一份文件，先让这台电脑运行 **Windows Worker**。它负责找文件和执行任务。你仍在 QQ 或飞书里向肥鱼助手发消息，不用为 Worker 再登录聊天账号。
 
-已配对的用户可以直接看[电脑指令和权限表](commands/WORK.md)。第一次使用请先完成下面的安装和配对。当前版本要求肥鱼助手与 Worker 在同一台 Windows 电脑上，用同一个 Windows 用户完成配对。
+已配对的用户可以直接看[电脑指令和权限表](commands/WORK.md)。第一次使用请先完成下面的安装和配对。Work 在 Windows 电脑上运行。它可以连接本机实例，也可以[通过 SSH 隧道连接远程实例](#连接远程实例)。两种方式各用一套配对配置和状态目录。同一时间只运行一个机器人实例和一个工作端。
 
 ## 同机配置
 
@@ -37,6 +37,59 @@ $invite = Join-Path $homeDir 'setup.work-invite'
 
 用主人账号在私聊发 `/work status`。看到桌面和磁盘状态就可以接着设置了。启动命令返回只说明本机程序已启动，连接状态以聊天回执或桌面健康检查为准。
 
+### 设置页与托盘
+
+运行 `Start-Worker.ps1` 时加 `-Settings` 可直接打开设置窗口。已经运行时也可以双击托盘中的肥鱼助手图标，或右键选择「设备设置」。关闭窗口后仍然接单，暂停接单可暂时阻止新任务。要结束进程请从托盘选择「退出 Work」，确认后会中断当前任务。自动化测试可以用 `Worker.ps1 --no-tray` 启动无界面进程。
+
+「连接到实例」选择本机、Work 建立的 SSH 隧道或已有隧道。「保存并重连」保留已配对的设备身份。任务运行中不能切换连接。不能只改端口就改为信任另一台服务器。
+
+「功能权限」与主人管理面板「任务与设备 → Work 功能开关」共用同一份设置。本机关闭，主人可在面板重新开启，反向同样生效。设备收到设置后返回实际状态。若另一端已先更新，请刷新再试。网络中断时可在本机调整，恢复连接后自动同步。暂停接单由设备本机控制。
+
+- 设备、屏幕、文件、项目、脚本、智能任务和桌面效果共有 30 个独立开关。变更会影响正在排队和执行的任务，已完成的写入不会撤销。
+- 「不可用」表示上级开关未开启，或设备还没有配置所需的目录、脚本、引擎等。功能开关不会创建新授权。已连接的面板不能改写设备本地路径、凭据或程序。
+- 聊天权限与助手侧彩蛋偏好仍由实例核验。使用某项功能需要同时满足实例授权和工作端开关。
+
+## 连接远程实例
+
+先在 Windows 安装 Work。通过可信的 SSH 或 SFTP 连接交换下面两份文件。请求只含设备凭据摘要、随机请求编号、协议版本和时限。回执包含服务器公开证书。请核对主机身份并保护文件完整性，避免从不可信的聊天附件导入。不要上传设备的 DPAPI 文件、私钥或完整配置。
+
+1. Windows PowerShell 中为这台服务器新建独立配置。整个配对过程需在十分钟内完成，两台机器应校准时间。
+
+```powershell
+$program = Join-Path $env:LOCALAPPDATA 'FatFishWorker'
+$profileDir = Join-Path $program 'remote'
+New-Item -ItemType Directory -Path $profileDir -Force | Out-Null
+& "$program\Worker.ps1" --config "$profileDir\config.json" --device-request "$profileDir\request.json"
+```
+
+2. 把 `request.json` 传给 Linux 实例管理员。管理员在已安装的源码根目录用服务账户执行以下命令。把文件放到该账户的私有主目录，按提示输入空闲的非特权端口。Work 的监听只在服务器本机开放，云防火墙无需额外规则。更换已有设备才使用 `--replace-device`，这会使原凭据失效，替换前先停旧设备。首次配置后需要重启机器人核心。
+
+```bash
+source Linux/common.sh
+read -r -p 'Work 回环端口 ' work_port
+"$python" -B fat_fish_management/setup_work.py --instance "$instance" --accept-device \
+  --port "$work_port" < "$HOME/request.json" > "$HOME/response.json"
+system restart "$core"
+```
+
+3. 将 `response.json` 安全传回 Windows 的 `$profileDir`。确认来源后，在原 PowerShell 窗口导入并启动。
+
+```powershell
+& "$program\Worker.ps1" --config "$profileDir\config.json" --device-response "$profileDir\response.json"
+& "$program\Start-Worker.ps1" -Config "$profileDir\config.json" -State "$profileDir\state" -Settings
+```
+
+4. 在「连接到实例」选择一项。使用「由 Work 建立 SSH 隧道」时，先在系统 OpenSSH 中配置并验证主机别名和免交互认证，在设置页只填别名和空闲的本地端口。选「使用已有隧道」时，另开终端执行下例，或使用现有的安全转发。将设置页的本地端口与转发入口保持一致。
+
+```powershell
+$target = Read-Host '已验证的 SSH 登录目标'
+$localPort = Read-Host '本机空闲端口'
+$remotePort = Read-Host 'Linux Work 回环端口'
+ssh -N -o ExitOnForwardFailure=yes -L "127.0.0.1:${localPort}:127.0.0.1:${remotePort}" $target
+```
+
+5. 保存后确认设置页显示「已连接」，从主人私聊发送 `/work status`。不要关闭外部隧道窗口。切换实例前从托盘退出 Work，再选用目标实例自己的配置及状态目录。外部隧道需另行关闭。
+
 ### 先试一个文件
 
 1. 在电脑上准备 `C:\Work\WorkerDemo`，放一份 `report.txt`。
@@ -58,6 +111,14 @@ $homeDir = Join-Path $env:LOCALAPPDATA 'FatFishWorker'
 - **启动本机 Work APP** 在后台运行。等待健康检查显示已连接，启动时不需要保留命令窗口。
 - **重启后台** 适合修改本机配置后使用。**关闭后台** 只停 Worker，肥鱼助手仍能聊天。正在处理任务或等待你确认时，先完成或取消任务。
 - **彩蛋总开关** 和各分项与主人私聊设置同步。总开关关闭后保留分项偏好，已开始的效果继续播放。爱心、烟花共用「动画」。从旧版升级时，只要一项曾经关闭，整组就保持关闭，直到你重新开启。
+
+## 排查不可用的功能
+
+在主人私聊中发送 `/work features`，查看当前连接设备的开关。显示「已关闭」时可从电脑、面板或主人私聊恢复。显示「不可用」时，先检查上级开关和**当前配对**的本机配置。
+
+- 运行脚本需要在 `scripts` 中登记允许使用的脚本及解释器，并保证文件存在。开关不能授权任意路径。
+- 智能任务需要在 `engines` 中启用至少一个引擎，登记有效程序及允许使用的项目。应用模式还要完成桌面授权。更换电脑或切换配对时，请核对桌面插件和 Work 使用的项目与状态目录。参见[桌面应用启动](../worker/windows-worker/README.md#桌面应用启动)。
+- 核对配置后重新启动 Work。先发送 `/work features script.run status` 或 `/work features agent.run status` 确认设备已识别配置，再提交任务。
 
 ## 常用操作
 

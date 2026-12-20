@@ -180,6 +180,8 @@ async def desktop_local_setting(self, runtime, request, account, principal, sour
         return "名单已更新。"
     if request.section == "chat" and command[0] == "work":
         from . import desktop_work
+        if command[1] == "feature":
+            return await desktop_work.configure(self, command, still_owner)
         return await asyncio.to_thread(desktop_work.apply, self, command, still_owner)
     if request.section == "chat":
         from . import desktop_chat

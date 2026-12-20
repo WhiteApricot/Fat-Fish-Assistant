@@ -979,20 +979,64 @@
     }
 
     const launchPlatforms=[["qq","QQ"],["lark","飞书"],["bilibili","Bilibili"]];
-    function WorkPanel({work,busy,submit}) {
+    function WorkPanel({work,busy,submit,local=true}) {
       if (!work) return null;
-      return h(Card,{title:"Work APP",hint:work.status,
-        action:h("div",{className:"fb-actions"},...[
-          ["start","启动本机 Work APP",work.canStart],
-          ["stop","关闭后台",work.canStop],
-          ["restart","重启后台",work.canRestart]
-        ].map(([key,label,allowed])=>h("button",{key,type:"button",className:"fb-btn",
-          disabled:busy||!allowed,onClick:()=>submit("chat","work-"+key,[])},label)))},
-        ...work.effects.map(({name,label,enabled})=>h("div",{key:name,className:"fb-row"},
-          h("span",null,label),toggle(label,enabled,busy,
-            flag=>submit("chat",flag?"effects-on":"effects-off",name?[name]:[])))),
-        work.effects[0]?.enabled===false?h("p",{className:"fb-muted"},"总开关已关闭，分项设置保留。"):null);
+      const effects=Array.isArray(work.effects)?work.effects:[];
+      const settings=work.connected===false?null:work.settings;
+      return h("div",{className:"fb-stack"},
+        h(Card,{title:"Windows 工作设备",hint:work.status,
+          action:local?h("div",{className:"fb-inline"},...[
+            ["start","启动本机 Work APP",work.canStart],
+            ["stop","关闭本机 Work",work.canStop],
+            ["restart","重启本机 Work",work.canRestart]
+          ].map(([key,label,allowed])=>h("button",{key,type:"button",className:"fb-btn",
+            disabled:busy||!allowed,onClick:()=>submit("chat","work-"+key,[])},label))):null},
+          !settings&&work.connected?h("p",{className:"fb-service-status"},"当前工作端尚未同步功能开关。"):null),
+        settings?h(WorkPermissions,{settings,busy,submit}):null,
+        effects.length?h(Card,{title:"助手的彩蛋设置",hint:"控制肥鱼助手可以发送的彩蛋。播放时，工作设备上对应的彩蛋开关也需要开启。"},
+          ...effects.map(({name,label,enabled})=>h("div",{key:name,className:"fb-row fb-record"},
+            h("strong",null,label),toggle("助手彩蛋 · "+label,enabled,busy,
+              flag=>submit("chat",flag?"effects-on":"effects-off",name?[name]:[])))),
+          effects.some(row=>!row.name&&row.enabled===false)?h("p",{className:"fb-service-status"},"总开关已关闭，分项设置保留。"):null):null);
     }
+
+    function WorkPermissions({settings,busy,submit}) {
+      const [feedback,setFeedback]=useState(null);
+      const {features,revision,paused}=settings;
+      const valid=typeof revision==="string"&&!!revision.trim()&&Array.isArray(features)&&features.length>0;
+      if (!valid) return h(Card,{title:"Work 功能开关",hint:"暂时无法读取完整设置，请等待设备更新。"});
+      const sections=new Map();
+      for (const feature of features) {
+        const group=feature.group||"其他功能";
+        if (!sections.has(group)) sections.set(group,[]);
+        sections.get(group).push(feature);
+      }
+      const enabled=features.filter(row=>row.available&&row.enabled).length;
+      async function change(item,flag) {
+        if (busy||!item.available||feedback?.pending) return;
+        if (flag&&!window.confirm("允许肥鱼助手在当前连接的 Windows 电脑上使用「"+item.label+"」？\n开关会同步到电脑，也可以在电脑上关闭。")) return;
+        setFeedback({key:item.key,pending:true});
+        try {
+          const ok=await submit("chat","work-feature",[item.key,flag?"on":"off",revision]);
+          setFeedback({key:item.key,ok,flag});
+        } catch {setFeedback({key:item.key,ok:false});}
+      }
+      return h(Card,{title:"Work 功能开关",hint:"这里与当前连接的电脑共用一组开关，两端都可修改。若功能不可用，请检查运行环境和上级开关。",
+        action:h("span",{className:"fb-state"},"已开启 "+enabled+" / "+features.length)},
+        paused?h("p",{className:"fb-note",role:"status"},"工作设备已暂停，设置会同步，恢复后即可使用已开启的功能。"):null,
+        ...[...sections].map(([group,items])=>h("section",{key:group,className:"fb-permissions"},
+          h("h4",null,group),
+          h("div",{className:"fb-feature-grid"},...items.map(item=>{
+            const unavailable=item.available!==true;
+            const status=feedback?.key===item.key?feedback:null;
+            return h("div",{key:item.key,className:"fb-feature"},
+              h("div",null,h("span",null,item.label),
+                unavailable?h("small",null,"暂不可用"):
+                  status?h("small",{role:"status"},status.pending?"正在更新…":status.ok&&status.flag===item.enabled?"已保存":"更改未确认，请核对设备状态。"):null),
+              toggle("工作设备 · "+item.label,!unavailable&&item.enabled===true,busy||unavailable||!!feedback?.pending,flag=>change(item,flag)));
+          })))));
+    }
+
     function PluginReviews({latest, operating}) {
       const [reviews,setReviews]=useState(null);
       const [filter,setFilter]=useState("all");
@@ -1431,7 +1475,7 @@
         tab==="plugins"?(panel&&!panel.capabilities?.plugins?h("p",{className:"fb-note"},"当前宿主或角色没有插件审核权限。"):h(PluginReviews,{latest:pluginReview,operating})):null,
         tab==="maintenance"?h(Maintenance,{info:maintenance,host,locked:operating,alias:instanceName(panel?.alias),refresh}):null,
         tab==="work"?h(TaskQueue,{work:state?.work,busy,submit}):null,
-        tab==="work"?(state?.work?h(WorkPanel,{work:state.work,busy,submit}):h("p",{className:"fb-note"},"未连接工作设备。请检查核心与 Windows 工作端。")):null,
+        tab==="work"?(state?.work?h(WorkPanel,{work:state.work,busy,submit,local:panel?.host!=="Linux"&&!panel?.systemd}):h("p",{className:"fb-note"},"未连接工作设备。请检查核心与 Windows 工作端。")):null,
         tab==="access"?h(PlatformAccess,{state,usageMode,busy,submit,role}):null,
         tab==="private"?h(PrivatePreferences,{state,usageMode,busy,submit}):null,
         tab==="chat"?h("div",{className:"fb-stack"},
@@ -1640,6 +1684,13 @@
 .fb-page input::placeholder,.fb-page textarea::placeholder{opacity:1;color:var(--fb-muted)}
 .fb-page .fb-pref label:has(input[type=number]){flex-wrap:wrap}
 .fb-policy-entry>div:first-child{flex:1 1 150px}
+.fb-page .fb-permissions{margin-top:16px}
+.fb-page .fb-permissions h4{margin:0 0 8px;color:var(--fb-accent);font-size:13px;font-weight:600}
+.fb-page .fb-feature-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:28px}
+.fb-page .fb-feature{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:12px 0;border-top:1px solid var(--fb-line)}
+.fb-page .fb-feature>div{min-width:0}
+.fb-page .fb-feature small{display:block;color:var(--fb-muted);font-size:12px;margin-top:3px}
+@container(max-width:920px){.fb-page .fb-feature-grid{grid-template-columns:minmax(0,1fr)}}
 .fb-task-state{display:flex;align-items:center;gap:10px;font-size:13px}
 .fb-content .fb-answer{margin-top:16px;display:grid;gap:10px}
 .fb-content .fb-answer>.fb-btn{justify-self:start}
@@ -1777,7 +1828,7 @@
       ["实例",[
         ["overview","运行总览","管理核心、启动平台及连接状态。","M3 12h4l3-8 4 16 3-8h4"],
         ["plugins","插件中心","审核插件、管理工具范围与反馈问题。","M4 4h6a2 2 0 1 1 4 0h6v6a2 2 0 1 0 0 4v6H4V4Z"],
-        ["work","任务与设备","检查工作端连接与桌面效果。","M3 4h18v13H3zM8 21h8m-4-4v4"],
+        ["work","任务与设备","查看工作任务，管理已连接电脑的功能开关与桌面彩蛋。","M3 4h18v13H3zM8 21h8m-4-4v4"],
       ]],
       ["对话",[
         ["chat","聊天与指令","调整适用于所有人的全局设置。","M4 4h16v13H9l-5 4zM8 9h8m-8 4h5"],
@@ -1798,7 +1849,7 @@
     ];
     const auditSections={task:"工作任务",group:"群聊偏好",memory:"主人记忆",host:"服务与插件",chat:"聊天与设备",bot:"自主兴趣",mine:"推荐兴趣",interaction:"互动策略",
       "platform-access":"群聊管理",schedule:"自主探索","daily-recommendation":"每日推荐",policy:"日总结","reply-policy":"自动回复"};
-    const auditActions={"backup-create":"创建备份","backup-verify":"验证恢复","segments-on":"启用分段","segments-off":"停用分段",
+    const auditActions={"work-feature":"工作设备功能开关","work-start":"启动本机 Work","work-stop":"关闭本机 Work","work-restart":"重启本机 Work","effects-on":"启用助手彩蛋","effects-off":"关闭助手彩蛋","backup-create":"创建备份","backup-verify":"验证恢复","segments-on":"启用分段","segments-off":"停用分段",
       "model-select":"模型切换","release-upgrade":"切换版本","release-rollback":"回滚版本",cancel:"请求取消",
       status:"状态",search:"检索",cards:"内容卡",update:"更正",cooldown:"插话冷却",mode:"群聊模式","start-selected":"启动所选平台","restart-selected":"重启所选平台",start:"启动核心",stop:"关闭核心",
       restart:"重启核心","web-on":"开启联网","web-off":"关闭联网",personal:"回复长度",persona:"聊天偏好",

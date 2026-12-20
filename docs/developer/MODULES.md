@@ -464,6 +464,10 @@
 | [__init__.py](../../worker/windows-worker/src/fat_fish_worker/__init__.py) | 包入口 | — |
 | [__main__.py](../../worker/windows-worker/src/fat_fish_worker/__main__.py) | 命令行入口及本地控制 | `main`、`instance_lock`、`device_token` |
 | [artifacts.py](../../worker/windows-worker/src/fat_fish_worker/artifacts.py) | 保存和清理传输文件 | `Artifacts`、`filename`、`valid_id` |
+| [connection.py](../../worker/windows-worker/src/fat_fish_worker/connection.py) | 远端配对、隧道和回环端点选择 | `request`、`complete`、`tunnel` |
+| [desktop.py](../../worker/windows-worker/src/fat_fish_worker/desktop.py) | 工作端生命周期与本机设置管道 | `run_device`、`view`、`change` |
+| [settings.ps1](../../worker/windows-worker/src/fat_fish_worker/settings.ps1) | Windows 设置和托盘交互 | `Update-WorkView` |
+| [features.py](../../worker/windows-worker/src/fat_fish_worker/features.py) | 功能可用性、同步与执行校验 | `snapshot`、`configure`、`allowed` |
 | [client.py](../../worker/windows-worker/src/fat_fish_worker/client.py) | 连接、收发与重放 | `Client`、`unique_object`、`reject_constant` |
 | [codex.py](../../worker/windows-worker/src/fat_fish_worker/codex.py) | Codex 可执行文件、代理与运行环境 | `CodexEvents`、`run_codex`、`codex_proxy_environment` |
 | [codex_app_server.py](../../worker/windows-worker/src/fat_fish_worker/codex_app_server.py) | 处理 Codex 原生会话和异步提问 | `AppServer`、`open_server` |

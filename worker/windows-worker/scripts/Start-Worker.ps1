@@ -1,6 +1,7 @@
 ﻿param(
     [string]$Config = (Join-Path $env:LOCALAPPDATA 'FatFishWorker/config.json'),
     [string]$State = (Join-Path $env:LOCALAPPDATA 'FatFishWorker/state'),
+    [switch]$Settings,
     [switch]$Foreground
 )
 $ErrorActionPreference = 'Stop'
@@ -48,6 +49,7 @@ $State = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath
 New-Item -ItemType Directory -Path $State -Force | Out-Null
 $workerLock = Join-Path $State 'worker.lock'
 if (Test-WorkerRunning $workerLock) {
+    if ($Settings) { [IO.File]::WriteAllText((Join-Path $State 'show-settings'), '') }
     Write-Output 'Worker 已在此数据目录中运行。'
     return
 }
@@ -85,6 +87,7 @@ try {
     $stdout = Join-Path $logs ("worker-$run.stdout.log")
     $stderr = Join-Path $logs ("worker-$run.stderr.log")
     $command = '-X utf8 -u -m fat_fish_worker --config {0} --state {1}' -f (Quote-WorkerArgument $Config), (Quote-WorkerArgument $State)
+    if ($Settings) { $command += ' --settings' }
     $process = Start-Process -FilePath $interpreter -ArgumentList $command -WorkingDirectory $PSScriptRoot `
         -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
     try {

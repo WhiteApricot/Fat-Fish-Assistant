@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import stat
 from uuid import uuid4
+from weakref import WeakKeyDictionary
 
 import aiohttp
 
@@ -71,9 +72,9 @@ async def desktop_host(options, state):
                     if reply.status != 409:
                         raise EngineError("native_app_unavailable")
                     return True
-            except aiohttp.ClientConnectorError:
+            except (aiohttp.ClientConnectorError, aiohttp.ServerDisconnectedError, TimeoutError):
                 return False
-            except (aiohttp.ClientError, TimeoutError):
+            except aiohttp.ClientError:
                 raise EngineError("native_app_unavailable") from None
 
         if await online():
@@ -81,46 +82,55 @@ async def desktop_host(options, state):
             return
         if os.name != "nt":
             raise EngineError("native_app_unavailable")
-        binary, archive = await asyncio.to_thread(verified_installation, options, archive=True)
-        home = registered_path(desktop.get("home"), directory=True)
-        profile = registered_path(str(home / "profiles" / "desktop"), directory=True)
-        runtime = archive.parent / "runtime" / "primary-runtime"
-        from .scripts import process_stream, run_process
+        async with _startup_lock():
+            if not await online():
+                await _ensure_desktop(options, desktop, state, token, online)
+        yield
 
-        tasklist = Path(os.environ.get("SYSTEMROOT", "C:/Windows")) / "System32" / "tasklist.exe"
-        listed = await run_process([str(tasklist), "/FI", "IMAGENAME eq " + binary.name, "/FO", "CSV", "/NH"],
-                                   cwd=state, output_bytes=32_768)
-        if listed["returncode"] or binary.name.lower().encode() in listed["stdout"].lower():
-            raise EngineError("native_session_busy")
+
+_startup_locks = WeakKeyDictionary()
+
+
+def _startup_lock():
+    return _startup_locks.setdefault(asyncio.get_running_loop(), asyncio.Lock())
+
+
+async def _ensure_desktop(options, desktop, state, token, online):
+    from .scripts import run_process
+
+    binary, _ = await asyncio.to_thread(verified_installation, options, archive=True)
+    home = registered_path(desktop.get("home"), directory=True)
+    registered_path(str(home / "profiles" / "desktop"), directory=True)
+    tasklist = Path(os.environ["SYSTEMROOT"]) / "System32" / "tasklist.exe"
+    listed = await run_process([str(tasklist), "/FI", "IMAGENAME eq " + binary.name, "/FO", "CSV", "/NH"],
+                               cwd=state, output_bytes=32_768)
+    if listed["returncode"]:
+        raise EngineError("native_app_unavailable")
+    if binary.name.lower().encode() not in listed["stdout"].lower() and not await online():
         env = process_environment()
-        env.update(ELECTRON_RUN_AS_NODE="1", DSH_HOME=str(home), DSH_TELEMETRY_MODE="DISABLED")
+        env.update(DSH_HOME=str(home), DSH_TELEMETRY_MODE="DISABLED")
         if desktop.get("token_file") is None:
             env["FFA_WORK_DSH_DESKTOP_TOKEN"] = token
-        node_runtime = archive / "dsh"
-        launcher = node_runtime / "node_modules" / "@deepseek-ai" / "dsh-desktop-host" / "lib" / "index.js"
-        argv = [str(binary), "--expose-internals", "--preserve-symlinks", "--preserve-symlinks-main",
-                str(launcher), str(node_runtime), str(profile), str(runtime)]
-        async with process_stream(argv, cwd=state, env=env) as process:
-            async def discard(stream):
-                while await stream.read(16_384):
-                    pass
+        try:
+            await asyncio.to_thread(_launch_desktop, binary, env)
+        except OSError:
+            raise EngineError("native_app_unavailable") from None
 
-            drains = [asyncio.create_task(discard(pipe)) for pipe in (process.stdout, process.stderr) if pipe]
-            try:
-                deadline = asyncio.get_running_loop().time() + 25
-                while asyncio.get_running_loop().time() < deadline:
-                    if await online():
-                        break
-                    if process.returncode is not None:
-                        raise EngineError("native_app_unavailable")
-                    await asyncio.sleep(0.25)
-                else:
-                    raise EngineError("native_app_unavailable")
-                yield
-            finally:
-                for drain in drains:
-                    drain.cancel()
-                await asyncio.gather(*drains, return_exceptions=True)
+    deadline = asyncio.get_running_loop().time() + 60
+    while asyncio.get_running_loop().time() < deadline:
+        if await online():
+            return
+        await asyncio.sleep(0.5)
+    raise EngineError("native_app_unavailable")
+
+
+def _launch_desktop(binary, env):
+    # Start the verified GUI normally. Its lifetime is independent of this task.
+    import subprocess
+    import threading
+    process = subprocess.Popen([str(binary)], cwd=binary.parent, env=env, close_fds=True,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    threading.Thread(target=process.wait, daemon=True).start()
 
 
 async def run_desktop_dsh(options, workspace, goal, context, *, edit=None, cua=None, model=None, effort=None):

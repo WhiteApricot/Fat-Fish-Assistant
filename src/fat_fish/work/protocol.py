@@ -1,5 +1,7 @@
 """Bounded Work v1 control messages and artifact block framing."""
 import json
+import re
+import unicodedata
 from uuid import UUID, uuid4
 
 PATH = "/work/v1/connect"
@@ -12,7 +14,47 @@ STATES = TERMINAL | {"queued", "running", "waiting_input", "waiting_approval",
 ACTIONS = frozenset({"device.status", "screen.list", "screen.capture", "file.list",
                      "file.find", "file.get", "file.stat", "file.put", "script.run", "agent.run",
                      "workspace.apply", "effect.play", "project.lookup", "agent.models"})
-CAPABILITIES = ACTIONS | {"agent.sessions", "task.query.result"}
+CAPABILITIES = ACTIONS | {"agent.sessions", "task.query.result", "settings.sync"}
+# This is a list of boolean permission gates, never an action or config-file editor.
+SETTING_KEYS = frozenset({
+    "device.status", "screen.list", "screen.capture", "file.list", "file.find", "file.stat", "file.get",
+    "file.put", "script.run", "project.lookup", "project.find", "project.get", "project.run", "project.remember",
+    "project.list", "project.forget", "workspace.apply", "agent.run", "agent.models", "agent.sessions",
+    "agent.codex", "agent.dsh", "agent.edit", "agent.computer_use", "effect.play", "effect.fireworks",
+    "effect.hearts", "effect.popup", "effect.danmaku", "effect.floating",
+})
+SETTINGS_REVISION = re.compile("[0-9a-f]{32}")
+
+
+def device_settings(frame):
+    """Validate a complete settings report. Nothing outside this projection goes to the dashboard."""
+    required = {"version", "type", "message_id", "connection_id", "revision", "features", "paused"}
+    reply = {"reply_to", "accepted"}
+    if (not isinstance(frame, dict) or set(frame) not in (required, required | reply)
+            or frame["type"] != "device.settings" or type(frame["version"]) is not int or frame["version"] != 1):
+        raise ValueError("Unexpected device settings fields")
+    uuid_text(frame["message_id"])
+    uuid_text(frame["connection_id"])
+    if "reply_to" in frame:
+        uuid_text(frame["reply_to"])
+        if type(frame["accepted"]) is not bool:
+            raise ValueError("Invalid acknowledgement")
+    revision, features = frame["revision"], frame["features"]
+    if (not isinstance(revision, str) or not SETTINGS_REVISION.fullmatch(revision)
+            or type(frame["paused"]) is not bool or type(features) is not list or len(features) > 64):
+        raise ValueError("Invalid settings header")
+    seen = set()
+    for item in features:
+        if (type(item) is not dict or set(item) != {"key", "label", "group", "enabled", "available"}
+                or not isinstance(item["key"], str) or item["key"] not in SETTING_KEYS or item["key"] in seen
+                or type(item["enabled"]) is not bool or type(item["available"]) is not bool):
+            raise ValueError("Invalid feature switch")
+        seen.add(item["key"])
+        for text in (item["label"], item["group"]):
+            if (not isinstance(text, str) or not text.strip() or len(text) > 48
+                    or any(unicodedata.category(ch).startswith("C") for ch in text)):
+                raise ValueError("Invalid feature label")
+    return {"revision": revision, "features": [item.copy() for item in features], "paused": frame["paused"]}
 
 
 def uuid_text(value):

@@ -53,6 +53,7 @@ ROUTES = {
     'grouppersona': PERSONA_ROUTES,
     'personal': {'': {0}, 'help': {1}, '简短': {1}, '标准': {1}, '详细': {1}},
     'work': {'': {0}, 'help': {1}, 'status': {1}, 'screens': {1}, 'screenshot': set(range(1, 13)),
+             'features': {1, 2, 3}, 'feature': {1, 2, 3},
              'list': {2, 3}, 'find': {3}, 'get': {3}, 'save': {2, 3}, 'overwrite': {2, 3}, 'run': {2, 3},
              'agent': {5}, 'effects': {2, 3}, 'effect': set(range(2, 13)), 'tasks': {1},
              'computer': {3}, 'edit': {3, 4, 5}, 'apply': {2}, 'show': {2}, 'cancel': {2}, 'fetch': {2}, 'answer': {3}},
@@ -86,6 +87,8 @@ def is_lookup(command):
     if command.name == "bili":
         from fat_fish.commands.bili_queries import is_bili_lookup
         return is_bili_lookup(command.args)
+    if command.name == "work" and command.args[:1] in {("features",), ("feature",)}:
+        return len(command.args) <= 2 or command.args[-1] == "status"
     if command.name == "work" and command.args[:1] == ("effects",) and command.args[-1:] == ("status",):
         return True
     if command.name == "websearch" and command.args == ("sources",):

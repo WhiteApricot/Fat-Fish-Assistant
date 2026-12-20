@@ -33,7 +33,7 @@ _SECTIONS = {
               "moderator-cancel": (3, 3), "moderator-remove": (3, 3)},
     "task": {"cancel": (1, 1)},
     "platform-access": {"add": (3, 3), "remove": (3, 3)},
-    "chat": {"work-start": (0, 0), "work-stop": (0, 0), "work-restart": (0, 0), "effects-on": (0, 1), "effects-off": (0, 1),
+    "chat": {"work-feature": (3, 3), "work-start": (0, 0), "work-stop": (0, 0), "work-restart": (0, 0), "effects-on": (0, 1), "effects-off": (0, 1),
              "web-on": (0, 0), "web-off": (0, 0), "commands-on": (0, 0), "commands-off": (0, 0),
              "owner-commands-on": (0, 0), "owner-commands-off": (0, 0),
              "owner-web-on": (0, 0), "owner-web-off": (0, 0),
@@ -118,7 +118,13 @@ class SettingsRequest:
             from fat_fish.work.protocol import uuid_text
             uuid_text(values[0])
         if section == "chat":
-            if action in {"work-start", "work-stop", "work-restart"}:
+            if action == "work-feature":
+                from fat_fish.work.protocol import SETTING_KEYS, SETTINGS_REVISION
+                target, state, revision = values
+                if target not in SETTING_KEYS or state not in {"on", "off"} or not SETTINGS_REVISION.fullmatch(revision):
+                    raise ValueError("Invalid Work feature change")
+                command = ("work", "feature", target, state, revision)
+            elif action in {"work-start", "work-stop", "work-restart"}:
                 command = ("work", action.split("-")[1])
             elif action in {"effects-on", "effects-off"}:
                 from fat_fish.work import effects

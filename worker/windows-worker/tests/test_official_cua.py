@@ -106,8 +106,13 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
                                       authorized=lambda: True, publish=AsyncMock(return_value={}))
             with patch.object(OfficialCUA, "connect") as connect, patch(
                     "fat_fish_worker.handoff.run_desktop_dsh", new_callable=AsyncMock) as run:
-                connect.return_value.__aenter__.return_value = OfficialCUA(context, state)
+                tools = OfficialCUA(context, state)
+                connect.return_value.__aenter__.return_value = tools
                 run.return_value = EngineResult("391", "desktop", can_continue=True)
+                with self.assertRaisesRegex(EngineError, "computer_use_unavailable"):
+                    await engines.run(dict(engine="dsh", mode="app", workspace_id="@official-cua",
+                                           computer_use=True, goal="test"), context)
+                tools.ran = True
                 result = await engines.run(dict(engine="dsh", mode="app", workspace_id="@official-cua",
                                                 computer_use=True, goal="test"), context)
                 self.assertEqual(result["native_session_id"], "desktop")
@@ -124,3 +129,6 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(EngineError):
             await tools.invoke("shell", {})
         tools.rpc.assert_awaited_once()
+        tools.rpc.return_value = {"isError": True, "content": []}
+        await tools.invoke("cua_run_code", {"code": "17*23"})
+        self.assertFalse(tools.ran)

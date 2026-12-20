@@ -7,10 +7,13 @@ import {healthView, lifecycleResult} from "../examples/dsh/ffa-bilibili-settings
 const source = readFileSync(new URL("../examples/dsh/ffa-bilibili-settings/client.js", import.meta.url), "utf8");
 const h = (tag, props, ...children) => ({tag, props, children});
 const toggleStart = source.indexOf("function toggle(");
+let accept=true;
+const prompts=[];
 const panel = runInNewContext(
   source.slice(toggleStart, source.indexOf("\n    }", toggleStart) + 6)
   + source.slice(source.indexOf("function WorkPanel("), source.indexOf("function ChatPanel("))
-  + ";WorkPanel", {h, Card: "card"}
+  + ";WorkPanel", {h, Card: "card",useState:initial=>[initial,()=>{}],
+    window:{confirm:question=>{prompts.push(question);return accept;}}}
 );
 
 test("Work controls follow device availability and disable actions during a request", () => {
@@ -18,7 +21,7 @@ test("Work controls follow device availability and disable actions during a requ
   function controls(flags, busy = false) {
     const work = {...flags, effects: []};
     const view = panel({work, busy, submit: (...args) => calls.push(args)});
-    return view.props.action.children;
+    return view.children[0].props.action.children;
   }
   const running = {canStop: true, canRestart: true};
   for (const [flags, enabled] of [[{canStart: true}, ["start"]], [running, ["stop", "restart"]], [{}, []]]) {
@@ -37,10 +40,56 @@ test("master switch and individual effect switches address different settings", 
   const work = {effects: [{name: "", enabled: false}, {name: "animation", enabled: false},
                           {name: "popup", enabled: true}]};
   const view = panel({work, submit: (...args) => calls.push(args)});
-  for (const row of view.children.slice(0, work.effects.length)) row.children[1].props.onClick();
+  for (const row of view.children[2].children.slice(0, work.effects.length)) row.children[1].props.onClick();
   assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
     ["chat", "effects-on", []], ["chat", "effects-on", ["animation"]], ["chat", "effects-off", ["popup"]]
   ]);
+});
+
+test("synchronized Work switches are independent of local lifecycle and optional assistant effects", async()=>{
+  const calls=[];
+  const submit=async(...args)=>{calls.push(args);return true;};
+  const features=[
+    {key:"screen.capture",label:"截图",group:"屏幕",enabled:false,available:true},
+    {key:"file.list",label:"列出文件",group:"文件",enabled:true,available:true},
+    {key:"file.put",label:"写入文件",group:"文件",enabled:false,available:false},
+  ];
+  const work={connected:true,settings:{revision:"device-v6",features,paused:true}};
+  const render=(busy=false)=>{
+    const [summary,permissions,effects]=panel({work,busy,submit,local:false}).children;
+    assert.equal(summary.props.action,null);
+    assert.equal(effects,null);
+    return permissions.tag(permissions.props);
+  };
+  const rows=card=>card.children.slice(1).flatMap(section=>section.children[1].children.map(row=>row.children[1]));
+  const view=render();
+  assert.match(view.children[0].children[0],/已暂停/);
+  assert.deepEqual(Array.from(view.children.slice(1),section=>section.children[0].children[0]),["屏幕","文件"]);
+  assert.match(view.props.hint,/两端都可修改.*运行环境和上级开关/);
+  assert.match(JSON.stringify(view),/暂不可用/);
+  const [capture,files,unavailable]=rows(view);
+  assert.equal(capture.props.disabled,false);
+  assert.equal(capture.props["aria-checked"],false);
+  assert.equal(files.props["aria-checked"],true);
+  assert.ok(unavailable.props.disabled);
+  assert.ok(rows(render(true)).every(row=>row.props.disabled));
+  accept=false;
+  await capture.props.onClick();
+  assert.match(prompts.at(-1),/截图[\s\S]*同步到电脑/);
+  assert.equal(calls.length,0);
+  accept=true;
+  await capture.props.onClick();
+  await files.props.onClick();
+  await unavailable.props.onClick();
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)),[
+    ["chat","work-feature",["screen.capture","on","device-v6"]],
+    ["chat","work-feature",["file.list","off","device-v6"]]
+  ]);
+  work.settings.revision="";
+  assert.match(render().props.hint,/无法读取/);
+  work.connected=false;
+  assert.equal(panel({work,submit}).children[1],null);
+  assert.equal(panel({work:{connected:true},submit}).children[1],null);
 });
 
 test("Work health ignores a status from a different process", () => {

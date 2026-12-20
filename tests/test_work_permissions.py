@@ -30,6 +30,7 @@ from fat_fish.work.protocol import decode, frame
 from fat_fish.work.security import Requester, authorize
 from fat_fish.work.service import WorkService
 from fat_fish.work.store import WorkStore
+from fat_fish.work.transport import Link
 
 
 def incoming(kind=ChatKind.PRIVATE):
@@ -453,8 +454,10 @@ class WorkApprovalTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as root:
             service = WorkService(Path(root), {"worker_id": "pc", "token_sha256": "0" * 64})
             sender = AsyncMock()
-            service.transport.link = SimpleNamespace(worker_id="pc", capabilities=["file.stat", "file.put"],
-                                                     send=sender, socket=SimpleNamespace(close=AsyncMock()))
+            link = Link(SimpleNamespace(close=AsyncMock()), "pc", str(uuid4()),
+                        frozenset({"file.stat", "file.put"}), "0" * 64)
+            link.send = sender
+            service.transport.link = link
             service._upload = AsyncMock()
             data = b"replacement"
             ident = str(uuid4())

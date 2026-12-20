@@ -11,7 +11,7 @@ import time
 from uuid import uuid4
 
 from .artifacts import Artifacts, MAX_FILE, valid_id
-from . import device, effects, files, scripts
+from . import device, effects, features, files, scripts
 from .document_text import delivery_evidence
 from .local_status import set_control_session
 from .policy import WorkError, authorize, positive_int, reparse
@@ -30,6 +30,9 @@ class Context:
         self.revision = revision
         self.role = role
         self.pending = None
+
+    def feature_available(self, key):
+        return key in self.runtime.enabled_features()
 
     def authorized(self):
         return not self.revoked and time.monotonic() < self.lease
@@ -59,6 +62,10 @@ class Context:
         if (not isinstance(payload, dict) or not isinstance(payload.get("prompt"), str)
                 or not 1 <= len(payload["prompt"]) <= 1200):
             raise WorkError("invalid_argument")
+        if self.action == "project.lookup" and not self.feature_available("project.remember"):
+            payload = {**payload, "prompt": payload["prompt"].replace("回复「1 记住」可同时记住项目。", "")}
+            if "choices" in payload:
+                payload["choices"] = [name for name in payload["choices"] if name != "remember_project"]
         body = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
         if len(body.encode()) > 8192:
             raise WorkError("invalid_argument")
@@ -75,6 +82,10 @@ class Context:
             })
             answer = await asyncio.wait_for(future, expires)
             if not self.live():
+                raise WorkError("permission_denied")
+            if (self.action == "project.lookup" and isinstance(answer, str)
+                    and (answer == "remember_project" or answer.strip().endswith("记住"))
+                    and not self.feature_available("project.remember")):
                 raise WorkError("permission_denied")
             await self.runtime.emit(self.task_id, "running")
             return answer
@@ -124,7 +135,7 @@ class Runtime:
         self.inbound = {}
         self.send = None
         self.connected = False
-        self.paused = False
+        self.paused = features.snapshot(self.config, state)["paused"]
         self.control_session = str(uuid4())
         self.normal = asyncio.Semaphore(2)
         self.heavy = asyncio.Semaphore(1)
@@ -150,7 +161,14 @@ class Runtime:
         if (isinstance(git_path, str) and Path(git_path).is_absolute()
                 and Path(git_path).is_file() and self.config.get("workspaces")):
             capabilities.append("workspace.apply")
-        return sorted(set(capabilities))
+        return sorted(set(capabilities) & self.enabled_features())
+
+    def enabled_features(self):
+        return features.enabled_keys(features.snapshot(self.config, self.state))
+
+    def check_feature(self, action, params):
+        if not features.allowed(self.enabled_features(), action, params):
+            raise WorkError("capability_unavailable")
 
     async def notify(self, name, **fields):
         if self.send is None:
@@ -175,6 +193,7 @@ class Runtime:
             raise WorkError("invalid_argument")
         if action not in self.capabilities():
             raise WorkError("capability_unavailable")
+        self.check_feature(action, params)
         authorize(self.config, action, params, auth.get("role"))
         limits = msg.get("limits", {})
         if not isinstance(limits, dict):
@@ -257,6 +276,7 @@ class Runtime:
                 return False
             if action in ("pause", "resume"):
                 self.paused = action == "pause"
+                features.pause(self.state, self.paused)
                 if self.paused:
                     for task, context in self.contexts.items():
                         if context.action == "agent.run" and context.params.get("computer_use") is True:
@@ -272,8 +292,11 @@ class Runtime:
         set_control_session(self.state, self.control_session)
         try:
             while self.local_control():
+                enabled = self.enabled_features()
                 for task, context in list(self.contexts.items()):
-                    if not context.authorized() and not context.revoked:
+                    if not features.allowed(enabled, context.action, context.params):
+                        self.stop(task)
+                    elif not context.authorized() and not context.revoked:
                         self.stop(task, expired=True)
                 await asyncio.sleep(.25)
         finally:
@@ -351,6 +374,9 @@ class Runtime:
 
     async def _run(self, ctx, output):
         action, params, config = ctx.action, ctx.params, self.config
+        self.check_feature(action, params)
+        if self.paused:
+            raise WorkError("worker_paused")
         if action == "device.status":
             status = await self._thread(device.host_status, self.state)
             status["monitors"] = list(await self._thread(device.monitors)) if status["desktop_ready"] else []
@@ -390,6 +416,14 @@ class Runtime:
             return await self.run_project_script(config, params, ctx, output)
         if action == "project.lookup":
             from .project_search import lookup
+            if config.get("project_search", {}).get("semantic_search") and not {
+                "agent.run", "agent.dsh"
+            } <= self.enabled_features():
+                # Local file matching remains available when model assistance is off.
+                from copy import copy
+                limited = copy(self)
+                limited.config = {**config, "project_search": {**config["project_search"], "semantic_search": False}}
+                return await lookup(limited, ctx, output)
             return await lookup(self, ctx, output)
         if action == "agent.models" and self.engines:
             return await self.engines.models(params, ctx)
@@ -406,6 +440,7 @@ class Runtime:
         raise WorkError("capability_unavailable")
 
     async def run_project_script(self, config, params, ctx, output):
+        self.check_feature(ctx.action, ctx.params)
         raw = await scripts.run_script(config, params, min(output, 8 * 1024 * 1024))
         with tempfile.TemporaryDirectory() as folder:
             log = Path(folder) / "script-output.txt"

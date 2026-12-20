@@ -84,3 +84,20 @@ class WindowSelection(IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(WorkError, "permission_denied"):
                 window_capture.render({}, "app", True, True)
             capture.assert_not_called()
+
+    def test_window_render_size_uses_target_dpi_then_restores_thread(self):
+        api = Mock()
+        api.GetWindowDpiAwarenessContext.return_value = 23
+        api.SetThreadDpiAwarenessContext.return_value = 17
+
+        def bounds(hwnd, out):
+            out._obj.right, out._obj.bottom = 500, 264
+            return True
+
+        api.GetWindowRect.side_effect = bounds
+        self.assertEqual(device._render_size(api, 11, (750, 396)), (500, 264))
+        first, last = api.SetThreadDpiAwarenessContext.call_args_list
+        self.assertEqual(first.args[0].value, 23)
+        self.assertEqual(last.args, (17,))
+        with self.assertRaises(WorkError):
+            device._render_size(api, 11, (750, 800))
