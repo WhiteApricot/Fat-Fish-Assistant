@@ -18,7 +18,7 @@ _STORE_FAMILY = "OpenAI.Codex_2p2nqsd0c76g0"
 _STORE_PUBLISHER = "CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B"
 _STORE_SIGNER = "OpenAI OpCo, LLC"
 _STORE_EXE = Path("app", "resources", "codex.exe")
-_STORE_QUERY = r"""
+_STORE_REGISTRATION = r"""
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 Import-Module (Join-Path $PSHOME 'Modules/Appx/Appx.psd1')
@@ -29,6 +29,8 @@ $package = $registered[0]
 if ($package.PackageFamilyName -ne 'OpenAI.Codex_2p2nqsd0c76g0' -or
     $package.Publisher -ne 'CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B' -or
     $package.SignatureKind.ToString() -ne 'Store' -or $package.IsDevelopmentMode) { exit 3 }
+"""
+_STORE_QUERY = _STORE_REGISTRATION + r"""
 $exe = Join-Path $package.InstallLocation 'app/resources/codex.exe'
 if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { exit 2 }
 $signature = Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $exe
@@ -44,14 +46,14 @@ if ($signature.Status.ToString() -ne 'Valid' -or !$signature.SignerCertificate) 
 """
 
 
-async def _store_query():
+async def _store_query(script=_STORE_QUERY):
     if os.name != "nt":
         raise EngineError("codex_store_unavailable")
     from .scripts import run_process
 
     root = Path(os.environ.get("SystemRoot", "C:/Windows"))
     shell = root / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
-    encoded = base64.b64encode(_STORE_QUERY.encode("utf-16-le")).decode("ascii")
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     try:
         async with asyncio.timeout(12):
             result = await run_process([str(shell), "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
@@ -246,7 +248,10 @@ async def run_codex(options, workspace, goal, mode, context, state, *, runner=No
         if persistent:
             async with open_server(binary, workspace, env, context, edit=edit, review=options.get("_review", True),
                                    process_factory=process_factory) as server:
+                from .codex_desktop import ensure_desktop
+
                 model, effort = _selection(options, await server.models())
+                await ensure_desktop(options, binary, context)
                 return await server.run(goal, model, effort, workspace_id=options.get("_workspace_id"),
                                         resume=options.get("_resume"), persistent=True)
         async with open_server(binary, workspace, env, process_factory=process_factory) as server:

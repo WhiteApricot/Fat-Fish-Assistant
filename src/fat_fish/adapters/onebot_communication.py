@@ -1,4 +1,4 @@
-"""SnowLuma and OneBot capabilities exposed to the communication runtime."""
+"""OneBot 11 capabilities exposed to the communication runtime."""
 import asyncio
 import base64
 import logging

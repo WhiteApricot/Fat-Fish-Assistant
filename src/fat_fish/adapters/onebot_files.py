@@ -1,4 +1,4 @@
-"""Native SnowLuma private-file actions and bounded download staging."""
+"""Native OneBot private-file actions and bounded download staging."""
 import asyncio
 import hashlib
 import ipaddress
@@ -55,7 +55,7 @@ def qq_https(url):
 
 
 def native_private_file_endpoint(response):
-    """Validate only the URL returned by the pinned SnowLuma native download action."""
+    """Validate only the URL returned by the OneBot private-file download action."""
     url = response.get("url") if isinstance(response, dict) else None
     if not isinstance(url, str) or not 0 < len(url) <= 4096:
         raise NotSubmitted("Invalid native private-file response")
@@ -345,7 +345,7 @@ async def upload_private_file(provider, target, message, allowed):
     adapter = provider.context.platform_instance()
     if adapter is None or not path.is_file() or not allowed():
         raise NotSubmitted("Private file submission revoked")
-    # SnowLuma uploads and sends this segment once. upload_private_file only returns a file ID.
+    # Use one file segment so the send receipt identifies the message, not an uploaded file.
     receipt = await asyncio.wait_for(adapter.get_client().call_action(
         "send_private_msg", user_id=int(target.peer),
         message=[{"type": "file", "data": {"file": path.as_uri(), "name": filename}}],

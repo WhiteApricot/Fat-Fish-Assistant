@@ -13,6 +13,14 @@ from uuid import UUID, uuid4
 
 
 def unprotect(encrypted):
+    return _dpapi(encrypted, True)
+
+
+def protect(raw):
+    return _dpapi(raw, False)
+
+
+def _dpapi(encrypted, decrypt):
     if os.name != "nt":
         raise ValueError("DPAPI device credentials require Windows")
 
@@ -22,10 +30,11 @@ def unprotect(encrypted):
     raw = ctypes.create_string_buffer(encrypted)
     result = Blob()
     api = ctypes.WinDLL("crypt32", use_last_error=True)
-    api.CryptUnprotectData.argtypes = (ctypes.POINTER(Blob), ctypes.c_void_p, ctypes.c_void_p,
+    function = api.CryptUnprotectData if decrypt else api.CryptProtectData
+    function.argtypes = (ctypes.POINTER(Blob), ctypes.c_void_p, ctypes.c_void_p,
                                       ctypes.c_void_p, ctypes.c_void_p, w.DWORD, ctypes.POINTER(Blob))
     src = Blob(len(encrypted), ctypes.cast(raw, ctypes.c_void_p))
-    if not api.CryptUnprotectData(ctypes.byref(src), None, None, None, None, 1, ctypes.byref(result)):
+    if not function(ctypes.byref(src), None, None, None, None, 1, ctypes.byref(result)):
         raise ctypes.WinError(ctypes.get_last_error())
     kernel = ctypes.WinDLL("kernel32")
     kernel.LocalFree.argtypes, kernel.LocalFree.restype = (ctypes.c_void_p,), ctypes.c_void_p

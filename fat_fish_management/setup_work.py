@@ -183,6 +183,56 @@ def provision(instance, worker, worker_id, port, *, protect=_crypt):
     return worker_config
 
 
+def accept_device(instance, request, worker_id, port, *, rotate=False):
+    """Install a device verifier. Only a public certificate returns to Windows."""
+    import time
+    from uuid import UUID
+
+    private = instance.resolve() / "private"
+    if (not private.is_dir() or type(port) is not int or not 1024 <= port <= 65535
+            or not re.fullmatch(r"[0-9A-Za-z._-]{1,80}", worker_id)
+            or not isinstance(request, dict) or set(request) != {"request_id", "version", "expires", "token_sha256"}
+            or request["version"] != 1 or str(UUID(request["request_id"])) != request["request_id"]
+            or type(request["expires"]) is not int or not 0 < request["expires"] - time.time() <= 600
+            or not re.fullmatch("[0-9a-f]{64}", request["token_sha256"])):
+        raise ValueError("Invalid or expired device request")
+    folder = private / "work"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    config = private / "ffa-work.json"
+    with _pairing_lock(folder):
+        if config.exists() != rotate:
+            raise ValueError("Use explicit replacement only for a previously paired device")
+        previous = json.loads(config.read_bytes()) if rotate else {}
+        if rotate:
+            port, worker_id = previous["port"], previous["worker_id"]
+        cert, key = folder / "certificate.pem", folder / "private-key.pem"
+        if rotate:
+            public = cert.read_bytes()
+            if not key.is_file() or previous.get("token_sha256") == request["token_sha256"]:
+                raise ValueError("Expected fresh device credentials and existing TLS key")
+        else:
+            public, secret = loopback_certificate()
+        settings = dict(previous, enabled=True, port=port, worker_id=worker_id,
+                        pairing_generation=previous.get("pairing_generation", 0) + 1,
+                        token_sha256=request["token_sha256"])
+        created = []
+        try:
+            if not rotate:
+                _new_file(cert, public, created)
+                _new_file(key, secret, created)
+                key.chmod(0o600)
+            temp = private / (".work-" + str(uuid4()) + ".tmp")
+            _new_file(temp, _json(settings), created)
+            temp.chmod(0o600)
+            temp.replace(config)
+        except OSError:
+            for file in reversed(created):
+                file.unlink(missing_ok=True)
+            raise
+        (folder / "revoked").unlink(missing_ok=True)
+    return dict(request, worker_id=worker_id, port=port, certificate=public.decode("ascii"))
+
+
 def main():
     parser = argparse.ArgumentParser(description="Prepare a local Work pair for the current Windows user")
     parser.add_argument("--instance", type=Path, required=True)
@@ -190,12 +240,22 @@ def main():
     action.add_argument("--worker", type=Path, help="Provision a new Worker directory")
     action.add_argument("--invite", type=Path, help="Issue a same-user, ten-minute pairing invitation")
     action.add_argument("--rotate", type=Path, help="Replace the current credential and issue a fresh invitation")
+    action.add_argument("--accept-device", action="store_true", help="Accept a device request from stdin")
+    action.add_argument("--replace-device", action="store_true", help="Replace a previous pair from stdin")
     action.add_argument("--status", action="store_true", help="Inspect the configured pairing")
     action.add_argument("--revoke", action="store_true", help="Revoke the pairing and stop active task grants")
     parser.add_argument("--worker-id", default="windows-work")
     parser.add_argument("--port", type=int, default=18741)
     args = parser.parse_args()
-    if os.name != "nt":
+    if args.accept_device or args.replace_device:
+        try:
+            data = json.loads(sys.stdin.buffer.read(4097).decode("utf-8-sig"))
+            result = accept_device(args.instance, data, args.worker_id, args.port, rotate=args.replace_device)
+        except (ValueError, KeyError, AttributeError, TypeError, OSError):
+            parser.exit(1, "Device request failed. Check request expiry, registration and instance.\n")
+        print(json.dumps(result))
+        return
+    if os.name != "nt" and not (args.status or args.revoke):
         parser.exit(2, "Local Work pairing requires Windows.\n")
     try:
         if args.status or args.revoke:

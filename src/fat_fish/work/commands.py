@@ -8,7 +8,7 @@ import time
 from .context import WorkClarification, WorkFileArgumentError, WorkInputQuestion
 from .project_intent import project_search, workspace_alias, natural_file_intent, _project_remember, _recent_project
 
-from . import effects
+from . import effects, feature_commands
 from .presentation import (
     agent_receipt_text, edit_summary_text, effect_skip_text, evidence_text, failure_text, relative_name, screen_target_text,
 )
@@ -20,6 +20,7 @@ from .service import Origin
 
 WORK_MENU = (
     ("status", "查看电脑状态"),
+    ("features [功能标识] [on|off|status]", "查看或切换设备功能"),
     ("screens", "列出显示器"),
     ("screenshot [对象]", "截取画面"),
     ("screenshot primary describe", "解读主屏画面"),
@@ -474,6 +475,8 @@ def work_help(role, path):
     sub, *tail = path
     if role != "owner" and sub not in {"screenshot", "effect"} and not (role == "global_admin" and sub == "fetch"):
         return "当前会话没有此命令帮助。"
+    if sub in {"features", "feature"}:
+        return feature_commands.HELP
     if sub == "effects":
         if tail and (key := effects.switch_name(tail[0])) in effects.EFFECT_SWITCHES:
             return f"/work effects {tail[0]} on|off|status — 可开启、关闭或查询{effects.EFFECT_SWITCHES[key]}（{key}）。"
@@ -518,7 +521,8 @@ async def handle(service, runtime, message, admission, args, *, resend=None, eve
     requester = Requester.from_admission(admission, message)
     if service is None:
         return WorkClarification("电脑任务入口尚未启用。")
-    if not args or args[0] == "help" or args[-1] == "help" and len(args) <= 3 and args[0] in {"effect", "effects", "project"}:
+    if not args or args[0] == "help" or args[-1] == "help" and len(args) <= 3 and args[0] in {
+            "effect", "effects", "project", "features", "feature"}:
         return work_help(requester.role, args[1:] if args[:1] == ["help"] else args[:-1])
     sub = args[0]
     if requester.role == TRUSTED_GROUP and sub not in {"screenshot", "effect"}:
@@ -533,6 +537,8 @@ async def handle(service, runtime, message, admission, args, *, resend=None, eve
                 return WorkClarification("请引用电脑任务提问直接回答，或发送 /work answer 任务号 回答。")
         if sub in {"apply", "show", "fetch", "answer", "cancel"} and len(args) >= 2:
             args = [sub, await resolve_number(service.store, requester, args[1]), *args[2:]]
+        if sub in {"features", "feature"}:
+            return await feature_commands.manage(service, runtime, message, requester, args, natural)
         if sub == "effects":
             if (len(args) not in {2, 3} or args[-1] not in {"on", "off", "status"}
                     or len(args) == 3 and effects.switch_name(args[1]) not in effects.EFFECT_SWITCHES):

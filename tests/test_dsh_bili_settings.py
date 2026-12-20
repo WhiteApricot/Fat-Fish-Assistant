@@ -30,6 +30,16 @@ class DesktopSettingsTests(unittest.TestCase):
             with self.subTest(forbidden=forbidden), self.assertRaises(ValueError):
                 SettingsRequest.parse(self.request(*forbidden))
 
+    def test_panel_allowlist_matches_core_and_limits_private_preferences(self):
+        from fat_fish.external_platform.dsh_bili_settings import _SECTIONS
+        actions = Path(__file__).resolve().parents[1] / "panel" / "actions.json"
+        self.assertEqual(json.loads(actions.read_bytes()), json.loads(json.dumps(_SECTIONS)))
+        for action, values in (("personal", ["extra"]), ("personal", ["标准", "other"]),
+                               ("owner-sources-off", ["other"]), ("owner-web-on", ["global"]),
+                               ("owner-commands-off", ["other"])):
+            with self.subTest(action=action, values=values), self.assertRaises(ValueError):
+                SettingsRequest.parse(self.request("chat", action, values))
+
     def test_browser_dates_are_interpreted_in_selected_zone(self):
         data = self.request("recommend", "at", ["America/New_York", "21:00", "2027-01-02T18:30", "bilibili_dm"])
         self.assertEqual(SettingsRequest.parse(data).command[-1], "until=2027-01-02T18:30:00-05:00")
@@ -225,22 +235,6 @@ class DesktopPlatformSelectionTests(unittest.TestCase):
                     runtime_environment(home, loaded)
                     self.assertEqual(loaded["FFA_BILI_ENABLE_PRIVATE_CHAT"],
                                      "1" if "bilibili" in desired else "0")
-
-    @unittest.skipUnless(__import__("os").name == "nt", "Windows launcher")
-    def test_background_snowluma_keeps_official_entry_and_no_console(self):
-        import subprocess
-        from unittest.mock import patch
-        from fat_fish_management import windows
-
-        root = Path(self.enterContext(TemporaryDirectory()))
-        with patch("subprocess.Popen") as launch:
-            windows.launch_snowluma(root, "launcher.bat", 5099, background_log=root / "launcher.log")
-        args, options = launch.call_args
-        self.assertEqual(args[0][1:], ["/d", "/c", "launcher.bat"])
-        self.assertEqual(options["creationflags"], subprocess.CREATE_NO_WINDOW)
-        self.assertEqual(options["stdin"], subprocess.DEVNULL)
-        self.assertEqual(options["stderr"], subprocess.STDOUT)
-
 
 
 class ExternalActivityPolicyTests(unittest.TestCase):

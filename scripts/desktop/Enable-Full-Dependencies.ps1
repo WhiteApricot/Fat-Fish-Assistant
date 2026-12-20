@@ -17,7 +17,7 @@ if(-not $AcceptExternalLicenses){
 }
 $python=if([IO.Path]::IsPathRooted($record.chat_python)){$record.chat_python}else{Join-Path $Root $record.chat_python}
 $basePython=if([IO.Path]::IsPathRooted($record.components.python.path)){$record.components.python.path}else{Join-Path $Root $record.components.python.path}
-$manager=Join-Path $project 'Fat-Fish-Assistant.ps1'
+$manager=Join-Path $project 'Windows/Fat-Fish-Assistant.ps1'
 & $manager stop -Root $Root -Python $python -NonInteractive
 if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
 $components='chat'

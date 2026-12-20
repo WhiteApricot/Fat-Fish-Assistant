@@ -8,10 +8,10 @@ Windows 10/11 x64 用户从[快速开始](QUICK_START.md)进入双击安装向�
 | --- | --- |
 | 日常聊天和语音转写 | 使用默认安装。语音转写使用 DeepSeek，可以跳过本地模型。 |
 | 本地长期记忆检索 | 在向导询问时选择安装可选组件，详见[记忆设置](MEMORY_OPERATIONS.md)。 |
-| QQ | 准备腾讯官方 QQ 客户端，按[QQ 接入](SNOWLUMA_WINDOWS.md)单独安装官方 SnowLuma Full。包内带 Node。 |
+| QQ | 准备 Node.js 22 或 24，按[QQ 接入](LLBOT.md)安装 LLBot CLI 及协议和媒体插件。 |
 | 飞书 | 按[飞书接入](LARK.md)准备应用凭据、权限和事件订阅。 |
 
-安装前请阅读[第三方声明](../THIRD_PARTY_NOTICES.md)。SnowLuma 请使用官方原包，通过官方启动器和管理页登录、设置和管理数据。
+安装前请阅读[第三方声明](../THIRD_PARTY_NOTICES.md)。LLBot 请使用官方原包，使用独立协议并通过本机管理页登录。
 
 ## Linux Core 安装与服务
 

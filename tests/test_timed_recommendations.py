@@ -231,6 +231,13 @@ class TimedRecommendationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("《定格动画的灯光布置》可能合你胃口。", body)
         self.assertNotIn("内容概括", body)
 
+    def test_short_model_draft_preserves_complete_sentence_at_delivery_boundary(self):
+        sentence = "这段定格动画" * 14 + "。"
+        exact = sentence + "鱼" * (125 - len(sentence))
+        self.assertEqual(_natural_recommendation_text(exact), exact)
+        self.assertEqual(_natural_recommendation_text(exact + "。"), sentence)
+        self.assertEqual(_natural_recommendation_text(exact[:-1] + "🐋"), sentence)
+
     def test_fresh_recommendation_bounded_for_mixed_text_and_emoji(self):
         draft = _natural_recommendation_text("这条 Gradient animation 真的很好玩！🐋 " * 20)
         self.assertIn("Gradient animation", draft)

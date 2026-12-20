@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from fat_fish_management import controller as c, windows
-from fat_fish_management.components import communication_health, lifecycle, snowluma_status
+from fat_fish_management.components import communication_health, lifecycle, llbot_status
 from fat_fish_management.configure_onebot import configure
 from fat_fish_management.instance import require_verified_instance, initialize
 from fat_fish_management.lifecycle_lock import exclusive
@@ -43,13 +43,13 @@ class ManagementTest(unittest.TestCase):
 
     def official_layout(self):
         path = self.root / 'official'
-        path.mkdir()
-        (path / 'launcher.bat').write_text('exit /b 99\n')
-        c.atomic(path / 'release.json', {'version': '2.4.2', 'target': 'win32-x64'})
+        (path/'bin/llbot').mkdir(parents=True)
+        (path / 'bin/llbot/llbot.js').write_text('exit /b 99\n')
+        c.atomic(path / 'bin/llbot/package.json', {'version': '9.0.13', 'name': 'llonebot-dist'})
         return path
 
     def test_component_selection_preserves_dependencies(self):
-        self.assertEqual(c.selection('chat,snowluma'), {'core', 'plugins', 'astrbot', 'python', 'snowluma'})
+        self.assertEqual(c.selection('chat,llbot'), {'core', 'plugins', 'astrbot', 'python', 'llbot'})
         self.assertIn('embedding', c.selection('embedding'))
         with self.assertRaises(c.Fault):
             c.selection('work')
@@ -274,7 +274,7 @@ class ManagementTest(unittest.TestCase):
                          'not_installed')
 
     def test_unregistered_transport_is_unknown(self):
-        result = snowluma_status({})
+        result = llbot_status({})
         self.assertEqual(result['state'], 'waiting_for_user')
         self.assertIsNone(result['program_present'])
         self.assertIsNone(result['running'])
@@ -282,31 +282,31 @@ class ManagementTest(unittest.TestCase):
     @unittest.skipUnless(os.name == 'nt', 'Windows official release layout')
     def test_register_and_recheck_official_program(self):
         official = self.official_layout()
-        before = {p.name: p.read_bytes() for p in official.iterdir()}
-        self.assertIsNone(windows.snowluma_launcher(official, '0.0.0'))
-        self.assertTrue(self.dispatch('register-external', 'snowluma', '--path', str(official),
-                                      '--version', '2.4.2')['registered_read_only'])
-        status = self.dispatch('component', 'snowluma', 'health')
+        before = {p.name: p.read_bytes() for p in official.rglob('*') if p.is_file()}
+        self.assertIsNone(windows.llbot_launcher(official, '0.0.0'))
+        self.assertTrue(self.dispatch('register-external', 'llbot', '--path', str(official),
+                                      '--version', '9.0.13')['registered_read_only'])
+        status = self.dispatch('component', 'llbot', 'health')
         self.assertTrue(status['program_present'])
         self.assertEqual(status['ownership'], 'official-external')
         self.assertIsNone(status['running'])
         for action in ('start', 'stop', 'restart'):
-            result = self.dispatch('component', 'snowluma', action)
+            result = self.dispatch('component', 'llbot', action)
             self.assertFalse(result['complete'])
             self.assertEqual(result['operations'][0]['requested_action'], action)
-        self.assertEqual(before, {p.name: p.read_bytes() for p in official.iterdir()})
-        (official / 'launcher.bat').unlink()
-        self.assertEqual(self.dispatch('component', 'snowluma', 'status')['state'], 'unhealthy')
+        self.assertEqual(before, {p.name: p.read_bytes() for p in official.rglob('*') if p.is_file()})
+        (official / 'bin/llbot/llbot.js').unlink()
+        self.assertEqual(self.dispatch('component', 'llbot', 'status')['state'], 'unhealthy')
 
     def test_registration_rejects_managed_directory(self):
         with self.assertRaises(c.Fault) as exc:
-            self.dispatch('register-external', 'snowluma', '--path', str(self.installation),
-                          '--version', '2.4.2')
+            self.dispatch('register-external', 'llbot', '--path', str(self.installation),
+                          '--version', '9.0.13')
         self.assertEqual(exc.exception.kind, 'read_only')
 
-    def test_snowluma_install_requests_official_flow_without_creating_root(self):
+    def test_llbot_install_requests_official_flow_without_creating_root(self):
         target = self.root / 'not-created'
-        options = c.parser().parse_args(['--root', str(target), 'install', '--components', 'snowluma'])
+        options = c.parser().parse_args(['--root', str(target), 'install', '--components', 'llbot'])
         with self.assertRaises(c.Fault) as exc:
             c.dispatch(options)
         self.assertEqual(exc.exception.kind, 'needs_input')
@@ -404,7 +404,7 @@ class ManagementTest(unittest.TestCase):
                       dict(self.platform, id='another-onebot')):
             with self.subTest(other=other['type']):
                 c.atomic(self.config, {'platform': [self.platform, dict(other, enable=True)]})
-                with self.assertRaisesRegex(ValueError, 'only the managed SnowLuma'):
+                with self.assertRaisesRegex(ValueError, 'only the managed OneBot'):
                     configure(self.instance, '100000001')
         self.assertFalse((self.instance / 'private/bot-identity.json').exists())
 
@@ -443,7 +443,7 @@ class ManagementTest(unittest.TestCase):
         )
         result = json.loads(completed.stdout)
         self.assertFalse(result['data']['complete'])
-        self.assertEqual(result['data']['operations'][0]['id'], 'snowluma')
+        self.assertEqual(result['data']['operations'][0]['id'], 'llbot')
 
     def test_windows_diagnostics_routes_core_interpreter(self):
         chat = self.root / 'chat-python.exe'
@@ -468,7 +468,7 @@ class ManagementTest(unittest.TestCase):
         path = snapshot / 'installation-plan.json'
         c.atomic(path, plan)
         self.assertEqual(validate_snapshot(snapshot)[1], plan)
-        c.atomic(path, dict(plan, components=plan['components'] + ['snowluma']))
+        c.atomic(path, dict(plan, components=plan['components'] + ['llbot']))
         with self.assertRaisesRegex(ValueError, 'Unsupported components'):
             validate_snapshot(snapshot)
         c.atomic(path, dict(plan, schema=1))
@@ -547,11 +547,11 @@ class EvidenceTest(unittest.TestCase):
                         self.assertFalse(read_connection(root)['connected'])
 
 
-class SnowLumaReleaseTest(unittest.TestCase):
+class LLBotReleaseTest(unittest.TestCase):
     def setUp(self):
         from hashlib import sha256
         from zipfile import ZipFile
-        from fat_fish_management import snowluma
+        from fat_fish_management import llbot_runtime as llbot
 
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -559,28 +559,28 @@ class SnowLumaReleaseTest(unittest.TestCase):
         self.root = c.owned_root(self.local / 'ffa', create=True)
         self.destination = self.local / 'official'
         self.archive = self.local / 'official.zip'
-        self.program = {'release.json': json.dumps({'target': 'win32-x64', 'version': '2.4.2'}),
+        self.program = {'bin/llbot/package.json': json.dumps({'name': 'llonebot-dist', 'version': '9.0.13'}),
                         'native/fixture.node': 'synthetic only',
-                        **{name: 'synthetic only' for name in snowluma.PROGRAM_FILES
-                           if name != 'release.json'}}
+                        **{name: 'synthetic only' for name in llbot.PROGRAM_FILES
+                           if name != 'bin/llbot/package.json'}}
         with ZipFile(self.archive, 'w') as package:
             for path, value in self.program.items():
                 package.writestr(path, value)
-        self.lock = dict(version='2.4.2', launcher='launcher.bat', filename='official.zip',
-                         url='https://github.com/SnowLuma/SnowLuma/releases/download/v2.4.2/official.zip',
+        self.lock = dict(version='9.0.13', launcher='bin/llbot/llbot.js', filename='official.zip',
+                         url='https://github.com/LuckyLilliaDev/LuckyLilliaBot/releases/download/v9.0.13/official.zip',
                          size=self.archive.stat().st_size, sha256=sha256(self.archive.read_bytes()).hexdigest())
         original_load = c.load
 
         def load(name):
-            return self.lock if name == snowluma.LOCK else original_load(name)
+            return self.lock if name == llbot.LOCK else original_load(name)
 
-        for module in (c, snowluma, windows):
+        for module in (c, llbot, windows):
             load_patch = patch.object(module, 'load', side_effect=load)
             load_patch.start()
             self.addCleanup(load_patch.stop)
 
     def invoke(self, *args):
-        return c.dispatch(c.parser().parse_args(['--root', str(self.root), 'snowluma', *args]))
+        return c.dispatch(c.parser().parse_args(['--root', str(self.root), 'llbot', *args]))
 
     def install(self):
         return self.invoke('acquire', '--destination', str(self.destination),
@@ -590,7 +590,7 @@ class SnowLumaReleaseTest(unittest.TestCase):
     def test_acquisition_is_independent_and_idempotent(self):
         self.assertTrue(self.install()['registered'])
         self.assertTrue(self.install()['registered'])
-        self.assertEqual(c.state(self.root)['components']['snowluma']['ownership'], 'official-external')
+        self.assertEqual(c.state(self.root)['components']['llbot']['ownership'], 'official-external')
         self.assertFalse((self.destination / 'config').exists())
         for name, content in self.program.items():
             self.assertEqual((self.destination / name).read_bytes(), content.encode())
@@ -614,7 +614,7 @@ class SnowLumaReleaseTest(unittest.TestCase):
     @unittest.skipUnless(os.name == 'nt', 'Windows release layout')
     def test_launch_refuses_unverified_or_modified_program(self):
         self.install()
-        with patch.object(windows, 'launch_snowluma') as launch:
+        with patch.object(windows, 'launch_llbot') as launch:
             (self.destination / 'native/fixture.node').write_text('modified')
             with self.assertRaisesRegex(c.Fault, '已校验'):
                 self.invoke('launch')
@@ -623,16 +623,16 @@ class SnowLumaReleaseTest(unittest.TestCase):
     @unittest.skipUnless(os.name == 'nt', 'Windows release layout')
     def test_launch_uses_only_verified_launcher_and_blocks_duplicate(self):
         self.install()
-        from fat_fish_management import snowluma
-        with patch.object(snowluma, 'webui_state', return_value='not_listening'), \
+        from fat_fish_management import llbot_runtime as llbot
+        with patch.object(llbot, 'webui_state', return_value='not_listening'), \
                 patch.object(windows, 'running_process_creation', return_value=919), \
-                patch.object(windows, 'launch_snowluma', return_value=SimpleNamespace(pid=912)) as launch:
+                patch.object(windows, 'launch_llbot', return_value=SimpleNamespace(pid=912)) as launch:
             response = self.invoke('launch', '--webui-port', '5999')
             self.assertEqual(response['webui_url'], 'http://127.0.0.1:5999/')
             launch.assert_called_once()
             actual_path, launcher, port = launch.call_args.args
             self.assertTrue(actual_path.samefile(self.destination))
-            self.assertEqual((launcher, port), ('launcher.bat', 5999))
+            self.assertEqual((launcher, port), ('bin/llbot/llbot.js', 5999))
             self.assertTrue(self.invoke('status')['tracked_launcher_running'])
             self.assertEqual(self.invoke('status')['webui_url'], response['webui_url'])
             with self.assertRaises(c.Fault) as exc:
@@ -641,16 +641,16 @@ class SnowLumaReleaseTest(unittest.TestCase):
             launch.assert_called_once()
 
     def test_webui_opens_only_after_public_loopback_verification(self):
-        from fat_fish_management import snowluma
-        with patch.object(snowluma, 'webui_state', return_value='unexpected_http_service'), \
-                patch.object(windows, 'open_snowluma_webui') as browser:
+        from fat_fish_management import llbot_runtime as llbot
+        with patch.object(llbot, 'webui_state', return_value='unexpected_http_service'), \
+                patch.object(windows, 'open_llbot_webui') as browser:
             with self.assertRaises(c.Fault):
                 self.invoke('webui')
             browser.assert_not_called()
-        with patch.object(snowluma, 'webui_state', return_value='reachable'), \
-                patch.object(windows, 'open_snowluma_webui') as browser:
+        with patch.object(llbot, 'webui_state', return_value='reachable'), \
+                patch.object(windows, 'open_llbot_webui') as browser:
             self.assertTrue(self.invoke('webui')['opened'])
-            browser.assert_called_once_with('http://127.0.0.1:5099/')
+            browser.assert_called_once_with('http://127.0.0.1:3080/')
 
     def test_guide_and_clipboard_keep_credential_out_of_response(self):
         token = 'synthetic-clipboard-secret'
@@ -668,7 +668,7 @@ class SnowLumaReleaseTest(unittest.TestCase):
         with patch.object(windows, 'copy_to_clipboard') as clip:
             self.assertNotIn(token, json.dumps(self.invoke('copy', 'token')))
             clip.assert_called_once_with(token)
-        self.assertEqual(self.invoke('stop-guide')['state'], 'waiting_for_user')
+        self.assertEqual(self.invoke('stop')['stopped'], False)
 
     def test_official_download_ignores_alternate_mirrors_and_reuses_verified_cache(self):
         import io
@@ -722,20 +722,20 @@ class SnowLumaReleaseTest(unittest.TestCase):
 
 
     def test_verify_waits_for_positive_protocol_and_reports_timeout(self):
-        from fat_fish_management import snowluma
+        from fat_fish_management import llbot_runtime as llbot
         ready = {'connected': True, 'reason': 'ready'}
-        with patch.object(snowluma.time, 'sleep') as sleep:
+        with patch.object(llbot.time, 'sleep') as sleep:
             probe = unittest.mock.Mock(side_effect=[{}, ready])
-            self.assertEqual(snowluma.wait_for_connection(probe, 2), ready)
+            self.assertEqual(llbot.wait_for_connection(probe, 2), ready)
             sleep.assert_called_once()
         evidence = {'connected': False, 'reason': 'reverse_websocket_not_connected'}
-        with patch.object(snowluma.time, 'monotonic', side_effect=[0, 2]):
-            self.assertEqual(snowluma.wait_for_connection(lambda: evidence, 1), evidence)
+        with patch.object(llbot.time, 'monotonic', side_effect=[0, 2]):
+            self.assertEqual(llbot.wait_for_connection(lambda: evidence, 1), evidence)
 
     def test_public_homepage_probe_uses_loopback_and_does_not_follow_redirect(self):
         from http.server import BaseHTTPRequestHandler, HTTPServer
         from threading import Thread
-        from fat_fish_management import snowluma
+        from fat_fish_management import llbot_runtime as llbot
 
         class Handler(BaseHTTPRequestHandler):
             redirect = False
@@ -748,7 +748,7 @@ class SnowLumaReleaseTest(unittest.TestCase):
                 else:
                     self.send_response(200)
                     self.end_headers()
-                    self.wfile.write(b'<title>SnowLuma</title>')
+                    self.wfile.write(b'<title>LLBot</title>')
 
             def log_message(self, *args):
                 pass
@@ -757,77 +757,100 @@ class SnowLumaReleaseTest(unittest.TestCase):
             worker = Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
-                self.assertEqual(snowluma.webui_state(server.server_port), 'reachable')
+                self.assertEqual(llbot.webui_state(server.server_port), 'reachable')
                 Handler.redirect = True
-                self.assertEqual(snowluma.webui_state(server.server_port), 'unexpected_http_service')
+                self.assertEqual(llbot.webui_state(server.server_port), 'unexpected_http_service')
             finally:
                 server.shutdown()
                 worker.join()
 
     def test_port_probe_distinguishes_filtered_free_port_from_occupied(self):
         import socket
-        from fat_fish_management import snowluma
+        from fat_fish_management import llbot_runtime as llbot
 
         with socket.socket() as listener:
             listener.bind(('127.0.0.1', 0))
             port = listener.getsockname()[1]
             listener.listen()
             with patch('http.client.HTTPConnection.request', side_effect=TimeoutError()):
-                self.assertEqual(snowluma.webui_state(port), 'unverified')
+                self.assertEqual(llbot.webui_state(port), 'unverified')
         with patch('http.client.HTTPConnection.request', side_effect=TimeoutError()):
-            self.assertEqual(snowluma.webui_state(port), 'not_listening')
+            self.assertEqual(llbot.webui_state(port), 'not_listening')
 
     def test_desktop_selects_alternate_only_for_a_windows_excluded_port(self):
-        from fat_fish_management import desktop_controls, snowluma
+        from fat_fish_management import desktop_controls, llbot_runtime as llbot
 
         details = {"installed": True, "path": str(self.destination)}
-        (self.root / "installation.json").write_text(json.dumps({"components": {"snowluma": details}}))
-        existing = {"port": 5099, "pid": 912, "created": 10}
-        with patch.object(snowluma, "launcher_record", return_value=existing), \
-                patch.object(snowluma, "webui_state", side_effect=["bind_denied", "not_listening", "reachable"]), \
-                patch.object(snowluma, "tracked_launcher", return_value=False), \
-                patch.object(snowluma, "excluded_windows_port", return_value=True), \
-                patch.object(snowluma, "available_loopback_port", return_value=6099), \
-                patch.object(snowluma, "launch") as launch, patch.object(desktop_controls.time, "sleep"):
-            self.assertEqual(desktop_controls.ensure_snowluma(5099, self.root), 6099)
+        (self.root / "installation.json").write_text(json.dumps({"components": {"llbot": details}}))
+        existing = {"port": 3080, "pid": 912, "created": 10}
+        with patch.object(llbot, "launcher_record", return_value=existing), \
+                patch.object(llbot, "webui_state", side_effect=["bind_denied", "not_listening", "reachable"]), \
+                patch.object(llbot, "tracked_launcher", return_value=False), \
+                patch.object(llbot, "excluded_windows_port", return_value=True), \
+                patch.object(llbot, "available_loopback_port", return_value=6099), \
+                patch.object(llbot, "launch") as launch, patch.object(desktop_controls.time, "sleep"):
+            self.assertEqual(desktop_controls.ensure_llbot(3080, self.root, self.root/'instance'), 6099)
         self.assertEqual(launch.call_args.args[:3], (self.root.resolve(), details, 6099))
 
         for excluded, running in [(False, False), (True, True)]:
             with self.subTest(excluded=excluded, running=running), \
-                    patch.object(snowluma, "launcher_record", return_value=existing), \
-                    patch.object(snowluma, "webui_state", return_value="bind_denied"), \
-                    patch.object(snowluma, "tracked_launcher", return_value=running), \
-                    patch.object(snowluma, "excluded_windows_port", return_value=excluded), \
-                    patch.object(snowluma, "launch") as launch:
-                with self.assertRaisesRegex(desktop_controls.SnowLumaStartupError, "snow_port_blocked"):
-                    desktop_controls.ensure_snowluma(5099, self.root)
+                    patch.object(llbot, "launcher_record", return_value=existing), \
+                    patch.object(llbot, "webui_state", return_value="bind_denied"), \
+                    patch.object(llbot, "tracked_launcher", return_value=running), \
+                    patch.object(llbot, "excluded_windows_port", return_value=excluded), \
+                    patch.object(llbot, "launch") as launch:
+                with self.assertRaisesRegex(desktop_controls.LLBotStartupError, "llbot_port_blocked"):
+                    desktop_controls.ensure_llbot(3080, self.root, self.root/'instance')
                 launch.assert_not_called()
 
     @unittest.skipUnless(os.name == 'nt', 'Windows exclusion probe')
     def test_windows_exclusion_probe_accepts_unlocalized_numeric_ranges(self):
-        from fat_fish_management import snowluma
+        from fat_fish_management import llbot_runtime as llbot
 
-        output = b'header\r\n5041 5140\r\n 50000 50059 *\r\nnotes'
-        with patch.object(snowluma.subprocess, 'run', return_value=SimpleNamespace(stdout=output, returncode=0)):
-            self.assertTrue(snowluma.excluded_windows_port(5099))
-            self.assertTrue(snowluma.excluded_windows_port(50059))
-            self.assertFalse(snowluma.excluded_windows_port(6099))
+        output = b'header\r\n3041 3140\r\n 50000 50059 *\r\nnotes'
+        with patch.object(llbot.subprocess, 'run', return_value=SimpleNamespace(stdout=output, returncode=0)):
+            self.assertTrue(llbot.excluded_windows_port(3080))
+            self.assertTrue(llbot.excluded_windows_port(50059))
+            self.assertFalse(llbot.excluded_windows_port(6099))
 
     @unittest.skipUnless(os.name == 'nt', 'Windows adapter')
-    def test_windows_launch_is_foreground_official_and_does_not_inherit_license_flags(self):
-        with patch.dict(os.environ, {'SNOWLUMA_ACCEPT_EULA': '1', 'SNOWLUMA_DEV_MODE': '1',
-                                    'NODE_OPTIONS': '--require example'}), \
+    def test_windows_launch_keeps_secrets_off_argv_and_filters_node_options(self):
+        settings = {'AUTH_TOKEN': 'secret', 'LLBOT_WEBUI_HOST': '127.0.0.1'}
+        with patch.dict(os.environ, {'NODE_OPTIONS': '--require example', 'LLBOT_INSTANCE': 'other'}), \
+                patch('shutil.which', return_value='node.exe'), \
+                patch('fat_fish_management.llbot.direct_environment', return_value=settings), \
+                patch('subprocess.run', return_value=SimpleNamespace(returncode=0, stdout=b'24')), \
                 patch('subprocess.Popen') as launch:
-            windows.launch_snowluma(self.destination, 'launcher.bat', 5999)
+            windows.launch_llbot(self.destination, 'bin/llbot/llbot.js', 5999, instance=self.root)
             args, kwargs = launch.call_args
-            self.assertEqual(args[0][1:], ['/d', '/c', 'launcher.bat'])
-            self.assertEqual(kwargs['cwd'], self.destination)
-            self.assertEqual(kwargs['creationflags'], subprocess.CREATE_NEW_CONSOLE)
-            self.assertEqual(kwargs['env']['SNOWLUMA_WEBUI_HOST'], '127.0.0.1')
-            self.assertEqual(kwargs['env']['SNOWLUMA_HOOK_AUTOLOAD'], '0')
-            for name in ('SNOWLUMA_ACCEPT_EULA', 'SNOWLUMA_DEV_MODE', 'NODE_OPTIONS'):
+            self.assertEqual(args[0][-1], '--ntqq-mode=direct')
+            self.assertNotIn('secret', str(args))
+            self.assertEqual(kwargs['cwd'], self.destination / 'bin/llbot')
+            self.assertEqual(kwargs['creationflags'], subprocess.CREATE_NO_WINDOW)
+            self.assertEqual(kwargs['env']['LLBOT_WEBUI_HOST'], '127.0.0.1')
+            for name in ('LLBOT_INSTANCE', 'NODE_OPTIONS'):
                 self.assertNotIn(name, kwargs['env'])
         self.assertIsInstance(windows.running_process_creation(os.getpid()), int)
+
+    def test_registered_runtime_stops_and_reuses_without_starting_twice(self):
+        from fat_fish_management import llbot_runtime
+        record = {"instance": "instance", "components": {"llbot": {"installed": True}}}
+        c.atomic(self.root / "llbot-release.json", {})
+        c.atomic(self.root / "instance/data/cmd_config.json",
+                 {"platform": [{"enable": True, "id": "feiyu-onebot"}]})
+        with patch.object(llbot_runtime, 'tracked_launcher', return_value=True), \
+                patch.object(llbot_runtime, 'launch') as launch, \
+                patch.object(llbot_runtime, 'stop', return_value={"stopped": True}) as stop:
+            self.assertTrue(c.official_operation(self.root, record, "start")["already_in_requested_state"])
+            launch.assert_not_called()
+            self.assertTrue(c.official_operation(self.root, record, "stop")["stopped"])
+            stop.assert_called_once_with(self.root)
+
+    def test_stop_refuses_recycled_pid(self):
+        with patch.object(windows, 'running_process_creation', return_value=101), \
+                patch('subprocess.run') as run:
+            self.assertFalse(windows.stop_llbot({'pid': 12, 'created': 100}))
+            run.assert_not_called()
 
 
 class RuntimeHealthHeartbeatTests(unittest.IsolatedAsyncioTestCase):

@@ -485,7 +485,7 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         }, progress=AsyncMock())
         self.gateway._work_service = service
         self.addAsyncCleanup(service.close)
-        service.transport.link = SimpleNamespace(worker_id="pc", capabilities={"agent.run", "agent.sessions"},
+        service.transport.link = SimpleNamespace(clear_settings=lambda: None, worker_id="pc", capabilities={"agent.run", "agent.sessions"},
                                                  send=AsyncMock(), socket=SimpleNamespace(close=AsyncMock()))
         self.runtime.connections[QQ].provider.capabilities |= {Capability.QUOTE}
 
@@ -631,7 +631,7 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.gateway._work_service = service
         self.addAsyncCleanup(service.close)
         send = AsyncMock()
-        service.transport.link = SimpleNamespace(worker_id="pc", capabilities={"agent.run", "agent.sessions"},
+        service.transport.link = SimpleNamespace(clear_settings=lambda: None, worker_id="pc", capabilities={"agent.run", "agent.sessions"},
                                                  send=send, socket=SimpleNamespace(close=AsyncMock()))
         goal = "不读写文件。必须先用提问工具让我选『青松』或『白帆』，等我选择后再回复『已选：选项名』"
         request = "请用 DSH 桌面应用在 dsh-app-edit 工作区新开任务，" + goal
@@ -700,7 +700,7 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
                               progress=AsyncMock())
         self.gateway._work_service = service
         self.addAsyncCleanup(service.close)
-        service.transport.link = SimpleNamespace(worker_id="pc", socket=SimpleNamespace(close=AsyncMock()))
+        service.transport.link = SimpleNamespace(clear_settings=lambda: None, worker_id="pc", socket=SimpleNamespace(close=AsyncMock()))
         params = {"operation": "find", "project": "N04-training", "extensions": [".log"],
                   "date": "2026-12-11", "query": ""}
         origin = Origin.from_message(source, native_quote=True)
@@ -892,7 +892,7 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.gateway._work_service = service
         self.addAsyncCleanup(service.close)
         submit = AsyncMock()
-        service.transport.link = SimpleNamespace(worker_id="pc", capabilities={"agent.run", "agent.sessions"},
+        service.transport.link = SimpleNamespace(clear_settings=lambda: None, worker_id="pc", capabilities={"agent.run", "agent.sessions"},
                                                  send=submit, socket=SimpleNamespace(close=AsyncMock()))
         params = {"engine": "dsh", "mode": "app", "workspace_id": "dsh-app-edit", "goal": "选择名称"}
         origin = Origin.from_message(source, native_quote=True, natural=True)
@@ -956,7 +956,7 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.gateway._work_service = service
         self.addAsyncCleanup(service.close)
         send = AsyncMock()
-        service.transport.link = SimpleNamespace(worker_id="pc", capabilities={"agent.run", "agent.sessions"},
+        service.transport.link = SimpleNamespace(clear_settings=lambda: None, worker_id="pc", capabilities={"agent.run", "agent.sessions"},
                                                  send=send, socket=SimpleNamespace(close=AsyncMock()))
         for engine, receipt in (("codex", "901"), ("dsh", "902")):
             params = {"engine": engine, "mode": "app", "workspace_id": engine + "-app-edit", "goal": "记住代号"}
@@ -1029,7 +1029,7 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.gateway._work_service = service
         self.addAsyncCleanup(service.close)
         send = AsyncMock()
-        service.transport.link = SimpleNamespace(worker_id="pc", capabilities={"agent.run", "agent.sessions"},
+        service.transport.link = SimpleNamespace(clear_settings=lambda: None, worker_id="pc", capabilities={"agent.run", "agent.sessions"},
                                                  send=send, socket=SimpleNamespace(close=AsyncMock()))
         base = {"engine": "codex", "mode": "app", "workspace_id": "lab-codex"}
         origin = Origin.from_message(source, native_quote=True, natural=True, summary_segments=3)
@@ -1242,6 +1242,9 @@ class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.gateway._work_service = service
         for command, expected in (
             ("/help work", "/work effects"),
+            ("/help work features", "screen.capture"),
+            ("/work features", "尚未收到设备功能列表"),
+            ("/work features screen.capture on", "尚未收到设备功能列表"),
             ("/help work effects", "总开关"),
             ("/help work effects hearts", "/work effects hearts"),
             ("/help work project remember", "/work project remember"),

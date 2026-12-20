@@ -91,6 +91,8 @@ Windows 受管实例从锁定的 `imageio-ffmpeg` Windows wheel 安装 `bin/ffmp
 
 ### 媒体运行环境与外部视觉服务
 
+静态 FFmpeg 支持[无特权离线采样](../../Linux/MEDIA.md)，使用 Landlock 和 seccomp 限制可访问的文件与系统调用。可执行合成样本检查验证媒体解码和隔离效果。
+
 Linux 需要 systemd 工具子组，以及通过校验的 FFA_BILI_MEDIA_LAUNCHER 和 FFA_BILI_MEDIA_FFMPEG 绝对路径，分别提供同名 _SHA256 变量。受管实例的 bin/ffmpeg 可用于后者。启动器示例 examples/config/ffa-bili-ffmpeg-bwrap.sh 必须具有执行权限，它在无网络命名空间中只接触实例临时媒体工作区及 FFmpeg 依赖，工具无法访问 Bot 凭据。
 
 媒体切片不进入普通聊天或内容卡提交路径。配置 `FFA_BILI_ENABLE_EXTERNAL_ASR=1` 和专用 `FFA_BILI_ASR_KEY` 后，主人可通过 `/bili transcribe <已读短单分P视频任务 ID> allow-upload` 明确同意一次 DeepSeek ASR 传输。
@@ -133,9 +135,13 @@ Linux 需要 systemd 工具子组，以及通过校验的 FFA_BILI_MEDIA_LAUNCHE
 
 公开回复会以当前 Bot 的合格公开卡和当次公开材料核对后再用。内容卡命中时可能仍需要一次公开复核。正常 QQ 视频追问的短期指针、探索检查点、已发布卡和 DeepSeek 提示词缓存分别有各自的命中条件。 [记忆运行接口](LIVING_MEMORY_RUNTIME.md) · [公开回复](BILIBILI_INTERACTION.md#自动回复和同一内容复用)
 
+### 限制会话回退
+
+在实例的 `private/ffa-bilibili-runtime.json` 中设置 `"FFA_BILI_REQUIRE_AUTHENTICATED": "1"` 并重启核心，使用 `read_access()` 选择传输方式的发现、视频与专栏读取在凭据缺失或确认登录失效时会停止，要求重新登录。这个选项覆盖缓存的未登录结果。未设置时保留默认回退策略。独立的公开可见性核验、媒体接口另有用途，不能用此选项把登录证据升级为公开证据。
+
 ## 推荐与分享
 
-`/bili daily-recommendation` 同时保存主人兴趣探索和即时送达两项设置。QQ、飞书和 B 站私信允许获准的登录证据，评论区 `@` 公开推荐只用可公开证据。推荐以本轮有实质内容且命中完整兴趣标签为条件，部分阅读可以按已确认内容推荐。受限的公开材料仍需通过公开渠道的要求。已有内容的 `/bili recommend` 可从已读 Bot 卡选题。推荐介绍通过共享 Chat Core 生成，私聊可用当前会话选定的人格。私聊的来源和授权不共享给公开写作。
+`/bili daily-recommendation` 同时保存主人兴趣探索和即时送达两项设置。QQ、飞书和 B 站私信允许获准的登录证据，评论区 `@` 公开推荐只用可公开证据。推荐以本轮有实质内容且命中完整兴趣标签为条件，部分阅读可以按已确认内容推荐。受限的公开材料仍需通过公开渠道的要求。已有内容的 `/bili recommend` 可从已读 Bot 卡选题。推荐介绍通过共享 Chat Core 生成，私聊可用当前会话选定的人格。私聊的来源和授权不共享给公开写作。新视频推荐语以 100 字以内为目标，送达前限制为 125 个 UTF-16 单位。短稿超限时优先保留占可用篇幅至少一半的完整句子，否则截断并加省略号。链接另起一行。
 
 `ScheduledRecommendations` 送达前复验授权日期和修订、兴趣、收件会话、渠道、额度与目标。账本约束授权日期和滚动 24 小时并按 Principal 和规范链接去重。一次手动额外的即时推荐仍占用同一额度。已提交及未知结果保留去重，避免重发。已确认送达的合格推荐可以作为受时限的分享入口。
 

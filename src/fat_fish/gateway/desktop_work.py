@@ -6,6 +6,7 @@ import subprocess
 import threading
 import time
 
+from fat_fish.persona.chat_settings import LockedSetting
 from fat_fish.work import effects
 
 _lock = threading.Lock()
@@ -41,7 +42,7 @@ def snapshot(gateway):
     if service is None:
         return {"status": "工作服务未启用", "effects": []}
     script, config, directory = launcher(gateway.path.parent)
-    running = local_running(gateway, directory)
+    running = local_running(gateway, directory) if os.name == "nt" else False
     online = service.transport.link is not None
     worker_id = getattr(service.transport, "worker_id", None)
     try:
@@ -50,12 +51,14 @@ def snapshot(gateway):
     except sqlite3.Error:
         busy = None
     ready = os.name == "nt" and script.is_file() and config.is_file()
-    status = ("设备已连接" if online else "本机已启动，等待连接" if running else
-              "找不到本机程序或配置" if not ready else "本机进程已退出" if getattr(gateway, "_desktop_worker", None) else "设备未连接")
-    if running is None:
-        status += "，无法核验本机进程"
-    elif online and not running:
-        status += "，未检测到本机实例"
+    if os.name != "nt":
+        status = "Windows 设备已连接" if online else "等待 Windows 设备连接"
+    else:
+        status = ("设备已连接" if online else "本机已启动，等待连接" if running else
+                  "找不到本机程序或配置" if not ready else
+                  "本机进程已退出" if getattr(gateway, "_desktop_worker", None) else "设备未连接")
+        if running is None:
+            status += "，无法核验本机进程"
     if busy is None:
         status += "，任务状态未知"
     elif busy:
@@ -68,13 +71,34 @@ def snapshot(gateway):
         switches = [{"name": name, "label": label, "enabled": bool(state.get(name, True))}
                     for name, label in {"": "彩蛋总开关", **effects.EFFECT_SWITCHES}.items()]
     stop = os.name == "nt" and script.is_file() and running is True and busy is False
+    report = getattr(service.transport, "settings_snapshot", None)
+    settings = report() if online and callable(report) else None
     return {"status": status, "connected": online, "busy": busy,
+            **({"settings": settings} if settings is not None else {}),
             "health": "ready" if online else "degraded" if running else "offline",
             "canStart": ready and running is False and not online,
             "canStop": stop, "canRestart": stop and ready, "effects": switches}
 
 
+async def configure(gateway, command, still_owner):
+    service = getattr(gateway, "_work_service", None)
+    if not service:
+        return LockedSetting("工作服务未启用。")
+    _, _, key, state, revision = command
+    if state not in {"on", "off"}:
+        raise ValueError("Unsupported device switch")
+
+    def allowed():
+        return gateway._work_service is service and still_owner()
+
+    if await service.transport.configure_feature(key, state == "on", revision, allowed):
+        return "设备已确认功能开关变更。"
+    return LockedSetting("设备未确认更改。请刷新状态并检查连接、设备配置和上级开关。")
+
+
 def apply(gateway, command, still_owner):
+    if command[1] not in {"start", "stop", "restart", "effects"}:
+        raise ValueError("Unsupported local control")
     with _lock:
         if not still_owner():
             raise PermissionError("Owner changed")

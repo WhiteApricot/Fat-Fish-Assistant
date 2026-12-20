@@ -158,7 +158,11 @@ class BiliIdentityBindingTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await allowed())
 
             enabled = True
+            observed = Account(address, "459")
+            previous = identities.observe(observed)
             legacy = await gateway._platform_invite(runtime, message, admission, "bili", "459")
+            self.assertEqual(identities.principal_id(observed), previous)
+            self.assertFalse(identities.pending_principal_cleanup())
             second_token = re.search(r"/link ([A-Za-z0-9_-]{43})", legacy)[1]
             second_digest = hashlib.sha256(second_token.encode()).hexdigest()
             proofs.return_value = ({"digest": second_digest, "ts": int(identities.clock())},)
@@ -166,7 +170,8 @@ class BiliIdentityBindingTests(unittest.IsolatedAsyncioTestCase):
             receipt.return_value = False
             await service.poll_once(runtime)
             await service.poll_once(runtime)
-            self.assertEqual(identities.principal_id(Account(address, "459")), identities.principal_id(owner))
+            self.assertEqual(identities.principal_id(observed), identities.principal_id(owner))
+            self.assertEqual(identities.pending_principal_cleanup(), ((previous, 15),))
             self.assertEqual(runtime.seen.delivery("identity-binding-receipt", second_digest), "unknown")
             self.assertEqual(receipt.await_count, 2)
 

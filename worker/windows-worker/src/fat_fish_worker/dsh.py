@@ -312,10 +312,9 @@ def dsh_selection(options):
 async def dsh_models(options, state):
     model, effort = dsh_selection(options)
     if isinstance(options.get("desktop"), dict) and options["desktop"].get("app_verified") is True:
-        from .handoff import desktop_host, desktop_models
+        from .handoff import desktop_models
         try:
-            async with desktop_host(options, state):
-                rows = await desktop_models(options)
+            rows = await desktop_models(options)
             if rows:
                 for row in rows:
                     row["is_default"] = row["model"] == model
@@ -384,6 +383,8 @@ async def run_dsh(options, workspace, goal, mode, context, state, *, process_fac
                 finally:
                     if cua and (tools.uncertain or tools.mutation_active):
                         raise EngineError("outcome_unknown")
+            if cua and not tools.ran:
+                raise EngineError("computer_use_unavailable")
             return replace(result, tool_receipts=tuple(tools.receipts))
     if process_factory is None:
         from .scripts import process_stream

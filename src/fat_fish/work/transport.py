@@ -1,5 +1,6 @@
 """Authenticated, single-device Work listener."""
 import asyncio
+from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
 import hmac
@@ -7,7 +8,7 @@ from uuid import uuid4
 
 from aiohttp import WSMsgType, web
 
-from .protocol import CAPABILITIES, CHUNK_LIMIT, PATH, decode, encode, frame
+from .protocol import CAPABILITIES, CHUNK_LIMIT, PATH, decode, device_settings, encode, frame
 
 
 @dataclass
@@ -17,6 +18,17 @@ class Link:
     connection_id: str
     capabilities: frozenset
     credential_hash: str
+    settings_enabled: bool = False
+    settings: dict | None = None
+    pending_settings: tuple[str, asyncio.Future] | None = None
+
+    def clear_settings(self):
+        self.settings = None
+        if self.pending_settings:
+            _, future = self.pending_settings
+            if not future.done():
+                future.set_result(False)
+            self.pending_settings = None
 
     async def send(self, kind, **fields):
         await self.socket.send_str(encode(frame(kind, connection_id=self.connection_id, **fields)))
@@ -56,6 +68,7 @@ class WorkTransport:
 
     async def close(self):
         if self.link is not None:
+            self.link.clear_settings()
             await self.link.socket.close()
         if self.runner is not None:
             await self.runner.cleanup()
@@ -66,6 +79,60 @@ class WorkTransport:
 
     def authorized(self, link):
         return link.credential_hash == self.credential()
+
+    def _syncing(self, link):
+        return (link is not None and link is self.link and link.worker_id == self.worker_id
+                and link.settings_enabled and "settings.sync" in link.capabilities and not link.socket.closed
+                and (not self.revoked or not self.revoked()) and self.authorized(link))
+
+    def settings_snapshot(self):
+        link = self.link
+        return deepcopy(link.settings) if self._syncing(link) else None
+
+    def _report(self, link, packet):
+        if not self._syncing(link):
+            raise ValueError("Device settings not negotiated")
+        state = device_settings(packet)
+        if "reply_to" in packet:
+            pending = link.pending_settings
+            # A delayed response must not replace a newer unsolicited projection.
+            if not pending or pending[0] != packet["reply_to"] or pending[1].done():
+                return
+        if link.settings and link.settings["revision"] == state["revision"] and link.settings != state:
+            raise ValueError("Changed settings without a new revision")
+        link.settings = state
+        if "reply_to" in packet:
+            pending[1].set_result(state if packet["accepted"] else None)
+
+    async def configure_feature(self, key, enabled, revision, allowed, *, timeout=5):
+        """Complete only after a matching acknowledgement from the same authenticated socket."""
+        if type(enabled) is not bool or not await asyncio.to_thread(allowed):
+            return False
+        link = self.link
+        if not self._syncing(link) or link.pending_settings or not link.settings:
+            return False
+        if revision != link.settings["revision"] or not any(
+                row["key"] == key and row["available"] for row in link.settings["features"]):
+            return False
+        request = str(uuid4())
+        done = asyncio.get_running_loop().create_future()
+        link.pending_settings = request, done
+        try:
+            async with asyncio.timeout(timeout):
+                await link.send("device.configure", message_id=request, key=key, enabled=enabled, revision=revision)
+                accepted = await asyncio.shield(done)
+            if not accepted or not await asyncio.to_thread(allowed) or not self._syncing(link):
+                return False
+            return link.settings == accepted and any(
+                row["key"] == key and row["enabled"] is enabled for row in accepted["features"])
+        except (OSError, RuntimeError, TimeoutError):
+            return False
+        finally:
+            if link.pending_settings and link.pending_settings[1] is done:
+                if not done.done():
+                    # Send outcome unknown. Do not allow further changes on an unconfirmed revision.
+                    link.clear_settings()
+                link.pending_settings = None
 
     async def _websocket(self, request):
         if self.revoked is not None and self.revoked():
@@ -96,15 +163,19 @@ class WorkTransport:
                 if self.credential() != expected or (self.link is not None and self.link.credential_hash != expected):
                     raise ValueError("Work credential changed during handshake")
                 link = Link(socket, self.worker_id, str(uuid4()), frozenset(caps) & CAPABILITIES, expected)
-                await link.send("hello.ok", worker_id=link.worker_id, reply_to=hello["message_id"])
+                link.settings_enabled = "settings.sync" in link.capabilities
+                negotiated = {"capabilities": ["settings.sync"]} if link.settings_enabled else {}
+                await link.send("hello.ok", worker_id=link.worker_id, reply_to=hello["message_id"], **negotiated)
                 previous, self.link = self.link, link
                 if previous is not None:
+                    previous.clear_settings()
                     await previous.socket.close(code=1000)
                 await self.connect(link)
             async for msg in socket:
                 if link is not self.link:
                     break
                 if not self.authorized(link):
+                    link.clear_settings()
                     continue
                 if msg.type == WSMsgType.TEXT:
                     payload = decode(msg.data)
@@ -115,6 +186,12 @@ class WorkTransport:
                         if not isinstance(caps, list) or not all(isinstance(x, str) for x in caps):
                             raise ValueError("Invalid capabilities")
                         link.capabilities = frozenset(caps) & CAPABILITIES
+                        if "settings.sync" not in link.capabilities:
+                            link.clear_settings()
+                    elif payload["type"] == "device.settings":
+                        self._report(link, payload)
+                    elif payload["type"] == "device.configure":
+                        raise ValueError("Unexpected worker configuration request")
                     elif payload["type"] == "heartbeat":
                         if not payload.get("reply_to"):
                             await link.send("heartbeat", reply_to=payload["message_id"])
@@ -128,6 +205,7 @@ class WorkTransport:
             await socket.close(code=1008, message=b"invalid Work session")
         finally:
             if link is not None and self.link is link:
+                link.clear_settings()
                 self.link = None
                 await self.disconnect(link)
         return socket

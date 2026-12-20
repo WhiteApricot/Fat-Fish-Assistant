@@ -17,6 +17,7 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--reuse-release", type=Path)
     parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--build-only", action="store_true", help="Prepare release and environment without writing instance data")
     args = parser.parse_args()
 
     verify_linux_core_host()
@@ -24,19 +25,21 @@ def main():
     paths = (instance, release, venv, cache)
     if any(first.is_relative_to(second) for i, first in enumerate(paths) for j, second in enumerate(paths) if i != j):
         parser.error("Instance, release, venv and cache must be separate paths")
-    if instance.exists():
+    if instance.exists() and not args.build_only:
         parser.error("Instance destination already exists")
 
     def progress(stage, name):
         print(f"{stage}: {name}", flush=True)
 
     reuse = external(args.reuse_release) if args.reuse_release else None
-    if release.exists():
-        verify_release(release)
-    else:
+    if not release.exists():
         build_release(release, cache, offline=args.offline, progress=progress, reuse=reuse)
+    verify_release(release)
     python = install_environment(sys.executable, venv, cache, profile="linux-core",
                                  offline=args.offline, progress=progress)
+    if args.build_only:
+        print(f"Verified release prepared: {release}", flush=True)
+        return
     subprocess.run([
         python, "-I", "-c",
         "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "

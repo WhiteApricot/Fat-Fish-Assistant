@@ -1,0 +1,20 @@
+[Unit]
+Description=肥鱼助手独立管理面板
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=exec
+WorkingDirectory=/opt/fat-fish-assistant/source
+Environment=LD_LIBRARY_PATH=/opt/fat-fish-assistant/runtime/sqlite/lib
+EnvironmentFile=/var/lib/fat-fish-assistant/panel.env
+ExecStart=/usr/local/bin/node panel/server.mjs /var/lib/fat-fish-assistant/instance/private/panel.json
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=5
+MemoryMax=384M
+TasksMax=64
+
+[Install]
+WantedBy=default.target

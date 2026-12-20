@@ -168,7 +168,8 @@ class Engines:
             if requested not in (None, name):
                 continue
             options = self.config.get(name, {})
-            if not isinstance(options, dict) or options.get("enabled") is not True:
+            if (not isinstance(options, dict) or options.get("enabled") is not True
+                    or hasattr(context, "feature_available") and not context.feature_available("agent." + name)):
                 result["unavailable"].append(name)
                 continue
             try:
@@ -270,7 +271,11 @@ class Engines:
                 if not context.authorized():
                     raise EngineError("permission_denied")
         patch = b""
+        if hasattr(context, "feature_available") and not context.feature_available("script.run"):
+            workspace_tools = {key: value for key, value in workspace_tools.items() if key != "test_script"}
         full_edit = edit and edit_approval_mode(self.worker_config, alias) == "full"
+        if full_edit and hasattr(context, "feature_available") and not context.feature_available("workspace.apply"):
+            raise EngineError("permission_denied")
         if full_edit and context.role != "owner":
             raise EngineError("permission_denied")
         options["_review"] = not full_edit
@@ -336,6 +341,8 @@ class Engines:
                                 "artifact_id": artifact["artifact_id"], "sha256": artifact["sha256"]}
             if full_edit:
                 try:
+                    if hasattr(context, "feature_available") and not context.feature_available("workspace.apply"):
+                        raise WorkError("permission_denied")
                     receipt["applied"] = (await apply(self.worker_config, receipt["patch"], context))["applied"]
                 except WorkError as exc:
                     if exc.code not in {"permission_denied", "target_changed", "workspace_apply_failed"}:

@@ -8,7 +8,9 @@
 | 本人私聊、本群管理员或可信 QQ 群成员在群内 | `/persona` 调整当前会话。私聊也可写 `/privatepersona`，群内可写 `/grouppersona` |
 | 主人或全局管理员私聊 | `/globalpersona` 调整全局表达要求 |
 
-先发 `/persona list` 查编号。`/persona add 先说结论` 追加要求，`/persona edit 2 少用表情` 修改第二条，`/persona remove 2` 删掉该条。`/persona set 用中文回答` 会替换整个列表，`/persona reset` 清空自定义要求，`/persona undo` 撤销最近一次变更。其他范围可替换开头的命令，例如 `/globalpersona list`。
+先发 `/persona list` 查编号。`/persona add 先说结论` 追加要求，`/persona edit 2 少用表情` 修改编号 2 的条目，`/persona remove 2` 删掉该条。`/persona set 用中文回答` 会替换整个列表，`/persona reset` 清空自定义要求，`/persona undo` 撤销最近一次变更。其他范围可替换开头的命令，例如 `/globalpersona list`。
+
+面板和聊天指令共用同一份列表。人格要求不设业务字数上限，超过 300 字时面板会提示额外的 token 消耗。单次提交仍受所在聊天平台的消息大小和面板传输容量限制。多条要求按顺序分行注入，每条都有独立的项目符号。切换全局或群聊设置时，请先用对应的 `list` 查询编号。
 
 ## 联网和自然语言指令
 
@@ -45,7 +47,7 @@
 
 ## 使用模式
 
-主人在私聊发送 `/mode` 查看当前模式，用 `/mode daily` 或 `/mode developer` 切换整个实例。也可以在 DeepSeek Harness 的肥鱼助手「聊天」设置中切换「开发者模式」开关，关闭即为日常模式。未设置时沿用开发者模式。切换模式不会改变角色或群授权。
+主人在私聊发送 `/mode` 查看当前模式，用 `/mode daily` 或 `/mode developer` 切换整个实例。也可以在 DeepSeek Harness 的「设置 → 肥鱼助手 → 聊天与指令」中切换「开发者模式」开关，关闭即为日常模式。未设置时沿用开发者模式。切换模式不会改变角色或群授权。
 
 | 功能 | 日常模式 | 开发者模式 |
 | --- | --- | --- |

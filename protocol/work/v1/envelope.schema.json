@@ -17,6 +17,8 @@
         "hello.ok",
         "heartbeat",
         "capabilities.changed",
+        "device.settings",
+        "device.configure",
         "task.submit",
         "task.accepted",
         "task.rejected",
@@ -200,7 +202,168 @@
       ]
     }
   },
+  "$defs": {
+    "featureKey": {
+      "type": "string",
+      "enum": [
+        "agent.codex",
+        "agent.computer_use",
+        "agent.dsh",
+        "agent.edit",
+        "agent.models",
+        "agent.run",
+        "agent.sessions",
+        "device.status",
+        "effect.danmaku",
+        "effect.fireworks",
+        "effect.floating",
+        "effect.hearts",
+        "effect.play",
+        "effect.popup",
+        "file.find",
+        "file.get",
+        "file.list",
+        "file.put",
+        "file.stat",
+        "project.find",
+        "project.forget",
+        "project.get",
+        "project.list",
+        "project.lookup",
+        "project.remember",
+        "project.run",
+        "screen.capture",
+        "screen.list",
+        "script.run",
+        "workspace.apply"
+      ]
+    }
+  },
   "allOf": [
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "device.settings"
+          }
+        }
+      },
+      "then": {
+        "type": "object",
+        "required": [
+          "version",
+          "type",
+          "message_id",
+          "connection_id",
+          "revision",
+          "paused",
+          "features"
+        ],
+        "properties": {
+          "version": true,
+          "type": true,
+          "message_id": true,
+          "connection_id": true,
+          "revision": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          },
+          "paused": {
+            "type": "boolean"
+          },
+          "features": {
+            "type": "array",
+            "maxItems": 64,
+            "uniqueItems": true,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "key",
+                "label",
+                "group",
+                "enabled",
+                "available"
+              ],
+              "properties": {
+                "key": {
+                  "$ref": "#/$defs/featureKey"
+                },
+                "label": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 48,
+                  "pattern": "^(?=.*\\S)[^\\u0000-\\u001f\\u007f-\\u009f]+$"
+                },
+                "group": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 48,
+                  "pattern": "^(?=.*\\S)[^\\u0000-\\u001f\\u007f-\\u009f]+$"
+                },
+                "enabled": {
+                  "type": "boolean"
+                },
+                "available": {
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "reply_to": true,
+          "accepted": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "dependentRequired": {
+          "reply_to": [
+            "accepted"
+          ],
+          "accepted": [
+            "reply_to"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "device.configure"
+          }
+        }
+      },
+      "then": {
+        "type": "object",
+        "required": [
+          "version",
+          "type",
+          "message_id",
+          "connection_id",
+          "revision",
+          "key",
+          "enabled"
+        ],
+        "properties": {
+          "version": true,
+          "type": true,
+          "message_id": true,
+          "connection_id": true,
+          "revision": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          },
+          "key": {
+            "$ref": "#/$defs/featureKey"
+          },
+          "enabled": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
     {
       "if": {
         "properties": {

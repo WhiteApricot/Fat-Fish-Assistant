@@ -1,6 +1,6 @@
 # 第三方来源、许可与分发边界
 
-本项目以 AGPL-3.0 提供自有代码和集成补丁。外部依赖、模型、SnowLuma、QQ 和素材适用各自许可，按各自条款单独获取。
+本项目以 AGPL-3.0 提供自有代码和集成补丁。外部依赖、模型、LLBot、QQ 和素材适用各自许可，按各自条款单独获取。
 
 默认表情现为 Dejavu Moe 的 DeepSeek 鲸鱼娘同人动图精选 24 张，安装时从公开固定版本下载，不把图片二进制写入本工程 Git。
 
@@ -9,7 +9,7 @@
 |AstrBot|f61a7f42696da6df25dc7a249ec9b8d54ed9da18，[原文](https://github.com/AstrBotDevs/AstrBot/tree/f61a7f42696da6df25dc7a249ec9b8d54ed9da18)|AGPL-3.0；保留必要补丁及修改说明|
 |AstrBot WebUI|官方 v4.29.3 发布包，dashboard.json 固定 SHA|AGPL 及内含前端依赖声明；不捆绑，安装时校验并保留原资源|
 |LivingMemory|AstrBot 上游插件 2.16.2，[固定版本](https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory/tree/2.16.2) · [源码锁](manifests/sources.json)|AGPL-3.0，源码按锁获取并保留许可证及受管补丁记录|
-|continuous_message|4a2a52ba90544d1527a72602762ae5ce3ae27dca，[来源](https://github.com/aliveriver/astrbot_plugin_continuous_message)|AGPL-3.0，4 个适配文件|
+|continuous_message|4a2a52ba90544d1527a72602762ae5ce3ae27dca，[来源](https://github.com/aliveriver/astrbot_plugin_continuous_message)|AGPL-3.0，4 个代码适配文件及 1 处设置提示适配（`fat_fish_management.dependencies.patch_debounce_hint`）|
 |meme_manager|5cec301481b8b99682ba2a0021a432656a3a92ec，[来源](https://github.com/anka-afk/astrbot_plugin_meme_manager)|MIT，原版获取；不代表表情素材授权|
 |DeepSeek 鲸鱼娘动图（精选 24 张）|DejavuMoe/deepseek_wale_girl，提交 2e471f37d66fcc71274946d91f44da09c44fb7ad；[作者目录](https://github.com/DejavuMoe/deepseek_wale_girl/blob/2e471f37d66fcc71274946d91f44da09c44fb7ad/README.zh-CN.md)|[MIT](https://github.com/DejavuMoe/deepseek_wale_girl/blob/2e471f37d66fcc71274946d91f44da09c44fb7ad/LICENSE)，Copyright (c) 2026 Dejavu Moe；保留原始 GIF、作者 LICENSE 与 SOURCE，逐文件 SHA-256 见 starter-memes.json；非 DeepSeek 官方素材|
 |selfreply 判断子集|11be8206a6bb26b9ebeccf301213e2654087d512，[来源](https://github.com/chengzhi-c/astrbot_plugin_self_initiated_reply)|GPL-3.0；运行时只取三份判断文件与 LICENSE，不复制到本仓库|
@@ -17,8 +17,8 @@
 |shipyard-python-sdk|0.2.4，源码匹配提交 126718566de2d83648637e225c472b9a44e303f9|wheel 原缺许可证；8 文件换行规范化匹配，上游根 Apache-2.0，证据清单保留|
 |aiocqhttp/jieba|1.4.4 / 0.42.1，官方 PyPI sdist|MIT；固定哈希及构建工具，生成 wheel 只留本机|
 |llama.cpp|b11946，见 assets 清单|代码许可与权重分开，二进制 NOTICE 需按下载版本保留；不捆绑|
-|SnowLuma|[官方 Windows x64 Full 发行锁](manifests/snowluma/windows-x64.json)|按官方 EULA 和隐私政策独立获取和操作；授权不包括重新分发、修改原生组件或访问未公开配置及数据库|
-|QQ / Node.js|QQ 由用户通过官方指引准备；Node 由 SnowLuma Full 发行包提供|分别遵守腾讯 QQ 条款与 Node 及随附依赖声明|
+|LLBot|[官方发行](https://github.com/LuckyLilliaDev/LuckyLilliaBot/releases/tag/v9.0.13)|独立获取 CLI 和插件，遵循各自许可、签名服务及账号平台条款|
+|QQ / Node.js|用户通过手机 QQ 完成授权，Node.js 单独安装|分别遵守腾讯 QQ 条款与 Node.js 及随附依赖声明|
 |Microsoft runtime|固定官方安装程序，版本与哈希见 assets.json|用户接受条款后仅在缺失时启动官方安装程序；必要的系统确认由用户完成|
 
 AstrBot 同时含 [AGPL LICENSE](https://github.com/AstrBotDevs/AstrBot/blob/f61a7f42696da6df25dc7a249ec9b8d54ed9da18/LICENSE) 与 [EULA](https://github.com/AstrBotDevs/AstrBot/blob/f61a7f42696da6df25dc7a249ec9b8d54ed9da18/EULA.md)。其中用途及不可转让/不可再许可表述的适用关系仍需解释。分发前请核对两份上游文件的适用条件。

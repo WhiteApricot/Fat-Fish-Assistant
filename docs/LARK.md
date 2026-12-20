@@ -16,6 +16,12 @@
 | 接收群内 @ 机器人的消息 | `im:message.group_at_msg:readonly` |
 | 以机器人身份回复 | `im:message:send_as_bot` |
 
+### 面板核验群管理资格
+
+若希望飞书群主和管理员能在管理面板管理已准入的本群，请为应用开通查看群信息权限 `im:chat:read`。肥鱼助手会在打开群列表和提交操作时按当前账号的 `open_id` 核对[群信息](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/chat/get)。仅在本次面板操作中使用飞书角色。若应用权限或返回信息不足，仍可由主人或全局管理员在面板单独授予肥鱼助手群管理员资格。
+
+要在面板管理群记忆正文，应用还需能[查看群成员](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/chat-members/get)，以核对机器人和操作者均在群内。可按需开通 `im:chat.members:read`。调整权限后须发布应用版本。[飞书应用群组权限](https://open.feishu.cn/document/develop-robots/add-bot-to-external-group?lang=zh-CN)
+
 ### 登记机器人
 
 通过飞书机器人信息接口取得**机器人自身的 `open_id`**。停止肥鱼助手，打开安装目录下的 `instance/private/ffa-communication.json`。确认 `schema` 为 `2`，在 `providers` 数组中追加下面的对象。已有记录时用逗号分隔，保留原有 QQ 配置。[完整文件结构](../examples/config/ffa-communication.json)
@@ -61,4 +67,4 @@
 
 如果飞书没有送达撤回事件，请用 [记忆管理命令](MEMORY.md)核对并删除相关记录。
 
-飞书的群准入也可在 DeepSeek Harness「聊天」里选择该飞书实例后管理。群内权限和飞书接口授权仍按上述条件执行。
+飞书的群准入也可在 DeepSeek Harness「设置 → 肥鱼助手 → 平台准入」里选择该飞书实例后管理。群内权限和飞书接口授权仍按上述条件执行。

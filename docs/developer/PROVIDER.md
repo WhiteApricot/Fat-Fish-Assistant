@@ -1,5 +1,19 @@
 # Provider 接口与生命周期
 
+## LLBot 独立协议试运行
+
+Windows 和 Linux 共享 [LLBot 配置检查](../../fat_fish_management/llbot.py) 和 [OneBot 监听校验](../../fat_fish_management/onebot_config.py)。保留 feiyu-onebot 实例标识、机器人身份与私聊绑定。单实例下只启用一个 QQ 通信端，切换前停止原服务。
+
+按[官方配置说明](https://luckylillia.com/guide/config)安装 NTQQ 协议、OneBot 11 与 FFmpeg 媒体插件。单独安装系统 FFmpeg 不能替代该插件。LLBOT_ARGS 包含试运行使用的插件列表和独立协议选项。direct_environment 返回传给受管子进程的配置，包含私密信息，禁止打印或拼进命令行。WebUI 只绑定回环地址，客户端签名令牌和反向 WS 令牌分开保存。云端通过 SSH 转发使用管理页。
+
+在仓库根目录执行以下只读核对，路径替换为实际实例、插件配置目录和签名令牌文件。检查以 9.0.13 的默认实例结构为基准，不访问外网。
+
+```text
+python -m fat_fish_management.llbot --instance INSTANCE --data LLBot/data/instances/default --auth-file PRIVATE_TOKEN_FILE
+```
+
+命令验证本地令牌格式、账号一致性和唯一启用的反向连接。实际模式、监听范围、签名服务授权与在线状态须另行核验。运行总览应同时满足 OneBot 就绪、机器人在线及身份匹配。切换失败时停止新服务后再恢复原服务，避免重复消费。
+
 ## 从配置到可用连接
 
 [ProviderRegistry](../../src/fat_fish/communication/registry.py) 解析平台定义和实例配置，工厂负责创建具体对象。[CommunicationRuntime](../../src/fat_fish/communication/runtime.py) 管理实例启停、准入与发送。检查平台为何收不到消息时，依次确认实例是否被选中、包装层是否启动、原生连接是否已认证，以及当前账号是否通过准入。

@@ -40,24 +40,7 @@ class DesktopBrowser(TestCase):
                 with self.assertRaises(ValueError):
                     desk.open_loopback(url)
 
-    def test_token_only_via_stdin(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "private").mkdir()
-            (root / "private/snowluma-console.dpapi").write_bytes(b"protected")
-            win = SimpleNamespace(name="nt", startfile=lambda url: opened.append(url))
-            opened = []
-            with patch.object(desk, "os", win), patch.object(desk, "_http_browser", return_value=None) as browser, \
-                    patch.object(desk.subprocess, "CREATE_NO_WINDOW", 0, create=True), \
-                    patch.object(desk.subprocess, "run") as run, \
-                    patch("fat_fish.core.local_credentials._crypt", return_value=b"secret-token") as decrypt:
-                desk.open_snowluma(root, 6099)
-                decrypt.assert_not_called()
-                browser.return_value = "Browser Path/browser.exe"
-                desk.open_snowluma(root, 6099)
-                self.assertEqual(opened, ["http://127.0.0.1:6099/"] * 2)
-                run.assert_called_once()
-                self.assertEqual(run.call_args.kwargs["input"], "secret-token")
-                args = run.call_args.args[0]
-                self.assertNotIn("secret-token", str(args))
-                self.assertEqual(args[-4:], ["-Port", "6099", "-BrowserPath", browser.return_value])
+    def test_llbot_opens_local_page_without_secret(self):
+        with patch.object(desk, "open_loopback") as browser:
+            desk.open_llbot(Path("unused"), 3080)
+            browser.assert_called_once_with("http://127.0.0.1:3080/")

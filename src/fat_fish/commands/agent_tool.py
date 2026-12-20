@@ -304,7 +304,7 @@ async def offer_management(event, request):
             routes["work"] = {"screenshot": {1, 2}, "effect": routes["work"]["effect"]}
         else:
             routes["work"] = {name: counts for name, counts in routes["work"].items()
-                              if name not in {"computer", "apply", "overwrite"}}
+                              if name not in {"computer", "apply", "overwrite", "feature", "features"}}
             if room.provider.platform == "qq":
                 routes["work"]["computer"] = {3}
     if "reminder" in routes:

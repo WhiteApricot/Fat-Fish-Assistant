@@ -615,6 +615,8 @@ class EngineAuthorization(IsolatedAsyncioTestCase):
             git = shutil.which("git")
 
             def command(*parts, **kwargs):
+                # Windows can drop empty GIT_CONFIG_VALUE_n entries after patch.dict.
+                kwargs.setdefault("env", dict(os.environ))
                 return subprocess.run([git, "-C", str(repo), *parts], check=True, capture_output=True, **kwargs)
 
             command("init", "--template=")

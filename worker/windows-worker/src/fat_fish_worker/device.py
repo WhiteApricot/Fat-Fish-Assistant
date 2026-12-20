@@ -36,10 +36,10 @@ def _windows():
 
 
 @contextmanager
-def physical_coordinates(api):
+def physical_coordinates(api, context=-4):
     change = api.SetThreadDpiAwarenessContext
     change.argtypes, change.restype = (ctypes.c_void_p,), ctypes.c_void_p
-    previous = change(ctypes.c_void_p(-4))
+    previous = change(ctypes.c_void_p(context))
     try:
         yield
     finally:
@@ -284,6 +284,25 @@ def _capture_window(config, alias):
         return _capture_physical_window(config, alias)
 
 
+def _render_size(api, hwnd, physical):
+    # PrintWindow draws in the target process's pixels, including virtualized DPI.
+    context = api.GetWindowDpiAwarenessContext
+    context.argtypes, context.restype = (w.HWND,), ctypes.c_void_p
+    target = context(hwnd)
+    if not target:
+        raise WorkError("target_changed")
+    rect = w.RECT()
+    with physical_coordinates(api, target):
+        if not api.GetWindowRect(hwnd, ctypes.byref(rect)):
+            raise WorkError("target_changed")
+    size = rect.right - rect.left, rect.bottom - rect.top
+    if min(size) <= 0 or size[0] * size[1] > 24_000_000:
+        raise WorkError("invalid_capture_size")
+    if abs(size[0] * physical[1] - size[1] * physical[0]) > 2 * sum(physical):
+        raise WorkError("target_changed")
+    return size
+
+
 def _capture_physical_window(config, alias):
     from PIL import Image
     api = _windows()
@@ -299,6 +318,8 @@ def _capture_physical_window(config, alias):
     width, height = rect.right - rect.left, rect.bottom - rect.top
     if not 0 < width * height <= 24_000_000 or width <= 0 or height <= 0:
         raise WorkError("invalid_capture_size")
+    physical = width, height
+    width, height = _render_size(api, hwnd, physical)
     gdi = ctypes.WinDLL("gdi32", use_last_error=True)
     apis = {
         "CreateCompatibleDC": (w.HDC, (w.HDC,)),
@@ -331,7 +352,12 @@ def _capture_physical_window(config, alias):
         pixels = ctypes.create_string_buffer(width * height * 4)
         if gdi.GetDIBits(memory, bitmap, 0, height, pixels, info, 0) != height:
             raise WorkError("capture_unavailable")
-        return Image.frombytes("RGB", (width, height), pixels, "raw", "BGRX")
+        frame = Image.frombytes("RGB", (width, height), pixels, "raw", "BGRX")
+        if frame.size == physical:
+            return frame
+        # Shared region coordinates remain physical. Never blend adjacent pixels.
+        with frame:
+            return frame.resize(physical, Image.Resampling.NEAREST)
     finally:
         if original:
             gdi.SelectObject(memory, original)

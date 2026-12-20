@@ -7,10 +7,13 @@ import {healthView, lifecycleResult} from "../examples/dsh/ffa-bilibili-settings
 const source = readFileSync(new URL("../examples/dsh/ffa-bilibili-settings/client.js", import.meta.url), "utf8");
 const h = (tag, props, ...children) => ({tag, props, children});
 const toggleStart = source.indexOf("function toggle(");
+let accept=true;
+const prompts=[];
 const panel = runInNewContext(
   source.slice(toggleStart, source.indexOf("\n    }", toggleStart) + 6)
   + source.slice(source.indexOf("function WorkPanel("), source.indexOf("function ChatPanel("))
-  + ";WorkPanel", {h, Card: "card"}
+  + ";WorkPanel", {h, Card: "card",useState:initial=>[initial,()=>{}],
+    window:{confirm:question=>{prompts.push(question);return accept;}}}
 );
 
 test("Work controls follow device availability and disable actions during a request", () => {
@@ -18,7 +21,7 @@ test("Work controls follow device availability and disable actions during a requ
   function controls(flags, busy = false) {
     const work = {...flags, effects: []};
     const view = panel({work, busy, submit: (...args) => calls.push(args)});
-    return view.props.action.children;
+    return view.children[0].props.action.children;
   }
   const running = {canStop: true, canRestart: true};
   for (const [flags, enabled] of [[{canStart: true}, ["start"]], [running, ["stop", "restart"]], [{}, []]]) {
@@ -37,10 +40,56 @@ test("master switch and individual effect switches address different settings", 
   const work = {effects: [{name: "", enabled: false}, {name: "animation", enabled: false},
                           {name: "popup", enabled: true}]};
   const view = panel({work, submit: (...args) => calls.push(args)});
-  for (const row of view.children.slice(0, work.effects.length)) row.children[1].props.onClick();
+  for (const row of view.children[2].children.slice(0, work.effects.length)) row.children[1].props.onClick();
   assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
     ["chat", "effects-on", []], ["chat", "effects-on", ["animation"]], ["chat", "effects-off", ["popup"]]
   ]);
+});
+
+test("synchronized Work switches are independent of local lifecycle and optional assistant effects", async()=>{
+  const calls=[];
+  const submit=async(...args)=>{calls.push(args);return true;};
+  const features=[
+    {key:"screen.capture",label:"截图",group:"屏幕",enabled:false,available:true},
+    {key:"file.list",label:"列出文件",group:"文件",enabled:true,available:true},
+    {key:"file.put",label:"写入文件",group:"文件",enabled:false,available:false},
+  ];
+  const work={connected:true,settings:{revision:"device-v6",features,paused:true}};
+  const render=(busy=false)=>{
+    const [summary,permissions,effects]=panel({work,busy,submit,local:false}).children;
+    assert.equal(summary.props.action,null);
+    assert.equal(effects,null);
+    return permissions.tag(permissions.props);
+  };
+  const rows=card=>card.children.slice(1).flatMap(section=>section.children[1].children.map(row=>row.children[1]));
+  const view=render();
+  assert.match(view.children[0].children[0],/已暂停/);
+  assert.deepEqual(Array.from(view.children.slice(1),section=>section.children[0].children[0]),["屏幕","文件"]);
+  assert.match(view.props.hint,/两端都可修改.*运行环境和上级开关/);
+  assert.match(JSON.stringify(view),/暂不可用/);
+  const [capture,files,unavailable]=rows(view);
+  assert.equal(capture.props.disabled,false);
+  assert.equal(capture.props["aria-checked"],false);
+  assert.equal(files.props["aria-checked"],true);
+  assert.ok(unavailable.props.disabled);
+  assert.ok(rows(render(true)).every(row=>row.props.disabled));
+  accept=false;
+  await capture.props.onClick();
+  assert.match(prompts.at(-1),/截图[\s\S]*同步到电脑/);
+  assert.equal(calls.length,0);
+  accept=true;
+  await capture.props.onClick();
+  await files.props.onClick();
+  await unavailable.props.onClick();
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)),[
+    ["chat","work-feature",["screen.capture","on","device-v6"]],
+    ["chat","work-feature",["file.list","off","device-v6"]]
+  ]);
+  work.settings.revision="";
+  assert.match(render().props.hint,/无法读取/);
+  work.connected=false;
+  assert.equal(panel({work,submit}).children[1],null);
+  assert.equal(panel({work:{connected:true},submit}).children[1],null);
 });
 
 test("Work health ignores a status from a different process", () => {
@@ -70,12 +119,12 @@ test("memory health gates core readiness while keeping legacy host support", () 
 
 test("service results keep login hints and independently report memory readiness", () => {
   for (const action of ["start","restart"]) {
-    const result = lifecycleResult(action, 0, "DESKTOP_RESULT:snow_login\r\nDESKTOP_MEMORY:unavailable\r\n");
-    assert.equal(result.detail, "snow_login");
+    const result = lifecycleResult(action, 0, "DESKTOP_RESULT:llbot_login\r\nDESKTOP_MEMORY:unavailable\r\n");
+    assert.equal(result.detail, "llbot_login");
     assert.equal(result.state, "done");
     assert.match(result.memoryMessage, /长期记忆暂不可用/);
     assert.match(lifecycleResult(action, 0, "DESKTOP_MEMORY:starting").memoryMessage, /尚未就绪/);
-    assert.equal(lifecycleResult(action, 0, "DESKTOP_RESULT:snow_login").memoryMessage, undefined);
+    assert.equal(lifecycleResult(action, 0, "DESKTOP_RESULT:llbot_login").memoryMessage, undefined);
     assert.equal(lifecycleResult(action, 1, "DESKTOP_MEMORY:ready").state, "failed");
   }
   assert.equal(lifecycleResult("stop", 0, "DESKTOP_MEMORY:ready").memoryMessage, undefined);
@@ -278,10 +327,10 @@ for (const [index, folder] of reviewSources.entries()) {
                           "/查询 已经在用。新插件的这条指令自动改为 /demo_查询","批准后自动继续安装","没做过这些检查请勿勾选"])
       assert.ok(copy().includes(phrase),phrase);
     assert.ok(!copy().includes(digest) && !copy().includes(item.plugin) && !copy().includes("SHA-256"));
-    const cards=draw().nodes.filter(n=>n.tag==="details"&&n.props.className==="fb-review");
+    const cards=draw().nodes.filter(n=>n.tag==="details"&&n.props.className==="fb-tile");
     assert.deepEqual(cards.map(n=>n.props.key),[item.plugin+digest,item.plugin+older.sha256]);
-    assert.deepEqual(cards.map(n=>n.props.open),[true,false]);
-    assert.equal(draw().nodes.filter(n=>n.tag==="input").length,1);
+    assert.deepEqual(cards.map(n=>n.props["data-status"]),["pending","installed"]);
+    assert.equal(draw().nodes.filter(n=>n.tag==="input"&&n.props.type==="checkbox").length,1);
     assert.ok(draw().nodes.some(n=>n.children.includes(older.analysis)));
     assert.equal(draw().button("批准此插件包").disabled,true);
     assert.equal(draw().button("撤销批准"),undefined);
@@ -289,7 +338,7 @@ for (const [index, folder] of reviewSources.entries()) {
     assert.deepEqual(calls.at(-2),{section:"host",action:"plugin-analyze",values:[item.plugin,digest]});
     await draw().button("撤销并隔离插件").onClick();
     assert.deepEqual(calls.at(-2),{section:"host",action:"plugin-revoke",values:[item.plugin,older.sha256]});
-    draw().nodes.find(n=>n.tag==="input").props.onChange({target:{checked:true}});
+    draw().nodes.find(n=>n.tag==="input"&&n.props.type==="checkbox").props.onChange({target:{checked:true}});
     assert.equal(draw().button("批准此插件包").disabled,false);
     row={...item,status:"approved",can_approve:false,can_revoke:true};
     await draw().button("批准此插件包").onClick();
@@ -302,7 +351,7 @@ for (const [index, folder] of reviewSources.entries()) {
     await refresh();
     assert.match(copy(),/无法核对指令改名方案/);
     assert.equal(draw().button("批准此插件包").disabled,true);
-    assert.equal(draw().nodes.filter(n=>n.tag==="input").length,0);
+    assert.equal(draw().nodes.filter(n=>n.tag==="input"&&n.props.type==="checkbox").length,0);
     row={...item,requires_alias_verification:false,adaptations:[]};
     await refresh();
     assert.match(copy(),/无需更改插件/);
@@ -317,7 +366,7 @@ for (const [index, folder] of reviewSources.entries()) {
     assert.doesNotMatch(copy(),/原插件继续发送|指令确实重名/);
     await draw().button("批准此插件包").onClick();
     assert.deepEqual(calls.at(-2).values,[item.plugin,digest]);
-    const mainCopy=()=>text(draw().nodes.find(n=>n.tag==="details"&&n.props.className==="fb-review")).split("检查详情")[0];
+    const mainCopy=()=>text(draw().nodes.find(n=>n.tag==="details"&&n.props.className==="fb-tile")).split("检查详情")[0];
     assert.doesNotMatch(mainCopy(),/先限定测试群/);
     const original=row;
     row={...row,review_level:"confirm",risk_override:true,risk_notes:["共享模块"],guided_advice:true,
@@ -408,7 +457,7 @@ for (const [index, folder] of reviewSources.entries()) {
     for (const tool of row.tools) assert.ok(draw().nodes.some(n=>n.children.includes(tool)));
     assert.equal(pickScope().value,"off");
     assert.equal(save(),undefined);
-    assert.equal(draw().nodes.some(n=>n.tag==="input"),false);
+    assert.equal(draw().nodes.some(n=>n.tag==="input"&&n.props.type==="checkbox"),false);
     assert.doesNotMatch(copy(),/全局（已获准/);
     const before=calls.length;
     await pickScope().change("global");
@@ -554,8 +603,236 @@ test("global commands, private opt-out and mode transitions reflect distinct sav
   developer.props.action.props.onClick();
   const globalOnly = show("developer", true, false);
   assert.equal(globalOnly.props.action.props["aria-checked"], true);
-  assert.match(globalOnly.children[0].children[0].children[0], /主人私聊已单独关闭/);
-  globalOnly.children[0].children[1].props.onClick();
-  assert.deepEqual(actions, [["chat", "commands-on"], ["chat", "owner-commands-on"]]);
-  assert.match(show("developer", true, true).children[0].children[0], /主人私聊已开启/);
+  globalOnly.props.action.props.onClick();
+  assert.deepEqual(actions,[["chat","commands-on"],["chat","commands-off"]]);
+  assert.equal(JSON.stringify(globalOnly),JSON.stringify(show("developer",true,true)));
+});
+
+
+function editor(name, until, props, first=name) {
+  const state = [];
+  let index;
+  const component = runInNewContext(
+    source.slice(source.indexOf("function " + first + "("), source.indexOf("function " + until + "(")) + ";" + name,
+    {h, URL, Card:"card", window:{confirm:()=>true}, roleNames:{admin:"主人"}, timeLabel:String,
+      label:(name,input)=>h("label",{},name,input),
+      pick:(choices,value,onChange)=>h("select",{value,onChange}),
+      toggle:(title,value,disabled,onChange)=>h("switch",{value,disabled,onChange},title),
+      useState(initial) {
+        const n=index++;
+        if (!(n in state)) state[n]=initial;
+        return [state[n], value=>{state[n]=value;}];
+      }}
+  );
+  const flatten = node => node?.tag ? [node,...flatten(node.props?.action),...node.children.flatMap(flatten)] : [];
+  return (tag, label) => {
+    index=0;
+    return flatten(component(props)).find(item=>item.tag===tag && (!label || item.children.includes(label)));
+  };
+}
+
+test("persona editors preserve row ids, count line breaks and warn without limiting length", async () => {
+  for (const scope of ["global","private","group"]) {
+    const target=scope==="group"?["qq","1234"]:[];
+    const calls=[];
+    const find=editor("PersonaRows","MemberList",{scope,target,rows:[{id:"7",text:"旧内容"}],
+      submit:async(...args)=>{calls.push(args);return true;}});
+    const input=value=>find("textarea").props.onChange({target:{value}});
+    const save=()=>find("form").props.onSubmit({preventDefault(){}});
+    input("字".repeat(296));
+    assert.ok(find("span","300 字"));
+    assert.equal(find("p"),undefined);
+    input("字".repeat(297));
+    assert.ok(find("span","301 字"));
+    assert.match(find("p").children[0],/Token/);
+    assert.equal(find("button","添加要求").props.disabled,false);
+    await save();
+    input("新要求");
+    await save();
+    find("button","编辑").props.onClick();
+    assert.equal(find("textarea").props.value,"旧内容");
+    input("修改内容");
+    await save();
+    find("button","删除").props.onClick();
+    const command=scope==="private"?"private-persona-":"persona-";
+    const section=scope==="group"?"group":"chat";
+    assert.deepEqual(JSON.parse(JSON.stringify(calls)),[
+      [section,command+"add",[...target,"字".repeat(297)]],
+      [section,command+"add",[...target,"新要求"]],
+      [section,command+"edit",[...target,"7","修改内容"]],
+      [section,command+"remove",[...target,"7"]]
+    ]);
+  }
+});
+
+test("group memory receipts stay in their card and deletion reviews the selected handle", async () => {
+  const calls=[];
+  const handle="a".repeat(24);
+  const find=editor("MemoryTools","Meter",{group:{id:"1234",title:"沙盒",platform:{key:"qq"}},
+    async submit(section,action,values,privateResult){
+      calls.push([section,action,values]);
+      privateResult(action==="memory-search"?handle+" · 群聊记录 · 测试内容":"操作完成");
+      return true;
+    }});
+  find("input").props.onChange({target:{value:"测试"}});
+  find("form").props.onSubmit({preventDefault(){}});
+  assert.ok(find("p","测试内容"));
+  await find("button","删除记忆").props.onClick();
+  assert.ok(!find("p","测试内容"));
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)),[
+    ["group","memory-search",["qq","1234","测试"]],
+    ["group","memory-delete-review",["qq","1234",handle]],
+    ["group","memory-delete-confirm",["qq","1234",handle]]
+  ]);
+});
+
+test("public settings submit only saved addresses for certificate and access actions", async()=>{
+  const calls=[];
+  const access={host:"panel.example.org",port:8443,mode:"auto",automatic:true,configured:false,enabled:false};
+  const find=editor("PublicAccess","LoginPolicy",{access,feedback:()=>null,run:async(target,body)=>{
+    calls.push([target,body]);return true;
+  }});
+  const input=(name,value)=>find("label",name).children[1].props.onChange({target:{value}});
+  assert.equal(find("button","申请证书").props.disabled,true);
+  find("label","我已阅读并同意 Let's Encrypt 的服务条款").children[0].props.onChange({target:{checked:true}});
+  assert.equal(find("button","申请证书").props.disabled,false);
+  await find("button","申请证书").props.onClick();
+  input("访问端口","9443");
+  for(const name of ["申请证书","续期证书","本机检查"]) assert.ok(find("button",name).props.disabled,name);
+  assert.ok(find("switch","公网访问").props.disabled);
+  find("select").props.onChange("manual");
+  input("证书链路径","/example/cert.pem");
+  input("私钥路径","-----BEGIN PRIVATE KEY-----");
+  assert.ok(find("button","保存配置").props.disabled);
+  await find("form").props.onSubmit({preventDefault(){}});
+  input("私钥路径","/example/key.pem");
+  await find("form").props.onSubmit({preventDefault(){}});
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)),[
+    ["access",{action:"issue",agree:true}],
+    ["access",{action:"save",host:access.host,port:9443,bind:"0.0.0.0",mode:"manual",astrbotPort:null,llbotPort:null,cert:"/example/cert.pem",key:"/example/key.pem"}],
+  ]);
+});
+
+test("each console has an independent switch and a distinct HTTPS proxy port",async()=>{
+  const calls=[];
+  const access={host:"panel.example.org",port:8443,mode:"auto",automatic:true,configured:true,enabled:false};
+  const find=editor("PublicAccess","LoginPolicy",{access,feedback:()=>null,run:async(_,body)=>{
+    calls.push(body); Object.assign(access,body); return true;
+  }});
+  const input=name=>find("label",name+" HTTPS 代理端口").children[1].props;
+  const flip=(name,value)=>find("switch",name+" 公网代理").props.onChange(value);
+  const change=(name,value)=>input(name).onChange({target:{value}});
+  const save=()=>find("form").props.onSubmit({preventDefault(){}});
+  for (const name of ["AstrBot","LLBot"]) {
+    assert.equal(input(name).value,"");
+    assert.ok(input(name).disabled);
+  }
+  flip("AstrBot",true);
+  for(const invalid of ["","8443","1023","65536","1234.5","1e4"]) {
+    change("AstrBot",invalid);
+    assert.ok(find("button","保存配置").props.disabled);
+    await save();
+  }
+  assert.equal(calls.length,0);
+  change("AstrBot","1024");
+  assert.equal(find("button","保存配置").props.disabled,false);
+  await save();
+  assert.equal(input("AstrBot").value,1024);
+  assert.equal(input("LLBot").value,"");
+  flip("LLBot",true);
+  for (const invalid of ["","1024","8443"]) {
+    change("LLBot",invalid);
+    assert.ok(find("button","保存配置").props.disabled);
+    await save();
+  }
+  change("LLBot","65535");
+  await save();
+  flip("AstrBot",false);
+  await save();
+  flip("LLBot",false);
+  await save();
+  assert.deepEqual(calls.map(row=>[row.astrbotPort,row.llbotPort]),[[1024,null],[1024,65535],[null,65535],[null,null]]);
+});
+
+test("remote proxy edits send only the two ports and fresh code, clearing the code on failure",async()=>{
+  const calls=[];
+  const input={value:"fixture"};
+  const endpoints={enabled:true,url:"https://example.org:8443",astrbotPort:null,llbotPort:8135};
+  const find=editor("RemoteProxies","LoginPolicy",{endpoints,feedback:()=>null,run:async(target,body,question)=>{
+    assert.equal(input.value,"");
+    assert.ok(!question.includes("fixture"));
+    calls.push([target,body]);return false;
+  }},"proxyValues");
+  const code=find("label","新的主人口令").children[1].props;
+  assert.equal(code.type,"password");
+  assert.equal(code.autoComplete,"off");
+  find("switch","LLBot 公网代理").props.onChange(false);
+  find("switch","AstrBot 公网代理").props.onChange(true);
+  const port=find("label","AstrBot HTTPS 代理端口").children[1];
+  port.props.onChange({target:{value:"8443"}});
+  assert.ok(find("button","保存代理设置").props.disabled);
+  find("label","AstrBot HTTPS 代理端口").children[1].props.onChange({target:{value:"8134"}});
+  await find("form").props.onSubmit({preventDefault(){},currentTarget:{elements:{namedItem:()=>input}}});
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)),[
+    ["proxies",{action:"proxies",astrbotPort:8134,llbotPort:null,code:"fixture"}]
+  ]);
+});
+
+test("remote owner console access distinguishes the two proxies and keeps legacy panel support",()=>{
+  const [canOpen,view]=runInNewContext(source.slice(source.indexOf("function canOpenConsole("),source.indexOf("function Security("))+
+    ";[canOpenConsole,PublicEndpoints]",{h,Card:"card",URL});
+  const panel={capabilities:{console:true}};
+  assert.equal(canOpen(panel,"astrbot"),true);
+  assert.equal(canOpen(panel,"llbot"),true);
+  panel.capabilities.consoles={astrbot:false,llbot:true};
+  assert.equal(canOpen(panel,"astrbot"),false);
+  assert.equal(canOpen(panel,"llbot"),true);
+  const endpoints={enabled:true,url:"https://panel.example.org:8443",astrbotPort:null,llbotPort:9443};
+  const [,main,astrbot,llbot]=view({panel,endpoints}).children;
+  assert.equal(main.children[0].children[1].children[0],"HTTPS 端口 8443");
+  assert.equal(astrbot.children[1].children[0],"未开启");
+  assert.equal(llbot.children[1].children[0],"可访问");
+  assert.equal(llbot.children[0].children[1].children[0],"HTTPS 端口 9443");
+});
+
+test("remote owners can only disconnect public sessions, viewers see their current device", async()=>{
+  const info={local:false,sessions:[
+    {id:"a",device:"first",current:true,remote:true},
+    {id:"b",device:"local",current:false,remote:false}
+  ]};
+  const props={info,panel:{role:"admin"},feedback:()=>null};
+  const find=editor("LoginDevices","Security",props);
+  assert.equal(find("button","下线所有公网设备"),undefined);
+  assert.equal(find("button","下线"),undefined);
+  info.sessions.push({id:"c",device:"remote",current:false,remote:true});
+  assert.ok(find("button","下线所有公网设备"));
+  assert.ok(find("button","下线"));
+  props.panel.role="viewer";
+  assert.ok(find("button","退出登录"));
+  assert.equal(find("button","下线所有公网设备"),undefined);
+  assert.equal(find("button","全部下线"),undefined);
+  assert.equal(find("strong","local"),undefined);
+});
+
+test("resource rings and amounts show occupied capacity, including older hosts", async ()=>{
+  const Inventory=runInNewContext(source.slice(source.indexOf("function Meter("),
+    source.indexOf("function PublicAccess("))+";Inventory",{h,Card:"card"});
+  const GiB=2**30;
+  for(const input of [
+    {resources:{cpu:37,memory:{used:GiB,total:4*GiB},disk:{used:6*GiB,total:10*GiB}}},
+    {info:{resources:{memoryAvailable:3*GiB,memoryTotal:4*GiB,diskFree:4*GiB,diskTotal:10*GiB}}}
+  ]){
+    const [,memory,disk]=Inventory(input).children;
+    for(const [card,label,ratio,detail] of [[memory,"内存已用",25,"1.0 / 4.0 GiB"],[disk,"磁盘已用",60,"6.0 / 10.0 GiB"]]){
+      assert.equal(card.props.label,label);
+      assert.equal(card.props.ratio,ratio);
+      assert.equal(card.props.detail,detail);
+      const ring=card.tag(card.props);
+      assert.equal(ring.children[0].children[1].props.strokeDasharray,ratio+" 100");
+      assert.equal(ring.children[1].children[0],ratio+"%");
+    }
+  }
+  const {resources}=await import("../examples/dsh/ffa-bilibili-settings/server.mjs");
+  const sample=resources(process.cwd());
+  for(const stat of [sample.memory,sample.disk])assert.ok(stat.used>=0 && stat.used<=stat.total);
 });

@@ -9,12 +9,10 @@ from pathlib import Path
 import re
 import sqlite3
 
-from .client import Client
 from .local_status import (LocalArgumentParser, control, failure_text, format_recent, format_task, history,
                            output_format, resolve_task, TaskReferenceError, wants_json)
 from .pairing import unprotect
 from .policy import WorkError
-from .runtime import Runtime
 
 
 @contextmanager
@@ -53,6 +51,10 @@ def main():
     parser.add_argument("--config", type=Path, help="Worker 配置文件")
     parser.add_argument("--state", type=Path, help="Worker 本机数据目录")
     action = parser.add_mutually_exclusive_group()
+    parser.add_argument("--no-tray", action="store_true", help="仅运行工作端，不显示托盘")
+    action.add_argument("--settings", action="store_true", help="打开设备设置，关闭窗口后继续在托盘运行")
+    action.add_argument("--device-request", type=Path, help="为新配置生成远程设备配对请求")
+    action.add_argument("--device-response", type=Path, help="导入通过可信渠道取得的远程配对回执")
     action.add_argument("--status", action="store_true", help="查看最近任务列表")
     action.add_argument("--show", metavar="8位短号或完整编号", help="查看本机任务详情")
     action.add_argument("--open", metavar="8位短号或完整编号", help="打开 Codex 线程或显示 DeepSeek Harness 会话编号")
@@ -70,6 +72,20 @@ def main():
         parser.exit(2, "--confirm 仅可用于 --cleanup。\n")
     if (args.json or args.text) and not (args.storage or args.cleanup or args.status or args.show is not None):
         parser.exit(2, "--json 和 --text 仅适用于 --status 或 --show。\n")
+    if args.device_request or args.device_response:
+        if not args.config:
+            parser.exit(2, "请使用 --config 指定新设备的配置路径。\n")
+        from .connection import complete, request
+        try:
+            if args.device_request:
+                request(args.config, args.device_request)
+                print("已生成配对请求。请在十分钟内通过可信连接交给实例管理员并导入回执。")
+            else:
+                complete(args.config, args.device_response)
+                print("配对已完成。请在设备设置中选择连接方式。")
+        except (ValueError, OSError, AttributeError, TypeError, KeyError):
+            parser.exit(1, "配对失败。请检查文件、有效期和设备配置，不能覆盖现有配对。\n")
+        return
     if args.pair:
         if not args.config:
             parser.exit(2, "导入配对邀请时，请使用 --config 指定 Worker 配置文件。\n")
@@ -169,6 +185,11 @@ def main():
         parser.exit(1, "Worker 配置格式有误。请检查 JSON 文件内容和编码。\n")
     if not isinstance(config, dict):
         parser.exit(1, "Worker 配置必须是 JSON 对象。\n")
+    if args.settings:
+        from .local_status import _worker_has_lock
+        if _worker_has_lock(state):
+            (state / "show-settings").touch()
+            return
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     try:
         with instance_lock(state):
@@ -178,7 +199,10 @@ def main():
                 parser.exit(1, "无法读取 Worker 配对凭据。请在配对时使用的 Windows 用户下运行，或重新配对。\n")
             if not token:
                 parser.exit(1, "Worker 缺少配对凭据。请先完成配对。\n")
-            asyncio.run(Client(Runtime(config, state), token).run())
+            from .desktop import run_device
+            asyncio.run(run_device(config, state, args.config.resolve(), token,
+                                    tray=os.name == "nt" and not args.no_tray and config.get("test_mode") is not True,
+                                    show=args.settings))
     except KeyboardInterrupt:
         pass
     except WorkError as error:

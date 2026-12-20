@@ -39,10 +39,10 @@
       "reserved": true,
       "installed": false
     },
-    "snowluma": {
+    "llbot": {
       "depends": [],
       "ownership": "official-external",
-      "lock": "snowluma/windows-x64.json"
+      "lock": "llbot/windows-x64.json"
     },
     "core": {
       "depends": [

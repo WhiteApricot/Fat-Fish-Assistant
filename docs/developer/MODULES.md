@@ -23,11 +23,11 @@
 
 | 文件 | 修改什么时看这里 | 关键符号 |
 | --- | --- | --- |
-| [Enable-Full-Dependencies.cmd](../../Enable-Full-Dependencies.cmd) | 启用完整依赖 | — |
-| [Fat-Fish-Assistant.ps1](../../Fat-Fish-Assistant.ps1) | 分派 Windows 安装、启动与维护 | — |
-| [Install-Fat-Fish-Assistant.cmd](../../Install-Fat-Fish-Assistant.cmd) | 首次安装 | — |
-| [Migrate-Fat-Fish-Assistant.cmd](../../Migrate-Fat-Fish-Assistant.cmd) | 迁移与导入 | — |
-| [Start-Fat-Fish-Assistant.cmd](../../Start-Fat-Fish-Assistant.cmd) | 启动已安装实例 | — |
+| [Enable-Full-Dependencies.cmd](../../Windows/Enable-Full-Dependencies.cmd) | 启用完整依赖 | — |
+| [Fat-Fish-Assistant.ps1](../../Windows/Fat-Fish-Assistant.ps1) | 分派 Windows 安装、启动与维护 | — |
+| [Install-Fat-Fish-Assistant.cmd](../../Windows/Install-Fat-Fish-Assistant.cmd) | 首次安装 | — |
+| [Migrate-Fat-Fish-Assistant.cmd](../../Windows/Migrate-Fat-Fish-Assistant.cmd) | 迁移与导入 | — |
+| [Windows](../../Windows/) | 登记实例的启动、停止、安装、迁移、补齐依赖入口 | 绑定配置时调用 desktop_controls，旧登记使用 daily-start、stop |
 | [ffa.py](../../ffa.py) | Python 命令行管理入口 | — |
 
 ## 系统基础
@@ -92,6 +92,8 @@
 | [chat_turn.py](../../src/fat_fish/gateway/chat_turn.py) | 协调单轮聊天 | `ChatTurns`、`Turn`、`Input` |
 | [claim_checkpoint.py](../../src/fat_fish/gateway/claim_checkpoint.py) | 领取记录检查点 | `ClaimCheckpoint`、`ClaimLedgerBusy`、`configure` |
 | [dedup.py](../../src/fat_fish/gateway/dedup.py) | 入站去重 | `SeenMessages` |
+| [desktop_scope.py](../../src/fat_fish/gateway/desktop_scope.py) | 已绑定主人作用域内的群偏好与工作任务 | `project`、`apply` |
+| [desktop_memory.py](../../src/fat_fish/gateway/desktop_memory.py) | 主人记忆、内容卡与更正校验 | `apply` |
 | [desktop_settings.py](../../src/fat_fish/gateway/desktop_settings.py) | 桌面设置请求与状态快照 | `desktop_bili_settings`、`desktop_local_setting`、`settings_owner_source` |
 | [desktop_work.py](../../src/fat_fish/gateway/desktop_work.py) | 本机 Worker 启停与健康检查 | `apply`、`snapshot`、`local_running` |
 | [management_event.py](../../src/fat_fish/gateway/management_event.py) | 管理请求与回执 | `DesktopSettingEvent`、`settings_reply` |
@@ -364,7 +366,7 @@
 | [audit_release.py](../../fat_fish_management/audit_release.py) | 审核发布目录 | `audit` |
 | [authenticated_health.py](../../fat_fish_management/authenticated_health.py) | 已认证健康检查 | — |
 | [bilibili_media.py](../../fat_fish_management/bilibili_media.py) | 配置 B 站媒体工具 | `windows_media_environment` |
-| [components.py](../../fat_fish_management/components.py) | 安装组件选择 | `snowluma_status`、`lifecycle`、`communication_health` |
+| [components.py](../../fat_fish_management/components.py) | 安装组件选择 | `llbot_status`、`lifecycle`、`communication_health` |
 | [configure_chat.py](../../fat_fish_management/configure_chat.py) | 聊天服务配置 | `configure` |
 | [configure_experience.py](../../fat_fish_management/configure_experience.py) | 经历与偏好配置 | `configure`、`native_pack_modules` |
 | [configure_local_models.py](../../fat_fish_management/configure_local_models.py) | 本地模型配置 | — |
@@ -374,7 +376,9 @@
 | [dashboard_login.py](../../fat_fish_management/dashboard_login.py) | 管理页登录 | `DashboardTwoFactorRequired`、`DashboardLoginRequired`、`authenticate` |
 | [data_integrity.py](../../fat_fish_management/data_integrity.py) | 实例数据检查 | `sqlite_checks`、`validate` |
 | [dependencies.py](../../fat_fish_management/dependencies.py) | 解析和安装依赖 | `OfficialReleaseRedirect`、`acquire`、`build_release` |
-| [desktop_controls.py](../../fat_fish_management/desktop_controls.py) | 桌面控制请求 | `main`、`SnowLumaStartupError`、`ensure_snowluma` |
+| [desktop_maintenance.py](../../fat_fish_management/desktop_maintenance.py) | 模型、分段、备份、验证和发行切换 | `status`、`apply` |
+| [bili_account.py](../../fat_fish_management/bili_account.py) | 机器人账号扫码、实名核验和手动功能检查 | `handle`、`run` |
+| [desktop_controls.py](../../fat_fish_management/desktop_controls.py) | 桌面控制请求 | `main`、`LLBotStartupError`、`ensure_llbot` |
 | [desktop_platforms.py](../../fat_fish_management/desktop_platforms.py) | 选择启动平台 | `publish_json`、`save_selection`、`startup_environment` |
 | [doctor.py](../../fat_fish_management/doctor.py) | 诊断实例 | — |
 | [dsh_windows_setup.py](../../fat_fish_management/dsh_windows_setup.py) | 准备 Windows DSH | `main`、`register_windows_runtime` |
@@ -398,8 +402,8 @@
 | [seed_persona.py](../../fat_fish_management/seed_persona.py) | 初始化人格 | `main` |
 | [service_health.py](../../fat_fish_management/service_health.py) | 服务健康状态 | `probe` |
 | [setup_work.py](../../fat_fish_management/setup_work.py) | 电脑配对与凭据轮换 | `main`、`issue_invitation`、`provision` |
-| [snowluma.py](../../fat_fish_management/snowluma.py) | 管理 SnowLuma | `acquire_release`、`webui_state`、`launch` |
-| [snowluma_autofill.ps1](../../fat_fish_management/snowluma_autofill.ps1) | 协助填写 SnowLuma 配置 | — |
+| [llbot.py](../../fat_fish_management/llbot.py) | 双端连接配置 | `direct_environment`、`check_install` |
+| [llbot_runtime.py](../../fat_fish_management/llbot_runtime.py) | Windows 组件管理 | `acquire_release`、`launch` |
 | [windows.py](../../fat_fish_management/windows.py) | Windows 管理实现 | `running_process_creation`、`run_script`、`environment_checks` |
 
 ## 构建脚本
@@ -460,6 +464,10 @@
 | [__init__.py](../../worker/windows-worker/src/fat_fish_worker/__init__.py) | 包入口 | — |
 | [__main__.py](../../worker/windows-worker/src/fat_fish_worker/__main__.py) | 命令行入口及本地控制 | `main`、`instance_lock`、`device_token` |
 | [artifacts.py](../../worker/windows-worker/src/fat_fish_worker/artifacts.py) | 保存和清理传输文件 | `Artifacts`、`filename`、`valid_id` |
+| [connection.py](../../worker/windows-worker/src/fat_fish_worker/connection.py) | 远端配对、隧道和回环端点选择 | `request`、`complete`、`tunnel` |
+| [desktop.py](../../worker/windows-worker/src/fat_fish_worker/desktop.py) | 工作端生命周期与本机设置管道 | `run_device`、`view`、`change` |
+| [settings.ps1](../../worker/windows-worker/src/fat_fish_worker/settings.ps1) | Windows 设置和托盘交互 | `Update-WorkView` |
+| [features.py](../../worker/windows-worker/src/fat_fish_worker/features.py) | 功能可用性、同步与执行校验 | `snapshot`、`configure`、`allowed` |
 | [client.py](../../worker/windows-worker/src/fat_fish_worker/client.py) | 连接、收发与重放 | `Client`、`unique_object`、`reject_constant` |
 | [codex.py](../../worker/windows-worker/src/fat_fish_worker/codex.py) | Codex 可执行文件、代理与运行环境 | `CodexEvents`、`run_codex`、`codex_proxy_environment` |
 | [codex_app_server.py](../../worker/windows-worker/src/fat_fish_worker/codex_app_server.py) | 处理 Codex 原生会话和异步提问 | `AppServer`、`open_server` |
@@ -519,12 +527,20 @@
 
 ## 桌面设置插件
 
-目录 `examples/dsh/ffa-bilibili-settings`
+目录 `examples/dsh/ffa-bilibili-settings` 和 `panel`。参见[管理面板与宿主接口](MANAGEMENT_RUNTIME.md#管理面板与宿主接口)。
 
 | 文件 | 修改什么时看这里 | 关键符号 |
 | --- | --- | --- |
-| [client.js](../../examples/dsh/ffa-bilibili-settings/client.js) | 聊天和 B 站设置界面 | — |
+| [client.js](../../examples/dsh/ffa-bilibili-settings/client.js) | 桌面及独立面板共用的设置界面 | `Settings` |
+| [server.mjs](../../panel/server.mjs) | 独立面板、登录、回执与服务控制 | `panel`、`unitArgs` |
+| [access.mjs](../../panel/access.mjs) | 核心登录桥、分级访问与 HTTPS 监听 | `panelCall`、`publicAccess`、`scopedRequest` |
+| [security.mjs](../../panel/security.mjs) | 设备、记录、登录策略和证书配置 | `security` |
+| [console.mjs](../../panel/console.mjs) | 本机控制台跳转与插件资源代理 | `pluginAsset`、`rememberView` |
+| [panel_cert.py](../../Linux/panel_cert.py) | Linux 证书申请、续期与发布 | `command`、`publish` |
+| [boot.js](../../panel/boot.js) | 浏览器启动与请求适配 | `fishPanel` |
+| [actions.json](../../panel/actions.json) | 核心设置动作与参数个数 | `_SECTIONS` |
 | [cordis.patch.yml](../../examples/dsh/ffa-bilibili-settings/cordis.patch.yml) | 声明设置插件装配 | — |
+| [bili-account.mjs](../../examples/dsh/ffa-bilibili-settings/bili-account.mjs) | 扫码会话和手动检查限频 | `createBiliAccount` |
 | [server.mjs](../../examples/dsh/ffa-bilibili-settings/server.mjs) | 本机请求、状态与健康检查 | `localDirectory`、`browserRequestAllowed`、`readSafe` |
 
 ## 诊断程序

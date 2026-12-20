@@ -1,4 +1,4 @@
-﻿param([ValidateSet('Install','Start','Migrate')][string]$Action,[string]$Root,[switch]$NoBrowser)
+﻿param([ValidateSet('Install','Start','Stop','Migrate')][string]$Action,[string]$Root,[switch]$NoBrowser,[switch]$ReturnAfterLaunch,[string]$Config)
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=New-Object Text.UTF8Encoding($false)
 Add-Type -AssemblyName System.Windows.Forms
@@ -54,7 +54,7 @@ function Api([string[]]$Arguments,[hashtable]$Payload){
   return RunJson $python ($forward+$Arguments) $Payload
  }
  if($null -ne $Payload){throw '请先准备受管理的 Python 环境，再输入凭据。'}
- $forward=@('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $project 'Fat-Fish-Assistant.ps1'),'-Root',$script:root,'-Json','-NonInteractive')
+ $forward=@('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $project 'Windows/Fat-Fish-Assistant.ps1'),'-Root',$script:root,'-Json','-NonInteractive')
  return RunJson 'powershell.exe' ($forward+$Arguments) $null
 }
 function Folder([string]$Description,[string]$Default){
@@ -95,7 +95,7 @@ function SetBotIdentity {
  $record=Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $script:root 'installation.json')|ConvertFrom-Json
  $runtime=Join-Path $script:root $record.instance
  if(Test-Path -LiteralPath (Join-Path $runtime 'private/bot-identity.json')){return}
- $bot=ReadInput '请输入 SnowLuma 登录所用的机器人 QQ 号码（仅数字）'
+ $bot=ReadInput '请输入 LLBot 登录所用的机器人 QQ 号码（仅数字）'
  if($bot -notmatch '^[0-9]+$'){throw '机器人 QQ 格式不正确'}
  Api @('config','initialize-onebot','--bot-id',$bot)|Out-Null
 }
@@ -139,7 +139,7 @@ function AssertInstalledSourceCurrent {
   $installed=Join-Path (Join-Path $active.release $tree) $relative
   if(-not (Test-Path -LiteralPath $installed -PathType Leaf) -or
      (Get-FileHash -LiteralPath $source.FullName).Hash -ne (Get-FileHash -LiteralPath $installed).Hash){
-   throw '已安装的 Bot 发布包与当前源码不同。请运行 Install-Fat-Fish-Assistant.cmd，选择 2 修复/继续中断安装，完成后再启动和复测。'
+   throw '已安装的 Bot 发布包与当前源码不同。请先核对安装版本和源码，使用匹配版本的管理脚本。'
   }
  }
 }
@@ -166,13 +166,26 @@ function Launch {
  try{OpenAstrBotSettings}
  catch [OperationCanceledException]{throw}
  catch{Write-Host 'AstrBot 设置页暂未打开。' -ForegroundColor Yellow}
- if($result.connection.onebot.connected){
+ if($result.qq_enabled -eq $false){Write-Host '当前未启用 QQ。'}elseif($result.connection.onebot.connected){
   Write-Host '已通过 OneBot 验证绑定的 QQ 身份和在线状态。请在 QQ 中发送一条消息验证回复。'
  }else{
-  Write-Host 'AstrBot 已启动，等待 QQ 通信。请用 SnowLuma 官方 Launcher 启动，在官方 WebUI 登录并配置反向 WebSocket，完成后重新查看健康状态。' -ForegroundColor Yellow
+  Write-Host 'AstrBot 已启动，等待 QQ 通信。请在 LLBot 管理页完成 QQ 扫码登录，完成后重新查看健康状态。' -ForegroundColor Yellow
  }
 }
 try{
+ if($Action -in 'Start','Stop'){
+  if($root -and $Config){throw '请只指定一个目标，使用 -Root 或 -Config。'}
+  $binding=Join-Path $project 'Windows/instance.txt'
+  if(-not $root -and -not $Config -and (Test-Path -LiteralPath $binding)){
+   $Config=(Get-Content -LiteralPath $binding -Raw -Encoding UTF8).Trim()
+   if(-not $Config){throw '请在 Windows/instance.txt 中填写本机控制配置的完整路径。'}
+  }
+  if($Config){
+   . (Join-Path $project 'scripts/desktop/Invoke-BoundInstance.ps1')
+   Invoke-FfaBoundInstance $Config $Action
+   exit 0
+  }
+ }
  if(-not $root){if(Test-Path -LiteralPath $registry){$root=(Get-Content -Raw -Encoding UTF8 -LiteralPath $registry).Trim()}else{$root=Join-Path $env:LOCALAPPDATA 'Fat-Fish-Assistant'}}
  $logFolder=Join-Path $env:LOCALAPPDATA 'Fat-Fish-Assistant-launcher/logs'
  New-Item -ItemType Directory -Force -Path $logFolder|Out-Null
@@ -236,7 +249,7 @@ try{
   Write-Host '迁移向导：1 迁出当前肥鱼助手；2 从迁移包导入（目标不能已有实例）。'
   $choice=ReadInput '请选择 1 或 2'
   if($choice -eq '1'){
-   if((ReadInput '请先通过官方渠道停止 SnowLuma。迁出会停止肥鱼助手的受管服务并暂停源实例。继续请输入 YES') -cne 'YES'){throw '已取消迁出'}
+   if((ReadInput '请先通过官方渠道停止 LLBot。迁出会停止肥鱼助手的受管服务并暂停源实例。继续请输入 YES') -cne 'YES'){throw '已取消迁出'}
    $dialog=New-Object Windows.Forms.SaveFileDialog
    $dialog.Filter='肥鱼助手加密迁移包 (*.ffa.zip)|*.ffa.zip';$dialog.FileName='Fat-Fish-Assistant-Migration-'+(Get-Date -Format 'yyyy-MM-dd')+'.ffa.zip'
    try{if($dialog.ShowDialog() -ne 'OK'){throw '已取消保存'};$destination=$dialog.FileName}finally{$dialog.Dispose()}
@@ -273,8 +286,15 @@ try{
   }
  }
  if(-not(Test-Path -LiteralPath (Join-Path $root '.ffa-managed.json'))){throw '未找到已注册安装，请先双击安装脚本。'}
+ if($Action -eq 'Stop'){
+  $script:stopping=$true
+  Api @('stop')|Out-Null
+  Write-Host '肥鱼助手的受管服务已停止。外部独立启动的 LLBot 请单独停止。'
+  exit 0
+ }
  Launch
- Write-Host '按 Ctrl+C 停止肥鱼助手的受管服务。SnowLuma 请在官方界面单独停止。'
+ if($Action -eq 'Start' -and $ReturnAfterLaunch){exit 0}
+ Write-Host '按 Ctrl+C 停止肥鱼助手的受管服务。外部独立启动的 LLBot 请单独停止。'
  while($true){CheckCancel;Start-Sleep -Milliseconds 100}
 }catch [OperationCanceledException]{
  Write-Host '正在停止全部服务……'
@@ -285,7 +305,7 @@ try{
 }
 finally{
  ClearTransfer
- if([FatFishConsole]::CancelRequested -and $root -and (Test-Path -LiteralPath (Join-Path $root 'installation.json'))){
+ if(-not $script:stopping -and [FatFishConsole]::CancelRequested -and $root -and (Test-Path -LiteralPath (Join-Path $root 'installation.json'))){
   $script:stopping=$true
   try{Api @('stop')|Out-Null;Add-Content -LiteralPath $script:desktopLog -Value 'All managed services stopped' -Encoding UTF8;Write-Host '全部受管服务已停止。'}catch{Add-Content -LiteralPath $script:desktopLog -Value $_.Exception.Message -Encoding UTF8;Write-Host ('停止未完成：'+$_.Exception.Message+'；详细日志：'+(LogReference));$script:stopFailed=$true}
  }

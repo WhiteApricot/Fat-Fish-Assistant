@@ -12,6 +12,7 @@ from uuid import UUID, uuid4, uuid5
 
 import aiohttp
 
+from . import features
 from .artifacts import BLOCK, binary_frame
 from .policy import WorkError
 
@@ -39,7 +40,7 @@ class Client:
         url = self.config["url"]
         parts = urlsplit(url)
         if parts.path != "/work/v1/connect" or not ipaddress.ip_address(parts.hostname).is_loopback:
-            raise WorkError("invalid_configuration", "N04 accepts only its loopback Work endpoint")
+            raise WorkError("invalid_configuration", "Use a local endpoint or an authenticated tunnel")
         testing = self.config.get("test_mode") is True
         if parts.scheme != "wss" and not (testing and parts.scheme == "ws"):
             raise WorkError("invalid_configuration", "TLS is required")
@@ -162,7 +163,11 @@ class Client:
                 "task_id", "transfer_id", "artifact_id", "offset", "state"
             )})
 
-        await send("hello", worker_id=self.config["worker_id"], capabilities=[*self.runtime.capabilities(), "task.query.result"])
+        def capabilities():
+            return [*self.runtime.capabilities(), "task.query.result", "settings.sync"]
+
+        advertised = capabilities()
+        await send("hello", worker_id=self.config["worker_id"], capabilities=advertised)
         answer = await asyncio.wait_for(socket.receive(), 8)
         if answer.type != aiohttp.WSMsgType.TEXT:
             raise WorkError("invalid_handshake")
@@ -172,8 +177,49 @@ class Client:
         connection_id = str(UUID(hello["connection_id"]))
         self.runtime.send = send_and_fetch
         self.runtime.connected = True
+        negotiated = hello.get("capabilities")
+        sync = isinstance(negotiated, list) and "settings.sync" in negotiated
+        last_settings = None
+        last_report = 0.0
+        serial = asyncio.Lock()
+
+        async def report(change=None):
+            nonlocal advertised, last_settings, last_report
+            async with serial:
+                if change is None:
+                    settings = await asyncio.to_thread(features.snapshot, self.config, self.runtime.state, remote=True)
+                else:
+                    if set(change) != {"version", "message_id", "connection_id", "type", "key", "enabled", "revision"}:
+                        raise WorkError("invalid_argument")
+                    settings = await asyncio.to_thread(
+                        features.configure, self.config, self.runtime.state, change["key"], change["enabled"],
+                        change["revision"], remote=True)
+                    settings["reply_to"] = change["message_id"]
+                now = asyncio.get_running_loop().time()
+                if change is None and last_settings == settings["revision"] and (not sync or now - last_report < 45):
+                    return
+                latest = capabilities()
+                if latest != advertised:
+                    await send("capabilities.changed", capabilities=latest)
+                    advertised = latest
+                if sync:
+                    await send("device.settings", **settings)
+                    last_report = now
+                last_settings = settings["revision"]
+
+        async def observe():
+            try:
+                while True:
+                    await asyncio.sleep(.75)
+                    await report()
+            except (ConnectionError, OSError, ValueError, sqlite3.Error, RuntimeError, WorkError):
+                await socket.close()
+
         logger.info("已连接肥鱼助手。")
         try:
+            if sync:
+                await report()
+            jobs.add(asyncio.create_task(observe()))
             async for message in socket:
                 packet = {}
                 try:
@@ -195,6 +241,8 @@ class Client:
                     task = packet.get("task_id")
                     if kind == "heartbeat" and not packet.get("reply_to"):
                         await send("heartbeat", reply_to=packet.get("message_id"))
+                    elif kind == "device.configure" and sync:
+                        await report(packet)
                     elif kind == "task.submit":
                         await self.runtime.submit(packet)
                     elif kind == "task.query":

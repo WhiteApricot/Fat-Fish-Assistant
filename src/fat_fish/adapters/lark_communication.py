@@ -421,6 +421,26 @@ class LarkCommunication(AstrBotCommunication):
             return f"{self.address.instance}:GroupMessage:{target.peer}"
         return None
 
+    async def panel_moderator(self, account, room):
+        """Verify native group managers by open ID without persisting a bot role."""
+        if (account.provider != self.address or room.provider != self.address or room.bot != self.bot
+                or room.kind is not ChatKind.GROUP or self.outbound_origin(room) is None
+                or not re.fullmatch(r"ou_[A-Za-z0-9_-]{1,120}", account.subject)
+                or account.subject == room.bot or not await self.healthy()):
+            return False
+        adapter = self.context.platform_instance()
+        if not adapter or adapter.bot_open_id != room.bot:
+            return False
+        from lark_oapi.api.im.v1 import GetChatRequest
+        request = GetChatRequest.builder().chat_id(room.peer).user_id_type("open_id").build()
+        reply = await adapter.lark_api.im.v1.chat.aget(request)
+        if not reply.success() or self.context.platform_instance() is not adapter:
+            return False
+        details = reply.data
+        managers = getattr(details, "user_manager_id_list", None)
+        return (getattr(details, "owner_id", None) == account.subject
+                or isinstance(managers, list) and account.subject in managers)
+
     async def policy_labels(self, groups, accounts):
         if not await self.healthy():
             return {}, {}

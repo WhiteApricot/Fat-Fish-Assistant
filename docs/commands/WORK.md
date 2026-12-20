@@ -13,6 +13,21 @@
 
 群内会复核成员资格和信任状态。请先检查共享区域内是否有私人信息。群授权步骤见[群管理](ACCOUNT.md)。
 
+## 管理电脑功能
+
+仅主人可在 QQ 或飞书私聊中直接发送以下斜杠指令。电脑和主人管理面板共用这些开关，任一端关闭的功能都能在另一端重新开启。
+
+| 指令 | 作用 |
+| --- | --- |
+| `/work features` | 按类别列出设备上报的全部功能、标识和开关状态，显示设备是否暂停 |
+| `/work features screen.capture status` | 只查看截图开关 |
+| `/work features screen.capture off` | 关闭截图 |
+| `/work features screen.capture on` | 开启截图 |
+
+将 `screen.capture` 换成列表中的任一功能标识即可管理对应功能。功能不可用时，请检查设备配置及上级开关。设备暂停只能在电脑上解除。指令不会修改连接、授权、目录或脚本内容。只有设备确认更改后才会提示成功，如果未收到确认，请先查询状态。
+
+设备的 `effect.play` 控制电脑是否播放彩蛋。`/work effects` 另外控制助手是否发起彩蛋任务，两个开关都要开启才能播放。
+
 ## 查看画面和播放彩蛋
 
 - `/work screenshot shared` 取已共享的画面。主人可用 `/work status` 看设备状态，`/work screens` 列屏幕，`/work screenshot primary` 截主屏，也可换成显示器编号或窗口别名。`/work screenshot primary describe` 请求解读画面。

@@ -55,7 +55,13 @@ def _natural_recommendation_text(value):
         return ""
     if re.match(r"^(?:【系统】|B 站视频推荐|推荐理由|内容概括|覆盖限制|来源[：:])", text):
         return ""
-    return _clip(text, _FRESH_MESSAGE_UNITS)
+    clipped = _clip(text, _FRESH_MESSAGE_UNITS)
+    if clipped != text and len(text) <= 130:
+        # A valid model draft can exceed the sending budget, especially with emoji.
+        ends = list(re.finditer(r"[。！？!?]+[”’」』）]*", clipped[:-1]))
+        if ends and ends[-1].end() >= len(clipped) // 2:
+            return clipped[:ends[-1].end()]
+    return clipped
 
 
 def _fresh_recommendation_text(candidate):

@@ -27,6 +27,7 @@ from fat_fish.work.protocol import frame
 from fat_fish.work.security import Requester
 from fat_fish.work.service import WorkService
 from fat_fish.work.store import WorkStore
+from fat_fish.work.transport import Link
 
 
 class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
@@ -812,7 +813,8 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
                 if kind == "task.cancel":
                     await service.receive(link, frame("task.event", task_id=task, seq=2, state="cancelled"))
 
-            link = SimpleNamespace(worker_id="pc", send=send, socket=SimpleNamespace(close=AsyncMock()))
+            link = Link(SimpleNamespace(close=AsyncMock()), "pc", "fixture", frozenset(), "a" * 64)
+            link.send = send
             service.transport.link = link
             result = await handle(service, None, message, admission, ["cancel", task])
             self.assertIsInstance(result, DeferredWorkReceipt)
@@ -828,7 +830,9 @@ class WorkReceiptTests(unittest.IsolatedAsyncioTestCase):
             progress = AsyncMock()
             service = WorkService(Path(temporary), {"worker_id": "pc", "token_sha256": "a" * 64}, progress=progress)
             wire = AsyncMock()
-            service.transport.link = SimpleNamespace(worker_id="pc", send=wire, socket=SimpleNamespace(close=AsyncMock()))
+            link = Link(SimpleNamespace(close=AsyncMock()), "pc", "fixture", frozenset(), "a" * 64)
+            link.send = wire
+            service.transport.link = link
             requester = Requester("owner", "account", "chat", "owner")
             with patch("fat_fish.work.service.time.time", return_value=100), patch(
                     "fat_fish.work.service.asyncio.sleep", new_callable=AsyncMock) as timer:

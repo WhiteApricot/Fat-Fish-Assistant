@@ -21,6 +21,20 @@ class WorkWireSchemaTests(unittest.TestCase):
             (root / "fixtures" / "admin-effect.json").read_text(encoding="utf-8")
         )
 
+    def test_device_sync_accepts_only_switches_and_paired_ack_fields(self):
+        common = {key: self.example[key] for key in ("version", "message_id", "connection_id")}
+        row = dict(key="screen.list", label="屏幕列表", group="设备", enabled=True, available=True)
+        report = dict(common, type="device.settings", revision="a"*32, paused=False, features=[row])
+        change = dict(common, type="device.configure", revision="a"*32, enabled=False, key="screen.list")
+        self.validator.validate(report)
+        self.validator.validate(change)
+        self.validator.validate(dict(report, reply_to=change["message_id"], accepted=False))
+        for invalid in [dict(report, accepted=True), dict(report, reply_to=change["message_id"]),
+                        dict(report, features=[dict(row, path="x")]), dict(report, features=[row, row]),
+                        dict(change, script="x"), dict(change, key="token"), dict(change, enabled=1),
+                        dict(change, revision="A"*32), dict(change, paused=False)]:
+            self.assertFalse(self.validator.is_valid(invalid))
+
     def test_query_result_and_project_preference(self):
         root = Path(__file__).resolve().parents[1] / "protocol" / "work" / "v1"
         packet = json.loads((root / "fixtures/query-missing.json").read_text())

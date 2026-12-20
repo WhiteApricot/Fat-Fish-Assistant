@@ -1,0 +1,16 @@
+{
+  "interaction": {"status": [0, 0], "on": [0, 0], "off": [0, 0], "restricted": [0, 0], "full": [0, 0]},
+  "mine": {"status": [0, 0], "on": [0, 0], "off": [0, 0], "add": [1, 1], "remove": [1, 1]},
+  "bot": {"status": [0, 0], "on": [0, 0], "off": [0, 0], "add": [1, 1], "remove": [1, 1], "learn-on": [0, 0], "learn-off": [0, 0]},
+  "memory": {"status": [0, 0], "on": [0, 0], "off": [0, 0], "search": [1, 1], "cards": [1, 1], "update": [2, 2]},
+  "group": {"trust-review": [3, 3], "trust-confirm": [3, 3], "trust-cancel": [3, 3], "mode": [3, 3], "cooldown": [3, 3], "web": [3, 3], "sources": [3, 3], "commands": [3, 3], "persona-add": [3, 3], "persona-edit": [4, 4], "persona-remove": [3, 3], "block-add": [3, 3], "block-remove": [3, 3], "memory": [3, 3], "memory-search": [3, 3], "memory-update": [4, 4], "memory-remember": [3, 3], "memory-delete-review": [3, 3], "memory-delete-confirm": [3, 3], "memory-delete-cancel": [3, 3], "memory-reset-review": [3, 3], "memory-reset-confirm": [3, 3], "memory-reset-cancel": [3, 3], "moderator-review": [3, 3], "moderator-confirm": [3, 3], "moderator-cancel": [3, 3], "moderator-remove": [3, 3]},
+  "task": {"cancel": [1, 1]},
+  "platform-access": {"add": [3, 3], "remove": [3, 3]},
+  "chat": {"work-feature": [3, 3], "work-start": [0, 0], "work-stop": [0, 0], "work-restart": [0, 0], "effects-on": [0, 1], "effects-off": [0, 1], "web-on": [0, 0], "web-off": [0, 0], "commands-on": [0, 0], "commands-off": [0, 0], "owner-commands-on": [0, 0], "owner-commands-off": [0, 0], "owner-web-on": [0, 0], "owner-web-off": [0, 0], "owner-sources-on": [0, 0], "owner-sources-off": [0, 0], "personal": [1, 1], "persona": [1, 1], "persona-reset": [0, 0], "persona-add": [1, 1], "persona-edit": [2, 2], "persona-remove": [1, 1], "private-persona-add": [1, 1], "private-persona-edit": [2, 2], "private-persona-remove": [1, 1]},
+  "schedule": {"status": [0, 0], "off": [0, 0], "on": [4, 6]},
+  "daily-recommendation": {"status": [0, 0], "off": [0, 0], "on": [8, 8]},
+  "owner-exploration": {"status": [0, 0], "off": [0, 0], "on": [4, 6]},
+  "reply-policy": {"save": [1, 32]},
+  "recommend": {"status": [0, 0], "off": [0, 0], "at": [3, 5], "on": [4, 6]},
+  "policy": {"status": [0, 0], "off": [0, 0], "at": [5, 6], "on": [6, 6]}
+}

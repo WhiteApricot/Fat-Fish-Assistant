@@ -40,6 +40,13 @@ def _settings():
 
 def read_access():
     """Call in a worker thread. Unknown status, mismatch and rate limiting fail closed."""
+    mode = _verified_mode()
+    if mode == "anonymous" and os.getenv("FFA_BILI_REQUIRE_AUTHENTICATED") == "1":
+        raise VerificationError("bot_auth")
+    return mode
+
+
+def _verified_mode():
     from fat_fish.integrations.bilibili_read import _run_read_process, whale_tool_environment
 
     global _cached

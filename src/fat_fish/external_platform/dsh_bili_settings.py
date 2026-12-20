@@ -13,18 +13,34 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from fat_fish.external_platform.authorization_expiry import PERMANENT_EXPIRY
 
 
-_MAX_BYTES = 8192
+_MAX_BYTES = 4 * 1024 * 1024
 _REQUEST = re.compile(r"[a-f0-9]{32}")
 _SECTIONS = {
     "interaction": {"status": (0, 0), "on": (0, 0), "off": (0, 0), "restricted": (0, 0), "full": (0, 0)},
     "mine": {"status": (0, 0), "on": (0, 0), "off": (0, 0), "add": (1, 1), "remove": (1, 1)},
     "bot": {"status": (0, 0), "on": (0, 0), "off": (0, 0), "add": (1, 1), "remove": (1, 1),
             "learn-on": (0, 0), "learn-off": (0, 0)},
+    "memory": {"status": (0, 0), "on": (0, 0), "off": (0, 0), "search": (1, 1),
+               "cards": (1, 1), "update": (2, 2)},
+    "group": {"trust-review": (3, 3), "trust-confirm": (3, 3), "trust-cancel": (3, 3),
+              "mode": (3, 3), "cooldown": (3, 3), "web": (3, 3), "sources": (3, 3), "commands": (3, 3),
+              "persona-add": (3, 3), "persona-edit": (4, 4), "persona-remove": (3, 3),
+              "block-add": (3, 3), "block-remove": (3, 3), "memory": (3, 3),
+              "memory-search": (3, 3), "memory-update": (4, 4), "memory-remember": (3, 3),
+              "memory-delete-review": (3, 3), "memory-delete-confirm": (3, 3), "memory-delete-cancel": (3, 3),
+              "memory-reset-review": (3, 3), "memory-reset-confirm": (3, 3), "memory-reset-cancel": (3, 3),
+              "moderator-review": (3, 3), "moderator-confirm": (3, 3),
+              "moderator-cancel": (3, 3), "moderator-remove": (3, 3)},
+    "task": {"cancel": (1, 1)},
     "platform-access": {"add": (3, 3), "remove": (3, 3)},
-    "chat": {"work-start": (0, 0), "work-stop": (0, 0), "work-restart": (0, 0), "effects-on": (0, 1), "effects-off": (0, 1),
+    "chat": {"work-feature": (3, 3), "work-start": (0, 0), "work-stop": (0, 0), "work-restart": (0, 0), "effects-on": (0, 1), "effects-off": (0, 1),
              "web-on": (0, 0), "web-off": (0, 0), "commands-on": (0, 0), "commands-off": (0, 0),
-             "owner-commands-on": (0, 0),
-             "persona": (1, 1), "persona-reset": (0, 0)},
+             "owner-commands-on": (0, 0), "owner-commands-off": (0, 0),
+             "owner-web-on": (0, 0), "owner-web-off": (0, 0),
+             "owner-sources-on": (0, 0), "owner-sources-off": (0, 0), "personal": (1, 1),
+             "persona": (1, 1), "persona-reset": (0, 0),
+             "persona-add": (1, 1), "persona-edit": (2, 2), "persona-remove": (1, 1),
+             "private-persona-add": (1, 1), "private-persona-edit": (2, 2), "private-persona-remove": (1, 1)},
     "schedule": {"status": (0, 0), "off": (0, 0), "on": (4, 6)},
     "daily-recommendation": {"status": (0, 0), "off": (0, 0), "on": (8, 8)},
     "owner-exploration": {"status": (0, 0), "off": (0, 0), "on": (4, 6)},
@@ -53,12 +69,19 @@ class SettingsRequest:
             raise ValueError("Desktop settings request expired")
         allowed = _SECTIONS.get(section, {}).get(action)
         if (not _REQUEST.fullmatch(ident) or allowed is None or type(values) is not list
-                or not allowed[0] <= len(values) <= allowed[1]
-                or any(not isinstance(value, str) or not 1 <= len(value) <= (300 if section == "chat" and action == "persona" else 150) or not value.strip()
-                       or any(ord(c) < 32 and not (section == "chat" and action == "persona" and c in "\n\r\t")
-                              for c in value) for value in values)):
+                or not allowed[0] <= len(values) <= allowed[1]):
             raise ValueError("Desktop settings change is outside the supported scope")
+        operation = action.removeprefix("private-")
+        for index, value in enumerate(values):
+            text = index == len(values)-1 and operation in {"persona", "persona-add", "persona-edit"}
+            if (not isinstance(value, str) or not value.strip()
+                    or (len(value.encode("utf8")) > _MAX_BYTES if text else len(value) > 150)
+                    or any(ord(c) < 32 and not (text and c in "\n\r\t") for c in value)):
+                raise ValueError("Invalid settings value")
         values = [value.strip() for value in values]
+        if operation in {"persona-edit", "persona-remove"} and not re.fullmatch(
+                r"[1-9][0-9]*", values[2 if section == "group" else 0]):
+            raise ValueError("Invalid persona row")
         expiry = {("schedule", "on"): 3, ("owner-exploration", "on"): 3,
                   ("daily-recommendation", "on"): 3, ("recommend", "at"): 2, ("recommend", "on"): 3,
                   ("policy", "at"): 2, ("policy", "on"): 1}.get((section, action))
@@ -81,21 +104,48 @@ class SettingsRequest:
                     "bilibili_dm": "bili_dm", "bilibili_mention": "bili_mention",
                 }.get(channel, channel)
             values = [*positionals, f"tz={zone}", f"until={until}"]
+        if section == "group":
+            value = values[2]
+            if (action == "mode" and value not in {"mention", "smart"}
+                    or action == "cooldown" and (not value.isdecimal() or not 30 <= int(value) <= 1800)
+                    or action == "memory" and value not in {"on", "off", "status"}
+                    or action in {"memory-delete-review", "memory-update"} and not re.fullmatch("[0-9a-f]{24}", value)
+                    or action == "memory-reset-review" and value != "reset"
+                    or action.endswith(("-confirm", "-cancel")) and not _REQUEST.fullmatch(value)
+                    or action in {"web", "commands", "sources", "trust-review"} and value not in {"on", "off"}):
+                raise ValueError("Invalid group preference")
+        if section == "task":
+            from fat_fish.work.protocol import uuid_text
+            uuid_text(values[0])
         if section == "chat":
-            if action in {"work-start", "work-stop", "work-restart"}:
+            if action == "work-feature":
+                from fat_fish.work.protocol import SETTING_KEYS, SETTINGS_REVISION
+                target, state, revision = values
+                if target not in SETTING_KEYS or state not in {"on", "off"} or not SETTINGS_REVISION.fullmatch(revision):
+                    raise ValueError("Invalid Work feature change")
+                command = ("work", "feature", target, state, revision)
+            elif action in {"work-start", "work-stop", "work-restart"}:
                 command = ("work", action.split("-")[1])
             elif action in {"effects-on", "effects-off"}:
                 from fat_fish.work import effects
                 if values and effects.switch_name(values[0]) not in effects.EFFECT_SWITCHES:
                     raise ValueError("Unknown effect")
                 command = ("work", "effects", *values, action.split("-")[1])
-            elif action == "owner-commands-on":
-                command = ("naturalcommand", "on")
+            elif action == "personal":
+                if values[0] not in {"简短", "标准", "详细"}:
+                    raise ValueError("Invalid reply length")
+                command = ("personal", values[0])
+            elif action.startswith("owner-"):
+                _, feature, enabled = action.split("-")
+                prefix = {"commands": ("naturalcommand",), "web": ("webresearch",),
+                          "sources": ("webresearch", "sources")}[feature]
+                command = (*prefix, enabled)
             elif action.startswith(("web-", "commands-")):
                 feature, enabled = action.split("-")
                 command = ("webresearch" if feature == "web" else "naturalcommand", "global", enabled)
             else:
-                command = ("globalpersona", "set", values[0]) if action == "persona" else ("globalpersona", "reset")
+                scope = "privatepersona" if action.startswith("private-") else "globalpersona"
+                command = (scope, "set" if operation == "persona" else operation.removeprefix("persona-"), *values)
         else:
             if section in {"mine", "bot"}:
                 base = ("interest", section)
@@ -103,7 +153,7 @@ class SettingsRequest:
                 base = ("schedule", "owner")
             else:
                 base = (section,)
-            command = base if action == "status" and section != "recommend" else (*base, action, *values)
+            command = base if action == "status" and section not in {"recommend", "memory"} else (*base, action, *values)
         return cls(ident, section, command, action)
 
 
@@ -164,7 +214,10 @@ class BiliSettingsMailbox:
             return None
 
     def finish(self, request, ok, message, *, code=None, applied=None):
+        private = request and (request.section == "memory" or
+                               request.section == "group" and request.action.startswith("memory-"))
         self._publish("result.json", {"id": request.request_id if request else None, "ok": ok, "message": message,
+                                     **({"section": "memory"} if private else {}),
                                      "applied": ok if applied is None else applied,
                                      "code": code or ("applied" if ok else "rejected")})
         self.processing.unlink(missing_ok=True)

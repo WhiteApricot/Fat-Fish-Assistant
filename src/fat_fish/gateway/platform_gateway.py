@@ -101,6 +101,7 @@ class PlatformGateway:
         self._qq_card_reads = RecentCardReads()
         self._bili_draft_quotes = OrderedDict()
         self._editable_bili_word_previews = OrderedDict()
+        self._panel_access = None
         self._desktop_bili_settings_runner = None
         self._desktop_bili_owner_message = None
         self._desktop_bili_native_probe = 0.0
@@ -2221,7 +2222,8 @@ class PlatformGateway:
         response, token = await asyncio.to_thread(manage)
         if token is None:
             return response
-        return f"请在 {route.binding_timeout} 秒内用指定账号向肥鱼助手（B 站 UID {bot}）发私信。绑定验证码：/link {token}"
+        return ("确认后，指定账号原有的独立普通身份和个人数据将被替换，不会合并。"
+                f"请在 {route.binding_timeout} 秒内用指定账号向肥鱼助手（B 站 UID {bot}）发私信。绑定验证码：/link {token}")
 
     async def _dispatch_bili_chat(self, message, admission, allowed, publisher, reader):
         from fat_fish.adapters.bili_astrbot_native import create_chat_event
@@ -2307,11 +2309,19 @@ class PlatformGateway:
             mailbox = BiliSettingsMailbox(self.path.with_name("ffa-dsh-bili-settings"))
             if self._desktop_bili_settings_runner is None and mailbox.available():
                 self._desktop_bili_settings_runner = asyncio.create_task(self._desktop_bili_settings(mailbox))
+                from .panel_access import PanelAccess
+
+                access = PanelAccess(self)
+                await access.start()
+                self._panel_access = access
         except (AttributeError, KeyError, OSError, PermissionError, TypeError, ValueError, sqlite3.Error) as exc:
             logger.warning("FFA provider initialization skipped (%s)", type(exc).__name__)
 
     async def stop_configured(self):
         self._stopping = True
+        if self._panel_access is not None:
+            await self._panel_access.close()
+            self._panel_access = None
         if self._work_service is not None:
             await self._work_service.close()
             self._work_service = None
@@ -2454,12 +2464,19 @@ class PlatformGateway:
             return True
         try:
             try:
+                if command == "invite" and not await asyncio.to_thread(runtime.identities.principal_id, account):
+                    # Identity commands run before ordinary first-contact admission.
+                    await asyncio.to_thread(runtime.identities.observe, account)
                 if command == "owner" and not args:
                     token = await asyncio.to_thread(runtime.identities.issue_owner_challenge, account)
                     response = "请在此私聊于 5 分钟内发送 /owner " + token
                 elif command == "invite" and not args:
-                    token = await asyncio.to_thread(runtime.identities.issue_platform_link, account)
-                    response = "请在另一个平台的机器人私聊中于 5 分钟内发送 /link " + token
+                    source = runtime.connections[account.provider].provider
+                    native_bot = source.bot if account.provider.platform == "qq" and getattr(
+                        source, "requires_native_access", False) else None
+                    token = await asyncio.to_thread(runtime.identities.issue_platform_link, account, native_bot=native_bot)
+                    response = ("确认后，另一平台原有的独立普通身份和个人数据将被替换，不会合并。"
+                                "请在另一个平台的机器人私聊中于 5 分钟内发送 /link " + token)
                 elif command == "invite" and (len(args) == 2 or
                                                 (len(args) == 3 and args[2] in {"status", "cancel"})):
                     admission = await asyncio.to_thread(runtime.authorize, message)
@@ -3004,7 +3021,8 @@ class PlatformGateway:
                 return None
             web_progress = getattr(result, "type", None) == WEB_PROGRESS_TYPE
             progress = web_progress or result is event.get_extra("_ffa_file_progress") and result is not None
-            receipt = result is event.get_extra("_ffa_management_receipt_result")
+            secret = result is not None and result is event.get_extra("_ffa_panel_secret")
+            receipt = secret or result is event.get_extra("_ffa_management_receipt_result")
             persona = persona_result is not None and result is persona_result
             if ((event.get_extra("_ffa_persona_denied") and not (receipt or persona))
                     or (event.get_extra("_ffa_work_agent_deferred") and not (receipt or progress))
@@ -3052,7 +3070,7 @@ class PlatformGateway:
                     logger.info("FFA reply blocked before native send: memory evidence unavailable (event=%s)",
                                 source_message.event_id)
                     result = event.plain_result(await regenerate_without_memory())
-                extra_authorize = event.get_extra("_ffa_management_receipt_authorized") if receipt else None
+                extra_authorize = event.get_extra("_ffa_management_receipt_authorized") if receipt and not secret else None
                 if extra_authorize is not None and not await extra_authorize():
                     raise NotSubmitted("Recommendation authorization changed")
                 async def fence(*, preflight=False):
@@ -3099,6 +3117,8 @@ class PlatformGateway:
                 delivered = response is not False if fenced_send is None else bool(getattr(response, "verified", False))
                 if fenced_send is not None and not delivered and not web_progress:
                     event.set_extra("_ffa_unverified_native_reply", True)
+                if secret:
+                    return
                 if delivered and persona and (results := event.get_extra("_ffa_daily_results")):
                     self.pending.delivered(event)
                     for command, body in results:
@@ -3274,6 +3294,11 @@ class PlatformGateway:
                     event.stop_event()
                     completed = True
                     return None
+            from .panel_access import handle_panel
+
+            if await handle_panel(self, event, message, admission, private, allowed):
+                completed = True
+                return None
             from fat_fish.work.approvals import project_answer
             if (private and self._work_service and not message.text.lstrip().startswith("/")
                     and (message.reply_to or project_answer(message.text)

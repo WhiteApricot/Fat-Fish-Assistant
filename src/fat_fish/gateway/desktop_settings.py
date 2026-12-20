@@ -8,8 +8,7 @@ import time
 from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, key
 from fat_fish.core.identity import Role
 from fat_fish.gateway.management_event import DesktopSettingEvent
-from fat_fish.permissions.service import Admission as ChatAdmission
-from fat_fish.persona.chat_settings import LockedSetting, feature_enabled
+from fat_fish.persona.chat_settings import LockedSetting
 
 
 logger = logging.getLogger(__name__)
@@ -68,7 +67,7 @@ def desktop_bili_values(self, principal, store):
     from fat_fish.external_platform.publication import PublicationStore
 
     bot = os.getenv("FFA_BILI_BOT_UID")
-    from fat_fish.persona.chat_settings import FEATURES, SHARED_ASSISTANT
+    from fat_fish.persona.chat_settings import SHARED_ASSISTANT
 
     settings = self.chat_settings.read()
     interests = settings.get("external_interests", {})
@@ -87,26 +86,24 @@ def desktop_bili_values(self, principal, store):
     )
     runtime = self.communication()
     owner = runtime.identities.owner_account()
+    from . import desktop_scope
     platforms = []
+    tasks = []
     for address, slot in runtime.connections.copy().items():
         if owner and address.platform in {"qq", "lark"} and slot.enabled:
+            scope, recent = desktop_scope.project(self, runtime, owner, principal, address, slot, settings)
+            tasks.extend(recent)
             platforms.append({
+                **scope,
                 "key": key(address.platform, address.instance), "label": ("QQ" if address.platform == "qq" else "飞书") + " · " + address.instance,
-                "groups": runtime.identities.rooms_for_admin(owner, provider=address)[:100],
                 "blocked": [account.subject for account in runtime.identities.accounts_with_role(address, Role.BLOCKED)][:100],
             })
     values["reply-policy"] = interaction.replies()
-    effective = settings.features()
-    values["chat"] = {"platforms": platforms, "features": {name: effective.get(name) is True for name in FEATURES},
-                      "persona": settings.get("global_persona_notes", "")}
-    from . import desktop_work
-    # The host mode may change between two mailbox snapshots. Keep the saved developer
-    # preferences separate from daily mode's effective value, and never expose account IDs.
-    values["chat"]["commands"] = {
-        "global": settings.get("global_features", {}).get("naturalcommand") is True,
-        "owner": settings.get("naturalcommand", {}).get(principal, True) is True,
-    }
+    from . import desktop_chat, desktop_work
+    values["chat"] = desktop_chat.values(settings, principal, Role.OWNER)
+    values["chat"]["platforms"] = platforms
     values["chat"]["work"] = desktop_work.snapshot(self)
+    values["chat"]["work"]["tasks"] = sorted(tasks, key=lambda row: row["created"], reverse=True)[:20]
     return values
 
 
@@ -129,19 +126,20 @@ def desktop_list_labels(self, runtime, values):
                         if key(addr.platform, addr.instance) == platform["key"]), None)
         slot = runtime.connections.get(address)
         resolve = getattr(getattr(slot, "provider", None), "policy_labels", None)
-        groups, accounts = tuple(platform["groups"]), tuple(platform["blocked"])
+        groups, accounts = tuple(row["id"] for row in platform["groups"]), tuple(platform["blocked"])
         names = cache.get(address, (None, None, 0, {}, {}))
         if (callable(resolve) and (groups or accounts) and address not in self._desktop_label_refresh
                 and (names[:2] != (groups, accounts) or names[2] <= time.monotonic())):
             self._desktop_label_refresh[address] = asyncio.create_task(refresh(address, resolve, groups, accounts))
         for field, ids, labels in (("groups", groups, names[3]), ("blocked", accounts, names[4])):
-            platform[field] = [{"id": ident, "name": " ".join(str(labels.get(ident, "")).split())[:80]}
-                               for ident in ids]
+            rows = platform[field] if field == "groups" else [{"id": ident} for ident in ids]
+            for row in rows:
+                row["name"] = " ".join(str(labels.get(row["id"], "")).split())[:80]
+            platform[field] = rows
 
 
 async def desktop_local_setting(self, runtime, request, account, principal, source):
     """Apply local preferences without requiring a chat platform to be online."""
-    from types import SimpleNamespace
 
     from fat_fish.external_platform.interaction_settings import InteractionSettings
     from fat_fish.external_platform.policy import Admission as ExternalAdmission
@@ -152,6 +150,12 @@ async def desktop_local_setting(self, runtime, request, account, principal, sour
                 and runtime.identities.principal_id(account) == principal)
 
     command = request.command
+    if request.section == "memory":
+        from .desktop_memory import apply
+        return await apply(self, request, account, principal, still_owner)
+    if request.section in {"task", "group"}:
+        from .desktop_scope import apply
+        return await apply(self, runtime, request, principal, still_owner)
     if request.section == "platform-access":
         _, action, platform, kind, subject = command
         items = [(address, slot) for address, slot in runtime.connections.copy().items() if slot.enabled
@@ -176,27 +180,12 @@ async def desktop_local_setting(self, runtime, request, account, principal, sour
         return "名单已更新。"
     if request.section == "chat" and command[0] == "work":
         from . import desktop_work
+        if command[1] == "feature":
+            return await desktop_work.configure(self, command, still_owner)
         return await asyncio.to_thread(desktop_work.apply, self, command, still_owner)
     if request.section == "chat":
-        room = Conversation(account.provider, account.subject, ChatKind.PRIVATE, account.subject, account.subject)
-        message = MessageEvent(room, account, request.request_id, 0, "/" + " ".join(command))
-        result = await asyncio.to_thread(
-            self.chat_settings.command, SimpleNamespace(set_extra=lambda *_: None), message,
-            ChatAdmission(principal, Role.OWNER, "private"), runtime.permissions, still_owner,
-        )
-        if command[0] == "naturalcommand":
-            settings = await asyncio.to_thread(self.chat_settings.read)
-            if settings.daily:
-                return LockedSetting("日常模式下自然语言指令始终开启，开发者模式的设置未更改。")
-            if not await asyncio.to_thread(still_owner):
-                raise PermissionError("Desktop owner changed")
-            if command[1] == "global":
-                applied = settings.features().get("naturalcommand") is True
-            else:
-                applied = feature_enabled(settings, "naturalcommand", principal)
-            if applied != (command[-1] == "on"):
-                raise ValueError("Natural command preference not applied")
-        return result
+        from . import desktop_chat
+        return await desktop_chat.apply(self, runtime, request, account, principal, Role.OWNER, still_owner)
     if request.section in {"bot", "mine"}:
         kind = "bot" if request.section == "bot" else "user"
         subject = (os.getenv("FFA_BILI_BOT_UID") or SHARED_ASSISTANT) if kind == "bot" else principal
@@ -274,7 +263,7 @@ async def desktop_bili_settings(self, mailbox):
         "schedule": ("schedule",), "owner-exploration": ("schedule", "owner"),
         "daily-recommendation": ("daily-recommendation",), "recommend": ("recommend", "status"), "policy": ("policy",),
     }
-    local_sections = {"chat", "bot", "mine", "interaction", "reply-policy", "platform-access"}
+    local_sections = {"chat", "bot", "mine", "interaction", "reply-policy", "platform-access", "task", "group", "memory"}
     next_status = 0
     while not self._stopping:
         try:

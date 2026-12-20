@@ -70,6 +70,16 @@ def _consent_display(message, labels):
     return text, [_DISPLAY[label] for label in choices]
 
 
+def _session_parent():
+    # A launcher may redirect TEMP to a shared volume that denies sandbox ACLs.
+    if os.name == "nt":
+        local = Path(os.environ.get("LOCALAPPDATA", ""))
+        parent = local / "Temp"
+        if local.is_absolute() and parent.is_dir() and not parent.is_symlink() and not parent.is_junction():
+            return parent
+    return None
+
+
 class OfficialCUA(ProjectTools):
     def __init__(self, context, state):
         super().__init__({}, {}, state, context)
@@ -127,7 +137,8 @@ class OfficialCUA(ProjectTools):
         if self.context.role != "owner":
             raise EngineError("permission_denied")
         node, cli = await asyncio.to_thread(installation, self.state)
-        with tempfile.TemporaryDirectory(prefix="ffa-cua-" + task_key(self.context), ignore_cleanup_errors=True) as folder:
+        with tempfile.TemporaryDirectory(prefix="ffa-cua-" + task_key(self.context), dir=_session_parent(),
+                                         ignore_cleanup_errors=True) as folder:
             async with self._session(node, cli, Path(folder).resolve()):
                 yield self
 
@@ -175,8 +186,9 @@ class OfficialCUA(ProjectTools):
             self.mutation_active = False
         if not self.context.authorized():
             raise EngineError("permission_denied")
+        if name == "cua_run_code":
+            self.ran = not result.get("isError")
         if not result.get("isError"):
-            self.ran |= name == "cua_run_code"
             self.receipts.append({"tool": name})
         # The DSH model relay accepts text; never turn raw image bytes into prompt text.
         parts = [part.get("text", "") if part.get("type") == "text" else
