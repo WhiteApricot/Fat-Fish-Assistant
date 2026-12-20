@@ -99,13 +99,15 @@ class ProfileTests(PageFixture):
         record = await self.detail()
         record["profile"]["basic"]["事实"] = "我喜欢海豚"
         await self.native("profiles/update", id=record["id"], profile=record["profile"])
-        # Reconstruct a pre-upgrade database with the original hidden publication.
+        # A real upgrade runs before the cleanup worker starts. Stop it before
+        # restoring the hidden row or it can delete the fixture during migration.
+        await self.runtime.close()
         with self.runtime._db(True) as db:
             db.execute("UPDATE job SET kind='chat', authorization_ref=? WHERE operation=?",
                        (original, old["operation"]))
             db.execute("INSERT OR REPLACE INTO publication(scope,memory,operation,direct,visible) VALUES(?,?,?,0,0)",
                        (self.scope.namespace, old["id"], old["operation"]))
-        self.runtime._init()
+        await self.runtime.start()
         hit, = await self.runtime.recall("海豚", (self.scope,))
         self.assertIsNone(hit.recorded_platform)
         self.assertEqual(hit.extraction_platform, "lark")
