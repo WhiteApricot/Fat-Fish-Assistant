@@ -36,7 +36,7 @@ const unit="fat-fish-core@test.service";
 const admin=randomBytes(16).toString("hex");
 const viewer=randomBytes(16).toString("hex");
 const id=()=>randomBytes(16).toString("hex");
-const change={section:"chat",action:"persona",values:["private preference"]};
+const change={section:"chat",action:"persona",values:["private preference".repeat(350)]};
 const host=action=>({section:"host",action,values:[]});
 
 test("systemd controls only allow a fixed user service without a shell",()=>{
@@ -136,7 +136,7 @@ test("management and mailbox in an isolated instance",async t=>{
     assert.equal((await post({...change,section:"unknown"})).status,400);
     assert.equal((await post({...change,values:[1]})).status,400);
     assert.equal((await post({...change,action:"personal",values:["other"]})).status,400);
-    assert.equal((await post({...change,values:["x".repeat(4200)]})).status,413);
+    assert.equal((await post({...change,values:["x".repeat(4*1024*1024)]})).status,413);
     assert.equal((await post(host("shell"))).status,400);
     assert.equal((await post(host("astrbot"))).status,403);
     fs.utimesSync(file("state"),0,0);
@@ -332,7 +332,8 @@ test("one DSH section renders the shared management navigation and owner setting
   const source=fs.readFileSync(new URL("../examples/dsh/ffa-bilibili-settings/client.js",import.meta.url),"utf8");
   const registered=[];
   let tab="overview";
-  const data={state:{status:{},settings:{chat:{personal:"标准",ownerWeb:true,ownerSources:true,
+  const data={state:{status:{},settings:{"daily-recommendation":{enabled:true},mine:{enabled:true,topics:["主题示例"]},
+    chat:{personal:"标准",ownerWeb:true,ownerSources:true,
     commands:{global:true,owner:true},features:{webresearch:true},platforms:[{key:"fixture",label:"测试平台",ownerBound:true,
       groups:[{id:"1",name:"开发群",editable:true,mode:"mention",cooldown:60,commands:true,web:true,sources:true}]}],
       work:{effects:[],tasks:[{id:"job-1",action:"screen.capture",created:1,platform:"qq",state:"running",canCancel:true}]}}}},
@@ -354,23 +355,26 @@ test("one DSH section renders the shared management navigation and owner setting
     return renderToStaticMarkup(React.createElement(registered[0].component));
   };
   for (const [key,expected] of Object.entries({
-    overview:"健康检查",about:"GNU AGPL v3",plugins:"市场插件审核",work:"启动本机 Work APP",chat:"主人私聊偏好",
-    access:"群白名单",memory:"/memory status",account:"B 站机器人账号",interests:"推荐给我的内容",
-    schedules:"自主探索",interaction:"互动范围",maintenance:"验证恢复",
+    overview:"健康检查",about:"GNU AGPL v3",plugins:"市场插件审核",work:"启动本机 Work APP",chat:"全局联网搜索",private:"私聊偏好",
+    access:"群白名单",memory:"/memory status",account:"B 站机器人账号",
+    schedules:"兴趣偏好",interaction:"互动范围",maintenance:"验证恢复",
   })) {
     const markup=render(key);
     assert.equal(markup.split('aria-current="page"').length,2,key);
     assert.ok(markup.includes(expected),key);
   }
   for (const [key,labels] of Object.entries({
-    overview:["启动所选","打开 AstrBot 设置","关闭核心","Lucky Lillia Bot","启动 LLBot","停止 LLBot","打开 LLBot 设置"],
-    work:["请求取消","历史记录","执行中","截图"],access:["主人已绑定","群聊偏好","回复模式","插话冷却","群聊自然语言指令"],
+    overview:["启动所选","打开 AstrBot 设置","关闭核心","Lucky Lillia Bot","启动 LLBot","停止 LLBot","打开 LLBot 设置","主人已绑定","面板往返延迟"],
+    work:["请求取消","历史记录","执行中","截图"],access:["群白名单","管理","开发群"],
     memory:["暂停记忆","开启记忆","检索范围","个人记忆","内容卡"],
     maintenance:["回滚到上一版","保存模型","原生分段回复","创建备份","已验证","运行诊断"],
   })) {
     const view=render(key);
     for (const label of labels) assert.ok(view.includes(label),label);
   }
+  const daily=render("schedules").split('<h3>每日推荐</h3>')[1].split('</section>')[0];
+  for(const label of ["兴趣偏好","添加主题","移除 主题示例","每日最多推荐"]) assert.ok(daily.includes(label),label);
+  assert.doesNotMatch(daily,/<section|每日推荐 · 兴趣偏好/);
   assert.doesNotMatch(render("overview"),/后台启动 LLBot|服务控制/);
   data.panel={role:"viewer",host:"Windows"};
   assert.doesNotMatch(render("overview"),/启动所选|关闭核心/);
@@ -379,9 +383,33 @@ test("one DSH section renders the shared management navigation and owner setting
     assert.doesNotMatch(render(key),/请求取消|创建备份|检索关键词|开发群|市场插件审核/);
   }
   delete data.panel;
-  const prefs=render("chat");
-  for (const label of ["个人回复长度","主人私聊自然语言指令","允许私聊联网","展示检索来源","恢复默认","自主更新兴趣"])
+  const prefs=render("private");
+  for (const label of ["个人回复长度","私聊自然语言指令","允许私聊联网","展示检索来源","补充人格要求"])
     assert.ok(prefs.includes(label),label);
+  assert.doesNotMatch(render("chat"),/个人回复长度|允许私聊联网|展示检索来源/);
+  assert.match(render("chat"),/自主更新兴趣/);
+  assert.doesNotMatch(render("access"),/选择白名单群聊|接入向导|主人已绑定/);
+  assert.doesNotMatch(render("overview"),/连接与安全/);
+  data.panel={role:"member",capabilities:{security:true}};
+  assert.match(render("security"),/连接与安全/);
+  assert.match(render("account"),/功能检查/);
+  for (const key of ["chat","overview","private","account","access"]) {
+    assert.doesNotMatch(render(key),/全局联网搜索|全局账号黑名单|插件中心|关闭核心|添加群聊|健康检查|B 站机器人账号/);
+  }
+  assert.match(render("access"),/开发群/);
+  data.panel.role="manager";
+  assert.match(render("account"),/功能检查/);
+  assert.doesNotMatch(render("account"),/B 站机器人账号/);
+  assert.match(render("chat"),/全局联网搜索/);
+  assert.doesNotMatch(render("chat"),/开发者模式|个人回复长度|自主更新兴趣/);
+  data.panel={role:"admin",systemd:true,capabilities:{console:true,lifecycle:true,llbot:true,security:true},
+    access:{enabled:false,configured:false}};
+  data.resources={cpu:25,memory:{total:20,used:10},disk:{total:20,used:6}};
+  data.health.components=[{name:"系统",status:"ready",detail:"systemd 服务运行中，请核对设置快照。"}];
+  const overview=render("overview");
+  assert.doesNotMatch(overview,/systemd|设置快照|默认模型|插件目录/);
+  for (const label of ["打开 LLBot 设置","打开 AstrBot 设置","连接与安全","CPU 使用率","内存已用","磁盘已用","25%","50%","30%"])
+    assert.ok(overview.includes(label),label);
 });
 
 test("DSH personal receipts require the original page nonce",async t=>{
@@ -448,6 +476,26 @@ test("DSH personal receipts require the original page nonce",async t=>{
   const confirmed=JSON.parse(fs.readFileSync(path.join(directory,"request.json")));
   assert.deepEqual(confirmed.values,["qq","123",review.data.id]);
   assert.equal((await request(owner,trust("confirm"))).code,409);
+  const requestFile=path.join(directory,"request.json");
+  const group=(action,value)=>({section:"group",action,values:["lark","123",value]});
+  fs.unlinkSync(requestFile);
+  const search=await request(owner,group("memory-search","term"));
+  assert.equal(search.code,202);
+  put("result",{id:search.data.id,section:"memory",message:"private group memory"});
+  assert.equal((await request(id())).data.result,null);
+  assert.equal((await request(owner)).data.result.message,"private group memory");
+  for (const [kind,value] of [["moderator","ou_user"],["memory-delete","a".repeat(24)],["memory-reset","reset"]]) {
+    fs.unlinkSync(requestFile);
+    const pending=await request(owner,group(kind+"-review",value));
+    assert.equal(pending.code,202);
+    fs.unlinkSync(requestFile);
+    assert.equal((await request(id(),group(kind+"-confirm",value))).code,409);
+    assert.equal((await request(owner,group(kind+"-confirm","wrong"))).code,409);
+    const wrong=kind==="memory-delete"?"memory-reset":"memory-delete";
+    assert.equal((await request(owner,group(wrong+"-confirm",value))).code,409);
+    assert.equal((await request(owner,group(kind+"-confirm",value))).code,202);
+    assert.deepEqual(JSON.parse(fs.readFileSync(requestFile)).values,["lark","123",pending.data.id]);
+  }
   revision=undefined;
   fs.unlinkSync(path.join(directory,"request.json"));
   assert.equal((await request(undefined,{section:"chat",action:"web-on",values:[]})).code,202);

@@ -16,8 +16,8 @@ body{margin:0;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif;background:l
 <form id="login" hidden>
 <img width="72" height="72" src="/ffa-bilibili/FatFish.svg" alt="">
 <h1>登录肥鱼助手</h1>
-<p>使用本机面板的管理或只读口令继续。</p>
-<label>面板口令<input type="password" name="password" required autocomplete="current-password"></label>
+<p>用有私聊权限的账号发送 <strong>/panel</strong>，获取一次性口令。有效期见私聊提示。<span id="local-hint">本机也可使用管理或只读口令。</span></p>
+<label>面板口令<input type="password" name="password" required autocomplete="one-time-code"></label>
 <button>登录管理面板</button>
 <p role="alert" id="problem"></p>
 </form>

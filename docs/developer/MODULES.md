@@ -377,6 +377,7 @@
 | [data_integrity.py](../../fat_fish_management/data_integrity.py) | 实例数据检查 | `sqlite_checks`、`validate` |
 | [dependencies.py](../../fat_fish_management/dependencies.py) | 解析和安装依赖 | `OfficialReleaseRedirect`、`acquire`、`build_release` |
 | [desktop_maintenance.py](../../fat_fish_management/desktop_maintenance.py) | 模型、分段、备份、验证和发行切换 | `status`、`apply` |
+| [bili_account.py](../../fat_fish_management/bili_account.py) | 机器人账号扫码、实名核验和手动功能检查 | `handle`、`run` |
 | [desktop_controls.py](../../fat_fish_management/desktop_controls.py) | 桌面控制请求 | `main`、`LLBotStartupError`、`ensure_llbot` |
 | [desktop_platforms.py](../../fat_fish_management/desktop_platforms.py) | 选择启动平台 | `publish_json`、`save_selection`、`startup_environment` |
 | [doctor.py](../../fat_fish_management/doctor.py) | 诊断实例 | — |
@@ -528,9 +529,14 @@
 | --- | --- | --- |
 | [client.js](../../examples/dsh/ffa-bilibili-settings/client.js) | 桌面及独立面板共用的设置界面 | `Settings` |
 | [server.mjs](../../panel/server.mjs) | 独立面板、登录、回执与服务控制 | `panel`、`unitArgs` |
+| [access.mjs](../../panel/access.mjs) | 核心登录桥、分级访问与 HTTPS 监听 | `panelCall`、`publicAccess`、`scopedRequest` |
+| [security.mjs](../../panel/security.mjs) | 设备、记录、登录策略和证书配置 | `security` |
+| [console.mjs](../../panel/console.mjs) | 本机控制台跳转与插件资源代理 | `pluginAsset`、`rememberView` |
+| [panel_cert.py](../../Linux/panel_cert.py) | Linux 证书申请、续期与发布 | `command`、`publish` |
 | [boot.js](../../panel/boot.js) | 浏览器启动与请求适配 | `fishPanel` |
 | [actions.json](../../panel/actions.json) | 核心设置动作与参数个数 | `_SECTIONS` |
 | [cordis.patch.yml](../../examples/dsh/ffa-bilibili-settings/cordis.patch.yml) | 声明设置插件装配 | — |
+| [bili-account.mjs](../../examples/dsh/ffa-bilibili-settings/bili-account.mjs) | 扫码会话和手动检查限频 | `createBiliAccount` |
 | [server.mjs](../../examples/dsh/ffa-bilibili-settings/server.mjs) | 本机请求、状态与健康检查 | `localDirectory`、`browserRequestAllowed`、`readSafe` |
 
 ## 诊断程序

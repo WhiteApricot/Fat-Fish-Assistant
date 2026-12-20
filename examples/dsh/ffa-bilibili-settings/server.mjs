@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import os from 'node:os';
+import { createBiliAccount } from './bili-account.mjs';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
@@ -203,6 +205,34 @@ export function lifecycleResult(action, code, output) {
     }
   }
   return result;
+}
+
+function ticks() {
+  return os.cpus().reduce(([idle,total],{times})=>[
+    idle+times.idle,total+Object.values(times).reduce((a,b)=>a+b,0)
+  ],[0,0]);
+}
+let previous=ticks(), lastSample;
+export function resources(directory) {
+  const sampled=Date.now();
+  if (lastSample && sampled-lastSample.sampled<950) return lastSample;
+  const [idle,total]=ticks();
+  const elapsed=total-previous[1];
+  const cpu=elapsed>0?Math.min(100,Math.max(0,Math.round(100*(1-(idle-previous[0])/elapsed)))):null;
+  previous=[idle,total];
+  let available=os.freemem(),disk=null;
+  if (process.platform==='linux') {
+    try {
+      const kb=fs.readFileSync('/proc/meminfo','utf8').match(/^MemAvailable:\s+(\d+)/m);
+      if (kb) available=Number(kb[1])*1024;
+    } catch {}
+  }
+  try {
+    const {bfree,blocks,bsize}=fs.statfsSync(directory);
+    disk={used:(blocks-bfree)*bsize,total:blocks*bsize};
+  } catch {}
+  lastSample={cpu,memory:{used:os.totalmem()-available,total:os.totalmem()},disk,uptime:os.uptime(),load:os.loadavg()[0],sampled};
+  return lastSample;
 }
 
 export function healthView(probe, snapshot) {
@@ -451,6 +481,55 @@ export default {
         },
       });
       ctx.effect(() => removeLogo);
+      // Standalone mode registers its own route, authenticated with a panel owner session.
+      let binding, account, disposed=false;
+      async function boundAccount() {
+        const config = await instanceConfig();
+        if (config.directory !== await localDirectory() || disposed) throw new Error();
+        const current = JSON.stringify([config.directory, config.python, config.controls]);
+        if (current !== binding) {
+          account?.close();
+          account = createBiliAccount(config);
+          binding = current;
+          account.start();
+        }
+        return account;
+      }
+      // An unconfigured desktop copy may still serve the ordinary settings channel.
+      void boundAccount().catch(()=>{});
+      const removeAccount = ctx.webServer.register({
+        kind: 'exact', path: '/ffa-bilibili/api/account',
+        async handler(req, res) {
+          try {
+            const connection = ctx.get?.('connection') || ctx.connection;
+            const rejection = typeof connection?.requestRejection === 'function'
+              ? connection.requestRejection(req) : 403;
+            const view = req.headers['x-ffa-view'];
+            if (rejection != null || req.method !== 'POST' || !browserRequestAllowed(req, connection)
+                || typeof view !== 'string' || !/^[0-9a-f]{32}$/i.test(view)) {
+              return respond(res, rejection === 401 ? 401 : 403,
+                {ok:false, error:'请通过本机 DeepSeek Harness 设置页访问。'});
+            }
+            const chunks = [];
+            let total = 0;
+            for await (const chunk of req) {
+              total += chunk.length;
+              if (total > 256) return respond(res, 413, {ok:false, error:'账号请求过大。'});
+              chunks.push(chunk);
+            }
+            let body;
+            try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+            catch { return respond(res, 400, {ok:false, error:'账号请求无效。'}); }
+            const localAccount = await boundAccount();
+            const owner = createHash('sha256').update((req.headers.cookie || '') + '\n' + view).digest('hex');
+            return respond(res, 200, await localAccount(body, owner, "admin"));
+          } catch (error) {
+            return respond(res, error.status ?? 503, {ok:false,
+              error:error.status ? error.message : '暂时无法核验 B 站账号，请检查本机控制配置。'});
+          }
+        },
+      });
+      ctx.effect(() => () => { disposed=true; account?.close(); removeAccount(); });
     }
     const dispose = ctx.webServer.register({
       kind: 'exact',
@@ -481,7 +560,7 @@ export default {
             health.lastSuccess=lastSuccess;
             bili_health.lastSuccess=lastSuccess;
             const settings = state && {status: state.status, features: state.features, settings: state.settings};
-            respond(res, 200, { ok: true, state: settings, settings_pending: pending, lifecycle, health, bili_health,
+            respond(res, 200, { ok: true, state: settings, resources:resources(dir), settings_pending: pending, lifecycle, health, bili_health,
               lastSuccess, ...(!pinned && {revision:settingsRevision(state)}),
               pluginReview: probe?.data?.plugin_review, usageMode: probe?.data?.usage_mode, platforms: probe?.data?.platforms ?? null,
               maintenance: probe?.data?.maintenance ?? null,
@@ -494,7 +573,7 @@ export default {
           let total = 0;
           for await (const chunk of req) {
             total += chunk.length;
-            if (total > 4096) return respond(res, 413, { ok: false, error: '设置请求过大。' });
+            if (total > 4 * 1024 * 1024) return respond(res, 413, { ok: false, error: '设置请求过大。' });
             chunks.push(chunk);
           }
           const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -535,25 +614,28 @@ export default {
             return respond(res, 409, { ok: false, error: '请更新肥鱼助手后再设置每日推荐。' });
           }
           const owner=receiptOwner(req);
-          if (body.section==="memory" && !/^[0-9a-f]{32}$/.test(owner??"")) {
-            return respond(res,403,{ok:false,error:"请重新打开设置页后再操作个人记忆。"});
+          const privateResult=body.section==="memory" || body.section==="group" && body.action.startsWith("memory-");
+          if (privateResult && !/^[0-9a-f]{32}$/.test(owner??"")) {
+            return respond(res,403,{ok:false,error:"请重新打开设置页后再操作记忆。"});
           }
-          const trust=body.section==="group" && body.action.startsWith("trust-");
-          const review=body.action==="trust-review";
+          const trust=body.section==="group" && /^(trust|moderator|memory-delete|memory-reset)-(review|confirm|cancel)$/.test(body.action);
+          const kind=body.action.slice(0,body.action.lastIndexOf("-"));
+          const review=body.action.endsWith("-review");
           let values=body.values;
           if (trust) {
-            if (!/^[0-9a-f]{32}$/.test(owner??"") || values.length!==3 || !["on","off"].includes(values[2]))
+            if (!/^[0-9a-f]{32}$/.test(owner??"") || values.length!==3 ||
+                (kind==="trust" ? !["on","off"].includes(values[2]) : typeof values[2]!=="string" || !values[2].trim()))
               return respond(res,403,{ok:false,error:"请重新打开设置页并核对群聊。"});
             if (!review) {
-              if (!trustReview || trustReview.dir!==dir || trustReview.owner!==owner ||
+              if (!trustReview || trustReview.dir!==dir || trustReview.owner!==owner || trustReview.kind!==kind ||
                   trustReview.target!==JSON.stringify(values) || Date.now()>=trustReview.until)
                 return respond(res,409,{ok:false,error:"请在发起预览的页面重新核对群聊权限。"});
               values=[values[0],values[1],trustReview.id];
             }
           }
           const id = enqueue(dir, { section: body.section, action: body.action, values }, pinned ? req.operationId : undefined);
-          if (id && trust) trustReview=review ? {dir,id,owner,target:JSON.stringify(values),until:Date.now()+90000} : null;
-          if (id && body.section==="memory") privateReceipt={dir,id,owner};
+          if (id && trust) trustReview=review ? {dir,id,owner,kind,target:JSON.stringify(values),until:Date.now()+90000} : null;
+          if (id && privateResult) privateReceipt={dir,id,owner};
           return id ? respond(res, 202, { ok: true, id })
             : respond(res, 409, { ok: false, error: '肥鱼助手正在处理上一条设置，请稍候。' });
         } catch {

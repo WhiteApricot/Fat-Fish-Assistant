@@ -270,7 +270,7 @@ def _desktop_lock(instance, *, stopping=False):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=(*desktop_maintenance.ACTIONS, "plugin-feedback", "plugin-feedback-source", "plugin-feedback-apply", "plugin-feedback-dismiss", "plugin-dialog-on", "plugin-dialog-off", "plugin-tools-on", "plugin-tools-global", "plugin-tools-off", "plugin-reviews", "plugin-adapt", "plugin-draft-allow", "plugin-draft-deny", "plugin-analyze", "plugin-approve", "plugin-reject", "plugin-revoke", "mode-daily", "mode-developer", "start", "restart", "stop", "astrbot", "llbot", "llbot-stop", "llbot-start", "health"))
+    parser.add_argument("action", choices=(*desktop_maintenance.ACTIONS, "bili-account", "plugin-feedback", "plugin-feedback-source", "plugin-feedback-apply", "plugin-feedback-dismiss", "plugin-dialog-on", "plugin-dialog-off", "plugin-tools-on", "plugin-tools-global", "plugin-tools-off", "plugin-reviews", "plugin-adapt", "plugin-draft-allow", "plugin-draft-deny", "plugin-analyze", "plugin-approve", "plugin-reject", "plugin-revoke", "mode-daily", "mode-developer", "start", "restart", "stop", "astrbot", "llbot", "llbot-stop", "llbot-start", "health"))
     parser.add_argument("--instance", required=True, type=Path)
     parser.add_argument("--systemd-unit")
     parser.add_argument("--llbot-port", type=int, default=3080)
@@ -295,6 +295,9 @@ def main():
 
     instance = args.instance.resolve(strict=True)
     require_verified_instance(instance)
+    if args.action == "bili-account":
+        from fat_fish_management.bili_account import handle
+        return handle(instance)
     unit = args.systemd_unit
     if args.llbot_root is None and not unit and (instance.parent / "installation.json").is_file():
         args.llbot_root = instance.parent

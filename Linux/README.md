@@ -31,7 +31,7 @@ bash Linux/ffa.sh status
 
 ## 管理与日常使用
 
-- 面板位于 `127.0.0.1:6210`，AstrBot 默认监听 `127.0.0.1:6185`。在自己的电脑执行 `ssh -N -L 127.0.0.1:6210:127.0.0.1:6210 登录用户@主机`，打开 http://127.0.0.1:6210/ 。无需给公网放行管理端口。
+- 本机面板默认地址为 http://127.0.0.1:6210/ ，实际端口读取实例配置。使用 SSH 访问控制台时请按[SSH 转发指南](../docs/PANEL_ACCESS.md)同时转发三个回环地址。可在本机面板「连接与安全」配置并启用 HTTPS 公网入口。使用自动签发前，先单独[安装证书服务并验证续期](../docs/PANEL_ACCESS.md#linux-自动签发与续期)。
 - 以授权账户私下读取 `/var/lib/fat-fish-assistant/panel.env` 中 `FFA_PANEL_PASSWORD` 的值。请勿在日志、工单或仓库中保存口令。换密后执行 `bash Linux/ffa.sh panel-restart`。面板的宿主配置保存在实例的 `private/panel.json`。
 - 核心、面板独立运行。`bash Linux/ffa.sh stop` 停止核心及已登记的 LLBot，`restart` 重启两者。`panel-stop`、`panel-start` 和 `panel-restart` 只操作面板。`enable` 或 `disable` 分别启用或取消受管服务的开机自启，不改变当前运行状态。首装不自动启动。
 - `status` 显示 systemd 状态、当前用量和运行标记。服务进程启动与聊天平台就绪分开核对。`diagnose` 进一步核对发行校验、SQLite、运行路径和磁盘空间。必要时用 `journalctl --user -u fat-fish-core.service -n 80` 检查本地日志，避免外传私人内容。

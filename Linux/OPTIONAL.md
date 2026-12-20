@@ -41,6 +41,8 @@ bash Linux/ffa.sh start
 bash Linux/ffa.sh panel-restart
 ```
 
+登记服务时会在本机面板配置内记录 `llbotHome`。旧版配置需要服务用户目录中只有一套符合命名规则的安装。若保留多个版本，请核对注册服务后将 `llbotHome` 指向实际安装的绝对路径，并重启面板。卸载登记后控制台不再向该服务发起登录。
+
 首次启动会联网安装 NTQQ 独立协议、OneBot 11 和 FFmpeg 插件。WebUI 只监听回环地址。管理页密码由安装器随机生成，只可通过可信的本机或 SSH 终端查看 `~/llbot-9.0.13/bin/llbot/data/webui_token.txt`。请勿发送密码、二维码或签名服务令牌。
 
 在自己的电脑执行 `ssh -N -L 127.0.0.1:13080:127.0.0.1:3080 用户名@主机`，打开 [LLBot 管理页](http://127.0.0.1:13080/)，用手机 QQ 确认机器人账号。执行 `bash Linux/ffa.sh llbot-check` 检查插件、反向连接、近期 Core 运行证据及账号匹配。再私聊机器人发送 `/help`。[聊天与权限](../docs/LLBOT.md#qq-聊天与媒体边界)
@@ -51,4 +53,4 @@ bash Linux/ffa.sh panel-restart
 
 ## 管理端
 
-优先按[单机指南](README.md)使用 SSH 转发。可选的 [Nginx 配置](nginx-panel.conf) 测试目标为 https://localhost:6443，默认仅回环监听。需要自备可信证书。公开部署前同步修改域名、端口、Host、Origin 和证书路径，只在入口验证通过后才转写为本机面板来源，保持核心与管理后端为回环地址。切勿直接转发 6210 或 6185 至公网。凭据与会话失效须经真实浏览器验证。
+面板默认仅在本机提供 HTTP 入口。另有[可选 HTTPS 公网入口和分级访问](../docs/PANEL_ACCESS.md)。[旧版反向代理示例](nginx-panel.conf)仅供本机测试，禁止将该配置直接用于公网，避免丢失来源和本机权限边界。

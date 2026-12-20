@@ -1,4 +1,8 @@
 import http from "node:http";
+import {security} from "./security.mjs";
+import {createBiliAccount} from "../examples/dsh/ffa-bilibili-settings/bili-account.mjs";
+import {publicAccess,panelCall,roles,scopedRequest} from "./access.mjs";
+import {consoles} from "./console.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import {pathToFileURL} from "node:url";
@@ -33,10 +37,12 @@ async function systemd(action,unit) {
 }
 async function payload(req) {
   const chunks=[];
+  const limit=req.url==="/ffa-bilibili/api/settings"?4*1024*1024:8192;
+  if(Number(req.headers["content-length"])>limit)fail(413,"请求过大。");
   let size=0;
   for await (const chunk of req) {
     size+=chunk.length;
-    if (size>4096) fail(413,"请求过大。");
+    if (size>limit) fail(413,"请求过大。");
     chunks.push(chunk);
   }
   try { return JSON.parse(Buffer.concat(chunks).toString()); }
@@ -53,9 +59,10 @@ function validate(body) {
   }
   if (action==="personal" && !["简短","标准","详细"].includes(values[0])) fail(400,"回复长度无效。");
   const range=actions[section]?.[action];
+  const personaText=i=>i===values.length-1 && /^(?:private-)?persona(?:-add|-edit)?$/.test(action);
   if (!Array.isArray(range) || values.length<range[0] || values.length>range[1] ||
-      values.some(x=>!x.trim() || [...x].length>(action==="persona"?300:150) ||
-        /[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(x) || (action!=="persona" && /[\r\n\t]/.test(x))))
+      values.some((x,i)=>!x.trim() || (!personaText(i) && [...x].length>150) ||
+        /[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(x) || (!personaText(i) && /[\r\n\t]/.test(x))))
     fail(400,"不支持的设置或参数。");
 }
 
@@ -73,7 +80,35 @@ export function panel(config,{admin,viewer,now=Date.now,run=systemd}) {
   configureStandalone(config);
   let route;
   plugin.apply({effect(){},webServer:{register(value){route=value;}}});
-  const sessions=new Map(), attempts=[], recent=new Map();
+  const sessions=new Map(), attempts=new Map(), recent=new Map();
+  const account=createBiliAccount(config);
+  const call=data=>panelCall(directory,data);
+  function disconnect(key){
+    const session=sessions.get(key);
+    sessions.delete(key);
+    if(session?.link)void call({op:"logout",session:session.link}).catch(()=>{});
+  }
+  const apps=consoles(config,(key,remote=false)=>{
+    const session=sessions.get(key);
+    if(session?.role!=="admin" || session.remote!==remote || (remote && !session.link) || session.until<=now())return false;
+    if(!session.link)return true;
+    // Console streams can outlive the tab that opened them. Keep checking
+    // chat ownership while a ticket or session is in use, even with no UI poll.
+    const age=now()-(session.verified??0);
+    if(age>5000 && !session.checking){
+      session.checking=true;
+      void call({op:"check",session:session.link}).then(result=>{
+        if(result.role!=="owner" || (session.subject && (!result.subject ||
+          createHmac("sha256",admin).update(result.subject).digest("hex")!==session.subject)))disconnect(key);
+        else session.verified=now();
+      }).catch(()=>sessions.delete(key)).finally(()=>{session.checking=false;});
+    }
+    return age<=10000;
+  });
+  const access=publicAccess(directory,()=>{
+    for(const [key,value] of sessions)if(value.remote)disconnect(key);
+  },apps);
+  const guard=security(directory,sessions,access,now,disconnect);
   const journal=path.join(directory,"panel.jsonl");
   if (fs.existsSync(journal)) {
     const st=fs.lstatSync(journal);
@@ -104,47 +139,135 @@ export function panel(config,{admin,viewer,now=Date.now,run=systemd}) {
     return state;
   }
   let writing=false;
-  const server=http.createServer(async(req,res)=>{
+  const handler=async(req,res)=>{
     const send=(code,data)=>{res.writeHead(code,{"Content-Type":"application/json; charset=utf-8"});res.end(JSON.stringify(data));};
     res.setHeader("Cache-Control","no-store");
     res.setHeader("X-Content-Type-Options","nosniff");
     res.setHeader("Content-Security-Policy","default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:");
     try {
       const host="127.0.0.1:"+req.socket.localPort;
-      if (req.headers.host!==host || !browserRequestAllowed(req) ||
+      const remote=!!req.socket.encrypted;
+      if (remote?!access.allowed(req):req.headers.host!==host || !browserRequestAllowed(req) ||
           (req.method==="POST" && req.headers.origin!=="http://"+host)) fail(403,"请从本机面板访问。");
       const post=req.method==="POST";
       if (!post && files.has(req.url)) {
         const [type,data]=files.get(req.url);
         res.writeHead(200,{"Content-Type":type+"; charset=utf-8"});res.end(data);return;
       }
-      const cookie="fish_"+req.socket.localPort;
+      const cookie=(remote?"__Host-":"")+"fish_"+req.socket.localPort;
+      const attributes="; Path=/; HttpOnly; SameSite=Strict"+(remote?"; Secure":"");
       const token=req.headers.cookie?.split(/;\s*/).find(x=>x.startsWith(cookie+"="))?.slice(cookie.length+1);
       const session=sessions.get(token);
       for (const [key,value] of sessions) if (value.until<=now()) {
-        sessions.delete(key);
+        disconnect(key);
         log(value.role,"expired","ok");
       }
       if (post && req.url==="/login") {
-        while (attempts.length && attempts[0]<=now()-60000) attempts.shift();
+        for(const [ip,bucket] of attempts)if(bucket.until<=now())attempts.delete(ip);
+        const address=req.socket.remoteAddress;
+        if(!attempts.has(address) && attempts.size>=2048)fail(429,"请稍后再试。");
+        const count=attempts.get(address)??{n:0,until:now()+60000};
+        attempts.set(address,count);
         const {password}=await payload(req)??{};
-        if (attempts.length>=6) fail(429,"尝试过于频繁，请稍后重试。");
+        if (count.n>=guard.policy().attempts || sessions.size>=1024) fail(429,"尝试过于频繁，请稍后重试。");
         const matches=secret=>secret && typeof password==="string" &&
           timingSafeEqual(Buffer.from(digest(secret)),Buffer.from(digest(password)));
-        const role=matches(admin)?"admin":matches(viewer)?"viewer":null;
-        if (!role) { attempts.push(now());log("anonymous","login","denied");fail(401,"口令不正确。"); }
+        let role=remote?null:matches(admin)?"admin":matches(viewer)?"viewer":null;
+        let link,subject;
+        if (!role && typeof password==="string" && /^[a-zA-Z0-9_-]{24}$/.test(password)) {
+          count.n++;
+          const result=await call({op:"redeem",code:password}).catch(()=>null);
+          if(result?.session){role=roles.get(result.role);link=result.session;
+            if(result.subject)subject=createHmac("sha256",admin).update(result.subject).digest("hex");}
+        } else if(!role)count.n++;
+        if(role==="member"&&!guard.policy().members)role=null;
+        if (!role) {guard.record({...guard.describe(req),role:"anonymous"},"登录失败","denied");log("anonymous","login","denied");fail(401,"口令不正确或已失效。");}
+        attempts.delete(address);
         const key=nonce();
-        sessions.delete(token);
-        sessions.set(key,{role,until:now()+3600000});
-        res.setHeader("Set-Cookie",cookie+"="+key+"; Path=/; HttpOnly; SameSite=Strict");
+        if(session?.remote===remote)disconnect(token);
+        const next={...guard.describe(req),role,until:now()+guard.policy().hours*3600000,remote,link,subject,used:new Set()};
+        sessions.set(key,next);
+        guard.record(next,"登录");
+        res.setHeader("Set-Cookie",cookie+"="+key+attributes);
         log(role,"login","ok");return send(200,{ok:true});
       }
-      if (!session || !sessions.has(token)) fail(401,"请重新登录。");
+      if (!session || session.remote!==remote || !sessions.has(token)) fail(401,"请重新登录。");
       const {role}=session;
+      session.last=now();
       if (post && req.url==="/logout") {
-        sessions.delete(token);log(role,"logout","ok");
-        res.setHeader("Set-Cookie",cookie+"=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
+        disconnect(token);log(role,"logout","ok");
+        guard.record(session,"退出");
+        res.setHeader("Set-Cookie",cookie+"="+attributes+"; Max-Age=0");
         return send(200,{ok:true});
+      }
+      let bound;
+      if(session.link){
+        bound=async data=>{
+          const result=await call({...data,session:session.link}).catch(()=>null);
+          const changed=data.op==="check" && (roles.get(result?.role)!==role ||
+            (session.subject && (!result?.subject ||
+              createHmac("sha256",admin).update(result.subject).digest("hex")!==session.subject)));
+          if(!result || !sessions.has(token) || session.until<=now() || changed){
+            disconnect(token);
+            fail(401,"登录已失效，请重新获取口令。");
+          }
+          return result;
+        };
+        await bound({op:"check"});
+        session.verified=now();
+      }
+      if(req.url==="/security"){
+        const body=post?await payload(req):null;
+        if(!sessions.has(token)||session.until<=now())fail(401,"请重新登录。");
+        if(body?.action==="proxies"){
+          if(!remote || role!=="admin" || !bridge || !session.subject || !bound)
+            fail(403,"仅已验证的公网主人可以调整控制台。");
+          if(!Object.hasOwn(body,"astrbotPort") || !Object.hasOwn(body,"llbotPort") ||
+            !Object.keys(body).every(k=>["action","code","astrbotPort","llbotPort"].includes(k)))
+            fail(400,"请核对两个控制台的设置。");
+          const action="修改公网控制台";
+          const valid=()=>sessions.get(token)===session && session.until>now();
+          if(!session.attempts || session.attempts.until<=now())session.attempts={n:0,until:now()+60000};
+          if(++session.attempts.n>guard.policy().attempts)fail(429,"请稍后再确认。");
+          const grant=typeof body.code==="string" && /^[a-zA-Z0-9_-]{24}$/.test(body.code)
+            ?await call({op:"redeem",code:body.code}).catch(()=>null):null;
+          if(grant?.session)void call({op:"logout",session:grant.session}).catch(()=>{});
+          if(!grant?.session || grant.role!=="owner" || !grant.subject ||
+              createHmac("sha256",admin).update(grant.subject).digest("hex")!==session.subject){
+            guard.record(session,action,"denied");
+            fail(403,"请用当前主人账号重新发送 /panel 获取新口令。");
+          }
+          await bound({op:"check"});
+          await access.proxies(body,valid);
+          guard.record(session,action);
+          return send(200,{ok:true,message:"公网控制台设置已更新。"});
+        }
+        return send(200,await guard.manage(req,session,body));
+      }
+      if(post && req.url==="/ffa-bilibili/api/account"){
+        const view=req.headers["x-ffa-view"];
+        if(!/^[a-f0-9]{32}$/.test(view??""))fail(403,"请从面板操作。");
+        const body=await payload(req);
+        if(!sessions.has(token)||session.until<=now())fail(401,"请重新登录。");
+        const result=await account(body,digest(token)+":"+view,role,session.subject);
+        if(bound)await bound({op:"check"});
+        if(!sessions.has(token)||session.until<=now())fail(401,"请重新登录。");
+        return send(200,result);
+      }
+      if(bound && role!=="admin")return await scopedRequest({req,session,send,call:bound,route:route.path,revision,payload,validate});
+      if(post && req.url==="/access"){
+        if(role!=="admin" || remote)fail(403,"请从本机管理公网入口。");
+        const {enabled}=await payload(req)??{};
+        if(!sessions.has(token)||session.until<=now())fail(401,"请重新登录。");
+        const result=await access.set(enabled,handler);
+        guard.record(session,enabled?"开启公网":"关闭公网");
+        log(role,enabled?"public.open":"public.close","completed");
+        return send(200,result);
+      }
+      if(!post && ["/console/astrbot","/console/llbot"].includes(req.url)){
+        if(role!=="admin" || !bridge || (remote && !apps.publicReady(req.url.slice("/console/".length))))fail(403,"请通过已启用控制台入口的主人面板访问。");
+        if(remote)guard.record(session,req.url.endsWith("/llbot")?"请求打开 LLBot":"请求打开 AstrBot");
+        return await apps.open(req,res,token);
       }
       if (!post && req.url.startsWith("/operations/")) {
         if (role!=="admin") fail(403,"只读账户不能查看操作明细。");
@@ -155,7 +278,9 @@ export function panel(config,{admin,viewer,now=Date.now,run=systemd}) {
       if (req.url!==route.path) fail(404,"此入口不可用。");
       const forward=async body=>{
         const input={receiptOwner:digest(token).slice(0,32),acceptsState:state=>req.headers["if-match"]===revision(state),
-          operationId:req.headers["x-ffa-id"],method:req.method,headers:req.headers,socket:req.socket,
+          operationId:req.headers["x-ffa-id"],method:req.method,
+          headers:remote?{...req.headers,host,origin:"http://"+host}:req.headers,
+          socket:remote?{remoteAddress:"127.0.0.1"}:req.socket,
           async *[Symbol.asyncIterator](){yield Buffer.from(JSON.stringify(body));}};
         let code,data;
         await route.handler(input,{writeHead(n){code=n;},end(raw){data=JSON.parse(raw);}});
@@ -172,10 +297,10 @@ export function panel(config,{admin,viewer,now=Date.now,run=systemd}) {
           const qqService=data.health.components.find(row=>row.name==="LLBot 控制台");
           if (qqService && llbotUnit) {
             qqService.status=await serviceStatus(llbotUnit);
-            qqService.detail="服务状态由 systemd 提供，请另行核对 QQ 在线状态。";
+            qqService.detail="此处仅显示控制台是否在运行。请在 QQ 一栏查看机器人是否在线。";
           }
           data.health.components[0]={name:"肥鱼助手核心",status:status==="ready"&&!data.state?"degraded":status,
-            detail:status==="ready"?"systemd 服务运行中，请核对设置快照。":"请核对用户服务状态。"};
+            detail:status==="ready"?data.state?"助手正在运行，设置已同步。":"正在等待助手同步设置。":"请检查助手是否已启动。"};
         }
         if (!unit && config.controls && !await currentState()) data.state=null;
         const lifecycle=recent.get(data.lifecycle?.operationId);
@@ -190,12 +315,21 @@ export function panel(config,{admin,viewer,now=Date.now,run=systemd}) {
         }
         const canManage=role==="admin";
         const desktop=bridge && !unit;
-        data.panel={alias,role,source:"mailbox",awaitingOwner:canManage && !!data.state?.status?.owner && !data.state?.settings,
-          capabilities:{settings:canManage && !!data.state?.settings,lifecycle:canManage && (!!unit || desktop),
+        data.panel={alias,role,...(canManage && !remote && {access:access.state()}),source:"mailbox",awaitingOwner:canManage && !!data.state?.status?.owner && !data.state?.settings,
+          capabilities:{security:true,console:canManage && bridge && (!remote || apps.publicReady()),
+            consoles:{astrbot:canManage && bridge && (!remote || apps.publicReady("astrbot")),
+              llbot:canManage && bridge && (!remote || apps.publicReady("llbot"))},settings:canManage && !!data.state?.settings,lifecycle:canManage && (!!unit || desktop),
             llbot:canManage && (!!llbotUnit || desktop),desktop:canManage && desktop,plugins:canManage && bridge,platforms:canManage && bridge,maintenance:canManage && bridge},
           host:unit?"Linux":process.platform==="win32"?"Windows":"Linux",
           version:sourceVersion,revision:revision(data.state),sampled:stat?.mtimeMs,systemd:!!unit,
           history:[...recent.values()].slice(-12).reverse().map(publicEntry)};
+        if(canManage){
+          const tls=guard.info();
+          if(tls.status==="error" || (tls.expires && tls.expires-now()<86400000))
+            data.panel.certificateWarning=tls.status==="error"?
+              "公网证书处理失败，请从本机的「连接与安全」检查续期状态。":
+              "公网证书将在 24 小时内到期，请核对自动续期状态。";
+        }
         if (!canManage) {
           // Project a small explicit status view. Future task and identity fields
           // must not silently expand the viewer's access.
@@ -258,7 +392,10 @@ export function panel(config,{admin,viewer,now=Date.now,run=systemd}) {
         return send(code,data);
       } finally {writing=false;}
     } catch (e) {send(e.status??503,{ok:false,error:e.status?e.message:"操作结果待核对，请检查状态和操作记录。"});}
-  });
+  };
+  const server=http.createServer(handler);
+  server.once("listening",()=>{account.start();access.restore(handler);});
+  server.once("close",()=>{account.close();access.stop();apps.close();});
   return server;
 }
 

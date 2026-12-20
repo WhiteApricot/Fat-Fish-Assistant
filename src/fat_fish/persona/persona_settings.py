@@ -7,12 +7,25 @@ PERSONA_ROUTES = {'': {0}, 'help': {1}, 'list': {1}, 'set': {2}, 'add': {2},
                   'edit': {3}, 'remove': {2}, 'reset': {1}, 'undo': {1}}
 
 
-def effective_notes(cfg, actor, group=''):
-    global_note=cfg.get('global_persona_notes','')
-    local=cfg.get('group_persona_notes',{}).get(group,'') if group else cfg.get('private_persona_notes',{}).get(actor,'')
-    if not global_note:return local
-    if not local:return global_note
-    return f'全局表达要求：{global_note}\n当前会话表达要求（冲突时优先）：{local}'
+def _injected(cfg, scope, note):
+    """Render row boundaries without changing stored text, stable IDs or legacy multiline notes."""
+    rows = persona_catalog(cfg, scope, note)["rows"]
+    if len(rows) < 2:
+        return note
+    return "\n" + "\n".join(f"• {text}" for _, text in rows)
+
+
+def effective_notes(cfg, actor, group=""):
+    global_note = _injected(cfg, "global", cfg.get("global_persona_notes", ""))
+    if group:
+        local = _injected(cfg, "group:" + group, cfg.get("group_persona_notes", {}).get(group, ""))
+    else:
+        local = _injected(cfg, "private:" + actor, cfg.get("private_persona_notes", {}).get(actor, ""))
+    if not global_note:
+        return local
+    if not local:
+        return global_note
+    return f"全局表达要求：{global_note}\n\n当前会话表达要求（冲突时优先）：{local}"
 
 
 def persona_catalog(cfg, scope, note):
@@ -53,5 +66,4 @@ def edit_persona(cfg,scope,note,args):
     else:
         return None,'请使用 /help 查看人格指令。'
     text='\n'.join(row[1] for row in rows)
-    if len(text)>300:return None,'当前作用域的人格要求合计最多 300 字。'
     return {'next_id':next_id,'rows':rows,'note':text},'已保存当前作用域的人格要求。'

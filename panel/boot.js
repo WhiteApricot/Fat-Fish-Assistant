@@ -1,4 +1,5 @@
 "use strict";
+if(location.protocol==="https:")document.querySelector("#local-hint")?.remove();
 const form=document.querySelector("#login");
 const root=ReactDOM.createRoot(document.querySelector("#root"));
 const post=body=>({method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
@@ -8,7 +9,7 @@ form.onsubmit=async event=>{
   const password=form.elements.password.value;
   form.reset();
   const result=await fetch("./login",post({password})).then(r=>r.json()).catch(()=>null);
-  if (result?.ok) location.reload();
+  if (result?.ok) {sessionStorage.removeItem("fish-last-operation");location.reload();}
   else document.querySelector("#problem").textContent=result?.error||"连接失败，请稍后重试。";
 };
 // A newer poll must not silently rebase an in-progress edit onto someone else's changes.
@@ -22,7 +23,7 @@ async function reconcile() {
   const id=pending || sessionStorage.getItem("fish-last-operation");
   if (!id) return;
   const response=await fetch("./operations/"+id);
-  if (response.status===404) return;
+  if ([403,404].includes(response.status)) {sessionStorage.removeItem("fish-last-operation");pending=null;return;}
   if (!response.ok) throw Error("暂时无法核对上次操作。");
   const {entry}=await response.json();
   if (["queued","pending"].includes(entry.result)) throw Error("上次操作结果待核对，请查看运行总览。");
@@ -38,7 +39,7 @@ window.fishPanel={
   },
   async request(url,options){
     const body=options.body && JSON.parse(options.body);
-    const write=!!body && body.action!=="plugin-reviews";
+    const write=!!body && url==="/ffa-bilibili/api/settings" && body.action!=="plugin-reviews";
     const card=document.activeElement?.closest(".fb-card");
     const id=body && crypto.randomUUID().replaceAll("-","");
     if (body) {
@@ -50,12 +51,12 @@ window.fishPanel={
         sessionStorage.setItem("fish-last-operation",id);
         pending=id;
       }
-      Object.assign(options.headers,{"X-FFA-ID":id,"X-FFA-Instance":encodeURIComponent(meta.alias),"If-Match":revision});
+      Object.assign(options.headers??={},{"X-FFA-ID":id,"X-FFA-Instance":encodeURIComponent(meta.alias),"If-Match":revision});
     }
     const response=await fetch("."+url,options);
     if (response.status===401) {
       root.render(null);form.hidden=false;meta=null;
-    } else if (!options.method && response.ok) {
+    } else if (url==="/ffa-bilibili/api/settings" && !options.method && response.ok) {
       meta=(await response.clone().json()).panel;
     }
     if (write && response.status<500) {

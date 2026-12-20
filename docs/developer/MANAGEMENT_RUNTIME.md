@@ -51,13 +51,13 @@ Core 通过原子重命名领取到 `processing.json`，查找当前可用的主
 | 原桌面入口与动作 | 新页面 | 执行路径、依赖与离线行为 |
 | --- | --- | --- |
 | 聊天健康检查、刷新 | 运行总览、长期记忆 | `healthView` 对照进程与快照。主人私聊使用 `memory` 查状态、开关、搜索、更正与内容卡，按发起会话隔离结果。群记忆和删除留在原会话 |
-| 聊天启停、选择平台、仅启动单平台、打开控制台 | 运行总览 | `hostAction` 调用 `desktop_controls.py`，不依赖核心在线。打开控制台需要本机桌面 |
-| 聊天使用模式、联网、自然语言指令、全局偏好与恢复、主人私聊偏好、自主兴趣增删与学习 | 聊天与指令 | 模式切换经宿主，其余经 `chat`、`bot` 设置请求，依赖核心与主人身份 |
-| 群准入、账号封禁与移除 | 平台准入 | `platform-access` 校验平台、名单类型和主人权限 |
+| 聊天启停、选择平台、仅启动单平台、打开控制台 | 运行总览 | 桌面模式通过 `hostAction` 调用 `desktop_controls.py`。独立面板使用控制台代理，公网访问需要核心在线验证主人身份 |
+| 聊天使用模式、联网、自然语言指令、全局偏好与恢复、本人私聊偏好、自主兴趣增删与学习 | 聊天与指令、我的私聊 | 模式切换经宿主，其余经 `chat`、`bot` 设置请求，依赖核心与主人身份 |
+| 群准入、账号封禁与移除 | 群聊管理 | `platform-access` 校验平台、名单类型和主人权限 |
 | Work APP 启动、停止、重启、彩蛋总开关与分项 | 任务与设备 | `desktop_work` 检查核心、设备及进程状态，活动任务约束不变 |
 | 市场审核列表、分析、适配、草稿、批准、拒绝、撤销隔离、工具与会话范围、反馈与方案操作 | 插件中心 | `pluginAction` 复核包摘要。桌面宿主可离线查看，续装需要核心，隔离已装插件先停核心。反馈可能涉及源码，见[插件审核](../OPERATIONS.md#反馈插件问题) |
-| Bilibili 账号、扫码、凭据及依赖检查 | 账号与连接 | `biliHealthView` 返回平台状态。DSH 的 `/dsh-bili/api` 仍由 BiliWhale 提供，独立模式不代理凭据或登录 |
-| 本人兴趣开关、增删 | 兴趣偏好 | `mine` 仅修改本人主题 |
+| Bilibili 账号、扫码与功能检查 | 账号与功能 | 主人扫码，主人和全局管理员可手动核验，每人五分钟内五次。所有面板用户只读脱敏结果。自动检查间隔一小时。跨进程锁保护 `private/bili-health.json` 的缓存与限额。`POST /ffa-bilibili/api/account` 仅允许 `action`，由 `bili-account.mjs` 保管扫码会话。`desktop_controls.py bili-account` 校验实例和绑定账号，直接更新 BiliWhale 的专用凭据，页面不接收 Cookie |
+| 本人兴趣开关、增删 | 活动日程 → 每日推荐 | `mine` 仅修改本人主题 |
 | 自主探索、每日推荐、日总结、时区、时段、配额、渠道及授权期限 | 活动日程 | `schedule`、`daily-recommendation`、`policy` 走现有主人会话及平台验证 |
 | 模式、回复限制和指定作者 | 互动策略 | `interaction`、`reply-policy` 复用核心授权 |
 
@@ -65,8 +65,8 @@ Core 通过原子重命名领取到 `processing.json`，查找当前可用的主
 
 ### 独立服务协议
 
-- `POST /login` 接收 JSON 字段 `password`，成功写入 HttpOnly、SameSite=Strict 会话 Cookie。`POST /logout` 注销。只读角色仅可查健康概要与全局功能开关。修改要求管理角色。认证不授予平台会话身份。
-- `GET /ffa-bilibili/api/settings` 返回共享状态。独立模式附带 `panel`，包括别名、角色、宿主类型、能力、设置修订号、快照时间与近期操作。超过 25 秒的核心快照不能用于提交设置。离线时核对宿主，避免把面板可达当成核心在线。
+- `POST /login` 接收 JSON 字段 `password`，成功写入 HttpOnly、SameSite=Strict 会话 Cookie。`POST /logout` 注销。只读角色可查健康概要、全局功能开关、B 站脱敏检查和自己的设备。聊天口令绑定的身份由核心复核，修改范围按角色和目标校验。固定口令不创建聊天账号。
+- `GET /ffa-bilibili/api/settings` 按权限返回共享状态或专属视图。主人模式附带 `panel`，包括别名、角色、宿主类型、能力、设置修订号、快照时间与近期操作。超过 25 秒的核心快照不能用于提交设置。离线时核对宿主，避免把面板可达当成核心在线。
 - 同路径 POST 使用 `{section,action,values}`。独立客户端附带 `X-FFA-Instance`（按 encodeURIComponent 编码）、`X-FFA-ID`（32 位小写十六进制）和 `If-Match`（读取到的修订号）。`host` 单独校验，其他动作通过 [动作表](../../panel/actions.json)和 [SettingsRequest](../../src/fat_fish/external_platform/dsh_bili_settings.py) 校验。异步提交后按 ID 核对 `result` 与新的设置快照，`GET /operations/<id>` 查询记录。冲突或未决结果先重新读取，避免用新 ID 自动重试。
 - Linux 服务控制仅对已部署的用户级 systemd 单元生效。配置 `unit` 为 `fat-fish-core.service` 或 `fat-fish-core@<实例>.service`，实例名只用小写英文字母、数字、下划线或连字符。只执行 `systemctl --user --no-ask-password` 的状态、启动、关闭和重启。面板自身独立运行。仅配置 unit 时限于服务控制。通过 [Linux 安装脚本](../../Linux/README.md)绑定受管 Python 和控制程序后，管理员可以查看资源、选择平台、审核插件和执行停机维护。运行中更改平台需明确重启。宿主不调用 Windows 控制台。尚未绑定主人的实例仅发布运行状态与功能摘要，聊天偏好和记忆保持锁定。
 
@@ -104,3 +104,17 @@ Core 通过原子重命名领取到 `processing.json`，查找当前可用的主
 设置目录通过原生真实路径核对。按各平台路径规则比较，Windows 接受盘符或目录名大小写差异。目录结构和符号链接检查保持有效。
 
 Linux 平台选择仅联动本实例 private/panel.json 同时登记的核心与 LLBot 单元。同一用户会话存在其他 QQ 服务时，不依赖文件名推断归属。签名线路为实例级可选设置，读取规则见 [LLBot 指南](../LLBOT.md)。
+
+### 面板登录与分级数据
+
+独立服务的 [HTTPS 入口](../../panel/access.mjs) 从实例私有目录读取配置和启用标记。来源与监听地址变更后需重新确认，公网登录只接受聊天签发的短时口令。[核心登录桥](../../src/fat_fish/gateway/panel_access.py) 在回环随机端口接收带随机密钥的单次请求，凭据与会话只在内存中保留，桥接描述文件为 `private/panel-link.json`。不得将该文件或其他私有凭据纳入公开发布物。口令消息跳过指令回顾和记忆采集，说明消息独立发送。每次访问都按当前绑定关系和角色重新核验，网页无法指定身份。成员请求由 [desktop_scope](../../src/fat_fish/gateway/desktop_scope.py) 构造专属结果，不能访问主人的设置通道、操作记录或账号接口。群管理的确认绑定会话、操作类型、具体群和目标。
+
+[控制台代理](../../panel/console.mjs) 在本机或 SSH 入口使用独立回环地址，公网入口使用各自可选的 HTTPS 端口。仅主人可打开，聊天会话在控制台使用期间持续复核。公网代理兑换短时票据和访问普通资源均需匹配主面板的登录 Cookie，代理仅转发白名单请求头。公网主人可在 `/security` 提交 `proxies` 动作及两个代理端口，关闭的项传 `null`。变更须兑换同一主人 UUID 的新口令，预先监听成功后再写入配置和批准标记。部署与证书更新见[面板访问说明](../PANEL_ACCESS.md)。
+
+### 连接与安全的边界
+
+- [登录与设备](../../panel/security.mjs) 的 `/security` 按服务端会话过滤设备和操作。非主人仅能看到自己的设备，按核心确认的 UUID 在面板内计算同一身份的标记。公网会话只能注销公网设备。登录策略和公网配置仅限主人从本机操作。`private/panel-security.json` 保留最近 200 项安全记录，主人页面最多取 60 项，含来源地址与设备类别。备份时按私人数据处理。
+- `private/panel-policy.json` 由面板写入，核心发码、核验时读取。核心按平台、机器人、实际绑定记录和角色核对授权。即使重新绑回同一 UUID，已失效的绑定也不能复活旧会话。QQ 在敏感操作前还需复查好友准入。管理员、成员通过专用快照与动作授权访问，B 站检查只返回各自可见的状态。
+- `private/panel-https.json` 记录来源、监听和证书路径。`/access` 另行启用，`private/panel-public-enabled.json` 绑定来源、监听地址及可选代理端口。启动和热更新均核验有效期与主机名。公网独立校验 Host、Origin 和请求类型，使用 Secure、HttpOnly、SameSite=Strict 会话 Cookie。不要将回环 HTTP 入口代理到公网。
+- [签发服务](../../Linux/panel_cert.py) 由[安装程序](../../Linux/install-panel-cert.sh)安装为系统服务。面板经权限受限的本机套接字提交地址和申请或续期动作。服务端验证目标、串行执行固定 Certbot 命令，续期只允许已选目标。私钥和证书在独立目录内通过同一代目录链接发布，面板无需管理员权限。系统服务的文件与运行环境必须由管理员控制。
+- AstrBot 插件页使用沙箱框架，资源请求可能不带控制台 Cookie。代理依据已认证的视图元数据限定插件、页面与资源令牌，独立处理静态资源和桥接脚本。不要为修复样式而放宽控制台 API 的登录限制。回归时同时核对表情包管理器、记忆面板、失效会话和不同插件之间的隔离。

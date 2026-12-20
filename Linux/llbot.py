@@ -100,8 +100,10 @@ def register_panel(instance, enabled):
         raise ValueError("Unexpected panel config")
     if enabled:
         cfg["llbotUnit"] = "ffa-llbot.service"
+        cfg["llbotHome"] = str(DIST)
     else:
         cfg.pop("llbotUnit", None)
+        cfg.pop("llbotHome", None)
     publish_json(panel, cfg)
 
 

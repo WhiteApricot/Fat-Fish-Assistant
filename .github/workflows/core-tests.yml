@@ -59,7 +59,7 @@ jobs:
           from pathlib import Path
 
           versions = {entry["name"]: entry["version"] for entry in json.loads(Path("manifests/core.json").read_text(encoding="utf-8"))}
-          names = ("cryptography", "psutil", "tzdata", "tzlocal", "aiohttp", "pillow", "python-docx", "reportlab", "jsonschema", "packaging", "PyYAML", "mcp")
+          names = ("cryptography", "psutil", "tzdata", "tzlocal", "aiohttp", "pillow", "qrcode", "python-docx", "reportlab", "jsonschema", "packaging", "PyYAML", "mcp")
           dependencies = [f"{name}=={versions[name]}" for name in names]
           subprocess.check_call([sys.executable, "-m", "pip", "install", *dependencies])
         shell: python
@@ -68,4 +68,4 @@ jobs:
       - name: Install locked management UI dependencies
         run: npm ci --prefix panel --ignore-scripts --no-audit --no-fund
       - name: Run desktop settings regressions
-        run: node --test tests/dsh_recommend_settings.test.mjs tests/desktop_work.test.mjs tests/panel.test.mjs
+        run: node --test tests/panel_access.test.mjs tests/console.test.mjs tests/bili_account.test.mjs tests/dsh_recommend_settings.test.mjs tests/desktop_work.test.mjs tests/panel.test.mjs

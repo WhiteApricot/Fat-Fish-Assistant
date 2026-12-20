@@ -8,7 +8,6 @@ import time
 from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, key
 from fat_fish.core.identity import Role
 from fat_fish.gateway.management_event import DesktopSettingEvent
-from fat_fish.permissions.service import Admission as ChatAdmission
 from fat_fish.persona.chat_settings import LockedSetting
 
 
@@ -68,7 +67,7 @@ def desktop_bili_values(self, principal, store):
     from fat_fish.external_platform.publication import PublicationStore
 
     bot = os.getenv("FFA_BILI_BOT_UID")
-    from fat_fish.persona.chat_settings import FEATURES, SHARED_ASSISTANT
+    from fat_fish.persona.chat_settings import SHARED_ASSISTANT
 
     settings = self.chat_settings.read()
     interests = settings.get("external_interests", {})
@@ -100,22 +99,9 @@ def desktop_bili_values(self, principal, store):
                 "blocked": [account.subject for account in runtime.identities.accounts_with_role(address, Role.BLOCKED)][:100],
             })
     values["reply-policy"] = interaction.replies()
-    effective = settings.features()
-    values["chat"] = {"platforms": platforms, "features": {name: effective.get(name) is True for name in FEATURES},
-                      "persona": settings.get("global_persona_notes", "")}
-    from . import desktop_work
-    # The host mode may change between two mailbox snapshots. Keep the saved developer
-    # preferences separate from daily mode's effective value, and never expose account IDs.
-    values["chat"]["commands"] = {
-        "global": settings.get("global_features", {}).get("naturalcommand") is True,
-        "owner": settings.get("naturalcommand", {}).get(principal, True) is True,
-    }
-    length = settings.get("preferences", {}).get(principal)
-    values["chat"].update(
-        personal=length if length in ("简短", "标准", "详细") else "标准",
-        ownerWeb=settings.get("webresearch", {}).get(principal, True) is True,
-        ownerSources=settings.get("websearch_sources", {}).get(principal, True) is True,
-    )
+    from . import desktop_chat, desktop_work
+    values["chat"] = desktop_chat.values(settings, principal, Role.OWNER)
+    values["chat"]["platforms"] = platforms
     values["chat"]["work"] = desktop_work.snapshot(self)
     values["chat"]["work"]["tasks"] = sorted(tasks, key=lambda row: row["created"], reverse=True)[:20]
     return values
@@ -154,7 +140,6 @@ def desktop_list_labels(self, runtime, values):
 
 async def desktop_local_setting(self, runtime, request, account, principal, source):
     """Apply local preferences without requiring a chat platform to be online."""
-    from types import SimpleNamespace
 
     from fat_fish.external_platform.interaction_settings import InteractionSettings
     from fat_fish.external_platform.policy import Admission as ExternalAdmission
@@ -197,34 +182,8 @@ async def desktop_local_setting(self, runtime, request, account, principal, sour
         from . import desktop_work
         return await asyncio.to_thread(desktop_work.apply, self, command, still_owner)
     if request.section == "chat":
-        room = Conversation(account.provider, account.subject, ChatKind.PRIVATE, account.subject, account.subject)
-        message = MessageEvent(room, account, request.request_id, 0, "/" + " ".join(command))
-        result = await asyncio.to_thread(
-            self.chat_settings.command, SimpleNamespace(set_extra=lambda *_: None), message,
-            ChatAdmission(principal, Role.OWNER, "private"), runtime.permissions, still_owner,
-        )
-        if command[0] in {"naturalcommand", "webresearch", "personal"}:
-            settings = await asyncio.to_thread(self.chat_settings.read)
-            if not await asyncio.to_thread(still_owner):
-                raise PermissionError("Desktop owner changed")
-            if command[0] == "naturalcommand" and settings.daily:
-                return LockedSetting("日常模式下自然语言指令始终开启，开发者模式的设置未更改。")
-            if command[0] == "personal":
-                if settings.get("preferences", {}).get(principal) != command[1]:
-                    raise ValueError("Reply length not applied")
-            else:
-                if command[1] == "global":
-                    applied = settings.features().get(command[0]) is True
-                elif command[1] == "sources":
-                    applied = settings.get("websearch_sources", {}).get(principal, True) is True
-                else:
-                    # A disabled global switch masks the private setting, even for an off request.
-                    if settings.features().get(command[0]) is not True:
-                        raise ValueError("Global feature disabled")
-                    applied = settings.get(command[0], {}).get(principal, True) is True
-                if applied != (command[-1] == "on"):
-                    raise ValueError("Chat preference not applied")
-        return result
+        from . import desktop_chat
+        return await desktop_chat.apply(self, runtime, request, account, principal, Role.OWNER, still_owner)
     if request.section in {"bot", "mine"}:
         kind = "bot" if request.section == "bot" else "user"
         subject = (os.getenv("FFA_BILI_BOT_UID") or SHARED_ASSISTANT) if kind == "bot" else principal

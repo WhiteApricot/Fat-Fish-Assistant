@@ -404,11 +404,11 @@ class ChatSettings:
                 entry, result = edit_persona(config, scope, note, args)
                 if entry is None:
                     return result
-                if entry["note"] == note:
-                    return "人格要求未变化。"
                 if not prior or prior.get("note") != note:
                     from fat_fish.persona.persona_settings import persona_catalog
                     prior = persona_catalog(config, scope, note)
+                if [text for _, text in entry["rows"]] == [text for _, text in prior["rows"]]:
+                    return "人格要求未变化。"
                 entry["revision"] = (prior or {}).get("revision", 0) + 1
                 target[field] = entry["note"]
                 entries[scope] = entry

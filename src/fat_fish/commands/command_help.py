@@ -44,6 +44,7 @@ BLOCKLIST = (
     ("remove [账号]", "解除指定账号的限制，群内可改为 @ 一名成员"),
 )
 DESCRIPTIONS = {
+    "panel": "获取本人面板一次性登录口令",
     "mode": "查看或切换使用模式",
     "help": "查看指令或指定类别的帮助", "role": "查看身份或管理权限",
     "memory": "管理当前范围的长期记忆", "groupmemory": "管理本群共享记忆",
@@ -116,6 +117,7 @@ def platform_help(private, admission, args, *, reminders, registry, global_featu
         menus["privatepersona" if private else "grouppersona"] = PERSONA
     if private:
         menus.update({
+            "panel": (("", "获取本人管理面板一次性口令，有效期见私聊说明"),),
             "new": (("", "开启新私聊对话"),),
             "personal": (("", "查看当前回复长度"), ("[简短|标准|详细]", "调整私聊回复长度")),
             "invite": (("", "生成五分钟内有效的跨平台邀请码"),
@@ -193,7 +195,7 @@ def platform_help(private, admission, args, *, reminders, registry, global_featu
     if daily:
         descriptions = {**DESCRIPTIONS, "naturalcommand": "查看自然语言指令状态（日常模式始终开启）"}
     if not args and daily:
-        names = ("new", "remind", "memory", "naturalcommand", "mode")
+        names = ("new", "remind", "memory", "naturalcommand", "mode", "panel")
         return "\n".join([*(f"/{name} — {descriptions[name]}" for name in names if name in rendered),
                           "/help all — 查看当前可用的全部命令"])
     if list(args) == ["all"]:

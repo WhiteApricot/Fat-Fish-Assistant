@@ -302,12 +302,16 @@ class CommunicationRuntime:
             return "该账号已验证并关联到当前身份。", None
         if action == "status":
             return "该账号尚未关联到当前身份。", None
-        if previous is not None or not eligible():
-            return "该账号已有身份或业务授权，请先在原渠道解除关联或请主人撤权。", None
+        if not eligible():
+            return "该账号的业务授权已被撤销，请先联系主人核对。", None
+        source = self.connections[actor.provider].provider
+        native_bot = source.bot if getattr(source, "requires_native_access", False) else None
         try:
-            return None, self.identities.invite(actor, actor, target, context=context, ttl=ttl)
+            return None, self.identities.invite(actor, actor, target, context=context, ttl=ttl, native_bot=native_bot)
         except PlatformAccountAlreadyLinked:
             return f"你已绑定该平台的账号，请先用 /unlink {target.provider.platform} 解除原绑定。", None
+        except PermissionError:
+            return "该账号当前不可绑定，请核对授权、原身份和已有的平台绑定。", None
 
     async def confirm_identity_proof(self, account, bot, context, digest, occurred, *, available, acknowledge):
         """Consume a verified private-transport proof and durably queue its receipt."""
