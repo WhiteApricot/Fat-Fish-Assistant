@@ -11,6 +11,8 @@ from fat_fish.external_platform.publication import PublicationStore
 from fat_fish.memory.gateway_runtime import GatewayMemory
 from fat_fish.memory.reading_recall import active_refs, background, references
 from fat_fish.memory.runtime import ContentCard, MemoryRuntime, SourceEvent
+from fat_fish.tasks.bili_exploration import finish_experience
+from fat_fish.tasks.owner_reads import OwnerReadTasks
 from test_memory_runtime import FaultBackend
 
 VIDEO = "https://www.bilibili.com/video/BV1FAke00000"
@@ -74,6 +76,71 @@ class ReadingRecallTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await self.bridge.related_readings(VIDEO[:-1]+"1", TITLE, QUERY))
         await self.runtime.erase(scopes["xhs"], memory_id=hits[0].memory_id)
         self.assertFalse(self.bridge.related_active(VIDEO, hits))
+
+    async def test_account_reply_carries_no_history_text_and_rechecks_before_submission(self):
+        self.assertEqual(await self.note(), "accepted")
+        scope = self.bridge._reading_sources(VIDEO)["xhs"]
+        await self.wait_for_card(scope, NOTE)
+        service = SimpleNamespace(policy_revision=lambda: 7, revision=lambda: 7,
+                                  target_allowed=lambda _: True, reply_recorded=lambda *_: False,
+                                  submit_reply=AsyncMock())
+        proof = {"target": VIDEO, "author": "42", "oid": "123", "comment_type": 1,
+                 "public_title": TITLE, "candidate": {"thread_root": "25", "comment_id": "25",
+                                                      "trigger": "owned_post_comment", "text": "结构挺特别"}}
+        lease = SimpleNamespace(task_id="task", payload={"account_reply": 7, "principal": "owner"},
+                                checkpoint={"notices": [{}], "reply_proof": proof,
+                                            "reply_context": {"kind": "video", "text": QUERY}})
+        writer = AsyncMock(return_value="屋檐也很有特色。")
+        tasks = OwnerReadTasks(self.publications.with_name("tasks"), lambda: None, lambda: {},
+                               autonomous_comments=service, reading_recall=self.bridge,
+                               public_text=lambda _: SimpleNamespace(suggest_reply=writer))
+        tasks.store.authorizes_effect = lambda _: True
+        session = SimpleNamespace(instance="qq", principal="owner", conversation="owner")
+        with patch("fat_fish.external_platform.bili_reply_candidates.mention_admission_rejection",
+                   return_value=None):
+            draft = await tasks._account_reply_slice(lease, None, session, lambda: True)
+            self.assertIn(SUMMARY, writer.await_args.args[1]["reading_background"])
+            self.assertNotIn(SUMMARY, str(draft.document))
+            await self.runtime.erase(scope, memory_id=draft.document["reading_refs"][0]["memory_id"])
+            lease.checkpoint = draft.document
+            result = await tasks._account_reply_slice(lease, None, session, lambda: True)
+            self.assertEqual(result.document["skipped"], {"reply_not_authorized": 1})
+            service.submit_reply.assert_not_awaited()
+
+    async def test_bili_deep_read_references_note_after_independent_summary(self):
+        self.assertEqual(await self.note(), "accepted")
+        await self.wait_for_card(self.bridge._reading_sources(VIDEO)["xhs"], NOTE)
+        current = dict(status="complete", authentication="anonymous", source={"url": VIDEO},
+                       metadata={"title": TITLE}, summary={"status": "generated", "text": QUERY})
+        lease = SimpleNamespace(payload={"principal": "owner", "exploration": {"kind": "owner"}},
+                                task_id="bili-task", checkpoint={"experience_evidence": current})
+        tasks = SimpleNamespace(memory_handoff=AsyncMock(return_value="accepted"),
+                                reading_recall=self.bridge, card_indexed=None, autonomous_comments=None,
+                                _compact_exploration=lambda evidence: evidence)
+        result = await finish_experience(tasks, lease, self.message, None, AsyncMock(return_value=True), None)
+        self.assertNotIn("related_readings", tasks.memory_handoff.await_args.args[3])
+        self.assertEqual(result.document["summary"]["text"], QUERY)
+        refs = result.document["related_readings"]
+        self.assertEqual([ref["source_ref"] for ref in refs], [NOTE])
+        self.assertNotIn(SUMMARY, str(result.document))
+        current["authentication"] = "verified_bot"
+        with patch.object(self.bridge, "related_readings", AsyncMock()) as search:
+            await finish_experience(tasks, lease, self.message, None, AsyncMock(return_value=True), None)
+            search.assert_not_awaited()
+
+    async def test_no_lookup_outside_instance_or_after_source_grant_revoked(self):
+        self.assertEqual(await self.note(), "accepted")
+        await self.wait_for_card(self.bridge._reading_sources(VIDEO)["xhs"], NOTE)
+        hits = await self.bridge.related_readings(VIDEO, TITLE, QUERY)
+        self.assertTrue(hits)
+        with patch.dict(self.bridge.settings, bot_namespace="another"):
+            self.assertFalse(self.bridge.related_active(VIDEO, hits))
+            self.assertFalse(await self.bridge.related_readings(VIDEO, TITLE, QUERY))
+        self.bridge._reader_authorized = lambda *args, **kwargs: False
+        with patch("fat_fish.memory.reading_recall.rank") as rank:
+            self.assertFalse(await self.bridge.related_readings(VIDEO, TITLE, QUERY))
+            rank.assert_not_called()
+        self.assertFalse(active_refs(self.bridge, VIDEO, references(hits)))
 
     async def test_strong_private_match_is_never_scored(self):
         scope = self.bridge._reading_scope()

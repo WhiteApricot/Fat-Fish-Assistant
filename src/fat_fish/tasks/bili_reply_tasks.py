@@ -7,12 +7,24 @@ from fat_fish.integrations import bilibili_read
 from fat_fish.external_platform.dsh_sessions import SessionScope
 from fat_fish.tasks.bili_reply_steps import classify_reply, collect_context
 from fat_fish.tasks.executor import ReadSlice
+from fat_fish.memory.reading_recall import active_refs, background, references
 
 
 MIN_EXPLORATION_VIDEO_VIEWS = 300
 PRIVATE_RECOMMENDATION_SUBTITLE_CHARS = 2200
 PRIVATE_RECOMMENDATION_SUBTITLE_LINES = 36
 
+
+
+async def _reply_background(bridge, target, proof, candidate, checkpoint):
+    context = candidate.get("context")
+    title = proof.get("public_title") or candidate.get("public_title")
+    if bridge and context and title:
+        hits = await bridge.related_readings(target, title, context.get("text"), limit=3)
+        if hits:
+            return ({**candidate, "reading_background": background(hits)},
+                    {**checkpoint, "reading_refs": references(hits)})
+    return candidate, checkpoint
 
 
 async def account_reply_slice(self, lease, message, session_scope, authorize):
@@ -42,6 +54,8 @@ async def account_reply_slice(self, lease, message, session_scope, authorize):
         if not (authorize() and self.store.authorizes_effect(lease) and service.policy_revision() == revision):
             return "reply_not_authorized"
         if proof is not None:
+            if not active_refs(self.reading_recall, proof.get("target"), checkpoint.get("reading_refs")):
+                return "reply_not_authorized"
             bot = os.getenv("FFA_BILI_BOT_UID")
             candidate = proof["candidate"]
             if candidate.get("trigger") == "owned_post_comment" and (
@@ -139,6 +153,7 @@ async def account_reply_slice(self, lease, message, session_scope, authorize):
             material["mention_reply_mode"] = "ordinary"
         if title := proof.get("public_title"):
             material["public_title"] = title
+        material, checkpoint = await _reply_background(self.reading_recall, target, proof, material, checkpoint)
         run = getattr(self._public_writer(message), "suggest_reply", None)
         text = await run(scope, material, may_reply) if callable(run) else None
         if not await may_reply():
@@ -201,7 +216,6 @@ async def classify_reply_mention(self, message, proof, authorize):
 
 
 async def autonomous_reply_slice(self, lease, message, scope, authorize):
-    from fat_fish.memory.reading_recall import active_refs, background, references
     from fat_fish.external_platform.bili_reply_candidates import (
         mention_admission_rejection, read_reply_candidates, refresh_reply_actor,
         verified_public_reply_source,
@@ -215,7 +229,6 @@ async def autonomous_reply_slice(self, lease, message, scope, authorize):
     run = getattr(self._public_writer(message), "suggest_reply", None)
     checkpoint = lease.checkpoint or {}
     active_proof = checkpoint.get("proof")
-    refs = checkpoint.get("reading_refs")
     policy_db = self.store.path.with_name("ffa-external-policy.db")
 
     def peer_rejection(proof):
@@ -227,7 +240,7 @@ async def autonomous_reply_slice(self, lease, message, scope, authorize):
 
     def allowed():
         if not (authorize() and self.store.authorizes_effect(lease)
-                and active_refs(self.reading_recall, seed["target"], refs)):
+                and active_refs(self.reading_recall, seed["target"], checkpoint.get("reading_refs"))):
             return False
         if active_proof is None:
             return True
@@ -291,14 +304,8 @@ async def autonomous_reply_slice(self, lease, message, scope, authorize):
                 return ReadSlice({**checkpoint, "mention_context": context}, resume_after=0)
             if checkpoint["mention_context"] is not None:
                 candidate = {**candidate, "context": checkpoint["mention_context"]}
-        context = candidate.get("context")
-        if self.reading_recall and context:
-            hits = await self.reading_recall.related_readings(
-                seed["target"], candidate.get("public_title"), context.get("text"), limit=3)
-            if hits:
-                refs = references(hits)
-                checkpoint = {**checkpoint, "reading_refs": refs}
-                candidate = {**candidate, "reading_background": background(hits)}
+        candidate, checkpoint = await _reply_background(
+            self.reading_recall, seed["target"], active_proof, candidate, checkpoint)
         proposal = await run(scope, candidate, may_reply)
         if not proposal or not await may_reply():
             return ReadSlice({"status": "skipped"})
