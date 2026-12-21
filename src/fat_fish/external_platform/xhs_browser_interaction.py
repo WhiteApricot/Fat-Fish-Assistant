@@ -8,16 +8,19 @@ from .xhs_interaction_evidence import native_id
 from .xhs_interaction_transport import InteractionTransport, _evidence
 
 
+API_HOSTS = frozenset({"edith.xiaohongshu.com", "www.xiaohongshu.com"})
+
+
 def mentions_response(response):
     url = urlsplit(response.url)
-    return (url.scheme, url.netloc, url.path) == (
-        "https", "www.xiaohongshu.com", "/api/sns/web/v1/you/mentions") and response.ok
+    return (url.scheme == "https" and url.netloc in API_HOSTS
+            and url.path == "/api/sns/web/v1/you/mentions" and response.ok)
 
 
 def comment_post_response(response):
     url = urlsplit(response.url)
-    return (url.scheme, url.netloc, url.path) == (
-        "https", "www.xiaohongshu.com", "/api/sns/web/v1/comment/post") and response.ok
+    return (url.scheme == "https" and url.netloc in API_HOSTS
+            and url.path == "/api/sns/web/v1/comment/post" and response.ok)
 
 
 def parse_mentions_page(payload):

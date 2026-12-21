@@ -1,9 +1,12 @@
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock
 
-from fat_fish.external_platform.xhs_browser_interaction import BrowserInteractionClient, parse_mentions_page
+from fat_fish.external_platform.xhs_browser_interaction import (
+    BrowserInteractionClient, comment_post_response, mentions_response, parse_mentions_page,
+)
 from fat_fish.external_platform.xhs_browser_publication import BrowserPublisher, parse_posted_work
 
 
@@ -55,6 +58,12 @@ class BrowserPublicationWorksTests(unittest.IsolatedAsyncioTestCase):
 
 
 class BrowserInteractionTests(unittest.IsolatedAsyncioTestCase):
+    def test_response_matchers_accept_edith_and_reject_untrusted_hosts(self):
+        self.assertTrue(mentions_response(SimpleNamespace(url="https://edith.xiaohongshu.com/api/sns/web/v1/you/mentions?num=20", ok=True)))
+        self.assertFalse(mentions_response(SimpleNamespace(url="https://evil.example/api/sns/web/v1/you/mentions", ok=True)))
+        self.assertTrue(comment_post_response(SimpleNamespace(url="https://edith.xiaohongshu.com/api/sns/web/v1/comment/post", ok=True)))
+        self.assertFalse(comment_post_response(SimpleNamespace(url="https://edith.xiaohongshu.com/api/sns/web/v1/comment/post", ok=False)))
+
     def test_parse_mentions_page_extracts_note_and_comment_ids(self):
         note_id, cid = "a" * 24, "b" * 24
         page = parse_mentions_page({
