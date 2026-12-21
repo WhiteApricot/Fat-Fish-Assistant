@@ -31,7 +31,8 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
                                   _send_command_receipt=AsyncMock())
         message = SimpleNamespace(text="看看正文和评论 " + link)
         admission = SimpleNamespace(role=Role.OWNER)
-        with patch("fat_fish.gateway.xhs_commands.xhs_command", new=AsyncMock(return_value="正文与评论")) as handler:
+        with patch("fat_fish.gateway.xhs_commands.xhs_command", new=AsyncMock(return_value="正文与评论")) as handler, \
+             patch("fat_fish.integrations.web_chat.start_web_progress") as start_progress:
             result = await prepare_chat(gateway, event, message, None, SimpleNamespace(provider=None),
                                         admission, None, lambda: True, None, None, private=True)
         self.assertIsNotNone(result)
@@ -39,6 +40,9 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(handler.await_args.args[4], ("/xhs", "shared", link))
         self.assertEqual(extras.get("_ffa_xhs_chat_evidence"), "正文与评论")
         self.assertTrue(extras.get("_ffa_search_blocked"))
+        start_progress.assert_called_once_with(
+            event, activity="xhs", system_message="正在读取小红书笔记，完成后会发送结果。",
+        )
         event.stop_event.assert_not_called()
         gateway._send_command_receipt.assert_not_awaited()
 
@@ -50,10 +54,14 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
                                   _send_command_receipt=AsyncMock())
         message = SimpleNamespace(text=link)
         admission = SimpleNamespace(role=Role.OWNER)
-        with patch("fat_fish.gateway.xhs_commands.xhs_command", new=AsyncMock(return_value="正文与评论")):
+        with patch("fat_fish.gateway.xhs_commands.xhs_command", new=AsyncMock(return_value="正文与评论")), \
+             patch("fat_fish.integrations.web_chat.start_web_progress") as start_progress, \
+             patch("fat_fish.integrations.web_chat.finish_web_progress", new=AsyncMock()) as finish_progress:
             result = await prepare_chat(gateway, event, message, None, SimpleNamespace(provider=None),
                                         admission, None, lambda: False, None, None, private=True)
         self.assertIsNone(result)
+        start_progress.assert_called_once()
+        finish_progress.assert_awaited_once_with(event)
         event.stop_event.assert_called_once()
         gateway._send_command_receipt.assert_not_awaited()
 

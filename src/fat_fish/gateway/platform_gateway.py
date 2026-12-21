@@ -1352,6 +1352,23 @@ class PlatformGateway:
                 self._last_operation.move_to_end(operation_key)
                 if len(self._last_operation) > 512:
                     self._last_operation.popitem(last=False)
+            if name == "xhs":
+                from fat_fish.integrations.web_chat import finish_web_progress, start_web_progress
+                if hasattr(self, "chat_settings"):
+                    await asyncio.to_thread(self.chat_settings.prepare, event, message, current)
+                event.set_extra("_ffa_daily_natural", False)
+                event.set_extra("_ffa_wait_context", self.context)
+                start_web_progress(
+                    event,
+                    activity="xhs",
+                    system_message="小红书指令仍在执行，完成后会发送结果。",
+                    allow_stopped=True,
+                )
+                try:
+                    return await self.commands.dispatch(selected, current, allowed,
+                                                        builtin_args=(runtime, message, current, words, event))
+                finally:
+                    await finish_web_progress(event)
             return await self.commands.dispatch(selected, current, allowed,
                                                 builtin_args=(runtime, message, current, words, event))
         except PermissionError:

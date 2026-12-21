@@ -12,7 +12,8 @@ _log = logging.getLogger(__name__)
 PROGRESS_SECONDS = 6
 
 
-def start_web_progress(event, proposed=None):
+def start_web_progress(event, proposed=None, *, activity="web",
+                       system_message="联网查询仍在进行，完成后会发送结果。", allow_stopped=False):
     """One timer across intent detection, prefetch and model-driven reads."""
     if (event.get_extra('_ffa_platform_admission') is None
             or not event.get_extra('_ffa_platform_authorize')
@@ -26,14 +27,17 @@ def start_web_progress(event, proposed=None):
     voice = None
     if context is not None:
         async def compose_web():
-            if (event.is_stopped() or event.get_extra("_ffa_reply_superseded")
+            if ((not allow_stopped and event.is_stopped()) or event.get_extra("_ffa_reply_superseded")
                     or not await asyncio.to_thread(event.get_extra("_ffa_platform_authorize"))):
                 return None
             return await compose(context, event.unified_msg_origin, event.get_platform_name(),
-                                 event.get_extra("_ffa_persona_notes", ""), "web")
+                                 event.get_extra("_ffa_persona_notes", ""), activity)
 
         voice = prepare_voice(compose_web, remaining=deadline - loop.time())
-    task = loop.create_task(_send_web_progress(event, deadline, _progress_text(proposed), voice))
+    task = loop.create_task(_send_web_progress(
+        event, deadline, _progress_text(proposed), voice,
+        activity=activity, system_message=system_message, allow_stopped=allow_stopped,
+    ))
     task.add_done_callback(lambda _: discard_voice(voice))
     event.set_extra('_ffa_web_progress_task', task)
 
@@ -45,24 +49,25 @@ def _progress_text(text):
     return text if len(text) <= 80 and '://' not in text and not contains_secret(text) else ''
 
 
-async def _send_web_progress(event, deadline, text, voice=None):
+async def _send_web_progress(event, deadline, text, voice=None, *, activity="web",
+                             system_message="联网查询仍在进行，完成后会发送结果。", allow_stopped=False):
     try:
         await asyncio.sleep(max(0, deadline - asyncio.get_running_loop().time()))
         allowed = event.get_extra('_ffa_platform_authorize')
         web = event.get_extra('_ffa_webresearch')
         if (not allowed or not await asyncio.to_thread(allowed)
                 or web is not None and not await asyncio.to_thread(web)
-                or event.is_stopped() or event.get_extra('_ffa_web_progress_closed')
+                or (not allow_stopped and event.is_stopped()) or event.get_extra('_ffa_web_progress_closed')
                 or event.get_extra('_ffa_reply_superseded') or event.get_extra('_ffa_file_progress')
                 or event.get_extra('_ffa_mutating_tool_started')):
             return
         from astrbot.api.event import MessageChain
 
-        persona = voice_now(voice, event.get_extra("_ffa_persona_notes", ""), "web", text)
+        persona = voice_now(voice, event.get_extra("_ffa_persona_notes", ""), activity, text)
         developer = not event.get_extra('_ffa_daily_natural', False)
         event.set_extra('_ffa_web_progress_sending', True)
-        for index, line in enumerate(waiting_messages(developer, "联网查询仍在进行，完成后会发送结果。", persona)):
-            if index and (event.is_stopped() or event.get_extra('_ffa_reply_superseded')
+        for index, line in enumerate(waiting_messages(developer, system_message, persona)):
+            if index and ((not allow_stopped and event.is_stopped()) or event.get_extra('_ffa_reply_superseded')
                           or not await asyncio.to_thread(allowed)
                           or web is not None and not await asyncio.to_thread(web)):
                 break
