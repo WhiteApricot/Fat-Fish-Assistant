@@ -45,6 +45,17 @@ def _request(root, payload):
             raise Unavailable("平台要求重新验证或限制访问，已暂停本次操作。")
         if error in ("ModuleNotFoundError", "ImportError"):
             raise Unavailable("小红书依赖不完整。")
+        if payload["command"] in ("begin", "poll"):
+            stage = result.get("stage")
+            if stage == "verify" and result.get("completion_unknown"):
+                raise Unavailable("手机已确认，但建立会话返回 -1，账号复核未通过。未保存新登录态，请勿反复扫码。")
+            reason = {
+                "activate": "初始化登录失败", "qr": "二维码生成失败", "poll": "无法核实扫码状态",
+                "confirmed": "扫码账号与预期不符或身份不完整", "complete": "手机确认后未能建立会话",
+                "missing_session": "手机已确认，但未取得会话", "verify": "手机确认后账号复核未通过",
+                "mismatch": "复核账号与扫码账号不一致",
+            }.get(stage, "登录请求未完成或已过期")
+            raise Unavailable(reason + "，未保存新登录态。")
         raise Unavailable("小红书接口未返回可核验结果，写操作请先对账。")
     if payload["command"] == "verify" and result["result"] is True:
         pause.unlink(missing_ok=True)

@@ -9,6 +9,23 @@ from fat_fish.external_platform import xhs_auth as auth
 
 
 class AuthorizationTests(unittest.TestCase):
+    def test_worker_diagnostics_exclude_remote_data(self):
+        from fat_fish.external_platform import xhs_worker, xhs_client
+        import json
+
+        def fail(command, request, progress):
+            progress("completion_unknown")
+            progress("verify")
+            raise auth.Unavailable("sensitive remote data")
+
+        with patch.object(xhs_worker, "execute", side_effect=fail):
+            result = xhs_worker.run({"command": "poll"})
+        self.assertNotIn("sensitive", str(result))
+        with patch.object(xhs_client, "interpreter", return_value=Path(__file__)), \
+                patch("subprocess.run", return_value=MagicMock(stdout=json.dumps(result))), \
+                self.assertRaisesRegex(auth.Unavailable, "手机已确认.*-1"):
+            xhs_client._request(self.session.root, {"command": "poll"})
+
     def test_application_identity(self):
         request = MagicMock()
         request.headers = {"User-Agent": "Mac OS X", "Sec-CH-UA-Platform": "macOS", "Accept": "application/json"}

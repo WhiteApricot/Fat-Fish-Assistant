@@ -72,12 +72,14 @@ class Session:
             raise Unavailable("小红书账号与配置不一致，已停止。")
         return state
 
-    def begin(self):
+    def begin(self, *, progress=lambda stage: None):
         from xhs_cli.qr_login import _generate_a1, _generate_webid, _apply_session_cookies
         import qrcode
 
         with open_client({"a1": _generate_a1(), "webId": _generate_webid()}) as client:
+            progress("activate")
             _apply_session_cookies(client, client.login_activate())
+            progress("qr")
             qr = client.create_qr_login()
             challenge = dict(cookies=client.cookies, qr_id=qr["qr_id"], code=qr["code"],
                              expires=time.monotonic() + 180)
@@ -115,7 +117,11 @@ class Session:
             else:
                 _apply_session_cookies(client, completion)
             progress("verify")
-            if not client.cookies.get("web_session") or identity(client) != confirmed:
+            if not client.cookies.get("web_session"):
+                progress("missing_session")
+                raise Unavailable("手机已确认，但未取得登录会话。")
+            if identity(client) != confirmed:
+                progress("mismatch")
                 raise Unavailable("扫码后未通过账号复核，未保存。")
             progress("save")
             state = dict(account=confirmed, cookies=client.cookies)

@@ -9,19 +9,19 @@ import sys
 import tempfile
 
 
-def execute(command, request):
+def execute(command, request, progress):
     from fat_fish.external_platform.xhs_auth import Session, identity, open_client, Unavailable
     from fat_fish.external_platform.xhs_notes import Target, anonymous, resolve, redirect
 
     session = Session(Path.cwd(), request["account"])
     if command == "begin":
-        challenge, image = session.begin()
+        challenge, image = session.begin(progress=progress)
         buf = io.BytesIO()
         image.save(buf, format="PNG")
         return challenge, base64.b64encode(buf.getvalue()).decode()
     if command == "poll":
         challenge = request["challenge"]
-        state = session.poll(challenge, persist=False)
+        state = session.poll(challenge, persist=False, progress=progress)
         return {"state": state, "challenge": challenge}
     if command == "resolve":
         return vars(resolve(request["text"], redirect))
@@ -45,14 +45,23 @@ def execute(command, request):
         return getattr(client, command)(*request["args"], **request["kwargs"])
 
 
+def run(data):
+    stages = []
+    try:
+        return {"result": execute(data["command"], data, stages.append)}
+    except Exception as exc:
+        failure = {"error": type(exc).__name__}
+        if stages:
+            failure["stage"] = stages[-1]
+            failure["completion_unknown"] = "completion_unknown" in stages
+        return failure
+
+
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     logging.disable(logging.CRITICAL)
-    try:
-        data = json.load(sys.stdin.buffer)
-        with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
-            os.environ["XHS_CONFIG_DIR"] = tmp
-            output = {"result": execute(data["command"], data)}
-    except Exception as exc:
-        output = {"error": type(exc).__name__}
+    data = json.load(sys.stdin.buffer)
+    with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+        os.environ["XHS_CONFIG_DIR"] = tmp
+        output = run(data)
     sys.stdout.buffer.write(json.dumps(output, ensure_ascii=False).encode())
