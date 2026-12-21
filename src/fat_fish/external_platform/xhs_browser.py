@@ -194,6 +194,12 @@ class BrowserReader:
         self.authorize = authorize
         self.root = root
         self.account = native_id(account)
+        self._targets = {}
+
+    def remember(self, target):
+        if target.token:
+            self._targets[target.note] = target
+        return target
 
     async def read(self, text):
         target = await self.target(text)
@@ -206,7 +212,10 @@ class BrowserReader:
     async def target(self, text):
         if not await self.authorize():
             raise PermissionError
-        return await asyncio.to_thread(resolve, text.strip(), redirect)
+        resolved = await asyncio.to_thread(resolve, text.strip(), redirect)
+        if resolved.token:
+            return self.remember(resolved)
+        return self._targets.get(resolved.note, resolved)
 
     async def comments(self, text, *, public_evidence=False):
         target = await self.target(text)
