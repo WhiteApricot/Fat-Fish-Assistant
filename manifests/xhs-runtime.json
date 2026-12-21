@@ -1,0 +1,35 @@
+{
+  "repository": "https://github.com/kyalpha313/xhs-cli-headless",
+  "commit": "ffb70f4a9a5a137ef70b7cf14b770b75bb3d8589",
+  "license": "Apache-2.0",
+  "files": {
+    "xhs_cli/__init__.py": "da2688bd418bf35111b30092aeeeb21b7da3ec72d82b577f464a33acbe631f17",
+    "xhs_cli/client.py": "4cfe8b0c1a760e5ffbe0ebbf1bc5b12358397aec16851ee9a7d4635145f94dec",
+    "xhs_cli/client_mixins.py": "685562c8bc8a806401254ce3f120a95351f7514145f36a6ffbcb3d5a56ae08fd",
+    "xhs_cli/constants.py": "8a7a83632397b6cb2fc88deab980a8f7ae9c54fcdb7111e6f92f6e2b77a0d7d3",
+    "xhs_cli/cookies.py": "e6c4005e4553c1c2c72e09ea98fca1a03fa0eaad3b35a5cf3be6c0e16519e05f",
+    "xhs_cli/creator_signing.py": "39a5843ec00cf2063e8e329a19ee8a92d95f37d771dbeda186626f234cc072de",
+    "xhs_cli/exceptions.py": "5707a482aa55c321ac2884562e5d54bc2e8d2b1033b34f7f0a090a89988edf4d",
+    "xhs_cli/html_parser.py": "85cb159f7f1f2a3c14d70ae94e2ac30226d040f3d3dad957e82d11bafc61db87",
+    "xhs_cli/signing.py": "ed8a695dcf3b6e24ffd0fa29ab6d1f941291dedbe9c50de9986017e5d2fcc9a7",
+    "xhs_cli/qr_login.py": "7e610459b3278499fefeade463ceabc69b1af44f2be580fbb4afd560380be09d",
+    "LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+    "NOTICE": "4b66adb9fa5fa4151c12eb72fa097e5ce147879d04ad1ae9ee72c53698f27772"
+  },
+  "wheels": {
+    "anyio-4.16.0-py3-none-any.whl": "c66ae634e0b8228396b801741beb3294326d4b6102f7bba4041c0dfb58c29026",
+    "certifi-2026.11.20-py3-none-any.whl": "7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f",
+    "colorama-0.4.6-py2.py3-none-any.whl": "4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6",
+    "h11-0.16.0-py3-none-any.whl": "63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86",
+    "httpcore-1.0.9-py3-none-any.whl": "2d400746a40668fc9dec9810239072b40b4484b640a8c38fd654a024c7a1bf55",
+    "httpx-0.28.1-py3-none-any.whl": "d909fcccc110f8c7faf814ca82a9a4d816bc5a6dbfea25d6591d6985b8ba59ad",
+    "idna-3.22-py3-none-any.whl": "31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4",
+    "pillow-11.3.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl": "67172f2944ebba3d4a7b54f2e95c786a3a50c21b88456329314caaa28cda70f6",
+    "pillow-11.3.0-cp312-cp312-win_amd64.whl": "a6444696fce635783440b7f7a9fc24b3ad10a9ea3f0ab66c5905be1c19ccf17d",
+    "pycryptodome-3.23.0-cp37-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl": "c8987bd3307a39bc03df5c8e0e3d8be0c4c3518b7f044b0f4c15d1aa78f52575",
+    "pycryptodome-3.23.0-cp37-abi3-win_amd64.whl": "c75b52aacc6c0c260f204cbdd834f76edc9fb0d8e0da9fbf8352ef58202564e2",
+    "qrcode-8.2-py3-none-any.whl": "16e64e0716c14960108e85d853062c9e8bba5ca8252c0b4d0231b9df4060ff4f",
+    "typing_extensions-4.16.0-py3-none-any.whl": "481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8",
+    "xhshow-0.1.9-py3-none-any.whl": "c4b0d38f4746b8a3f9c08fcfe4628f81c887b27c76b7ba73fa61ff990d1839dc"
+  }
+}

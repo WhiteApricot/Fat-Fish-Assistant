@@ -6,6 +6,7 @@
 
 |依赖|固定版本与来源|许可与处理|
 |---|---|---|
+|小红书可选客户端|[xhs-cli-headless 固定版本](https://github.com/kyalpha313/xhs-cli-headless/tree/ffb70f4a9a5a137ef70b7cf14b770b75bb3d8589) · [源码和 wheel 锁](manifests/xhs-runtime.json)|Apache-2.0。按需获取十个 Python 模块、LICENSE 和 NOTICE，第三方 wheel 保留各自元数据。未捆绑上游源码|
 |AstrBot|f61a7f42696da6df25dc7a249ec9b8d54ed9da18，[原文](https://github.com/AstrBotDevs/AstrBot/tree/f61a7f42696da6df25dc7a249ec9b8d54ed9da18)|AGPL-3.0；保留必要补丁及修改说明|
 |AstrBot WebUI|官方 v4.29.3 发布包，dashboard.json 固定 SHA|AGPL 及内含前端依赖声明；不捆绑，安装时校验并保留原资源|
 |LivingMemory|AstrBot 上游插件 2.16.2，[固定版本](https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory/tree/2.16.2) · [源码锁](manifests/sources.json)|AGPL-3.0，源码按锁获取并保留许可证及受管补丁记录|
