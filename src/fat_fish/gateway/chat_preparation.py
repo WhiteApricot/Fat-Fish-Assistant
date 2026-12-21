@@ -33,8 +33,9 @@ async def prepare_chat(self, event, message, runtime, slot, admission, pending, 
     """Return the resolved command and prepared source, or consume the event."""
     words = message.text.strip().split()
     if private and admission.role == Role.OWNER and words and not words[0].startswith("/"):
-        from fat_fish.gateway.xhs_read import shared_note
-        if self.xhs.browser and self.xhs.enabled() and (link := shared_note(message.text)):
+        from fat_fish.external_platform.xhs_notes import shared_note
+        link = event.get_extra("_ffa_qq_xhs_card_link") or shared_note(message.text)
+        if isinstance(link, str) and self.xhs.browser and self.xhs.enabled():
             from fat_fish.gateway.xhs_commands import xhs_command
             reply = await xhs_command(self, runtime, message, admission, ("/xhs", "shared", link), event)
             event.stop_event()

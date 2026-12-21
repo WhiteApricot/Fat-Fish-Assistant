@@ -8,7 +8,7 @@ from fat_fish.core.identity import Role
 from fat_fish.external_platform.xhs_auth import Unavailable
 from fat_fish.external_platform.xhs_browser import BrowserRuntime
 from fat_fish.gateway.chat_preparation import prepare_chat
-from fat_fish.gateway.xhs_read import shared_note
+from fat_fish.external_platform.xhs_notes import shared_note
 
 
 class SharedNoteTests(unittest.TestCase):
@@ -24,6 +24,7 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
     async def test_owner_share_routes_to_read_only_receipt(self):
         link = "https://xhslink.com/o/Ab3"
         event = Mock()
+        event.get_extra.return_value = None
         gateway = SimpleNamespace(xhs=SimpleNamespace(browser=object(), enabled=lambda: True),
                                   _send_command_receipt=AsyncMock())
         message = SimpleNamespace(text="看看正文和评论 " + link)

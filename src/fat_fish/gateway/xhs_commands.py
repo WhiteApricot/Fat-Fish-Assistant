@@ -167,7 +167,7 @@ class XhsRuntime:
                 client = BrowserPublisher(self.browser, authorize, self.root, session.expected)
                 return await handle_publication(self.gateway, message, principal, args, client, client.account,
                                                 client.root, runtime=runtime, event=event)
-            from .xhs_read import comment_lines, describe_note, handle_read
+            from .xhs_read import comment_lines, describe_note, handle_read, related_share
             client = BrowserReader(self.browser, authorize, self.root, session.expected)
             if trusted:
                 from fat_fish.external_platform.xhs_interaction_transport import _evidence
@@ -185,15 +185,18 @@ class XhsRuntime:
             if action == "shared":
                 source = args.partition(" ")[2]
                 try:
-                    ident, loaded = await client.comments(source)
+                    ident, loaded = await client.comments(source, public_evidence=True)
                     note = describe_note(loaded["note_card"])
                     excerpt = "\n".join(label for _, label in list(comment_lines(loaded, ident))[:5])
                 except (Unavailable, ValueError, LookupError, TypeError):
                     note = await handle_read(self.gateway, client, message, principal, "read " + source, owner)
                     excerpt = "未取得评论证据"
+                    loaded = None
+                related = (await related_share(self.gateway, client, loaded["note_card"])
+                           if loaded and loaded["note_card"]["public_verified"] else "")
                 if not await authorize():
                     raise PermissionError
-                return note + "\n已加载的评论节选\n" + (excerpt or "暂无可核实评论")
+                return note + "\n已加载的评论节选\n" + (excerpt or "暂无可核实评论") + related
             if action == "comments":
                 note, loaded = await client.comments(args.partition(" ")[2])
                 lines = [f"{ident} {label}" for ident, label in comment_lines(loaded, note)]

@@ -141,8 +141,8 @@ class BrowserRuntime:
                     if loaded is None:
                         raise Unavailable("该笔记的评论未加载，未取得可核实证据。")
                     card = dict(loaded, note_card=card)
-                elif public_evidence:
-                    await self._public_evidence(card, target, authorize)
+                if public_evidence:
+                    await self._public_evidence(card["note_card"] if comments else card, target, authorize)
                 if not await authorize():
                     raise PermissionError
                 return card
@@ -208,9 +208,10 @@ class BrowserReader:
             raise PermissionError
         return await asyncio.to_thread(resolve, text.strip(), redirect)
 
-    async def comments(self, text):
+    async def comments(self, text, *, public_evidence=False):
         target = await self.target(text)
-        return target.note, await self.runtime.run(self.authorize, expected=self.account, target=target, comments=True)
+        return target.note, await self.runtime.run(self.authorize, expected=self.account, target=target,
+                                                   comments=True, public_evidence=public_evidence)
 
 
 def configured_browser(root):

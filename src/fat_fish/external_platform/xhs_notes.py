@@ -7,6 +7,22 @@ from .xhs_auth import Unavailable
 from .xhs_interaction_evidence import native_id
 
 
+def shared_note(text):
+    urls = re.findall(r'https://[^\s<>，。；【】]+', text)
+    if len(urls) != 1:
+        return None
+    candidate = urls[0].rstrip(").，。")
+    try:
+        parsed = checked_url(candidate)
+    except ValueError:
+        return None
+    if parsed.netloc in ("xhslink.com", "www.xhslink.com"):
+        return candidate if re.fullmatch(r"/(?:[\w-]+/)?[\w-]+/?", parsed.path, re.ASCII) else None
+    if re.fullmatch("/(?:explore|discovery/item|search_result)/[0-9a-f]{24}/?", parsed.path):
+        return candidate
+    return None
+
+
 @dataclass(frozen=True)
 class Target:
     note: str

@@ -98,8 +98,9 @@ def convert(event):
     text = event.message_str
     if is_onebot:
         from fat_fish.integrations.qq_bili_card import normalize_cards
+        from fat_fish.integrations.qq_xhs_card import normalize_xhs_card
 
-        text = normalize_cards(event)
+        text = normalize_xhs_card(event) or normalize_cards(event)
     if provider.platform == "lark" and mentions:
         parts = event.get_messages()
         if all(type(part).__name__ in {"Plain", "At"} for part in parts):
