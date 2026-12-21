@@ -46,34 +46,17 @@ async def prepare_chat(self, event, message, runtime, slot, admission, pending, 
 
     if private and admission.role == Role.OWNER and words and not words[0].startswith("/"):
         from fat_fish.external_platform.xhs_notes import shared_note
-        link = event.get_extra("_ffa_qq_xhs_card_link") or shared_note(message.text)
+        card_link = event.get_extra("_ffa_qq_xhs_card_link")
+        if not card_link and turn:
+            card_links = tuple(dict.fromkeys(
+                item_link for item in turn.items
+                if (item_link := item.native.get_extra("_ffa_qq_xhs_card_link"))
+            ))
+            if len(card_links) == 1:
+                card_link = card_links[0]
+        link = card_link or shared_note(message.text)
         if isinstance(link, str) and self.xhs.browser and self.xhs.enabled():
-            from fat_fish.commands.usage_mode import read_mode
-            from fat_fish.gateway.xhs_commands import xhs_command
-            from fat_fish.integrations.web_chat import finish_web_progress, start_web_progress
-            if hasattr(self, "chat_settings"):
-                await asyncio.to_thread(self.chat_settings.prepare, event, message, admission)
-            if hasattr(self, "path"):
-                daily_natural = await asyncio.to_thread(read_mode, self.path.parent) == "daily"
-                event.set_extra("_ffa_daily_natural", daily_natural)
-            if hasattr(self, "context"):
-                event.set_extra("_ffa_wait_context", self.context)
-            start_web_progress(
-                event,
-                activity="xhs",
-                system_message="正在读取小红书笔记，完成后会发送结果。",
-            )
-            try:
-                evidence = await xhs_command(self, runtime, message, admission, ("/xhs", "shared", link), event)
-            except Exception:
-                await finish_web_progress(event)
-                raise
-            if not await asyncio.to_thread(allowed):
-                await finish_web_progress(event)
-                event.stop_event()
-                return None
-            event.set_extra("_ffa_xhs_chat_evidence", evidence)
-            event.set_extra("_ffa_search_blocked", True)
+            event.set_extra("_ffa_xhs_card_prefetch", (runtime, message, admission, link))
             return PreparedChat(words, media, author_allowed, None, False)
 
     request = explicit_publication_revision(message.text)
