@@ -72,6 +72,10 @@ class InteractionLedger:
             db.execute("INSERT OR REPLACE INTO xhs_policy VALUES(?,?)",
                        (self.bot, json.dumps(asdict(updated), default=sorted)))
             db.execute("DELETE FROM xhs_preview WHERE bot=?", (self.bot,))
+            if (current.mode == "off" or updated.mode == "off"
+                    or ("reply" in current.automatic) != ("reply" in updated.automatic)):
+                db.execute("DELETE FROM xhs_stream WHERE bot=?", (self.bot,))
+                db.execute("UPDATE xhs_event SET pending=0 WHERE bot=?", (self.bot,))
             db.execute("""UPDATE xhs_action SET delivery='cancelled'
                           WHERE bot=? AND action='outsource' AND delivery IS NULL""", (self.bot,))
             return updated

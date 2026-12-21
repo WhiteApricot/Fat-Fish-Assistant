@@ -83,6 +83,8 @@ class Policy:
     outsource_daily: int = 3
     outsource_authors: frozenset[str] = frozenset()
     official: str | None = None
+    grant_owner: str = ""
+    grant_room: str = ""
 
     def __post_init__(self):
         for value in (self.revision, self.stranger_limit, self.known_limit, self.daily_comments,

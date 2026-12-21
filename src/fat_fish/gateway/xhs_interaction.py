@@ -22,16 +22,32 @@ class InteractionClient(Protocol):
 
 
 async def run_automatic(gateway, client, authorize):
+    from fat_fish.communication.model import Account, Conversation, MessageEvent, ProviderId
     from fat_fish.external_platform.bili_public_text import ChatCoreBiliPublicText
     from fat_fish.tasks.xhs_interactions import process_notifications
+
+    store = client.interaction_ledger()
+    policy = store.policy()
+    if not policy.grant_owner or not policy.grant_room or policy.mode == "off":
+        return []
+    platform, instance, bot, kind, peer, thread = json.loads(policy.grant_room)
+    provider = ProviderId(platform, instance)
+    room = Conversation(provider, bot, ChatKind(kind), peer, thread)
+    msg = MessageEvent(room, Account(provider, peer), "xhs-authorization", time.time(), "")
+
+    async def allowed():
+        if not await authorize() or store.policy() != policy or room.kind is not ChatKind.PRIVATE:
+            return False
+        current = gateway.communication().authorize(msg)
+        return bool(current and current.role == Role.OWNER and current.principal_id == policy.grant_owner)
 
     origin = "xhs:public:" + client.account
     model = ChatCoreBiliPublicText(gateway.context, origin, "xhs")
 
     async def propose(candidate):
-        return await model.suggest_reply(origin, candidate, authorize)
+        return await model.suggest_reply(origin, candidate, allowed)
 
-    return await process_notifications(client, propose, authorize, memory=gateway.memory_bridge)
+    return await process_notifications(client, propose, allowed, memory=gateway.memory_bridge)
 
 
 UNAVAILABLE = "当前账号尚未验证对应小红书接口，未提交。"
@@ -77,6 +93,7 @@ def _describe(p):
 def _preview(store, scope, group, payload, text):
     token = secrets.token_hex(5)
     with store.transaction() as db:
+        db.execute("DELETE FROM xhs_preview WHERE expires<=?", (int(time.time()),))
         db.execute("INSERT OR REPLACE INTO xhs_preview VALUES(?,?,?,?,?,?)",
                    (store.bot, scope, group, token, json.dumps(payload), int(time.time()) + 90))
     return (text + f"\n90 秒内用 /xhs {group} confirm {token} 确认，"
@@ -163,7 +180,10 @@ async def handle_interaction(gateway, message, principal, args, client, account,
             if not payload or payload["revision"] != p.revision:
                 return "预览无效或已过期，请重新预览。"
             if "setting" in payload:
-                return _describe(store.change(_setting(p, group, payload["setting"])))
+                proposed = _setting(p, group, payload["setting"])
+                if group == "interact":
+                    proposed = replace(proposed, grant_owner=principal, grant_room=message.conversation.storage_key)
+                return _describe(store.change(proposed))
             if not ready:
                 return UNAVAILABLE
             data = payload["intent"]

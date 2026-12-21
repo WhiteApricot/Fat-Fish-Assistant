@@ -1,13 +1,16 @@
 """End-to-end notification flow with an in-process SDK stub."""
 
 from pathlib import Path
+from dataclasses import replace
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import time
 import unittest
 from unittest.mock import AsyncMock
 
 from fat_fish.external_platform.xhs_interaction import Policy
 from fat_fish.external_platform.xhs_interaction_transport import InteractionTransport
+from fat_fish.gateway.xhs_interaction import run_automatic
 from fat_fish.tasks.xhs_interactions import process_notifications
 
 NOTE, USER, BOT, CID, REPLY = [str(i) * 24 for i in range(1, 6)]
@@ -88,3 +91,19 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
         self.authorize.side_effect = [True, True, True, False]
         self.assertEqual(await self.process(), [])
         self.assertFalse(self.client.submits)
+
+    async def test_revoked_owner_never_polls(self):
+        self.db.change(replace(self.db.policy(), grant_owner="owner",
+                               grant_room='["qq","a","bot","private","owner","thread"]'))
+        runtime = SimpleNamespace(authorize=lambda message: None)
+        gateway = SimpleNamespace(communication=lambda: runtime, context=None, memory_bridge=None)
+        self.client.poll_interactions = AsyncMock()
+        self.assertEqual(await run_automatic(gateway, self.client, self.authorize), [])
+        self.client.poll_interactions.assert_not_awaited()
+
+    async def test_reenable_does_not_process_stale_backlog(self):
+        self.assertTrue(await self.client.poll_interactions())
+        self.db.change(replace(self.db.policy(), mode="off"))
+        self.db.change(replace(self.db.policy(), mode="restricted"))
+        self.assertEqual(await self.process(), [])
+        self.propose.assert_not_awaited()
