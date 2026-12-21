@@ -2,7 +2,7 @@
 
 N07.0 仅验证原生笔记详情中的字段关系。这里没有网络调用、账号配置、外部写入或自动回复入口。发行源码归档排除本目录和配套测试。
 
-在仓库根目录用 Python 3.12 执行 `python -B -m unittest discover -s tests -p test_xhs_evidence.py -v`。测试只使用合成对象，Windows 和 Linux 使用同一命令。
+在仓库根目录设置 `PYTHONPATH=src` 后用 Python 3.12 执行 `python -B -m unittest discover -s tests -p test_xhs_evidence.py -v`。测试只使用合成对象，Windows 和 Linux 使用同一命令。
 
 ## 输入和结果
 
