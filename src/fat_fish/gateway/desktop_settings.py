@@ -99,6 +99,9 @@ def desktop_bili_values(self, principal, store):
                 "blocked": [account.subject for account in runtime.identities.accounts_with_role(address, Role.BLOCKED)][:100],
             })
     values["reply-policy"] = interaction.replies()
+    if getattr(self, "xhs", None) is not None:
+        from .desktop_xhs import snapshot
+        values["xhs"] = snapshot(self.xhs, principal)
     from . import desktop_chat, desktop_work
     values["chat"] = desktop_chat.values(settings, principal, Role.OWNER)
     values["chat"]["platforms"] = platforms
@@ -287,11 +290,15 @@ async def desktop_bili_settings(self, mailbox):
                         outcome.code = "not_authorized"
                 elif request and source is not None:
                     message, admission = source
-                    receipt = await self._bili_command(runtime, message, admission, ("/bili", *request.command),
-                                                       outcome)
-                    if request.action == "status" and outcome.code == "rejected":
-                        outcome.code = "read"
-                    accepted = outcome.applied or outcome.code == "read"
+                    if request.section == "xhs":
+                        from .desktop_xhs import apply
+                        receipt = await apply(self, runtime, message, admission, principal, request, outcome)
+                    else:
+                        receipt = await self._bili_command(runtime, message, admission, ("/bili", *request.command),
+                                                           outcome)
+                        if request.action == "status" and outcome.code == "rejected":
+                            outcome.code = "read"
+                    accepted = outcome.applied or outcome.code in ("read", "review")
                 elif request:
                     receipt = "没有可用的主人私聊。连接聊天平台后可设置需要发送回执的日程。"
                     outcome.code = "owner_conversation_unavailable"

@@ -11,6 +11,7 @@ from fat_fish.external_platform.share import ShareDispatch
 from fat_fish.external_platform.xhs_auth import Unavailable
 from fat_fish.memory.experience import sensitive_information
 from fat_fish.gateway.xhs_read import deep
+from fat_fish.gateway.management_event import settings_reply
 from fat_fish.tasks.xhs_explore import DAY, ExploreStore, Schedule, matches, version
 
 
@@ -213,7 +214,7 @@ async def handle_explore(gateway, message, principal, args, client, account, roo
         if not await authorize():
             return "授权已发生变化。"
         db.save(updated, now)
-        return _status(updated, now)
+        return settings_reply(event, _status(updated, now), applied=True)
     except (OSError, ValueError, LookupError, sqlite3.Error, Unavailable):
         return "请核对参数、公开来源、目标渠道及当前授权。"
 

@@ -1,4 +1,5 @@
 {
+  "xhs": {"status": [0, 0], "enable": [0, 0], "disable": [0, 0], "interaction": [1, 1], "quota": [2, 2], "auto": [2, 2], "confirm": [1, 1], "cancel": [1, 1], "explore": [1, 1], "budget": [1, 1], "schedule": [1, 1]},
   "interaction": {"status": [0, 0], "on": [0, 0], "off": [0, 0], "restricted": [0, 0], "full": [0, 0]},
   "mine": {"status": [0, 0], "on": [0, 0], "off": [0, 0], "add": [1, 1], "remove": [1, 1]},
   "bot": {"status": [0, 0], "on": [0, 0], "off": [0, 0], "add": [1, 1], "remove": [1, 1], "learn-on": [0, 0], "learn-off": [0, 0]},

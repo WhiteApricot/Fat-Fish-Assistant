@@ -8,6 +8,7 @@ from typing import Protocol
 
 from fat_fish.communication.model import ChatKind
 from fat_fish.core.identity import Role
+from fat_fish.gateway.management_event import settings_reply
 from fat_fish.external_platform.xhs_auth import Unavailable
 from fat_fish.external_platform.xhs_interaction import Evidence, Inquiry, Intent, InteractionLedger
 from fat_fish.external_platform.xhs_interaction_policy import fingerprint
@@ -173,7 +174,7 @@ async def handle_interaction(gateway, message, principal, args, client, account,
             payload = _consume(store, scope, group, words[1])
             if words[0] == "cancel":
                 if payload:
-                    return "已取消预览。"
+                    return settings_reply(event, "已取消预览。", applied=True)
                 if group == "outsource" and store.cancel(words[1], scope):
                     return "已停止等待，原评论仍可能公开可见。"
                 return "没有可取消的任务。"
@@ -183,7 +184,7 @@ async def handle_interaction(gateway, message, principal, args, client, account,
                 proposed = _setting(p, group, payload["setting"])
                 if group == "interact":
                     proposed = replace(proposed, grant_owner=principal, grant_room=message.conversation.storage_key)
-                return _describe(store.change(proposed))
+                return settings_reply(event, _describe(store.change(proposed)), applied=True)
             if not ready:
                 return UNAVAILABLE
             data = payload["intent"]
@@ -204,9 +205,10 @@ async def handle_interaction(gateway, message, principal, args, client, account,
         updated = _setting(p, group, words)
         if updated:
             if words == ["off"] or group == "block" and words[0] == "add":
-                return _describe(store.change(updated))
-            return _preview(store, scope, group, {"setting": words, "revision": p.revision},
-                            "变更后可能在公开笔记互动，其他人可见。\n" + _describe(updated))
+                return settings_reply(event, _describe(store.change(updated)), applied=True)
+            preview = _preview(store, scope, group, {"setting": words, "revision": p.revision},
+                               "变更后可能在公开笔记互动，其他人可见。\n" + _describe(updated))
+            return settings_reply(event, preview, code="review")
         if len(words) == 2 and words[0] in ("result", "reconcile"):
             op = store.operation(words[1], scope)
             if not op or (group != op["action"] and not (group == "comment" and op["action"] == "reply")):

@@ -16,6 +16,9 @@ from fat_fish.external_platform.authorization_expiry import PERMANENT_EXPIRY
 _MAX_BYTES = 4 * 1024 * 1024
 _REQUEST = re.compile(r"[a-f0-9]{32}")
 _SECTIONS = {
+    "xhs": {"status": (0, 0), "enable": (0, 0), "disable": (0, 0), "interaction": (1, 1),
+            "quota": (2, 2), "auto": (2, 2), "confirm": (1, 1), "cancel": (1, 1),
+            "explore": (1, 1), "budget": (1, 1), "schedule": (1, 1)},
     "interaction": {"status": (0, 0), "on": (0, 0), "off": (0, 0), "restricted": (0, 0), "full": (0, 0)},
     "mine": {"status": (0, 0), "on": (0, 0), "off": (0, 0), "add": (1, 1), "remove": (1, 1)},
     "bot": {"status": (0, 0), "on": (0, 0), "off": (0, 0), "add": (1, 1), "remove": (1, 1),
@@ -117,7 +120,9 @@ class SettingsRequest:
         if section == "task":
             from fat_fish.work.protocol import uuid_text
             uuid_text(values[0])
-        if section == "chat":
+        if section == "xhs":
+            command = _xhs_command(action, values)
+        elif section == "chat":
             if action == "work-feature":
                 from fat_fish.work.protocol import SETTING_KEYS, SETTINGS_REVISION
                 target, state, revision = values
@@ -155,6 +160,27 @@ class SettingsRequest:
                 base = (section,)
             command = base if action == "status" and section not in {"recommend", "memory"} else (*base, action, *values)
         return cls(ident, section, command, action)
+
+
+def _xhs_command(action, values):
+    """Allow only typed settings. Confirmation can never reach a publication or comment."""
+    match action, values:
+        case ("status" | "enable" | "disable"), []:
+            return (action,)
+        case "interaction", [mode] if mode in ("off", "restricted", "full"):
+            return "interact", mode
+        case "auto", ["reply", state] if state in ("on", "off"):
+            return "interact", "auto", "reply", state
+        case ("confirm" | "cancel"), [token] if re.fullmatch("[0-9a-f]{10}", token):
+            return "interact", action, token
+        case "quota", [stranger, known] if all(re.fullmatch("[0-9]{1,5}", v) for v in values):
+            return "interact", "quota", stranger, known
+        case "explore", [state] if state in ("on", "off"):
+            return "explore", state
+        case ("budget" | "schedule"), [n] if re.fullmatch("[0-9]{1,2}", n):
+            if int(n) <= (20 if action == "budget" else 23):
+                return "explore", action, n
+    raise ValueError("Unsupported XHS setting")
 
 
 class BiliSettingsMailbox:

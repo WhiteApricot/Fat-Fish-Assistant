@@ -1,5 +1,20 @@
 # 小红书互动与赛博外包
 
+## 管理端与 DSH
+
+主人的管理接口和 DSH 设置邮箱使用 [动作表](../../panel/actions.json) 中的 `xhs` 分组。必须能定位已认证的主人私聊。普通成员入口拒绝这一分组。以下为后端接口，前端控件需单独验收。
+
+| action | values | 对应指令 |
+|---|---|---|
+| status、enable、disable | 空列表 | `/xhs status`、`/xhs enable`、`/xhs disable` |
+| interaction | off、restricted 或 full 其中一个 | `/xhs interact <模式>` |
+| quota | 两个十进制非负整数字符串 | `/xhs interact quota <陌生人> <已核实用户>` |
+| auto | reply 和 on 或 off | `/xhs interact auto reply on` 或 `off` |
+| confirm、cancel | 10 位小写十六进制预览号 | 仅 `/xhs interact confirm` 或 `cancel`，不能审批发布和评论 |
+| explore、schedule、budget | 分别为开关、小时、额度 | `/xhs explore on` 或 `off`、`schedule 12`、`budget 3` |
+
+通过原管理接口提交 `{"section":"xhs","action":"quota","values":["3","100"]}` 时，`review` 表示已生成预览，尚未应用。仅可在原作用域确认一次。配置应用后读取 `settings.xhs` 的 `revision` 和 `explore_revision`。该快照不含会话凭据、兴趣词、用户标识和草稿。登录、外发、上传及执行任意命令均不在管理动作中。
+
 ## 运行边界
 
 当前实现默认关闭。仅主人在已认证私聊中配置互动。操作需平台已启用、核实当前小红书账号和公开笔记。接口返回不全时可能无法执行。没有 IM、没有浏览器也可以使用内容模块。
