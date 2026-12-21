@@ -79,6 +79,27 @@ class Notes(unittest.IsolatedAsyncioTestCase):
         self.client.create.assert_awaited_once_with(self.scope.account, self.note, ("a", "b"))
         self.assertEqual(self.service.status(self.scope, "op").state, "rejected")
 
+    async def test_creator_failure_before_publication_release_records_not_submitted(self):
+        self.client.create_checked = AsyncMock(side_effect=Unavailable("No native publish button"))
+        self.service.delivered(self.preview)
+        with self.assertRaises(Unavailable):
+            await self.service.confirm(self.preview, "confirm")
+        self.assertEqual(self.service.status(self.scope, "op").state, "not_submitted")
+        self.client.create.assert_not_awaited()
+
+    async def test_creator_missing_receipt_after_release_never_replays(self):
+        async def submitted(account, note, media, recheck, release):
+            recheck()
+            release()
+            raise TimeoutError
+
+        self.client.create_checked = AsyncMock(side_effect=submitted)
+        self.service.delivered(self.preview)
+        with self.assertRaises(TimeoutError):
+            await self.service.confirm(self.preview, "confirm")
+        self.assertEqual((await self.service.confirm(self.preview, "replay")).state, "unknown")
+        self.client.create_checked.assert_awaited_once()
+
     async def test_version_word_and_session(self):
         self.assertEqual((await self.service.confirm(self.preview, "no")).state, "draft")
         self.service.delivered(self.preview)

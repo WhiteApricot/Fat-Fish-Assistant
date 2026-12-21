@@ -32,6 +32,15 @@ async def prepare_chat(self, event, message, runtime, slot, admission, pending, 
                        *, private) -> PreparedChat | None:
     """Return the resolved command and prepared source, or consume the event."""
     words = message.text.strip().split()
+    if private and admission.role == Role.OWNER and words and not words[0].startswith("/"):
+        from fat_fish.gateway.xhs_read import shared_note
+        if self.xhs.browser and self.xhs.enabled() and (link := shared_note(message.text)):
+            from fat_fish.gateway.xhs_commands import xhs_command
+            reply = await xhs_command(self, runtime, message, admission, ("/xhs", "shared", link), event)
+            event.stop_event()
+            if await asyncio.to_thread(allowed):
+                await self._send_command_receipt(event, None, reply)
+            return None
     media = getattr(slot.provider, "prepare_media", None)
 
     request = explicit_publication_revision(message.text)

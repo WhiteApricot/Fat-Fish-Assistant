@@ -144,24 +144,56 @@ class XhsRuntime:
                 return "已启用小红书。"
             if action in ("status", "runtime", "capabilities"):
                 state = "已启用" if self.enabled() else "已停用"
-                return f"小红书{state}，使用 Chromium 官方页面。支持账号核验、正文和已加载评论读取。发布与互动尚未开放。"
+                return f"小红书{state}，使用 Chromium 官方页面。支持账号核验、正文、已加载评论和公开材料深读。私有图文发布处于验证阶段。"
             if action == "login":
                 await self.browser.stop()
                 return "请在部署机使用本实例的 chromium-profile 打开小红书官方页面并扫码，关闭窗口后使用 /xhs account verify。"
             if action == "logout":
                 await self.browser.stop()
                 return "请在部署机使用本实例的浏览器配置从小红书官方页面退出登录。"
+            trusted = action == "comment" and len(words) > 3 and words[2] == "candidates"
             if not await authorize():
                 return "小红书已停用。"
-            if action not in ("verify", "read", "comments"):
+            if not trusted and action not in ("verify", "read", "comments", "deep", "image", "shared", "publish", "confirm", "cancel"):
                 return "这项操作尚未通过 Chromium 官方页面验收。"
             if not session.expected:
                 return "请先在实例中设置 FFA_XHS_BOT_ID。"
             if action == "verify":
                 await self.browser.run(authorize, expected=session.expected)
                 return "小红书 BOT 身份已核验。"
-            from .xhs_read import comment_lines, handle_read
+            if action in ("publish", "confirm", "cancel"):
+                from fat_fish.external_platform.xhs_browser_publication import BrowserPublisher
+                from .xhs_publication import handle_publication
+                client = BrowserPublisher(self.browser, authorize, self.root, session.expected)
+                return await handle_publication(self.gateway, message, principal, args, client, client.account,
+                                                client.root, runtime=runtime, event=event)
+            from .xhs_read import comment_lines, describe_note, handle_read
             client = BrowserReader(self.browser, authorize, self.root, session.expected)
+            if trusted:
+                from fat_fish.external_platform.xhs_interaction_transport import _evidence
+                _, loaded = await client.comments(" ".join(words[3:]))
+                evidence, _ = _evidence(client.account, loaded["note_card"], loaded["comments"])
+                labels = {"own_note": "自有笔记评论", "direct": "直接回复", "mention": "原生提及"}
+                candidates = []
+                for cid in evidence.detail.comments:
+                    relation = evidence.detail.relation(cid, client.account, verified_mentions=evidence.mentions)
+                    if relation:
+                        candidates.append(f"{labels[relation]} {cid}")
+                if not await authorize():
+                    raise PermissionError
+                return "\n".join(candidates[:20]) or "已加载评论中没有可核实的可信互动候选。"
+            if action == "shared":
+                source = args.partition(" ")[2]
+                try:
+                    ident, loaded = await client.comments(source)
+                    note = describe_note(loaded["note_card"])
+                    excerpt = "\n".join(label for _, label in list(comment_lines(loaded, ident))[:5])
+                except (Unavailable, ValueError, LookupError, TypeError):
+                    note = await handle_read(self.gateway, client, message, principal, "read " + source, owner)
+                    excerpt = "未取得评论证据"
+                if not await authorize():
+                    raise PermissionError
+                return note + "\n已加载的评论节选\n" + (excerpt or "暂无可核实评论")
             if action == "comments":
                 note, loaded = await client.comments(args.partition(" ")[2])
                 lines = [f"{ident} {label}" for ident, label in comment_lines(loaded, note)]

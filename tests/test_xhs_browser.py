@@ -1,13 +1,40 @@
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
+from fat_fish.core.identity import Role
 from fat_fish.external_platform.xhs_auth import Unavailable
 from fat_fish.external_platform.xhs_browser import BrowserRuntime
+from fat_fish.gateway.chat_preparation import prepare_chat
+from fat_fish.gateway.xhs_read import shared_note
+
+
+class SharedNoteTests(unittest.TestCase):
+    def test_shared_note_accepts_one_official_target(self):
+        url = "https://xhslink.com/o/Ab3"
+        self.assertEqual(shared_note(f"看一下 {url} 【小红书】"), url)
+        self.assertIsNone(shared_note(url + " https://xhslink.com/o/Cd4"))
+        self.assertIsNone(shared_note("https://xhslink.com.evil.test/o/Ab3"))
+        self.assertIsNone(shared_note("https://www.xiaohongshu.com/login"))
 
 
 class BrowserTests(unittest.IsolatedAsyncioTestCase):
+    async def test_owner_share_routes_to_read_only_receipt(self):
+        link = "https://xhslink.com/o/Ab3"
+        event = Mock()
+        gateway = SimpleNamespace(xhs=SimpleNamespace(browser=object(), enabled=lambda: True),
+                                  _send_command_receipt=AsyncMock())
+        message = SimpleNamespace(text="看看正文和评论 " + link)
+        admission = SimpleNamespace(role=Role.OWNER)
+        with patch("fat_fish.gateway.xhs_commands.xhs_command", new=AsyncMock(return_value="正文与评论")) as handler:
+            result = await prepare_chat(gateway, event, message, None, SimpleNamespace(provider=None),
+                                        admission, None, lambda: True, None, None, private=True)
+        self.assertIsNone(result)
+        self.assertEqual(handler.await_args.args[4], ("/xhs", "shared", link))
+        gateway._send_command_receipt.assert_awaited_once_with(event, None, "正文与评论")
+
     def prepare(self):
         browser = BrowserRuntime(Path("unused"), "unused", idle=0.01)
         ctx, driver = AsyncMock(), AsyncMock()

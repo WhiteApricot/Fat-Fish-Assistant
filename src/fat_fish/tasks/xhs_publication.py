@@ -236,14 +236,32 @@ class XhsPublication:
         except BaseException:
             self.store.record_not_submitted(*preview.binding, "preflight")
             raise
-        with self.store._transaction() as db:
-            released = db.execute("""INSERT INTO xhs_dispatch
-                SELECT id, ?, ?, NULL, 'unknown' FROM publication
-                WHERE owner=? AND id=? AND version=? AND digest=? AND state='unknown' AND expires>?""",
-                                  (self.store.clock(), json.dumps(media), *preview.binding, self.store.clock()))
-            if not released.rowcount:
-                raise PermissionError("Creation window closed")
-        native = await self.client.create(scope.account, note, tuple(media), **options)
+        dispatched = False
+
+        def release():
+            nonlocal dispatched
+            check()
+            with self.store._transaction() as db:
+                row = db.execute("""INSERT INTO xhs_dispatch
+                    SELECT id, ?, ?, NULL, 'unknown' FROM publication
+                    WHERE owner=? AND id=? AND version=? AND digest=? AND state='unknown' AND expires>?""",
+                                 (self.store.clock(), json.dumps(media), *preview.binding, self.store.clock()))
+                if not row.rowcount:
+                    raise PermissionError("Creation window closed")
+            dispatched = True
+
+        if hasattr(self.client, "create_checked"):
+            try:
+                native = await self.client.create_checked(scope.account, note, tuple(media), check, release)
+                if not dispatched:
+                    raise RuntimeError("Creator returned without releasing the operation")
+            except BaseException:
+                if not dispatched:
+                    self.store.record_not_submitted(*preview.binding, "preflight")
+                raise
+        else:
+            release()
+            native = await self.client.create(scope.account, note, tuple(media), **options)
         if native is not None and not _ID.fullmatch(native):
             raise ValueError("Invalid native note ID")
         with self.store._transaction() as db:

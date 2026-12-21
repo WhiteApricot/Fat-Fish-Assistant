@@ -25,7 +25,7 @@ ROUTES = {
     "xhs": {"": {0}, "help": {1, 2}, "status": {1}, "account": {1, 2}, "runtime": {1, 2},
             "task": {1, 2, 3},
             **dict.fromkeys(("enable", "disable", "capabilities", "feed", "confirm", "cancel"), {1}),
-            **dict.fromkeys(("read", "deep", "image", "next", "search", "author", "comments",
+            **dict.fromkeys(("read", "deep", "image", "next", "search", "author", "comments", "shared",
                              "publish", "interact", "comment", "outsource", "block", "like", "favorite",
                              "explore", "interest", "recommend", "share", "daily-recommendation", "policy"),
                             set(range(1, 13)))},

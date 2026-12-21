@@ -6,7 +6,7 @@ from urllib.parse import urlencode
 
 from .xhs_auth import Unavailable
 from .xhs_interaction_evidence import native_id
-from .xhs_notes import checked_url, redirect, resolve, verified_card
+from .xhs_notes import checked_url, public_match, redirect, resolve, verified_card
 
 logger = logging.getLogger(__name__)
 HOME = "https://www.xiaohongshu.com/explore"
@@ -29,9 +29,12 @@ COMMENTS = """id => {
     if (!state || state.note?.noteId !== id || state.comments?.firstRequestFinish !== true ||
         !Array.isArray(state.comments.list)) return null;
     const project = c => ({id: c.id, note_id: c.noteId, content: c.content,
-        invalid: c.invalid, create_time: c.createTime, is_top: c.isTop,
+        invalid: c.invalid, status: c.status, create_time: c.createTime, is_top: c.isTop,
         user_info: {user_id: c.userInfo?.userId},
-        target_comment: c.targetComment ? {id: c.targetComment.id} : null});
+        at_users: (c.atUsers || []).filter(u => /^[a-f0-9]{24}$/.test(u?.userId || ''))
+            .map(u => ({user_id: u.userId})),
+        target_comment: c.targetComment ? {id: c.targetComment.id,
+            user_info: {user_id: c.targetComment.userInfo?.userId}} : null});
     return {comments: state.comments.list.map(c => ({...project(c),
         sub_comments: (c.subComments || []).map(project)})), has_more: false};
 }"""
@@ -103,7 +106,8 @@ class BrowserRuntime:
                 or await self.page.get_by_text("安全限制", exact=True).count()):
             raise Unavailable("小红书页面要求验证，已停止。")
 
-    async def run(self, authorize, *, expected, target=None, comments=False):
+    async def run(self, authorize, *, expected, target=None, comments=False, public_evidence=False,
+                  approved_action=None):
         async with self.lock:
             if not await authorize():
                 raise PermissionError
@@ -122,6 +126,8 @@ class BrowserRuntime:
                     raise Unavailable("官方页面显示的账号与预期 BOT 不符。")
                 if not await authorize():
                     raise PermissionError
+                if approved_action is not None:
+                    return await approved_action(self.page)
                 if target is None:
                     return actual
                 query = urlencode({"xsec_token": target.token, "xsec_source": target.source}) if target.token else ""
@@ -131,9 +137,12 @@ class BrowserRuntime:
                 card = verified_card({"items": [{"id": target.note, "note_card": payload}]}, target)
                 if comments:
                     await self.page.wait_for_function(COMMENTS, arg=target.note, timeout=10000)
-                    card = await self.page.evaluate(COMMENTS, target.note)
-                    if card is None:
+                    loaded = await self.page.evaluate(COMMENTS, target.note)
+                    if loaded is None:
                         raise Unavailable("该笔记的评论未加载，未取得可核实证据。")
+                    card = dict(loaded, note_card=card)
+                elif public_evidence:
+                    await self._public_evidence(card, target, authorize)
                 if not await authorize():
                     raise PermissionError
                 return card
@@ -148,6 +157,36 @@ class BrowserRuntime:
                 if self.context:
                     self._schedule()
 
+    async def _public_evidence(self, card, target, authorize):
+        if not await authorize():
+            raise PermissionError
+        # A fresh browser context has no session storage or account cookies.
+        observer = None
+        try:
+            observer = await self.driver.chromium.launch(
+                executable_path=self.executable, headless=self.headless,
+                chromium_sandbox=True, timeout=12000,
+            )
+            page = await observer.new_page()
+            await page.goto(target.canonical, wait_until="domcontentloaded", timeout=12000)
+            if checked_url(page.url).path != "/explore/" + target.note:
+                return
+            await page.wait_for_function(DETAIL, arg=target.note, timeout=5000)
+            snapshot = await page.evaluate(DETAIL, target.note)
+            if public_match(card, snapshot):
+                browser_images = snapshot["image_list"]
+                fields = ("url_default", "width", "height")
+                current = [tuple(item.get(k) for k in fields) for item in card["image_list"]]
+                public = [tuple(item.get(k) for k in fields) for item in browser_images]
+                if current == public:
+                    card["public_images"] = browser_images
+                card["public_verified"] = True
+        except Exception as exc:
+            logger.info("XHS anonymous evidence unavailable (%s)", type(exc).__name__)
+        finally:
+            if observer:
+                await observer.close()
+
 
 class BrowserReader:
     def __init__(self, runtime, authorize, root, account):
@@ -159,6 +198,10 @@ class BrowserReader:
     async def read(self, text):
         target = await self.target(text)
         return await self.runtime.run(self.authorize, expected=self.account, target=target)
+
+    async def public_read(self, text):
+        target = await self.target(text)
+        return await self.runtime.run(self.authorize, expected=self.account, target=target, public_evidence=True)
 
     async def target(self, text):
         if not await self.authorize():

@@ -17,6 +17,23 @@ from fat_fish.persona.persona_reply import request_public_text
 from .publication_image import publication_vision_provider, observe_publication_images
 
 
+def shared_note(text):
+    urls = re.findall(r'https://[^\s<>，。；【】]+', text)
+    if len(urls) != 1:
+        return None
+    candidate = urls[0].rstrip(").，。")
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return None
+    if parsed.netloc in ("xhslink.com", "www.xhslink.com"):
+        return candidate if re.fullmatch(r"/(?:[\w-]+/)?[\w-]+/?", parsed.path, re.ASCII) else None
+    if (parsed.netloc in ("xiaohongshu.com", "www.xiaohongshu.com")
+            and re.fullmatch("/(?:explore|discovery/item|search_result)/[0-9a-f]{24}/?", parsed.path)):
+        return candidate
+    return None
+
+
 def image_bytes(image):
     import httpx
     url = image.get("urlDefault") or image.get("url_default") or image.get("url") or ""
@@ -125,6 +142,13 @@ def comment_lines(page, note):
             yield native_id(row["id"]), f"{prefix}{author} · {date} {row['content'][:240]}"
 
 
+def describe_note(card):
+    status = "公开正文已复核" if card["public_verified"] else "当前账号读取成功，公开性未核实"
+    return (f"{card.get('title') or '无标题'}\n{card['desc'][:2400]}\n"
+            f"作者 {card['user']['user_id']} · {len(card.get('image_list', []))} 图 · {status}\n"
+            f"笔记 {card['note_id']}")
+
+
 class Pages:
     def __init__(self, client, message, principal):
         scope = json.dumps([principal, message.conversation.storage_key]).encode()
@@ -194,12 +218,12 @@ async def handle_read(gateway, client, message, principal, args, owner):
     if action == "image":
         text, _, number = text.rpartition(" ")
         index = int(number)
-    card = await client.read(text)
+    if action in ("deep", "image") and hasattr(client, "public_read"):
+        card = await client.public_read(text)
+    else:
+        card = await client.read(text)
     if not owner():
         raise PermissionError
     if action == "read":
-        status = "公开正文已复核" if card["public_verified"] else "当前账号读取成功，公开性未核实"
-        return (f"{card.get('title') or '无标题'}\n{card['desc'][:2400]}\n"
-                f"作者 {card['user']['user_id']} · {len(card.get('image_list', []))} 图 · {status}\n"
-                f"笔记 {card['note_id']}")
+        return describe_note(card)
     return await deep(gateway, client, message, principal, card, owner, index)

@@ -37,6 +37,10 @@ Linux 资源验收要在工作进程所在 cgroup 内记录 `memory.peak`、`mem
 
 ## 验证
 
+Chromium 主人私聊的单个官方分享链接走只读入口，原文和已加载评论作为回执送回原会话。图像深读另开空登录态的 Chromium 上下文比对原生笔记 ID、作者、正文和图序。匿名页面缺证据时不使用账号视图的图片作为公开材料。未核验的内容不加入跨平台公开记忆。
+
+创作表单验收目前仅覆盖创作者账号、图片上传、标题、正文与「仅自己可见」。提交前重查授权、表单与唯一可见的官方发布控件。控件缺失时记为未提交，提交后缺回执时留待对账。浏览器适配器目前没有经实测的作品与原图回执匹配入口。
+
 可选 Chromium 适配器通过实例环境变量 `FFA_XHS_CHROMIUM` 指向本机可执行文件，并由核心环境提供 Playwright 1.57.0。只允许使用实例私有的 `xhs/chromium-profile`，设置预期的 `FFA_XHS_BOT_ID`。首次使用同一配置在部署机上打开官方页面完成扫码，退出窗口后由 `/xhs account verify` 核验。只读任务启动单个浏览器上下文，空闲 30 秒关闭。有界面模式可用 `FFA_XHS_CHROMIUM_HEADLESS=0`，Linux 需提供本机显示环境。浏览器保持沙箱启用。当前适配器提供身份复核、正文与已加载评论。公开来源核验、发布及互动需要单独补齐。Linux 使用有界面 Chrome 通过实机扫码步骤，无头模式仍受平台限制。两个环境各自保存授权配置。
 
 使用 CPython 3.12、项目测试依赖与 `PYTHONPATH=src` 运行 `python -m unittest discover -s tests -p "test_xhs*.py"`，另运行 `test_desktop_xhs`、`test_reading_recall`、`test_command_matrix` 和管理备份恢复用例。单独运行测试模块时将 tests 目录加入导入路径。不要把真实账号文件放进夹具。
