@@ -45,6 +45,7 @@ async def prepare_chat(self, event, message, runtime, slot, admission, pending, 
                 and not runtime.identities.is_room_blocked(message.conversation, account))
 
     if private and admission.role == Role.OWNER and words and not words[0].startswith("/"):
+        import re as _re
         from fat_fish.external_platform.xhs_notes import shared_note
         card_link = event.get_extra("_ffa_qq_xhs_card_link")
         if not card_link and turn:
@@ -56,8 +57,23 @@ async def prepare_chat(self, event, message, runtime, slot, admission, pending, 
                 card_link = card_links[0]
         link = card_link or shared_note(message.text)
         if isinstance(link, str) and self.xhs.browser and self.xhs.enabled():
-            event.set_extra("_ffa_xhs_card_prefetch", (runtime, message, admission, link))
+            remember_xhs = getattr(self, "_remember_xhs_source", None)
+            if callable(remember_xhs):
+                remember_xhs(message, admission.principal_id, link)
+            event.set_extra("_ffa_xhs_card_prefetch", (runtime, message, admission, ("/xhs", "shared", link)))
             return PreparedChat(words, media, author_allowed, None, False)
+        if self.xhs.browser and self.xhs.enabled():
+            recent_fn = getattr(self, "_recent_xhs_source", None)
+            recent = recent_fn(message, admission.principal_id) if callable(recent_fn) else None
+            if isinstance(recent, str):
+                img_match = _re.search(r"第\s*([1-9])\s*张图|图\s*([1-9])", message.text)
+                if img_match:
+                    idx = img_match.group(1) or img_match.group(2)
+                    event.set_extra("_ffa_xhs_card_prefetch", (runtime, message, admission, ("/xhs", "image", recent, idx)))
+                    return PreparedChat(words, media, author_allowed, None, False)
+                if _re.search(r"更多评论|多看.{0,4}评论|展开评论|评论区还有", message.text):
+                    event.set_extra("_ffa_xhs_card_prefetch", (runtime, message, admission, ("/xhs", "comments", recent, "3")))
+                    return PreparedChat(words, media, author_allowed, None, False)
 
     request = explicit_publication_revision(message.text)
     publication_followup = None

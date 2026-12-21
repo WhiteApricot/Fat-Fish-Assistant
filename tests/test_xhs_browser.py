@@ -27,15 +27,20 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
         event = Mock()
         event.get_extra.side_effect = lambda key, default=None: extras.get(key, default)
         event.set_extra.side_effect = lambda key, value: extras.__setitem__(key, value)
-        gateway = SimpleNamespace(xhs=SimpleNamespace(browser=object(), enabled=lambda: True),
-                                  _send_command_receipt=AsyncMock())
+        remembered = []
+        gateway = SimpleNamespace(
+            xhs=SimpleNamespace(browser=object(), enabled=lambda: True),
+            _send_command_receipt=AsyncMock(),
+            _remember_xhs_source=lambda msg, p, u: remembered.append(u),
+        )
         message = SimpleNamespace(text="看看正文和评论 " + link)
-        admission = SimpleNamespace(role=Role.OWNER)
+        admission = SimpleNamespace(role=Role.OWNER, principal_id="owner-1")
         result = await prepare_chat(gateway, event, message, None, SimpleNamespace(provider=None),
                                     admission, None, lambda: True, None, None, private=True)
         self.assertIsNotNone(result)
         self.assertEqual(result.words, ["看看正文和评论", link])
-        self.assertEqual(extras.get("_ffa_xhs_card_prefetch"), (None, message, admission, link))
+        self.assertEqual(extras.get("_ffa_xhs_card_prefetch"), (None, message, admission, ("/xhs", "shared", link)))
+        self.assertEqual(remembered, [link])
         event.stop_event.assert_not_called()
         gateway._send_command_receipt.assert_not_awaited()
 
@@ -51,11 +56,33 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
         gateway = SimpleNamespace(xhs=SimpleNamespace(browser=object(), enabled=lambda: True),
                                   _send_command_receipt=AsyncMock())
         message = SimpleNamespace(text="这咋说的")
-        admission = SimpleNamespace(role=Role.OWNER)
+        admission = SimpleNamespace(role=Role.OWNER, principal_id="owner-1")
         result = await prepare_chat(gateway, event, message, None, SimpleNamespace(provider=None),
                                     admission, None, lambda: True, None, turn, private=True)
         self.assertIsNotNone(result)
-        self.assertEqual(extras.get("_ffa_xhs_card_prefetch"), (None, message, admission, link))
+        self.assertEqual(extras.get("_ffa_xhs_card_prefetch"), (None, message, admission, ("/xhs", "shared", link)))
+
+    async def test_owner_followup_uses_recent_xhs_source_for_image_and_comments(self):
+        link = "https://www.xiaohongshu.com/explore/" + "a" * 24
+        gateway = SimpleNamespace(
+            xhs=SimpleNamespace(browser=object(), enabled=lambda: True),
+            _send_command_receipt=AsyncMock(),
+            _recent_xhs_source=lambda msg, p: link,
+        )
+        admission = SimpleNamespace(role=Role.OWNER, principal_id="owner-1")
+        for text, expected in (
+            ("第2张图写了啥", ("/xhs", "image", link, "2")),
+            ("多看看评论区还有啥", ("/xhs", "comments", link, "3")),
+        ):
+            extras = {}
+            event = Mock()
+            event.get_extra.side_effect = lambda key, default=None: extras.get(key, default)
+            event.set_extra.side_effect = lambda key, value: extras.__setitem__(key, value)
+            message = SimpleNamespace(text=text)
+            result = await prepare_chat(gateway, event, message, None, SimpleNamespace(provider=None),
+                                        admission, None, lambda: True, None, None, private=True)
+            self.assertIsNotNone(result)
+            self.assertEqual(extras.get("_ffa_xhs_card_prefetch"), (None, message, admission, expected))
 
     def prepare(self):
         browser = BrowserRuntime(Path("unused"), "unused", idle=0.01)

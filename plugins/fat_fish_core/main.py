@@ -318,7 +318,8 @@ class FatFishGuard(Star):
         xhs_prefetch = event.get_extra("_ffa_xhs_card_prefetch")
         if xhs_prefetch is not None:
             event.set_extra("_ffa_xhs_card_prefetch", None)
-            xhs_runtime, xhs_message, xhs_admission, xhs_link = xhs_prefetch
+            xhs_runtime, xhs_message, xhs_admission, xhs_target = xhs_prefetch
+            xhs_words = xhs_target if isinstance(xhs_target, tuple) else ("/xhs", "shared", xhs_target)
             from astrbot.core.fat_fish_gateway import gateway
             from fat_fish.gateway.xhs_commands import xhs_command
             from fat_fish.integrations.web_chat import finish_web_progress, start_web_progress
@@ -329,7 +330,7 @@ class FatFishGuard(Star):
             )
             try:
                 evidence = await xhs_command(
-                    gateway, xhs_runtime, xhs_message, xhs_admission, ("/xhs", "shared", xhs_link), event,
+                    gateway, xhs_runtime, xhs_message, xhs_admission, xhs_words, event,
                 )
             except Exception:
                 await finish_web_progress(event)

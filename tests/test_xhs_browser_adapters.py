@@ -4,8 +4,12 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock
 
+from fat_fish.external_platform.xhs_browser import (
+    _extract_note_rows, search_notes_response, user_posted_response,
+)
 from fat_fish.external_platform.xhs_browser_interaction import (
-    BrowserInteractionClient, comment_post_response, mentions_response, parse_mentions_page,
+    BrowserInteractionClient, collect_note_response, comment_post_response,
+    like_note_response, mentions_response, parse_mentions_page,
 )
 from fat_fish.external_platform.xhs_browser_publication import BrowserPublisher, parse_posted_work
 
@@ -63,6 +67,24 @@ class BrowserInteractionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(mentions_response(SimpleNamespace(url="https://evil.example/api/sns/web/v1/you/mentions", ok=True)))
         self.assertTrue(comment_post_response(SimpleNamespace(url="https://edith.xiaohongshu.com/api/sns/web/v1/comment/post", ok=True)))
         self.assertFalse(comment_post_response(SimpleNamespace(url="https://edith.xiaohongshu.com/api/sns/web/v1/comment/post", ok=False)))
+        self.assertTrue(like_note_response(SimpleNamespace(url="https://edith.xiaohongshu.com/api/sns/web/v1/note/like", ok=True)))
+        self.assertTrue(collect_note_response(SimpleNamespace(url="https://edith.xiaohongshu.com/api/sns/web/v1/note/collect", ok=True)))
+        self.assertTrue(search_notes_response(SimpleNamespace(url="https://so.xiaohongshu.com/api/sns/web/v2/search/notes", ok=True)))
+        self.assertTrue(user_posted_response(SimpleNamespace(url="https://edith.xiaohongshu.com/api/sns/web/v1/user_posted", ok=True)))
+
+    def test_extract_note_rows_dedups_and_keeps_xsec_token(self):
+        n1, n2 = "a" * 24, "b" * 24
+        rows = _extract_note_rows([
+            {"id": n1, "xsec_token": "tok1", "note_card": {"display_title": "第一篇"}},
+            {"id": n1, "xsec_token": "tok1", "note_card": {"display_title": "重复"}},
+            {"id": n2, "title": "第二篇"},
+            {"id": "bad"},
+        ], "pc_search")
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0][0].note, n1)
+        self.assertEqual(rows[0][0].token, "tok1")
+        self.assertEqual(rows[0][1], "第一篇")
+        self.assertEqual(rows[1][0].note, n2)
 
     def test_parse_mentions_page_extracts_note_and_comment_ids(self):
         note_id, cid = "a" * 24, "b" * 24

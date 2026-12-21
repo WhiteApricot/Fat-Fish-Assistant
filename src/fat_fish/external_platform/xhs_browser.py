@@ -2,11 +2,11 @@
 import asyncio
 import logging
 import os
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 from .xhs_auth import Unavailable
 from .xhs_interaction_evidence import native_id
-from .xhs_notes import checked_url, public_match, redirect, resolve, verified_card
+from .xhs_notes import Target, checked_url, public_match, redirect, resolve, verified_card
 
 logger = logging.getLogger(__name__)
 HOME = "https://www.xiaohongshu.com/explore"
@@ -19,11 +19,82 @@ DETAIL = """id => {
     const note = window.__INITIAL_STATE__?.note?.noteDetailMap?.[id]?.note;
     if (!note || note.noteId !== id) return null;
     const user = note.user || {};
+    const info = note.interactInfo || {};
     return {note_id: note.noteId, title: note.title, desc: note.desc, type: note.type,
-            user: {user_id: user.userId}, image_list: (note.imageList || []).map(i => ({
+            user: {user_id: user.userId},
+            interact_info: {liked: info.liked === true, collected: info.collected === true},
+            image_list: (note.imageList || []).map(i => ({
                 url_default: i.urlDefault || i.url, width: i.width, height: i.height
             }))};
 }"""
+HOMEFEED = """() => {
+    const raw = window.__INITIAL_STATE__?.feed?.feeds;
+    const list = raw?._rawValue || raw?.value || raw || [];
+    if (!Array.isArray(list)) return [];
+    return list.filter(x => x && typeof x.id === 'string').map(x => ({
+        id: x.id,
+        xsec_token: x.xsecToken || x.xsec_token || '',
+        title: (x.noteCard?.displayTitle || x.note_card?.display_title || '').trim(),
+    }));
+}"""
+AUTHOR_STATE_NOTES = """() => {
+    const raw = window.__INITIAL_STATE__?.user?.notes;
+    const groups = raw?._rawValue || raw?.value || raw || [];
+    if (!Array.isArray(groups)) return [];
+    const out = [];
+    for (const group of groups) {
+        if (!Array.isArray(group)) continue;
+        for (const x of group) {
+            if (x && typeof x.id === 'string') {
+                out.push({
+                    id: x.id,
+                    xsec_token: x.xsecToken || x.xsec_token || '',
+                    title: (x.noteCard?.displayTitle || x.note_card?.display_title || '').trim(),
+                });
+            }
+        }
+    }
+    return out;
+}"""
+
+
+def search_notes_response(response):
+    url = urlsplit(response.url)
+    return (url.scheme == "https"
+            and url.netloc in ("so.xiaohongshu.com", "edith.xiaohongshu.com", "www.xiaohongshu.com")
+            and url.path in ("/api/sns/web/v2/search/notes", "/api/sns/web/v1/search/notes")
+            and response.ok)
+
+
+def user_posted_response(response):
+    url = urlsplit(response.url)
+    return (url.scheme == "https"
+            and url.netloc in ("edith.xiaohongshu.com", "www.xiaohongshu.com")
+            and url.path == "/api/sns/web/v1/user_posted"
+            and response.ok)
+
+
+def _extract_note_rows(items, source):
+    rows = []
+    seen = set()
+    for item in items or ():
+        if not isinstance(item, dict):
+            continue
+        nid = item.get("id") or item.get("note_id")
+        if not isinstance(nid, str):
+            continue
+        try:
+            nid = native_id(nid)
+        except ValueError:
+            continue
+        if nid in seen:
+            continue
+        seen.add(nid)
+        card = item.get("note_card") or item.get("noteCard") or {}
+        title = (item.get("title") or card.get("display_title") or card.get("displayTitle") or "").strip() or "无标题"
+        token = str(item.get("xsec_token") or item.get("xsecToken") or "").strip()
+        rows.append((Target(nid, token, source if token else ""), title[:120]))
+    return rows
 COMMENTS = """id => {
     const state = window.__INITIAL_STATE__?.note?.noteDetailMap?.[id];
     if (!state || state.note?.noteId !== id || state.comments?.firstRequestFinish !== true ||
@@ -106,8 +177,8 @@ class BrowserRuntime:
                 or await self.page.get_by_text("安全限制", exact=True).count()):
             raise Unavailable("小红书页面要求验证，已停止。")
 
-    async def run(self, authorize, *, expected, target=None, comments=False, public_evidence=False,
-                  approved_action=None):
+    async def run(self, authorize, *, expected, target=None, comments=False, comment_pages=1,
+                  public_evidence=False, approved_action=None):
         async with self.lock:
             if not await authorize():
                 raise PermissionError
@@ -137,6 +208,13 @@ class BrowserRuntime:
                 card = verified_card({"items": [{"id": target.note, "note_card": payload}]}, target)
                 if comments:
                     await self.page.wait_for_function(COMMENTS, arg=target.note, timeout=10000)
+                    extra_scrolls = max(0, min(int(comment_pages) - 1, 4))
+                    for _ in range(extra_scrolls):
+                        await self.page.evaluate("""() => {
+                            const scroller = document.querySelector('.note-scroller, .comments-container');
+                            if (scroller) scroller.scrollTop = scroller.scrollHeight;
+                        }""")
+                        await self.page.wait_for_timeout(1200)
                     loaded = await self.page.evaluate(COMMENTS, target.note)
                     if loaded is None:
                         raise Unavailable("该笔记的评论未加载，未取得可核实证据。")
@@ -217,10 +295,63 @@ class BrowserReader:
             return self.remember(resolved)
         return self._targets.get(resolved.note, resolved)
 
-    async def comments(self, text, *, public_evidence=False):
+    async def comments(self, text, *, public_evidence=False, pages=1):
         target = await self.target(text)
-        return target.note, await self.runtime.run(self.authorize, expected=self.account, target=target,
-                                                   comments=True, public_evidence=public_evidence)
+        return target.note, await self.runtime.run(
+            self.authorize, expected=self.account, target=target,
+            comments=True, comment_pages=pages, public_evidence=public_evidence,
+        )
+
+    async def feed(self):
+        async def load_feed(page):
+            items = await page.evaluate(HOMEFEED)
+            return _extract_note_rows(items, "pc_feed")
+
+        rows = await self.runtime.run(self.authorize, expected=self.account, approved_action=load_feed)
+        for item, _ in rows:
+            self.remember(item)
+        return rows
+
+    async def search(self, keyword, page=1):
+        query = str(keyword or "").strip()
+        if not query or len(query) > 80:
+            raise ValueError("Invalid search keyword")
+        url = f"https://www.xiaohongshu.com/search_result?keyword={quote(query)}&source=web_search_result_notes"
+
+        async def load_search(browser_page):
+            async with browser_page.expect_response(search_notes_response, timeout=15000) as resp:
+                await browser_page.goto(url, wait_until="domcontentloaded", timeout=20000)
+            payload = await (await resp.value).json()
+            items = (payload.get("data") or {}).get("items") if isinstance(payload, dict) else None
+            return _extract_note_rows(items, "pc_search")
+
+        rows = await self.runtime.run(self.authorize, expected=self.account, approved_action=load_search)
+        for item, _ in rows:
+            self.remember(item)
+        return rows
+
+    async def author(self, user_id):
+        uid = native_id(user_id)
+        url = f"https://www.xiaohongshu.com/user/profile/{uid}"
+
+        async def load_author(browser_page):
+            try:
+                async with browser_page.expect_response(user_posted_response, timeout=10000) as resp:
+                    await browser_page.goto(url, wait_until="domcontentloaded", timeout=20000)
+                payload = await (await resp.value).json()
+                items = (payload.get("data") or {}).get("notes") if isinstance(payload, dict) else None
+                rows = _extract_note_rows(items, "pc_user")
+                if rows:
+                    return rows
+            except Exception:
+                await browser_page.wait_for_timeout(1500)
+            items = await browser_page.evaluate(AUTHOR_STATE_NOTES)
+            return _extract_note_rows(items, "pc_user")
+
+        rows = await self.runtime.run(self.authorize, expected=self.account, approved_action=load_author)
+        for item, _ in rows:
+            self.remember(item)
+        return rows
 
 
 def configured_browser(root):

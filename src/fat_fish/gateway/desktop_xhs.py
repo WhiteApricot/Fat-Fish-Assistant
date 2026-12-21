@@ -14,11 +14,21 @@ from fat_fish.tasks.xhs_explore import ExploreStore
 
 def snapshot(service, principal):
     root = service.root
-    result = dict(enabled=service.enabled(), installed=interpreter(root).is_file(), bound=False)
-    if not Session(root).path.is_file():
+    browser = bool(getattr(service, "browser", None))
+    session = Session(root)
+    installed = bool(browser) or interpreter(root).is_file()
+    result = dict(enabled=service.enabled(), installed=installed, bound=False)
+    if browser:
+        result["runtime"] = "chromium"
+        if not session.expected:
+            return result
+        account_raw = session.expected
+    elif not session.path.is_file():
         return result
+    else:
+        account_raw = None
     try:
-        account = native_id(Session(root).read()["account"])
+        account = native_id(account_raw if account_raw is not None else session.read()["account"])
         folder = root / account
         path = folder / "xhs-interaction.sqlite3"
         p = InteractionLedger(path, account).policy() if path.is_file() else Policy()

@@ -10,8 +10,11 @@ GROUPS = {
     "comment": "comment draft <笔记ID> <正文>、comment reply <笔记ID> <评论ID> <正文>、like 或 favorite status|add <笔记ID>",
     "outsource": "outsource status|off|manual|auto，未确认结构化提及能力时不发送",
     "explore": "explore status|run|on|off、interest mine|bot add <主题>、recommend",
-    "share": "share here|qq|lark [推荐号]、daily-recommendation on <渠道> <北京时间小时>|off",
+    "share": "share here|qq|lark|xhs_dm [推荐号]、daily-recommendation on <渠道> <北京时间小时>|off",
     "policy": "policy schedule <小时> <间隔天数>、policy on summary|highlight|both [有效天数]、policy reconcile|off。当前仅本地预览",
+    "chat": "chat status|on|off|mode auto|mode poll|sync|access <账号>",
+    "bind": "bind invite <目标ID>、bind link <一次性码>、bind status|cancel|unlink",
+    "group": "group list|allow <群ID>|deny <群ID>|mode|memory|summary",
 }
 
 

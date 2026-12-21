@@ -291,9 +291,20 @@ async def offer_management(event, request):
                                               lookup=kwargs.get("lookup", False)), ensure_ascii=False)
 
     routes = turn.registry.routes()
-    routes.pop("xhs", None)  # Account and publishing actions require explicit owner commands.
+    pass  # xhs read-only routes gated below
     admission = event.get_extra("_ffa_platform_admission")
     room = turn.message.conversation
+    if "xhs" in routes:
+        if room.kind is ChatKind.PRIVATE and getattr(admission, "role", None) == Role.OWNER:
+            routes["xhs"] = {
+                "status": {1}, "capabilities": {1}, "verify": {1},
+                "search": {2}, "feed": {1}, "author": {2},
+                "read": {2}, "deep": {2}, "image": {3}, "comments": {2, 3},
+                "explore": {2}, "interact": {2}, "policy": {2},
+                "comment": {2}, "recommend": {1},
+            }
+        else:
+            routes.pop("xhs")
     work_owner = room.kind is ChatKind.PRIVATE and getattr(admission, "role", None) == Role.OWNER
     work_shared = ((room.kind is ChatKind.PRIVATE and getattr(admission, "role", None) == Role.ADMIN)
                    or (room.kind is ChatKind.GROUP and room.provider.platform == "qq"
@@ -400,6 +411,15 @@ async def offer_management(event, request):
         f"会话 {room.peer}，当前发言账号 {turn.message.sender.subject}，本轮明确提及的成员 {targets}。"
         f"本轮入站时是否存在待确认事项：{'有' if turn.confirmation_pending else '无'}。"
     )
+    if "xhs" in routes:
+        request.system_prompt += (
+            '\n主人明确查询小红书只读信息时可调用 ffa_manage，command="xhs"：'
+            '状态 ["status"]、能力 ["capabilities"]、核验 ["verify"]、'
+            '搜索 ["search","关键词"]、首页 ["feed"]、作者 ["author","用户ID"]、'
+            '读帖 ["read","链接或ID"]、深读 ["deep","链接或ID"]、看图 ["image","链接或ID","图号"]、'
+            '评论 ["comments","链接或ID","页数"]、探索状态 ["explore","status"]、'
+            '互动状态 ["interact","status"]、推荐 ["recommend"]。不要用管理工具提交小红书发布或写操作。'
+        )
     if "bili" in routes and set(routes["bili"]) == {"login-status"}:
         request.system_prompt += (
             '\n本轮只核实肥鱼助手的 B 站登录状态。调用 ffa_manage，command="bili"，args=["login-status"]。'

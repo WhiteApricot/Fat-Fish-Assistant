@@ -23,6 +23,18 @@ def comment_post_response(response):
             and url.path == "/api/sns/web/v1/comment/post" and response.ok)
 
 
+def like_note_response(response):
+    url = urlsplit(response.url)
+    return (url.scheme == "https" and url.netloc in API_HOSTS
+            and url.path == "/api/sns/web/v1/note/like" and response.ok)
+
+
+def collect_note_response(response):
+    url = urlsplit(response.url)
+    return (url.scheme == "https" and url.netloc in API_HOSTS
+            and url.path == "/api/sns/web/v1/note/collect" and response.ok)
+
+
 def parse_mentions_page(payload):
     data = payload.get("data") if isinstance(payload, dict) and "data" in payload else payload
     if not isinstance(data, dict) or not isinstance(data.get("message_list"), list):
@@ -72,9 +84,41 @@ class BrowserInteractionClient(BrowserReader, InteractionTransport):
     async def submit_interaction(self, intent):
         note = native_id(intent.note)
         action = intent.action
-        if action not in ("comment", "reply"):
-            raise Unavailable("受管浏览器当前仅支持受控评论与父评回复，不支持该互动动作。")
+        if action not in ("comment", "reply", "like", "favorite"):
+            raise Unavailable("受管浏览器当前仅支持受控评论、父评回复、点赞与收藏，不支持该互动动作。")
         target = await self.target(note)
+
+        if action in ("like", "favorite"):
+            async def toggle_checked(page):
+                query = urlencode({"xsec_token": target.token, "xsec_source": target.source}) if target.token else ""
+                await page.goto(target.canonical + ("?" + query if query else ""),
+                                wait_until="domcontentloaded", timeout=20000)
+                await page.wait_for_function(DETAIL, arg=target.note, timeout=10000)
+                detail = await page.evaluate(DETAIL, target.note)
+                verified_card({"items": [{"id": target.note, "note_card": detail}]}, target)
+                info = detail.get("interact_info") or {}
+                if action == "like" and info.get("liked") is True:
+                    return False
+                if action == "favorite" and info.get("collected") is True:
+                    return False
+                selector = (
+                    ".engage-bar-style .like-wrapper, .interact-container .like-wrapper"
+                    if action == "like"
+                    else ".engage-bar-style .collect-wrapper, .interact-container .collect-wrapper"
+                )
+                matcher = like_note_response if action == "like" else collect_note_response
+                control = page.locator(selector).filter(visible=True)
+                await control.first.wait_for(timeout=5000)
+                if await control.count() == 0:
+                    raise Unavailable("未找到唯一可核实的点赞或收藏控件，未提交。")
+                if not await self.authorize():
+                    raise PermissionError
+                async with page.expect_response(matcher, timeout=15000):
+                    await control.first.click(timeout=5000)
+                return True
+
+            await self.runtime.run(self.authorize, expected=self.account, approved_action=toggle_checked)
+            return dict(evidence=(await self._snapshot(note, comments=False))[0])
 
         async def post_comment(page):
             query = urlencode({"xsec_token": target.token, "xsec_source": target.source}) if target.token else ""

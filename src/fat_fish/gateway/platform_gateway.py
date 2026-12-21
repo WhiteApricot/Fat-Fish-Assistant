@@ -100,6 +100,7 @@ class PlatformGateway:
         self._work_project_drafts = {}
         self._work_file_choices = {}
         self._recent_bili_sources = OrderedDict()
+        self._recent_xhs_sources = OrderedDict()
         self._qq_card_reads = RecentCardReads()
         self._bili_draft_quotes = OrderedDict()
         self._editable_bili_word_previews = OrderedDict()
@@ -821,6 +822,24 @@ class PlatformGateway:
         self._recent_bili_sources.move_to_end(scope)
         if len(self._recent_bili_sources) > 128:
             self._recent_bili_sources.popitem(last=False)
+
+    def _remember_xhs_source(self, message, principal, url):
+        scope = (principal, message.sender.storage_key, message.conversation.storage_key)
+        self._recent_xhs_sources[scope] = (time.monotonic(), url)
+        self._recent_xhs_sources.move_to_end(scope)
+        if len(self._recent_xhs_sources) > 64:
+            self._recent_xhs_sources.popitem(last=False)
+
+    def _recent_xhs_source(self, message, principal):
+        scope = (principal, message.sender.storage_key, message.conversation.storage_key)
+        entry = self._recent_xhs_sources.get(scope)
+        if not entry:
+            return None
+        stamp, url = entry
+        if time.monotonic() - stamp > 1800:
+            self._recent_xhs_sources.pop(scope, None)
+            return None
+        return url
 
     async def _remember_bili_quote(self, event, message, admission):
         if message.conversation.kind is not ChatKind.PRIVATE or admission.role != Role.OWNER or not message.reply_to:

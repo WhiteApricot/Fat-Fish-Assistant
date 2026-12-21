@@ -30,10 +30,50 @@ class XhsRuntime:
         return not self.gateway._stopping and not (self.root / "disabled").exists()
 
     def start(self):
-        if self.browser:
+        if not self.enabled():
             return
-        if self.enabled() and Session(self.root).path.is_file() and (not self.runner or self.runner.done()):
+        if self.browser:
+            if Session(self.root).expected and (not self.runner or self.runner.done()):
+                self.runner = asyncio.create_task(self._schedule_browser())
+            return
+        if Session(self.root).path.is_file() and (not self.runner or self.runner.done()):
             self.runner = asyncio.create_task(self._schedule())
+
+    async def _schedule_browser(self):
+        from fat_fish.external_platform.xhs_browser_interaction import BrowserInteractionClient
+        from .xhs_interaction import run_automatic
+        from .xhs_explore import tick
+
+        expected = Session(self.root).expected
+
+        async def authorize():
+            return self.enabled() and bool(expected)
+
+        while await authorize():
+            try:
+                if (self.root / "verification-required").exists():
+                    break
+                inter = BrowserInteractionClient(self.browser, authorize, self.root, expected)
+                await run_automatic(self.gateway, inter, authorize)
+            except Exception as exc:
+                logger.warning("XHS browser run_automatic stopped for this cycle (%s)", type(exc).__name__)
+            try:
+                if (self.root / "verification-required").exists():
+                    break
+                reader = BrowserReader(self.browser, authorize, self.root, expected)
+                await tick(self.gateway, reader, authorize)
+            except Exception as exc:
+                logger.warning("XHS browser tick stopped for this cycle (%s)", type(exc).__name__)
+            try:
+                from fat_fish.external_platform.xhs_chat import XhsChatStore
+                from fat_fish.external_platform.xhs_chat_transport import XhsChatProvider
+                chat_store = XhsChatStore(self.root / expected / "xhs-chat.sqlite3", expected)
+                if chat_store.settings().enabled:
+                    provider = XhsChatProvider(self.browser, authorize, self.root, expected)
+                    await provider.sync_conversations()
+            except Exception as exc:
+                logger.warning("XHS browser chat sync stopped for this cycle (%s)", type(exc).__name__)
+            await asyncio.sleep(300)
 
     async def stop(self):
         running = [task for task in (self.login, self.runner) if task and not task.done()]
@@ -141,10 +181,20 @@ class XhsRuntime:
                 return "小红书已停用。"
             if action == "enable":
                 (self.root / "disabled").unlink(missing_ok=True)
+                self.start()
                 return "已启用小红书。"
             if action in ("status", "runtime", "capabilities"):
                 state = "已启用" if self.enabled() else "已停用"
-                return f"小红书{state}，使用 Chromium 官方页面。支持账号核验、正文、已加载评论和公开材料深读。私有图文发布处于验证阶段。"
+                mode = "有界面" if getattr(self.browser, "headless", True) is False else "无头"
+                bound = "已配置 BOT ID" if session.expected else "未配置 FFA_XHS_BOT_ID"
+                return (
+                    f"小红书{state}，运行环境：Chromium 官方页面（{mode}，{bound}）。\n"
+                    "可用能力：账号核验、搜索、首页流、作者页、正文、评论分页、公开图文深读、指定图号视觉分析、"
+                    "转发卡片自然聊天与跨平台公开记忆、点赞收藏（幂等）、通知收取、受控评论与父评回复、"
+                    "自主探索与推荐、聊天/绑定/群策略管理。\n"
+                    "已知限制：受管 Chromium 创作者发布页暂未渲染发布控件，图文提交保持保护性停用；"
+                    "结构化 @点点、原创与 AI 声明暂不可用。"
+                )
             if action == "login":
                 await self.browser.stop()
                 return "请在部署机使用本实例的 chromium-profile 打开小红书官方页面并扫码，关闭窗口后使用 /xhs account verify。"
@@ -154,15 +204,22 @@ class XhsRuntime:
             trusted = action == "comment" and len(words) > 3 and words[2] == "candidates"
             if not await authorize():
                 return "小红书已停用。"
-            if not trusted and action not in ("verify", "read", "comments", "deep", "image", "shared",
-                                              "publish", "confirm", "cancel",
-                                              "interact", "comment", "like", "favorite", "block"):
+            if not trusted and action not in (
+                "verify", "read", "comments", "deep", "image", "shared",
+                "search", "feed", "author", "next",
+                "explore", "interest", "recommend", "share", "policy", "daily-recommendation",
+                "publish", "confirm", "cancel",
+                "interact", "comment", "like", "favorite", "block",
+                "bind", "chat", "group",
+            ):
                 return "这项操作尚未通过 Chromium 官方页面验收。"
             if not session.expected:
                 return "请先在实例中设置 FFA_XHS_BOT_ID。"
             if action == "verify":
                 await self.browser.run(authorize, expected=session.expected)
                 return "小红书 BOT 身份已核验。"
+            if action in ("bind", "chat", "group"):
+                return await self._handle_chat_command(action, words[2:], principal, session.expected, authorize)
             if action in ("publish", "confirm", "cancel"):
                 from fat_fish.external_platform.xhs_browser_publication import BrowserPublisher
                 from .xhs_publication import handle_publication
@@ -175,6 +232,11 @@ class XhsRuntime:
                 client = BrowserInteractionClient(self.browser, authorize, self.root, session.expected)
                 return await handle_interaction(self.gateway, message, principal, args, client, client.account,
                                                 client.root, runtime=runtime, event=event)
+            if action in ("explore", "interest", "recommend", "share", "policy", "daily-recommendation"):
+                from .xhs_explore import handle_explore
+                client = BrowserReader(self.browser, authorize, self.root, session.expected)
+                return await handle_explore(self.gateway, message, principal, args, client, client.account,
+                                            client.root, runtime=runtime, event=event)
             from .xhs_read import comment_lines, describe_note, handle_read, related_share
             client = BrowserReader(self.browser, authorize, self.root, session.expected)
             if trusted:
@@ -216,9 +278,14 @@ class XhsRuntime:
                     raise PermissionError
                 return note + "\n已加载的评论节选\n" + (excerpt or "暂无可核实评论") + related
             if action == "comments":
-                note, loaded = await client.comments(args.partition(" ")[2])
+                parts = words[2:]
+                pages = 1
+                if len(parts) >= 2 and parts[-1].isdigit():
+                    pages = max(1, min(int(parts[-1]), 5))
+                    parts = parts[:-1]
+                note, loaded = await client.comments(" ".join(parts), pages=pages)
                 lines = [f"{ident} {label}" for ident, label in comment_lines(loaded, note)]
-                return ("\n".join(lines) or "当前页面无已核实的评论。") + "\n仅显示已加载的评论。"
+                return ("\n".join(lines) or "当前页面无已核实的评论。") + f"\n仅显示已加载的评论（已滚动 {pages} 屏）。"
             return await handle_read(self.gateway, client, message, principal, args, owner)
         if action == "runtime" and args not in ("runtime", "runtime status"):
             from .xhs_maintenance import maintain
@@ -277,11 +344,88 @@ class XhsRuntime:
         return await handler(self.gateway, message, principal, args, client, client.account, client.root,
                              runtime=runtime, event=event)
 
+    async def _handle_chat_command(self, action, subargs, principal, account, authorize):
+        from fat_fish.external_platform.xhs_chat import XhsChatStore
+        from fat_fish.external_platform.xhs_chat_transport import XhsChatProvider
+
+        store = XhsChatStore(self.root / account / "xhs-chat.sqlite3", account)
+        if action == "bind":
+            verb = subargs[0] if subargs else "status"
+            if verb == "status":
+                rows = store.bindings(principal)
+                return "小红书绑定：" + ("、".join(r["target_id"][-6:] for r in rows) if rows else "未绑定")
+            if verb == "invite" and len(subargs) == 2:
+                code, _ = store.create_invite(principal, subargs[1])
+                return f"请在 300 秒内用目标小红书账号向肥鱼助手私信绑定码：/xhs bind link {code}"
+            if verb == "link" and len(subargs) == 2:
+                linked = store.verify_link(account, subargs[1])
+                return "已完成小红书账号绑定。" if linked else "绑定码无效或已过期。"
+            if verb == "cancel":
+                return "已取消待绑定挑战。" if store.cancel_invite(principal) else "当前没有待取消的绑定挑战。"
+            if verb == "unlink":
+                return "已解除小红书账号绑定。" if store.unlink(principal) else "当前没有已绑定的小红书账号。"
+            return xhs_help("bind")
+        if action == "group":
+            verb = subargs[0] if subargs else "list"
+            if verb == "list":
+                groups = store.list_groups()
+                if not groups:
+                    return "暂无小红书群白名单记录。"
+                return "\n".join(f"{g.group_id} · {'允许' if g.allowed else '拒绝'} · {g.mode} · 记忆{'开' if g.memory else '关'}" for g in groups)
+            if verb in ("allow", "deny") and len(subargs) == 2:
+                rule = store.set_group_rule(subargs[1], allowed=verb == "allow")
+                return f"群 {rule.group_id} 已{'加入白名单' if rule.allowed else '移出白名单'}。"
+            if verb == "mode" and len(subargs) == 3:
+                rule = store.set_group_rule(subargs[1], mode=subargs[2])
+                return f"群 {rule.group_id} 模式已设为 {rule.mode}。"
+            if verb in ("memory", "summary") and len(subargs) == 3 and subargs[2] in ("on", "off"):
+                rule = store.set_group_rule(subargs[1], **{verb: subargs[2] == "on"})
+                return f"群 {rule.group_id} {verb} 已{'开启' if subargs[2] == 'on' else '关闭'}。"
+            return xhs_help("group")
+        verb = subargs[0] if subargs else "status"
+        if verb == "status":
+            cfg = store.settings()
+            return (f"小红书聊天：{'开启' if cfg.enabled else '关闭'} · 模式 {cfg.mode} · 当前等级 {cfg.grade}。\n"
+                    "网页端已验证私信与群列表读取接口（/api/im/web/v3/chats、/api/im/web/chats/group、/api/im/web/messages/history）；"
+                    "主动私信外发仍需完成逐会话跳转与回读实测。")
+        if verb in ("on", "off"):
+            cfg = store.update_settings(enabled=verb == "on")
+            return f"小红书聊天已{'开启' if cfg.enabled else '关闭'}（等级 {cfg.grade}）。"
+        if verb == "mode" and len(subargs) == 2 and subargs[1] in ("auto", "poll"):
+            cfg = store.update_settings(mode=subargs[1])
+            return f"小红书聊天同步模式已设为 {cfg.mode}。"
+        if verb == "access" and len(subargs) in (2, 3):
+            if len(subargs) == 2:
+                return f"账号 {subargs[1][-6:]} 私聊准入：{store.get_access(subargs[1])}"
+            state = store.set_access(subargs[1], subargs[2])
+            return f"账号 {subargs[1][-6:]} 私聊准入已设为 {state}。"
+        if verb == "sync":
+            provider = XhsChatProvider(self.browser, authorize, self.root, account)
+            summary = await provider.sync_conversations()
+            unread_dm = len((summary.get("unread") or {}).get("user_chat_unread_counts") or {})
+            unread_grp = len((summary.get("unread") or {}).get("group_chat_unread_counts") or {})
+            return f"已同步小红书会话：私聊 {len(summary['private'])}（未读 {unread_dm}），群聊 {len(summary['group'])}（未读 {unread_grp}）。"
+        return xhs_help("chat")
+
+
+def _is_readonly_management_xhs(words):
+    if len(words) < 2:
+        return True
+    action = words[1]
+    if action in ("status", "capabilities", "help", "verify", "search", "feed", "author", "read", "deep", "image", "comments", "recommend"):
+        return True
+    if action in ("explore", "interact", "policy") and len(words) == 3 and words[2] == "status":
+        return True
+    if action == "comment" and len(words) == 3 and words[2] == "candidates":
+        return True
+    return False
+
 
 async def xhs_command(self, runtime, message, admission, words, event):
     from .management_event import _ManagementEvent
-    if (isinstance(event, _ManagementEvent) or message.conversation.kind is not ChatKind.PRIVATE
-            or admission.role != Role.OWNER):
+    if (message.conversation.kind is not ChatKind.PRIVATE
+            or admission.role != Role.OWNER
+            or (isinstance(event, _ManagementEvent) and not _is_readonly_management_xhs(words))):
         return "小红书操作仅接受主人在已认证私聊发送的 /xhs 指令。"
     try:
         return await self.xhs.dispatch(runtime, message, admission, words, event)

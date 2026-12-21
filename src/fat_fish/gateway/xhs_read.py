@@ -188,11 +188,15 @@ class Pages:
             next_cursor = page.get("cursor") if page.get("has_more") else ""
         else:
             if action == "author":
-                data = await client.call("get_user_notes", native_id(text), cursor)
-                rows = candidates(data)
-                for target, _ in rows:
-                    client.remember(target)
-                next_cursor = data.get("cursor") if data.get("has_more") else ""
+                if hasattr(client, "author") and not hasattr(client, "call"):
+                    rows = await client.author(text)
+                    next_cursor = ""
+                else:
+                    data = await client.call("get_user_notes", native_id(text), cursor)
+                    rows = candidates(data)
+                    for target, _ in rows:
+                        client.remember(target)
+                    next_cursor = data.get("cursor") if data.get("has_more") else ""
             elif action == "search":
                 page = int(cursor or 1)
                 rows = await client.search(text, page)
