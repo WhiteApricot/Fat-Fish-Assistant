@@ -21,10 +21,12 @@ class SharedNoteTests(unittest.TestCase):
 
 
 class BrowserTests(unittest.IsolatedAsyncioTestCase):
-    async def test_owner_share_routes_to_read_only_receipt(self):
+    async def test_owner_share_prepares_chat_evidence_without_short_circuiting(self):
         link = "https://xhslink.com/o/Ab3"
+        extras = {}
         event = Mock()
-        event.get_extra.return_value = None
+        event.get_extra.side_effect = lambda key, default=None: extras.get(key, default)
+        event.set_extra.side_effect = lambda key, value: extras.__setitem__(key, value)
         gateway = SimpleNamespace(xhs=SimpleNamespace(browser=object(), enabled=lambda: True),
                                   _send_command_receipt=AsyncMock())
         message = SimpleNamespace(text="看看正文和评论 " + link)
@@ -32,9 +34,28 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
         with patch("fat_fish.gateway.xhs_commands.xhs_command", new=AsyncMock(return_value="正文与评论")) as handler:
             result = await prepare_chat(gateway, event, message, None, SimpleNamespace(provider=None),
                                         admission, None, lambda: True, None, None, private=True)
-        self.assertIsNone(result)
+        self.assertIsNotNone(result)
+        self.assertEqual(result.words, ["看看正文和评论", link])
         self.assertEqual(handler.await_args.args[4], ("/xhs", "shared", link))
-        gateway._send_command_receipt.assert_awaited_once_with(event, None, "正文与评论")
+        self.assertEqual(extras.get("_ffa_xhs_chat_evidence"), "正文与评论")
+        self.assertTrue(extras.get("_ffa_search_blocked"))
+        event.stop_event.assert_not_called()
+        gateway._send_command_receipt.assert_not_awaited()
+
+    async def test_owner_share_stops_if_permission_revoked_during_read(self):
+        link = "https://xhslink.com/o/Ab3"
+        event = Mock()
+        event.get_extra.return_value = None
+        gateway = SimpleNamespace(xhs=SimpleNamespace(browser=object(), enabled=lambda: True),
+                                  _send_command_receipt=AsyncMock())
+        message = SimpleNamespace(text=link)
+        admission = SimpleNamespace(role=Role.OWNER)
+        with patch("fat_fish.gateway.xhs_commands.xhs_command", new=AsyncMock(return_value="正文与评论")):
+            result = await prepare_chat(gateway, event, message, None, SimpleNamespace(provider=None),
+                                        admission, None, lambda: False, None, None, private=True)
+        self.assertIsNone(result)
+        event.stop_event.assert_called_once()
+        gateway._send_command_receipt.assert_not_awaited()
 
     def prepare(self):
         browser = BrowserRuntime(Path("unused"), "unused", idle=0.01)

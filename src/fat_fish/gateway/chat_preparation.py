@@ -32,24 +32,7 @@ async def prepare_chat(self, event, message, runtime, slot, admission, pending, 
                        *, private) -> PreparedChat | None:
     """Return the resolved command and prepared source, or consume the event."""
     words = message.text.strip().split()
-    if private and admission.role == Role.OWNER and words and not words[0].startswith("/"):
-        from fat_fish.external_platform.xhs_notes import shared_note
-        link = event.get_extra("_ffa_qq_xhs_card_link") or shared_note(message.text)
-        if isinstance(link, str) and self.xhs.browser and self.xhs.enabled():
-            from fat_fish.gateway.xhs_commands import xhs_command
-            reply = await xhs_command(self, runtime, message, admission, ("/xhs", "shared", link), event)
-            event.stop_event()
-            if await asyncio.to_thread(allowed):
-                await self._send_command_receipt(event, None, reply)
-            return None
     media = getattr(slot.provider, "prepare_media", None)
-
-    request = explicit_publication_revision(message.text)
-    publication_followup = None
-    image_source = "current"
-    content_source = "none"
-    prepared_publication_quote = False
-    publication_photo_candidate = None
 
     def author_allowed(subject):
         if subject == message.conversation.bot:
@@ -60,6 +43,26 @@ async def prepare_chat(self, event, message, runtime, slot, admission, pending, 
             return False
         return (runtime.identities.resolve_principal(account)[1] != Role.BLOCKED
                 and not runtime.identities.is_room_blocked(message.conversation, account))
+
+    if private and admission.role == Role.OWNER and words and not words[0].startswith("/"):
+        from fat_fish.external_platform.xhs_notes import shared_note
+        link = event.get_extra("_ffa_qq_xhs_card_link") or shared_note(message.text)
+        if isinstance(link, str) and self.xhs.browser and self.xhs.enabled():
+            from fat_fish.gateway.xhs_commands import xhs_command
+            evidence = await xhs_command(self, runtime, message, admission, ("/xhs", "shared", link), event)
+            if not await asyncio.to_thread(allowed):
+                event.stop_event()
+                return None
+            event.set_extra("_ffa_xhs_chat_evidence", evidence)
+            event.set_extra("_ffa_search_blocked", True)
+            return PreparedChat(words, media, author_allowed, None, False)
+
+    request = explicit_publication_revision(message.text)
+    publication_followup = None
+    image_source = "current"
+    content_source = "none"
+    prepared_publication_quote = False
+    publication_photo_candidate = None
 
     if private and admission.role == Role.OWNER:
         if message.conversation.provider.platform in {"qq", "lark"}:
