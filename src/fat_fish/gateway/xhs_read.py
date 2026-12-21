@@ -155,7 +155,11 @@ async def related_share(gateway, client, card):
         return ""
     if (not reply or "无关联" in reply or sensitive_information(reply)
             or not bridge.related_active(source, hits) or not await client.authorize()):
+        import logging
+        logging.getLogger(__name__).info("XHS cross-platform recall hits=%d used=False", len(hits))
         return ""
+    import logging
+    logging.getLogger(__name__).info("XHS cross-platform recall hits=%d used=True", len(hits))
     return "\n相关阅读\n" + reply.strip()[:450]
 
 

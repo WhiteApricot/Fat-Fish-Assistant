@@ -200,8 +200,18 @@ class XhsRuntime:
                     note = await handle_read(self.gateway, client, message, principal, "read " + source, owner)
                     excerpt = "未取得评论证据"
                     loaded = None
-                related = (await related_share(self.gateway, client, loaded["note_card"])
-                           if loaded and loaded["note_card"]["public_verified"] else "")
+                related = ""
+                if loaded and loaded["note_card"]["public_verified"]:
+                    card = loaded["note_card"]
+                    related = await related_share(self.gateway, client, card)
+                    try:
+                        await self.gateway.memory_bridge.xhs_read_completed(
+                            message, principal, message.event_id, ident,
+                            card.get("title") or "无标题", card["desc"][:1200],
+                            public_verified=True, authorize=authorize,
+                        )
+                    except (OSError, RuntimeError, ValueError):
+                        pass
                 if not await authorize():
                     raise PermissionError
                 return note + "\n已加载的评论节选\n" + (excerpt or "暂无可核实评论") + related
