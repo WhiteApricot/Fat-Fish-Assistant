@@ -10,7 +10,7 @@ from fat_fish.commands.xhs_help import xhs_help
 from fat_fish.communication.model import ChatKind, Media, Outgoing
 from fat_fish.core.identity import Role
 from fat_fish.external_platform.xhs_auth import Session, Unavailable, save_private
-from fat_fish.external_platform.xhs_client import XhsClient, _request, interpreter
+from fat_fish.external_platform.xhs_client import XhsClient, interpreter, pause_reason, run_request
 
 logger = logging.getLogger(__name__)
 
@@ -63,8 +63,11 @@ class XhsRuntime:
                 await asyncio.sleep(3)
                 if not owner() or not self.enabled():
                     break
-                result = await asyncio.to_thread(_request, self.root, dict(
-                    command="poll", challenge=challenge, account=Session(self.root).expected))
+                async with self.requests:
+                    if not owner() or not self.enabled() or time.monotonic() >= challenge["expires"]:
+                        break
+                    result = await run_request(self.root, dict(
+                        command="poll", challenge=challenge, account=Session(self.root).expected))
                 challenge = result["challenge"]
                 if not owner() or not self.enabled():
                     break
@@ -83,8 +86,11 @@ class XhsRuntime:
     async def begin(self, runtime, message, owner):
         if self.login and not self.login.done():
             return "正在等待扫码，请勿重复发起。"
-        challenge, encoded = await asyncio.to_thread(
-            _request, self.root, dict(command="begin", account=Session(self.root).expected))
+        async with self.requests:
+            if not owner() or not self.enabled():
+                raise PermissionError
+            challenge, encoded = await run_request(
+                self.root, dict(command="begin", account=Session(self.root).expected))
         with tempfile.TemporaryDirectory(dir=self.root) as tmp:
             path = Path(tmp) / "login.png"
             path.write_bytes(base64.b64decode(encoded, validate=True))
@@ -131,7 +137,7 @@ class XhsRuntime:
             return ("小红书" + ("已启用" if self.enabled() else "已停用")
                     + ("，已找到组件" if installed else "，组件未安装")
                     + ("，有本地登录态，请用 /xhs account verify 核验" if bound else "，未登录")
-                    + "。\n" + ("平台要求核验，已暂停后台动作。" if (self.root / "verification-required").exists() else self.notice)
+                    + "。\n" + (pause_reason(self.root) or self.notice)
                     + "\n图文、互动需分别核验。结构化 @点点、原创和 AI 声明当前不可用。")
         self.root.mkdir(parents=True, mode=0o700, exist_ok=True)
         if action in ("enable", "disable", "logout", "login"):

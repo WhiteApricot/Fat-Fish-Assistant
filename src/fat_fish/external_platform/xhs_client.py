@@ -18,6 +18,28 @@ def interpreter(root):
     return (folder / ("Scripts/python.exe" if os.name == "nt" else "bin/python")).absolute()
 
 
+def pause_reason(root):
+    try:
+        code = (root / "verification-required").read_bytes()
+    except FileNotFoundError:
+        return ""
+    return {
+        b"activation": "平台在生成二维码前要求验证，未创建登录码。请先在官方端处理，勿重复扫码。",
+        b"expired": "小红书会话已失效，请由主人重新登录。",
+        b"restricted": "当前网络访问受限，后台已暂停。请先核实平台状态。",
+    }.get(code, "平台要求核验，已暂停后台动作。")
+
+
+async def run_request(root, payload):
+    # Cancellation of to_thread does not stop the worker. Drain before unlocking.
+    task = asyncio.create_task(asyncio.to_thread(_request, root, payload))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+
+
 def _request(root, payload):
     pause = root / "verification-required"
     if pause.exists() and payload["command"] not in ("begin", "poll", "verify"):
@@ -41,8 +63,9 @@ def _request(root, payload):
     if "result" not in result:
         error = result.get("error")
         if error in ("NeedVerifyError", "IpBlockedError", "SessionExpiredError"):
-            save_private(pause, b"1")
-            raise Unavailable("平台要求重新验证或限制访问，已暂停本次操作。")
+            code = {"IpBlockedError": b"restricted", "SessionExpiredError": b"expired"}.get(error)
+            save_private(pause, code or (b"activation" if result.get("stage") == "activate" else b"1"))
+            raise Unavailable(pause_reason(root) or "小红书需要核验。")
         if error in ("ModuleNotFoundError", "ImportError"):
             raise Unavailable("小红书依赖不完整。")
         if payload["command"] in ("begin", "poll"):
@@ -75,7 +98,7 @@ class XhsClient(InteractionTransport, PublicationTransport):
         async with self.lock:
             if (self.base / "disabled").exists() or not await self.authorize():
                 raise PermissionError("XHS disabled or permission revoked")
-            result = await asyncio.to_thread(_request, self.base, dict(command=command, account=self.account, **data))
+            result = await run_request(self.base, dict(command=command, account=self.account, **data))
             if not await self.authorize() or Session(self.base).read()["account"] != self.account:
                 raise PermissionError("Account changed")
             return result

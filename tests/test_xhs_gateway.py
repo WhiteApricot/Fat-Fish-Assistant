@@ -1,4 +1,7 @@
+import asyncio
+import threading
 import unittest
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, patch
@@ -150,7 +153,39 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         def poll(*args):
             owner.allowed = False
             return {"state": {"account": BOT}, "challenge": {}}
-        with patch("fat_fish.gateway.xhs_commands._request", side_effect=poll), \
+        with patch("fat_fish.external_platform.xhs_client._request", side_effect=poll), \
                 patch("fat_fish.gateway.xhs_commands.asyncio.sleep", new=AsyncMock()):
             await self.gateway.xhs._poll({"expires": time.monotonic()+30}, lambda: owner.allowed)
         self.assertFalse(Session(self.root).path.exists())
+
+    async def test_activation_failure_survives_restart(self):
+        with patch("fat_fish.external_platform.xhs_client.interpreter", return_value=Path(__file__)), \
+                patch("subprocess.run", return_value=NS(stdout=b'{"error":"NeedVerifyError","stage":"activate"}')):
+            self.assertIn("未创建登录码", await self.command("account login"))
+        self.gateway = PlatformGateway(private=self.root.parent)
+        self.assertIn("未创建登录码", await self.command("status"))
+        self.assertFalse(Session(self.root).path.exists())
+
+    async def test_cancel_drains_worker_before_unlocking(self):
+        self.bind()
+        client = XhsClient(self.root, AsyncMock(return_value=True))
+        started = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        release = threading.Event()
+
+        def worker(*args):
+            loop.call_soon_threadsafe(started.set)
+            release.wait(5)
+
+        with patch("fat_fish.external_platform.xhs_client._request", side_effect=worker):
+            task = asyncio.create_task(client.request("verify"))
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                task.cancel()
+                await asyncio.sleep(0)
+                self.assertTrue(client.lock.locked())
+            finally:
+                release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertFalse(client.lock.locked())
