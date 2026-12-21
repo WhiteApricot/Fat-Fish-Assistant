@@ -36,6 +36,7 @@ from fat_fish.commands.registry import GROUP_MODES, Command, CommandRegistry, is
 from fat_fish.reminders.dispatch import ReminderAccess
 from fat_fish.memory.gateway_runtime import IDENTITY_DATABASE, GatewayMemory
 from fat_fish.gateway import bili_commands, bili_publication, bili_results, bili_services, desktop_settings
+from fat_fish.gateway.xhs_commands import XhsRuntime, xhs_command
 from fat_fish.gateway.management_event import _ManagementEvent
 from fat_fish.gateway.media_ingress import UnsupportedMedia, prepare_media
 from fat_fish.gateway.publication_request import (
@@ -77,6 +78,7 @@ class PlatformGateway:
         self._identity_cleanup_runner = None
         self._identity_cleanup_wake = asyncio.Event()
         self.memory_bridge = GatewayMemory(self)
+        self.xhs = XhsRuntime(self)
         self.chat_settings = ChatSettings(self.path.with_name("ffa-chat-settings.json"))
         self.runtime = None
         self.registry = ProviderRegistry(self.path.with_name("ffa-communication.json"))
@@ -120,6 +122,7 @@ class PlatformGateway:
             "whitelist": self._room_command,
             "new": self._new_command,
             "bili": self._bili_command,
+            "xhs": self._xhs_command,
             "history": self._history_command,
             "work": self._work_command,
             "help": self._help_command,
@@ -189,7 +192,7 @@ class PlatformGateway:
         label = name
         if len(words) > 1 and words[1] in registration.routes:
             label += " " + words[1]
-        if name in {"history", "memory", "groupmemory", "persona", "globalpersona", "privatepersona", "grouppersona"}:
+        if name in {"xhs", "history", "memory", "groupmemory", "persona", "globalpersona", "privatepersona", "grouppersona"}:
             state = "操作已完成" if result.startswith("已") else "已返回结果"
             result = "[" + state + "，正文已隐藏]"
         self._append_program_receipt(key, label, result)
@@ -786,6 +789,7 @@ class PlatformGateway:
         return result is not None or await asyncio.to_thread(runtime.seen.delivery, *reply_key) in terminal
 
     _bili_command = bili_commands.bili_command
+    _xhs_command = xhs_command
 
 
 
@@ -2255,6 +2259,7 @@ class PlatformGateway:
 
     async def start_configured(self):
         self._stopping = False
+        self.xhs.start()
         if self._work_service is None and self.path.with_name("ffa-work.json").is_file():
             from fat_fish.work.service import WorkService
 
@@ -2319,6 +2324,7 @@ class PlatformGateway:
 
     async def stop_configured(self):
         self._stopping = True
+        await self.xhs.stop()
         if self._panel_access is not None:
             await self._panel_access.close()
             self._panel_access = None

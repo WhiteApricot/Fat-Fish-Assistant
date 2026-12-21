@@ -1,0 +1,198 @@
+"""XHS owner command routing and lifecycle. No SDK import during Core startup."""
+import asyncio
+import base64
+import json
+import logging
+import tempfile
+import time
+
+from fat_fish.commands.xhs_help import xhs_help
+from fat_fish.communication.model import ChatKind, Media, Outgoing
+from fat_fish.core.identity import Role
+from fat_fish.external_platform.xhs_auth import Session, Unavailable, save_private
+from fat_fish.external_platform.xhs_client import XhsClient, _request, interpreter
+
+logger = logging.getLogger(__name__)
+
+
+class XhsRuntime:
+    def __init__(self, gateway):
+        self.gateway = gateway
+        self.root = gateway.path.with_name("xhs")
+        self.login = self.runner = None
+        self.notice = ""
+        self.lock = asyncio.Lock()
+        self.requests = asyncio.Lock()
+
+    def enabled(self):
+        return not self.gateway._stopping and not (self.root / "disabled").exists()
+
+    def start(self):
+        if self.enabled() and Session(self.root).path.is_file() and (not self.runner or self.runner.done()):
+            self.runner = asyncio.create_task(self._schedule())
+
+    async def stop(self):
+        running = [task for task in (self.login, self.runner) if task and not task.done()]
+        for task in running:
+            task.cancel()
+        await asyncio.gather(*running, return_exceptions=True)
+        self.login = self.runner = None
+
+    async def _schedule(self):
+        from .xhs_interaction import run_automatic
+        from .xhs_explore import tick
+
+        async def authorize():
+            return self.enabled() and Session(self.root).path.is_file()
+
+        while await authorize():
+            for action in (run_automatic, tick):
+                try:
+                    if (self.root / "verification-required").exists():
+                        break
+                    client = XhsClient(self.root, authorize, self.requests)
+                    await action(self.gateway, client, authorize)
+                except Exception as exc:
+                    logger.warning("XHS %s stopped for this cycle (%s)", action.__name__, type(exc).__name__)
+            await asyncio.sleep(300)
+
+    async def _poll(self, challenge, owner):
+        self.notice = "等待扫码确认"
+        try:
+            while time.monotonic() < challenge["expires"] and owner() and self.enabled():
+                await asyncio.sleep(3)
+                if not owner() or not self.enabled():
+                    break
+                result = await asyncio.to_thread(_request, self.root, dict(
+                    command="poll", challenge=challenge, account=Session(self.root).expected))
+                challenge = result["challenge"]
+                if not owner() or not self.enabled():
+                    break
+                if result["state"]:
+                    save_private(Session(self.root).path, json.dumps(result["state"]).encode())
+                    (self.root / "verification-required").unlink(missing_ok=True)
+                    self.notice = "扫码完成，已核验账号"
+                    self.start()
+                    return
+            self.notice = "扫码已过期或授权已变化"
+        except Unavailable as exc:
+            self.notice = str(exc)
+        except (OSError, ValueError, KeyError, TypeError):
+            self.notice = "登录未完成，请检查平台提示"
+
+    async def begin(self, runtime, message, owner):
+        if self.login and not self.login.done():
+            return "正在等待扫码，请勿重复发起。"
+        challenge, encoded = await asyncio.to_thread(
+            _request, self.root, dict(command="begin", account=Session(self.root).expected))
+        with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+            path = Path(tmp) / "login.png"
+            path.write_bytes(base64.b64decode(encoded, validate=True))
+            out = Outgoing("使用小红书 BOT 扫码，二维码只供本人使用。", (
+                Media("image", str(path), "image/png", path.name),))
+            if not owner() or not await runtime.send(
+                    message.sender, message.conversation, out, "xhs-login:" + message.event_id, recheck=owner):
+                return "当前会话无法安全送达登录码。"
+        self.login = asyncio.create_task(self._poll(challenge, owner))
+        return "扫码后用 /xhs account verify 检查结果。"
+
+    async def dispatch(self, runtime, message, admission, words, event):
+        principal = admission.principal_id
+
+        def owner():
+            current = runtime.authorize(message)
+            return (message.conversation.kind is ChatKind.PRIVATE and current is not None
+                    and current.role == Role.OWNER and current.principal_id == principal)
+
+        async def authorize():
+            return self.enabled() and owner()
+
+        if not owner():
+            raise PermissionError
+        action = words[1] if len(words) > 1 else "status"
+        if action == "help":
+            return xhs_help(words[2] if len(words) > 2 else "")
+        args = " ".join(words[1:])
+        if action == "publish" and message.text.strip().startswith("/xhs publish "):
+            args = message.text.strip()[5:]
+        if action == "account":
+            if len(words) > 3 or len(words) == 3 and words[2] not in ("login", "logout", "status", "verify"):
+                return xhs_help("account")
+            action = words[2] if len(words) == 3 else "status"
+        elif action in ("enable", "disable", "logout", "login", "confirm", "cancel") and len(words) != 2:
+            return xhs_help()
+        session = Session(self.root)
+        if action == "runtime" and args not in ("runtime", "runtime status"):
+            from .xhs_maintenance import maintain
+            return await maintain(self, args.partition(" ")[2], owner)
+        if action in ("runtime", "status", "capabilities"):
+            installed = interpreter(self.root).is_file()
+            bound = session.path.is_file()
+            return ("小红书" + ("已启用" if self.enabled() else "已停用")
+                    + ("，已找到组件" if installed else "，组件未安装")
+                    + ("，有本地登录态，请用 /xhs account verify 核验" if bound else "，未登录")
+                    + "。\n" + ("平台要求核验，已暂停后台动作。" if (self.root / "verification-required").exists() else self.notice)
+                    + "\n图文、互动需分别核验。结构化 @点点、原创和 AI 声明当前不可用。")
+        self.root.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if action in ("enable", "disable", "logout", "login"):
+            async with self.lock:
+                if not owner():
+                    raise PermissionError
+                if action == "disable":
+                    save_private(self.root / "disabled", b"1")
+                    await self.stop()
+                    return "小红书已停用。"
+                if action == "logout":
+                    await self.stop()
+                    session.logout()
+                    self.notice = ""
+                    return "已清除本机小红书登录态。"
+                if action == "enable":
+                    (self.root / "disabled").unlink(missing_ok=True)
+                    self.start()
+                    return "已启用小红书。"
+                if self.enabled():
+                    return await self.begin(runtime, message, owner)
+        if not self.enabled():
+            return "小红书已停用。"
+        client = XhsClient(self.root, authorize, self.requests)
+        if action == "task":
+            from .xhs_maintenance import task_command
+            result = await asyncio.to_thread(task_command, client, principal, message, words[2:])
+            if isinstance(result, str):
+                return result
+            action, args = result
+        if action == "verify":
+            await client.request("verify")
+            return "小红书账号已核验，尾号 " + client.account[-4:]
+        if action in ("search", "next", "author", "feed", "comments", "deep", "read", "image"):
+            from .xhs_read import handle_read
+            return await handle_read(self.gateway, client, message, principal, args, owner)
+        if action in ("publish", "confirm", "cancel"):
+            from .xhs_publication import handle_publication as handler
+        elif action in ("interact", "outsource", "comment", "like", "favorite", "block"):
+            from .xhs_interaction import handle_interaction as handler
+        elif action in ("explore", "interest", "recommend", "share", "policy", "daily-recommendation"):
+            from .xhs_explore import handle_explore as handler
+        else:
+            return xhs_help()
+        return await handler(self.gateway, message, principal, args, client, client.account, client.root,
+                             runtime=runtime, event=event)
+
+
+async def xhs_command(self, runtime, message, admission, words, event):
+    from .management_event import _ManagementEvent
+    if (isinstance(event, _ManagementEvent) or message.conversation.kind is not ChatKind.PRIVATE
+            or admission.role != Role.OWNER):
+        return "小红书操作仅接受主人在已认证私聊发送的 /xhs 指令。"
+    try:
+        return await self.xhs.dispatch(runtime, message, admission, words, event)
+    except Unavailable as exc:
+        return str(exc)
+    except PermissionError:
+        return "授权已变化或操作受限。"
+    except (ValueError, TypeError, KeyError, IndexError):
+        return "参数或平台返回的内容无法核验，请查看 /xhs help。"
+    except Exception as exc:
+        logger.warning("XHS command unavailable (%s)", type(exc).__name__)
+        return "小红书操作未确认。写入前请先对账，避免重复发送。"

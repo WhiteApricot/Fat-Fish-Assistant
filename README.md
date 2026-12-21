@@ -16,6 +16,7 @@ Ubuntu 24.04 x86-64 用户请看 [Linux 单机部署](Linux/README.md)。日常�
 | 管理群聊、调整桌面设置 | [独立管理面板](docs/OPERATIONS.md#独立管理面板) · [设置与日常管理](docs/OPERATIONS.md) · [权限表](docs/PERMISSIONS.md) |
 | 安装插件、设置工具范围或反馈问题 | [安装与审核](docs/OPERATIONS.md#安装市场插件) · [排查插件冲突](docs/TROUBLESHOOTING.md#市场插件) · [问题反馈](docs/OPERATIONS.md#反馈插件问题) · [数据与隐私](docs/DATA_AND_PRIVACY.md#市场插件源码与适配) |
 | 查视频、发动态、看推荐 | [B 站指令](docs/commands/BILI.md) |
+| 了解小红书实验功能与登录限制 | [小红书指令](docs/commands/XHS.md) |
 | 从手机访问自己的电脑 | [连接 Windows 电脑](docs/WORK_WINDOWS.md) |
 | 备份换机或处理故障 | [迁移](docs/MIGRATION.md) · [排查问题](docs/TROUBLESHOOTING.md) · [数据与隐私](docs/DATA_AND_PRIVACY.md) |
 

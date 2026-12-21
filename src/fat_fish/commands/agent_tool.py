@@ -291,6 +291,7 @@ async def offer_management(event, request):
                                               lookup=kwargs.get("lookup", False)), ensure_ascii=False)
 
     routes = turn.registry.routes()
+    routes.pop("xhs", None)  # Account and publishing actions require explicit owner commands.
     admission = event.get_extra("_ffa_platform_admission")
     room = turn.message.conversation
     work_owner = room.kind is ChatKind.PRIVATE and getattr(admission, "role", None) == Role.OWNER

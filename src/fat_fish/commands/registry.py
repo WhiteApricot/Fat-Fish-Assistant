@@ -22,6 +22,13 @@ def platform_name(value):
 
 # Allowed argument counts include the subcommand itself.
 ROUTES = {
+    "xhs": {"": {0}, "help": {1, 2}, "status": {1}, "account": {1, 2}, "runtime": {1, 2},
+            "task": {1, 2, 3},
+            **dict.fromkeys(("enable", "disable", "capabilities", "feed", "confirm", "cancel"), {1}),
+            **dict.fromkeys(("read", "deep", "image", "next", "search", "author", "comments",
+                             "publish", "interact", "comment", "outsource", "block", "like", "favorite",
+                             "explore", "interest", "recommend", "share", "daily-recommendation", "policy"),
+                            set(range(1, 13)))},
     'mode': {'': {0}, 'help': {1}, 'daily': {1}, 'developer': {1}},
     'help': {'': {0}, 'bili': {1, 2}, 'work': {1, 2, 3, 4}, '*': {1}},
     'role': {'': {0}, 'help': {1}, 'list': {1, 2}, 'add': {2, 3}, 'remove': {2, 3},
@@ -68,6 +75,7 @@ ROUTES["work"].update({"agent": set(range(3, 15)), "edit": set(range(3, 15)),
                        "models": {1, 2}, "project": set(range(2, 25))})
 
 LOOKUP_ACTIONS = {
+    "xhs": {"", "status", "capabilities", "help"},
     "mode": {"", "help"},
     "help": {"", "*"}, "history": {"", "all"}, "reminder": {"", "list", "show", "audio"},
     "persona": {"", "list"}, "privatepersona": {"", "list"}, "grouppersona": {"", "list"}, "globalpersona": {"", "list"},

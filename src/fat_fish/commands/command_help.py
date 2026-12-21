@@ -60,6 +60,7 @@ DESCRIPTIONS = {
     "invite": "生成跨平台绑定邀请码", "link": "绑定到发起邀请的身份", "unlink": "申请解除平台绑定",
     "owner": "验证主人身份",
     "bili": "查看 B 站探索、推荐、阅读、发布与互动指令",
+    "xhs": "查看小红书账号、阅读、图文发布与互动指令",
     "work": "查看可以调用的 Windows 电脑功能",
 }
 
@@ -86,6 +87,10 @@ def platform_help(private, admission, args, *, reminders, registry, global_featu
     }
     menus["mode"] = (("", "查看当前模式"),)
     if private and admission.role == Role.OWNER:
+        from fat_fish.commands.xhs_help import xhs_help
+        if args and args[0].lower().removeprefix("/") == "xhs":
+            return xhs_help(args[1] if len(args) > 1 else "")
+        menus["xhs"] = (("help", "查看小红书指令"),)
         menus["mode"] += (("daily", "使用日常模式"), ("developer", "使用开发者模式"))
     admin = admission.role >= Role.ADMIN
     moderator = admission.room_moderator
