@@ -154,7 +154,9 @@ class XhsRuntime:
             trusted = action == "comment" and len(words) > 3 and words[2] == "candidates"
             if not await authorize():
                 return "小红书已停用。"
-            if not trusted and action not in ("verify", "read", "comments", "deep", "image", "shared", "publish", "confirm", "cancel"):
+            if not trusted and action not in ("verify", "read", "comments", "deep", "image", "shared",
+                                              "publish", "confirm", "cancel",
+                                              "interact", "comment", "like", "favorite", "block"):
                 return "这项操作尚未通过 Chromium 官方页面验收。"
             if not session.expected:
                 return "请先在实例中设置 FFA_XHS_BOT_ID。"
@@ -166,6 +168,12 @@ class XhsRuntime:
                 from .xhs_publication import handle_publication
                 client = BrowserPublisher(self.browser, authorize, self.root, session.expected)
                 return await handle_publication(self.gateway, message, principal, args, client, client.account,
+                                                client.root, runtime=runtime, event=event)
+            if action in ("interact", "comment", "like", "favorite", "block") and not trusted:
+                from fat_fish.external_platform.xhs_browser_interaction import BrowserInteractionClient
+                from .xhs_interaction import handle_interaction
+                client = BrowserInteractionClient(self.browser, authorize, self.root, session.expected)
+                return await handle_interaction(self.gateway, message, principal, args, client, client.account,
                                                 client.root, runtime=runtime, event=event)
             from .xhs_read import comment_lines, describe_note, handle_read, related_share
             client = BrowserReader(self.browser, authorize, self.root, session.expected)
