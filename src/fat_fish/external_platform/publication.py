@@ -139,11 +139,11 @@ class PublicationStore:
 
     def save(self, owner, operation, payload, *, previous_version, image=None):
         if isinstance(payload, dict) and (
-                payload.get("kind") == "bilibili_dynamic_image" or "original_image" in payload
+                payload.get("kind") in ("bilibili_dynamic_image", "xhs_note") or "original_image" in payload
                 or "original_images" in payload):
             from fat_fish.external_platform.image_publication import image_description, image_group_description
 
-            if payload.get("kind") == "bilibili_dynamic_image":
+            if payload.get("kind") in ("bilibili_dynamic_image", "xhs_note"):
                 assets = image_group_description(image)
                 expected = bool(assets) and payload.get("media") == assets
             elif "original_images" in payload:
