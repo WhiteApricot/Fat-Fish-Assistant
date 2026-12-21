@@ -135,6 +135,8 @@ class ManagementTest(unittest.TestCase):
         for name in ('private/ffa-lark-latency', 'private/latency-traces.jsonl',
                      'latency-client.jsonl', 'diagnostics/latency_probe/probe.py',
                      'private/ffa-dsh-abc/work/temporary', 'private/ffa-public-audio/tmp',
+                     'private/xhs/venv/bin/python', 'private/xhs/account.json',
+                     'private/xhs/venv.previous/pyvenv.cfg', 'private/xhs/links/secret',
                      'private/ffa-public-vision/tmp', 'diagnostics/keep.txt'):
             path = self.instance / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -205,6 +207,29 @@ class ManagementTest(unittest.TestCase):
             return args
 
         approval = approve("past-approval")
+        from fat_fish.external_platform.xhs_interaction import InteractionLedger
+        from fat_fish.tasks.xhs_publication import XhsPublication
+
+        bot = "a"*24
+        native_id = "b"*24
+        work = private / "xhs" / bot
+        work.mkdir(parents=True)
+        (work.parent / "account.json").write_text("fixture-credential")
+        (work / "settings.json").write_text("fixture-autonomous-policy")
+        interaction = InteractionLedger(work / "xhs-interaction.sqlite3", bot)
+        with interaction.transaction() as db:
+            db.execute("INSERT INTO xhs_policy VALUES (?,?)", (bot, "fixture-policy"))
+            db.execute("""INSERT INTO xhs_action(bot,op,action,note,started,scope)
+                          VALUES (?,?,?,?,?,?)""", (bot, "private-op", "reply", native_id, 10, "private-scope"))
+        XhsPublication(ledger, None, lambda *_: False)
+        with ledger._transaction() as db:
+            body = json.dumps({"kind": "xhs_note", "body": "private-xhs-draft"})
+            for op, state in (("xhs1", "approved"), ("xhs2", "unknown")):
+                db.execute("INSERT INTO publication VALUES (?,?,1,?,?,?,?,99,NULL)",
+                           (op, op, body, "digest", state, "approval-" + op))
+                db.execute("INSERT INTO publication_version VALUES (?,1,?,?)", (op, body, "digest"))
+                db.execute("INSERT INTO publication_image_asset VALUES (?,1,?,99)", (op, b"private-xhs-image"))
+            db.execute("INSERT INTO xhs_dispatch VALUES ('xhs2',10,'private-uploads',?,'submitted')", (native_id,))
         pending = approve("sent-pending")
         self.assertIsNotNone(ledger.claim(*pending, authorize=lambda: True))
         self.assertTrue(ledger.remember_submission(*pending, native_id="321", account="42", submitted_at=now))
@@ -229,6 +254,17 @@ class ManagementTest(unittest.TestCase):
             restore(snapshot, target, release)
         restored = target / "private"
         recovered = PublicationStore(restored / ledger.path.name)
+        self.assertEqual(ledger.operation_state("xhs1", "xhs1", 1, "digest"), "approved")
+        for directory in (snapshot / "payload/private", restored):
+            self.assertFalse((directory / "xhs").exists())
+            copied = directory / ledger.path.name
+            for marker in (b"private-xhs-draft", b"private-xhs-image", b"private-uploads", b"private-scope"):
+                self.assertNotIn(marker, copied.read_bytes())
+            with PublicationStore(copied)._transaction() as db:
+                self.assertIsNone(db.execute("SELECT id FROM publication WHERE id IN ('xhs1','xhs2')").fetchone())
+                self.assertEqual({tuple(row) for row in db.execute(
+                    "SELECT action,note,state FROM xhs_detached_history")},
+                    {("publish", native_id, "submitted"), ("reply", native_id, "unknown")})
         self.assertIsNone(recovered.claim(*approval, authorize=lambda: True))
         self.assertTrue(recovered.previewed(*approval, artifact=("text", "e"*64)))
         self.assertFalse(recovered.daily_policy("owner")["enabled"])

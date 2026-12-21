@@ -1,14 +1,96 @@
 """Suspend old external authorizations in a detached restore before it can run."""
 
 from contextlib import closing
+from hashlib import sha256
 import json
+import re
 import sqlite3
 
 
 def external_scratch(relative):
     parts = relative.casefold().split("/")
     return (len(parts) > 1 and parts[0] == "private" and
-            (parts[1].startswith("ffa-dsh-") or parts[1] in {"ffa-public-audio", "ffa-public-vision"}))
+            (parts[1].startswith("ffa-dsh-") or parts[1] in {"ffa-public-audio", "ffa-public-vision", "xhs"}))
+
+
+def portable_paths(root):
+    """Do not even traverse account sessions, temporary uploads or optional interpreters."""
+    if root.name != "private":
+        yield from root.rglob("*")
+        return
+    for path in root.glob("*"):
+        if path.name.casefold() == "xhs":
+            continue
+        yield path
+        if not path.is_symlink() and not path.is_junction() and path.is_dir():
+            yield from path.rglob("*")
+
+
+def _actions(private):
+    """Only export minimal receipts. Never copy the account's working database."""
+    base = private / "xhs"
+    if not base.is_dir() or base.is_symlink() or base.is_junction():
+        return
+    for account in base.iterdir():
+        if (not re.fullmatch("[a-f0-9]{24}", account.name)
+                or account.is_symlink() or account.is_junction()):
+            continue
+        path = account / "xhs-interaction.sqlite3"
+        if not path.is_file() or path.is_symlink():
+            continue
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            yield from db.execute("""SELECT op,action,note,receipt,started,state FROM xhs_action
+                                    WHERE bot=?""", (account.name,))
+
+
+def _archive(db, rows):
+    db.execute("""CREATE TABLE IF NOT EXISTS xhs_detached_history (
+        operation_hash TEXT PRIMARY KEY, action TEXT, note TEXT, receipt TEXT, started REAL, state TEXT)""")
+    for op, action, note, receipt, started, state in rows:
+        if action not in ("publish", "comment", "reply", "outsource", "favorite", "like"):
+            continue
+        if state not in ("submitted", "private", "public", "pending", "published", "observed",
+                         "verified", "rejected", "unknown"):
+            state = "unknown"
+        ids = [s if re.fullmatch("[a-f0-9]{24}", str(s)) else None for s in (note, receipt)]
+        db.execute("INSERT OR IGNORE INTO xhs_detached_history VALUES (?,?,?,?,?,?)",
+                   (sha256(op.encode()).hexdigest(), action, *ids,
+                    started if type(started) in (float, int) else None, state))
+
+
+def detach_xhs(path, source_private=None):
+    """Run only on a snapshot copy or an inactive restore, never on the live instance."""
+    actions = _actions(source_private) if source_private is not None else iter(())
+    first = next(actions, None)
+    if first is None and not path.exists():
+        return
+    path.parent.mkdir(exist_ok=True, parents=True)
+    with closing(sqlite3.connect(path)) as db, db:
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if first:
+            _archive(db, (first,))
+            _archive(db, actions)
+        if "xhs_dispatch" in tables:
+            _archive(db, db.execute("""SELECT id,'publish',native_id,NULL,started,outcome FROM xhs_dispatch"""))
+        if "publication" not in tables:
+            return
+        db.execute("""CREATE TEMP TABLE detached AS SELECT id,approval FROM publication
+                      WHERE json_extract(body,'$.kind')='xhs_note'""")
+        has_drafts = db.execute("SELECT 1 FROM detached").fetchone()
+        has_dispatch = "xhs_dispatch" in tables and db.execute("SELECT 1 FROM xhs_dispatch").fetchone()
+        if not has_drafts and not has_dispatch:
+            return
+        db.execute("PRAGMA secure_delete=ON")
+        if has_dispatch:
+            db.execute("DELETE FROM xhs_dispatch")
+        if "publication_approval_event" in tables:
+            db.execute("DELETE FROM publication_approval_event WHERE event IN (SELECT approval FROM detached)")
+        for name in ("publication_version", "publication_image_asset", "publication_preview",
+                     "publication_reading_ref", "publication"):
+            if name in tables:
+                db.execute(f"DELETE FROM {name} WHERE id IN (SELECT id FROM detached)")
+        db.commit()
+        db.execute("VACUUM")
 
 
 def _change(path, tables):
@@ -44,6 +126,7 @@ def suspend_external_authority(private):
     runtime.pop("FFA_BILI_WHALE_PROFILE_DIR", None)
     runtime[BILI_DISABLED] = "1"
     publish_json(settings, runtime)
+    detach_xhs(private / "ffa-external-operations.db")
 
     _change(private / "ffa-identities-v2.sqlite3", {
         "identity_binding_outbox": ("DELETE FROM identity_binding_outbox",),

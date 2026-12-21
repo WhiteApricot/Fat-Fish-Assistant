@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 from fat_fish_management.plugin_inventory import inventory, verified_files
 from fat_fish_management.lifecycle_lock import exclusive
-from fat_fish_management.external_restore import external_scratch, suspend_external_authority
+from fat_fish_management.external_restore import detach_xhs, external_scratch, portable_paths, suspend_external_authority
 from fat_fish_management.dependencies import link_or_copy
 from fat_fish_management.memory_cutover import RETIREMENT, legacy_private_name, release_uses_living_memory
 
@@ -175,7 +175,7 @@ def _backup_locked(instance, destination):
     rows=[]
     for base in ['private','data','persona','models','engines','bin',*custom]:
         origin=instance/base
-        for path in ([origin] if origin.is_file() else origin.rglob('*')):
+        for path in ([origin] if origin.is_file() else portable_paths(origin)):
             rel=path.relative_to(instance)
             if external_scratch(rel.as_posix()):continue
             if path.is_symlink() or path.is_junction():raise ValueError('Linked data requires an explicit migration adapter')
@@ -206,6 +206,7 @@ def _backup_locked(instance, destination):
             if parts[:2]==('data','temp'):continue
             if parts[:4]==('data','plugin_data','meme_manager','temp'):continue
             if path.name.endswith(('-wal','-shm')):continue
+            if parts == ('private','ffa-external-operations.db-journal'):continue
             if len(parts)==2 and parts[0]=='private' and path.name.casefold() in {'.instance-lock','.plugin-lock','.start-lock','running','stop','stopped','dirty','previous-release.json','embedding.pid','migrated-out.json'}:continue
             path.resolve().relative_to(instance.resolve())
             target=destination/'payload'/rel
@@ -215,7 +216,12 @@ def _backup_locked(instance, destination):
                     original.backup(copy)
                     if copy.execute('PRAGMA integrity_check').fetchone()[0]!='ok':raise ValueError('Invalid database')
             else:shutil.copy2(path,target)
-            rows.append({'path':rel.as_posix(),'sha256':digest(target)})
+            if rel.as_posix() != 'private/ffa-external-operations.db':
+                rows.append({'path':rel.as_posix(),'sha256':digest(target)})
+    operations = destination / 'payload/private/ffa-external-operations.db'
+    detach_xhs(operations, instance / 'private')
+    if operations.exists():
+        rows.append({'path':'private/ffa-external-operations.db','sha256':digest(operations)})
     software={item['name']:item['commit'] for item in json.loads((release/'release.json').read_text())['vendor']}
     identity=json.loads((instance/'instance.json').read_text());identity.pop('release',None)
     (destination/'manifest.json').write_text(json.dumps({'schema':DATA_SCHEMA,'software':software,'instance_identity':identity,'files':rows,'integrity':integrity,'consistency':'cold instance; all managed writers stopped','private':True},indent=2))
