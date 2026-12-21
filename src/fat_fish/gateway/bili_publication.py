@@ -352,7 +352,21 @@ async def natural_bili_publication(self, runtime, message, admission, event, req
     if not await asyncio.to_thread(current):
         return "本次发布要求已变化或过期。"
     quoted_prose = referenced_publication_prose(instruction, quote.text if quote else "")
-    body = await generate_publication(self.context, event.unified_msg_origin, instruction, evidence=evidence,
+    from fat_fish.memory.reading_recall import active_refs, background, references
+
+    bridge = getattr(self, "memory_bridge", None)
+    reading_refs = {}
+    prompt = evidence
+    if previous:
+        prior_refs = await asyncio.to_thread(ledger.reading_refs, principal, operation, version)
+        if not all(active_refs(bridge, url, items) for url, items in prior_refs.items()):
+            return "之前草稿的阅读依据已失效，请重新起草。"
+    if bridge and content_source != "none" and not quoted_prose and not previous:
+        hits = await bridge.related_readings(evidence["来源"], evidence["标题"], evidence["正文或简介"])
+        if hits:
+            reading_refs[evidence["来源"]] = references(hits)
+            prompt = {**evidence, "可选对照": background(hits)}
+    body = await generate_publication(self.context, event.unified_msg_origin, instruction, evidence=prompt,
                                       previous=previous["payload"]["body"] if previous and not (message.media or recent or missing_visual_evidence) else None,
                                       chat=() if image_directed or quoted_prose else chat, attachments=attachments,
                                       picture_observation=observed, picture_verified=fresh_observation is not None,
@@ -368,6 +382,7 @@ async def natural_bili_publication(self, runtime, message, admission, event, req
         runtime, message, admission, args, event, generated=body, preparing=preparing,
         evidence=evidence, recent_images=recent or (refs if message.media else ()),
         prepared_images=packed, source_allowed=current, visual_notice=missing_visual_evidence,
+        reading_refs=reading_refs,
     )
     preview = self.pending.peek(actor, room)
     expected = (message.event_id, 1) if previous is None else (operation, version + 1)
@@ -462,7 +477,7 @@ async def recover_bili_publication_readback(self, ledger):
 async def bili_publication_command(self, runtime, message, admission, args, event, *, generated=None,
                                     preparing=None, evidence=None, confirmed=False, recent_images=(),
                                     preview_format=None, ignore_word_attachment=False, prepared_images=None,
-                                    source_allowed=None, visual_notice=False):
+                                    source_allowed=None, visual_notice=False, reading_refs=None):
     from fat_fish.external_platform.image_publication import MAX_PUBLICATION_IMAGES, image_group_description
     from fat_fish.external_platform.publication import PublicationStore
     from fat_fish.gateway.publication_image import publication_image, publication_images
@@ -557,7 +572,16 @@ async def bili_publication_command(self, runtime, message, admission, args, even
                     )
 
                 options["on_claim"] = acknowledge_image_claim
-        status = await method(principal, operation, version, args[3], authorize=is_owner, **options)
+        refs = await asyncio.to_thread(ledger.reading_refs, principal, operation, version) if action == "send" else {}
+
+        def may_submit():
+            from fat_fish.memory.reading_recall import active_refs
+
+            return is_owner() and all(active_refs(self.memory_bridge, url, items) for url, items in refs.items())
+
+        if refs and not await asyncio.to_thread(may_submit):
+            return "阅读依据已失效，未提交动态，请重新起草。"
+        status = await method(principal, operation, version, args[3], authorize=may_submit, **options)
         if action == "send" and status == "unknown" and await asyncio.to_thread(is_owner):
             from fat_fish.external_platform.bili_write_alarms import BiliWriteAlarms
 
@@ -668,7 +692,8 @@ async def bili_publication_command(self, runtime, message, admission, args, even
                 if not re.fullmatch(r"[1-9][0-9]{0,23}", document["account"] or ""):
                     raise ValueError("Bound Bilibili account missing")
                 document.update(kind="bilibili_dynamic_image", media=image_group_description(attached))
-            ledger.save(principal, operation, document, previous_version=previous, image=attached)
+            ledger.save(principal, operation, document, previous_version=previous, image=attached,
+                        reading_refs=reading_refs)
         draft = ledger.draft(principal, operation)
         image = None
         if draft and draft["payload"].get("kind") == "bilibili_dynamic_image":

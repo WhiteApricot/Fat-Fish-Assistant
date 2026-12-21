@@ -34,6 +34,10 @@ class PublicationStore:
                     id TEXT NOT NULL, version INTEGER NOT NULL, body TEXT NOT NULL,
                     digest TEXT NOT NULL, PRIMARY KEY (id, version)
                 );
+                CREATE TABLE IF NOT EXISTS publication_reading_ref (
+                    id TEXT NOT NULL, version INTEGER NOT NULL, refs TEXT NOT NULL,
+                    PRIMARY KEY (id, version)
+                );
                 CREATE TABLE IF NOT EXISTS publication_image_asset (
                     id TEXT PRIMARY KEY, version INTEGER NOT NULL, content BLOB NOT NULL, expires REAL NOT NULL
                 );
@@ -137,7 +141,19 @@ class PublicationStore:
             raise ValueError("Publication exceeds payload budget")
         return body, hashlib.sha256(body.encode()).hexdigest()
 
-    def save(self, owner, operation, payload, *, previous_version, image=None):
+    def reading_refs(self, owner, operation, version):
+        """Revisions may carry forward material from earlier drafts."""
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            rows = db.execute("""SELECT r.refs FROM publication_reading_ref r
+                JOIN publication p USING(id) WHERE r.id=? AND p.owner=? AND r.version<=?""",
+                              (operation, owner, version))
+            result = {}
+            for (value,) in rows:
+                for url, refs in json.loads(value).items():
+                    result.setdefault(url, []).extend(refs)
+            return result
+
+    def save(self, owner, operation, payload, *, previous_version, image=None, reading_refs=None):
         if isinstance(payload, dict) and (
                 payload.get("kind") in ("bilibili_dynamic_image", "xhs_note") or "original_image" in payload
                 or "original_images" in payload):
@@ -171,6 +187,9 @@ class PublicationStore:
                 raise ValueError("Publication is no longer editable at that version")
             db.execute("INSERT INTO publication_version VALUES (?, ?, ?, ?)",
                        (operation, previous_version + 1, body, digest))
+            if reading_refs:
+                db.execute("INSERT INTO publication_reading_ref VALUES (?, ?, ?)",
+                           (operation, previous_version + 1, json.dumps(reading_refs, allow_nan=False)))
             if image is not None:
                 db.execute("PRAGMA secure_delete=ON")
                 now = self.clock()

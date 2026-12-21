@@ -12,6 +12,7 @@ from fat_fish.communication.model import Account, ChatKind, Conversation, Provid
 from fat_fish.memory.experience import contains_secret, fit_summary, sensitive_information
 from fat_fish.core.identity import Role
 from fat_fish.memory.runtime import ContentCard, MemoryRuntime, Scope, SourceEvent
+from fat_fish.memory.reading_recall import ReadingRecall
 
 logger = logging.getLogger(__name__)
 
@@ -109,7 +110,7 @@ def _short_visual_main(result):
     return all(earlier < later for earlier, later in zip(stamps, stamps[1:]))
 
 
-class GatewayMemory:
+class GatewayMemory(ReadingRecall):
     def __init__(self, gateway):
         self.gateway = gateway
         self.runtime = None
@@ -285,7 +286,12 @@ class GatewayMemory:
                     return self._reader_authorized(account, room, sender, owner_only=audience != "public")
                 current = self.gateway.communication().permissions.conversation(account, room)
                 return bool(current and current.principal_id == sender)
-            if len(authority) == 5 and authority[0] in {"bot-exploration", "bot-interaction", "owner-bili-evidence"}:
+            if len(authority) == 5 and authority[0] == "xhs-exploration":
+                purpose, bot, owner, room_key, subject = authority
+                if (not bot or bot != os.getenv("FFA_XHS_BOT_ID") or principal != self._xhs_subject(bot)
+                        or not owner or self.options().get("content_cards") is not True):
+                    return False
+            elif len(authority) == 5 and authority[0] in {"bot-exploration", "bot-interaction", "owner-bili-evidence"}:
                 purpose, bot, owner, room_key, subject = authority
                 expected = owner if purpose == "owner-bili-evidence" else self.bot_experience_subject(bot)
                 if (not bot or bot != os.getenv("FFA_BILI_BOT_UID") or principal != expected
@@ -298,7 +304,7 @@ class GatewayMemory:
             provider = ProviderId(platform, instance)
             room = Conversation(provider, bot, ChatKind(kind), peer, thread)
             account = Account(provider, subject)
-            if owner is not None and purpose in {"bot-exploration", "owner-bili-evidence"}:
+            if owner is not None and purpose in {"bot-exploration", "xhs-exploration", "owner-bili-evidence"}:
                 return self._reader_authorized(account, room, owner, owner_only=True)
             if platform == "bilibili" and owner is None:
                 return self.gateway.bili_memory_authorized(account, room, principal)

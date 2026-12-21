@@ -66,6 +66,7 @@ def start_external_reads(self):
                                               self.communication, self.chat_settings.read,
                                               summarizer=summarizer,
                                               memory_handoff=self.memory_bridge.exploration_completed,
+                                              reading_recall=self.memory_bridge,
                                               maintenance=publication_experiences, autonomous_comments=comments,
                                               autonomous_likes=likes, autonomous_favorites=favorites,
                                               vision_provider=getattr(manager, "get_provider_by_id", None),

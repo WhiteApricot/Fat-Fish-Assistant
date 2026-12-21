@@ -2,6 +2,18 @@
 
 AstrBot 管理 LivingMemory 插件的初始化和关闭。FFA 的 [MemoryRuntime](../../src/fat_fish/memory/runtime.py) 保存作业和授权状态，通过 [LivingMemoryAdapter](../../src/fat_fish/memory/living_memory_adapter.py) 在宿主事件循环调用引擎。
 
+## 自主阅读范围
+
+在启用内容卡片的实例内，`FFA_BILI_BOT_UID` 与 `FFA_XHS_BOT_ID` 分别选择账号。仅在获准共享时，将 `FFA_SHARED_READING_ACCOUNTS` 设为 `B站UID,小红书账号ID`（原生 ID，无空格），重启后生效。移除该配置或更换任一账号时，旧组合不可用。平台登录与授权仍需分别验证。
+
+[ReadingRecall](../../src/fat_fish/memory/reading_recall.py) 只接受公开作品的规范地址、标题与独立摘要，禁止传入聊天指令或私人批注。小红书调用 `xhs_read_completed` 时必须从平台独立核验作者、可见性及内容后再置 `public_verified=True`。调用者负责监测上游撤回并删除失效卡。网关自身只能核验本地授权、索引和版本，无法从旧卡推断平台当前可见性。
+
+对每个获准的 Bot 公开范围最多读取最近 100 张自主阅读卡片。先校验授权、有效期，再用标题和摘要的中文三字片段及英文词交集筛选，排除同一地址和完全重复的材料。候选须通过 LivingMemory 索引检查。检索等待 1.5 秒，默认最多 5 张，评论最多 3 张。该方法可能漏掉同义改写，也可能匹配到同名作品。模型按当前任务取舍，不强制引用，不将联想写回原摘要。
+
+跨任务保存 `references(hits)` 返回的版本引用。重新生成或提交前用 `active_refs` 复核。动态账本 `publication_reading_ref` 随草稿事务写入，修改版本保留早期依赖，拒绝提交失效的旧稿。回归运行 `python -m unittest test_reading_recall test_natural_publication`，搜索路径包含 `src` 和 `tests`。
+
+## 引擎与通用检索
+
 引擎负责提取、存储、索引与检索。排查“已写入却找不到”时，需要分别核对引擎文档、向量索引和 FFA 发布状态。
 
 显式关键词检索串行访问本人范围及已授权范围，单范围引擎调用限时 2 秒，整次检索限时 3 秒。后续范围单独超时时保留已核验的命中。检索不可用、整次超时或文本索引报错时，命令提示操作未完成。自动召回仍使用默认 250 毫秒预算。

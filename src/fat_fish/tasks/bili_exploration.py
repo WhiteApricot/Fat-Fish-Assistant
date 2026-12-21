@@ -734,6 +734,16 @@ async def finish_experience(self, lease, message, read_granted, can_read, public
             await self._learn_from_reading(evidence, read_granted)
     if evidence.get("authentication") == "anonymous":
         target = evidence.get("source", {}).get("url")
+        if self.reading_recall and target and outcome in {"accepted", "duplicate"}:
+            from fat_fish.memory.reading_recall import references
+
+            # Preserve the independent summary. The comment writer fetches live
+            # material again rather than trusting historical prose in a checkpoint.
+            hits = await self.reading_recall.related_readings(
+                target, (evidence.get("metadata") or {}).get("title"),
+                (evidence.get("summary") or {}).get("text") or evidence.get("text"))
+            if hits:
+                evidence["related_readings"] = references(hits)
         if (not lease.checkpoint.get("skip_top_level_comment")
                 and outcome in {"accepted", "duplicate"} and target and self.card_indexed is not None
                 and self.autonomous_comments is not None

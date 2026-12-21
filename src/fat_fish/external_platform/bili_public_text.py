@@ -145,6 +145,8 @@ class BiliPublicText:
 
     async def suggest_comment(self, scope, document, authorize):
         material = _comment_material(document)
+        if document.get("reading_background"):
+            material["optional_background"] = document["reading_background"]
         serialized = await self._public_material(material)
         if len(serialized) > 12000 or contains_secret(material):
             return None
@@ -195,6 +197,8 @@ class BiliPublicText:
         if not isinstance(text, str) or candidate.get("truncated") or contains_secret(text):
             return None
         material = {"public_comment": text}
+        if candidate.get("reading_background"):
+            material["optional_background"] = candidate["reading_background"]
         if candidate.get("trigger") == "direct_reply":
             previous = candidate.get("public_parent_comment")
             if isinstance(previous, str) and len(previous) <= 300 and not sensitive_information(previous):

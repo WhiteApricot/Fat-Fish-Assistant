@@ -201,6 +201,7 @@ async def classify_reply_mention(self, message, proof, authorize):
 
 
 async def autonomous_reply_slice(self, lease, message, scope, authorize):
+    from fat_fish.memory.reading_recall import active_refs, background, references
     from fat_fish.external_platform.bili_reply_candidates import (
         mention_admission_rejection, read_reply_candidates, refresh_reply_actor,
         verified_public_reply_source,
@@ -214,6 +215,7 @@ async def autonomous_reply_slice(self, lease, message, scope, authorize):
     run = getattr(self._public_writer(message), "suggest_reply", None)
     checkpoint = lease.checkpoint or {}
     active_proof = checkpoint.get("proof")
+    refs = checkpoint.get("reading_refs")
     policy_db = self.store.path.with_name("ffa-external-policy.db")
 
     def peer_rejection(proof):
@@ -224,7 +226,8 @@ async def autonomous_reply_slice(self, lease, message, scope, authorize):
                 or service.target_allowed(proof.get("author")))
 
     def allowed():
-        if not (authorize() and self.store.authorizes_effect(lease)):
+        if not (authorize() and self.store.authorizes_effect(lease)
+                and active_refs(self.reading_recall, seed["target"], refs)):
             return False
         if active_proof is None:
             return True
@@ -288,6 +291,14 @@ async def autonomous_reply_slice(self, lease, message, scope, authorize):
                 return ReadSlice({**checkpoint, "mention_context": context}, resume_after=0)
             if checkpoint["mention_context"] is not None:
                 candidate = {**candidate, "context": checkpoint["mention_context"]}
+        context = candidate.get("context")
+        if self.reading_recall and context:
+            hits = await self.reading_recall.related_readings(
+                seed["target"], candidate.get("public_title"), context.get("text"), limit=3)
+            if hits:
+                refs = references(hits)
+                checkpoint = {**checkpoint, "reading_refs": refs}
+                candidate = {**candidate, "reading_background": background(hits)}
         proposal = await run(scope, candidate, may_reply)
         if not proposal or not await may_reply():
             return ReadSlice({"status": "skipped"})

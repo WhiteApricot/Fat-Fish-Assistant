@@ -37,7 +37,7 @@ class OwnerReadTasks:
     def __init__(self, path, runtime, settings, *, summarizer=None, memory_handoff=None, maintenance=None,
                  autonomous_comments=None, autonomous_likes=None, autonomous_favorites=None, vision_provider=None,
                  dm_revision=None, learn_interests=None, card_indexed=None, card_requester=None,
-                 mention_classifier=None, public_text=None, lookup_public_card=None):
+                 mention_classifier=None, public_text=None, lookup_public_card=None, reading_recall=None):
         from fat_fish.external_platform.bili_media_windows import read_task_budget
 
         self.store = TaskStore(path)
@@ -54,6 +54,7 @@ class OwnerReadTasks:
         self.next_account_reply_check = 0
         self.summarizer = summarizer
         self.memory_handoff = memory_handoff
+        self.reading_recall = reading_recall
         self.daily_summary = None
         self.recommendations = None
         self.autonomous_comments = autonomous_comments
@@ -826,6 +827,9 @@ class OwnerReadTasks:
             return ReadSlice({**evidence, "interaction": {"state": "proposal_superseded"}})
         public_writer = self._public_writer(message)
         if "card_comment" in seed or "card_comment" in checkpoint:
+            from fat_fish.memory.reading_recall import active_refs, background, references
+
+            refs = checkpoint.get("reading_refs")
             target = seed["target"] if "card_comment" in seed else checkpoint["suggest_comment"]["source"]["url"]
             card = seed.get("card_comment") or checkpoint["card_comment"]
             revision = seed.get("comment_revision") or checkpoint.get("revision")
@@ -837,6 +841,7 @@ class OwnerReadTasks:
 
             async def card_allows():
                 return (await can_read() and await comment_enabled() and self.card_indexed is not None
+                        and await asyncio.to_thread(active_refs, self.reading_recall, target, refs)
                         and await self.card_indexed(message, seed["principal"], target, card, exploration=bool(plan)))
 
             learning = checkpoint.get("suggest_comment") is None and seed.get("learn_interest")
@@ -861,6 +866,14 @@ class OwnerReadTasks:
                 run = getattr(public_writer, "suggest_comment", None)
                 if not callable(run):
                     return ReadSlice({"status": "unavailable"})
+                if self.reading_recall and evidence.get("authentication") == "anonymous":
+                    hits = await self.reading_recall.related_readings(
+                        target, (evidence.get("metadata") or {}).get("title"),
+                        (evidence.get("summary") or {}).get("text") or evidence.get("text"), limit=3)
+                    if hits:
+                        refs = references(hits)
+                        checkpoint = {**checkpoint, "reading_refs": refs}
+                        evidence = {**evidence, "reading_background": background(hits)}
                 proposal = await run(session_scope, evidence, card_allows)
                 if not proposal or not await card_allows():
                     return ReadSlice({"status": "skipped"})

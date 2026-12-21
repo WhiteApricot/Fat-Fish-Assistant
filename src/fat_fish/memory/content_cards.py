@@ -153,6 +153,42 @@ class ContentCards:
 
         return await asyncio.to_thread(read)
 
+    def related(self, sources, current, query, limit):
+        """Select only autonomous, published cards before scoring any content."""
+        from fat_fish.memory.reading_recall import platform, rank
+
+        if not self._available():
+            return ()
+        ranked = []
+        for origin, scope in sources.items():
+            if scope.kind != "public":
+                continue
+            rows = self._public_card_snapshot("""
+                SELECT c.*, p.memory, j.event, j.occurred, j.authorization_ref, j.principal, s.revision
+                FROM content_card c JOIN publication p USING(operation,scope)
+                JOIN job j USING(operation) JOIN policy s ON s.scope=c.scope
+                WHERE c.scope=? AND p.visible=1 AND s.enabled=1 AND j.principal=?
+                  AND j.kind='content_read' AND c.url<>? AND j.source_ref=c.url
+                  AND json_extract(j.authorization_ref,'$[0]')=?
+                ORDER BY c.updated DESC LIMIT 100
+            """, (scope.namespace, scope.owner, current,
+                  "bot-exploration" if origin == "bili" else "xhs-exploration"))
+            for row in rows:
+                if (platform(row["url"]) == origin and self._is_unexpired(row["expires"])
+                        and self._source_authorized(row["authorization_ref"], row["principal"])
+                        and (score := rank(query, row))):
+                    ranked.append((score, scope, row))
+        hits = []
+        seen = set()
+        for _, scope, row in sorted(ranked, key=lambda item: -item[0])[:20]:
+            hit = self._public_card_evidence(scope, row)
+            if hit and hit.synopsis not in seen:
+                seen.add(hit.synopsis)
+                hits.append(hit)
+                if len(hits) >= min(limit, self._limit()):
+                    break
+        return tuple(hits)
+
     async def daily_read_cards(self, scope, start, end):
         """Read bounded, indexed public experiences within the given calendar interval."""
         if (not self._available() or scope.kind != "public"

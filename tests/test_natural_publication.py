@@ -312,7 +312,7 @@ class NaturalPublicationTests(unittest.IsolatedAsyncioTestCase):
         photos.bind_draft(scope, version, refs)
         gateway.pending.issue(scope[0], scope[1], "bili-dynamic", (*version, None))
         previous = {"version": 1, "payload": {"body": "上一版草稿。", "media": [{}, {}]}}
-        ledger = SimpleNamespace(draft=lambda *_: previous)
+        ledger = SimpleNamespace(draft=lambda *_: previous, reading_refs=lambda *_: {})
         with patch("fat_fish.external_platform.publication.PublicationStore", return_value=ledger):
             result = await gateway._natural_bili_publication(runtime, message, owner, event,
                 ("edit", "把文案换成说说那张漫画的笑点"), lambda: True)
