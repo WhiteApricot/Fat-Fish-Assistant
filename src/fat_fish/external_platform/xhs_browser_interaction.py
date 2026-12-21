@@ -98,15 +98,11 @@ class BrowserInteractionClient(BrowserReader, InteractionTransport):
                     raise Unavailable("未找到唯一可核实的父评回复入口，未提交。")
                 await reply_btn.click(timeout=5000)
             editor = page.locator("#content-textarea, [contenteditable='true'].content-input").filter(visible=True)
-            if await editor.count() == 0 and action == "comment":
-                trigger = page.get_by_text("说点什么", exact=False).filter(visible=True)
-                if await trigger.count() >= 1:
-                    await trigger.first.click(timeout=5000)
             await editor.first.wait_for(timeout=5000)
             if await editor.count() != 1:
                 raise Unavailable("未找到唯一可核实的评论输入框，未提交。")
-            await editor.click(timeout=5000)
-            await editor.fill(intent.body, timeout=5000)
+            await editor.click(force=True, timeout=5000)
+            await page.keyboard.insert_text(intent.body)
             send_btn = page.get_by_role("button", name="发送", exact=True).filter(visible=True)
             await send_btn.first.wait_for(timeout=5000)
             await send_btn.click(trial=True, timeout=5000)
