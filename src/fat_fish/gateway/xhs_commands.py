@@ -10,6 +10,7 @@ from fat_fish.commands.xhs_help import xhs_help
 from fat_fish.communication.model import ChatKind, Media, Outgoing
 from fat_fish.core.identity import Role
 from fat_fish.external_platform.xhs_auth import Session, Unavailable, save_private
+from fat_fish.external_platform.xhs_browser import BrowserReader, configured_browser
 from fat_fish.external_platform.xhs_client import XhsClient, interpreter, pause_reason, run_request
 
 logger = logging.getLogger(__name__)
@@ -19,6 +20,7 @@ class XhsRuntime:
     def __init__(self, gateway):
         self.gateway = gateway
         self.root = gateway.path.with_name("xhs")
+        self.browser = configured_browser(self.root)
         self.login = self.runner = None
         self.notice = ""
         self.lock = asyncio.Lock()
@@ -28,6 +30,8 @@ class XhsRuntime:
         return not self.gateway._stopping and not (self.root / "disabled").exists()
 
     def start(self):
+        if self.browser:
+            return
         if self.enabled() and Session(self.root).path.is_file() and (not self.runner or self.runner.done()):
             self.runner = asyncio.create_task(self._schedule())
 
@@ -37,6 +41,8 @@ class XhsRuntime:
             task.cancel()
         await asyncio.gather(*running, return_exceptions=True)
         self.login = self.runner = None
+        if self.browser:
+            await self.browser.stop()
 
     async def _schedule(self):
         from .xhs_interaction import run_automatic
@@ -128,6 +134,39 @@ class XhsRuntime:
         elif action in ("enable", "disable", "logout", "login", "confirm", "cancel") and len(words) != 2:
             return xhs_help()
         session = Session(self.root)
+        if self.browser:
+            if action == "disable":
+                save_private(self.root / "disabled", b"1")
+                await self.stop()
+                return "小红书已停用。"
+            if action == "enable":
+                (self.root / "disabled").unlink(missing_ok=True)
+                return "已启用小红书。"
+            if action in ("status", "runtime", "capabilities"):
+                state = "已启用" if self.enabled() else "已停用"
+                return f"小红书{state}，使用 Chromium 官方页面。支持账号核验、正文和已加载评论读取。发布与互动尚未开放。"
+            if action == "login":
+                await self.browser.stop()
+                return "请在部署机使用本实例的 chromium-profile 打开小红书官方页面并扫码，关闭窗口后使用 /xhs account verify。"
+            if action == "logout":
+                await self.browser.stop()
+                return "请在部署机使用本实例的浏览器配置从小红书官方页面退出登录。"
+            if not await authorize():
+                return "小红书已停用。"
+            if action not in ("verify", "read", "comments"):
+                return "这项操作尚未通过 Chromium 官方页面验收。"
+            if not session.expected:
+                return "请先在实例中设置 FFA_XHS_BOT_ID。"
+            if action == "verify":
+                await self.browser.run(authorize, expected=session.expected)
+                return "小红书 BOT 身份已核验。"
+            from .xhs_read import comment_lines, handle_read
+            client = BrowserReader(self.browser, authorize, self.root, session.expected)
+            if action == "comments":
+                note, loaded = await client.comments(args.partition(" ")[2])
+                lines = [f"{ident} {label}" for ident, label in comment_lines(loaded, note)]
+                return ("\n".join(lines) or "当前页面无已核实的评论。") + "\n仅显示已加载的评论。"
+            return await handle_read(self.gateway, client, message, principal, args, owner)
         if action == "runtime" and args not in ("runtime", "runtime status"):
             from .xhs_maintenance import maintain
             return await maintain(self, args.partition(" ")[2], owner)

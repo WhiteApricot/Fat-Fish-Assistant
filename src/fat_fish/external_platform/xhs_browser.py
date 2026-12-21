@@ -1,0 +1,178 @@
+"""Optional, local Chromium access through the official note page."""
+import asyncio
+import logging
+import os
+from urllib.parse import urlencode
+
+from .xhs_auth import Unavailable
+from .xhs_interaction_evidence import native_id
+from .xhs_notes import checked_url, redirect, resolve, verified_card
+
+logger = logging.getLogger(__name__)
+HOME = "https://www.xiaohongshu.com/explore"
+RESTRICTED = ".fe-verify-box, .verify-box, #captcha"
+IDENTITY = """() => {
+    const user = window.__INITIAL_STATE__?.user?.userInfo?.value;
+    return user && user.guest === false ? user.userId : null;
+}"""
+DETAIL = """id => {
+    const note = window.__INITIAL_STATE__?.note?.noteDetailMap?.[id]?.note;
+    if (!note || note.noteId !== id) return null;
+    const user = note.user || {};
+    return {note_id: note.noteId, title: note.title, desc: note.desc, type: note.type,
+            user: {user_id: user.userId}, image_list: (note.imageList || []).map(i => ({
+                url_default: i.urlDefault || i.url, width: i.width, height: i.height
+            }))};
+}"""
+COMMENTS = """id => {
+    const state = window.__INITIAL_STATE__?.note?.noteDetailMap?.[id];
+    if (!state || state.note?.noteId !== id || state.comments?.firstRequestFinish !== true ||
+        !Array.isArray(state.comments.list)) return null;
+    const project = c => ({id: c.id, note_id: c.noteId, content: c.content,
+        invalid: c.invalid, create_time: c.createTime, is_top: c.isTop,
+        user_info: {user_id: c.userInfo?.userId},
+        target_comment: c.targetComment ? {id: c.targetComment.id} : null});
+    return {comments: state.comments.list.map(c => ({...project(c),
+        sub_comments: (c.subComments || []).map(project)})), has_more: false};
+}"""
+
+
+class BrowserRuntime:
+    """Serialize official page access and close the entire context after inactivity."""
+
+    def __init__(self, profile, executable, *, idle=30, headless=True):
+        self.profile = profile
+        self.executable = executable
+        self.idle = idle
+        self.headless = headless
+        self.lock = asyncio.Lock()
+        self.driver = self.context = self.page = self.timer = None
+
+    async def _open(self):
+        if self.context:
+            return
+        from playwright.async_api import async_playwright
+
+        self.profile.mkdir(parents=True, mode=0o700, exist_ok=True)
+        self.driver = await async_playwright().start()
+        try:
+            self.context = await self.driver.chromium.launch_persistent_context(
+                str(self.profile), executable_path=self.executable, headless=self.headless,
+                chromium_sandbox=True, timeout=20000,
+            )
+            self.page = self.context.pages[0] if self.context.pages else await self.context.new_page()
+        except BaseException:
+            await self._close()
+            raise
+
+    async def _close(self):
+        context, driver = self.context, self.driver
+        self.context = self.driver = self.page = None
+        try:
+            if context:
+                await context.close()
+        finally:
+            if driver:
+                await driver.stop()
+
+    async def stop(self):
+        async with self.lock:
+            if self.timer:
+                self.timer.cancel()
+                self.timer = None
+            await self._close()
+
+    def _schedule(self):
+        loop = asyncio.get_running_loop()
+        self.timer = loop.call_later(self.idle, lambda: asyncio.create_task(self._expire()))
+
+    async def _expire(self):
+        async with self.lock:
+            if self.timer and self.timer.when() <= asyncio.get_running_loop().time():
+                self.timer = None
+                try:
+                    await self._close()
+                except Exception as exc:
+                    logger.warning("XHS browser idle close failed (%s)", type(exc).__name__)
+
+    async def _visit(self, url):
+        await self.page.goto(url, wait_until="domcontentloaded", timeout=20000)
+        if checked_url(self.page.url).netloc != "www.xiaohongshu.com":
+            raise Unavailable("未到达小红书官方页面。")
+        if (await self.page.locator(RESTRICTED).count()
+                or await self.page.get_by_text("安全限制", exact=True).count()):
+            raise Unavailable("小红书页面要求验证，已停止。")
+
+    async def run(self, authorize, *, expected, target=None, comments=False):
+        async with self.lock:
+            if not await authorize():
+                raise PermissionError
+            if self.timer:
+                self.timer.cancel()
+                self.timer = None
+            try:
+                await self._open()
+                await self._visit(HOME)
+                try:
+                    await self.page.wait_for_function(IDENTITY, timeout=8000)
+                    actual = native_id(await self.page.evaluate(IDENTITY))
+                except Exception:
+                    raise Unavailable("浏览器会话未通过账号核验。") from None
+                if expected and actual != native_id(expected):
+                    raise Unavailable("官方页面显示的账号与预期 BOT 不符。")
+                if not await authorize():
+                    raise PermissionError
+                if target is None:
+                    return actual
+                query = urlencode({"xsec_token": target.token, "xsec_source": target.source}) if target.token else ""
+                await self._visit(target.canonical + ("?" + query if query else ""))
+                await self.page.wait_for_function(DETAIL, arg=target.note, timeout=10000)
+                payload = await self.page.evaluate(DETAIL, target.note)
+                card = verified_card({"items": [{"id": target.note, "note_card": payload}]}, target)
+                if comments:
+                    await self.page.wait_for_function(COMMENTS, arg=target.note, timeout=10000)
+                    card = await self.page.evaluate(COMMENTS, target.note)
+                    if card is None:
+                        raise Unavailable("该笔记的评论未加载，未取得可核实证据。")
+                if not await authorize():
+                    raise PermissionError
+                return card
+            except (Unavailable, PermissionError, asyncio.CancelledError):
+                await self._close()
+                raise
+            except Exception as exc:
+                await self._close()
+                logger.info("XHS official page access stopped (%s)", type(exc).__name__)
+                raise Unavailable("未能核实小红书官方页面内容。请检查登录状态和浏览器组件。") from None
+            finally:
+                if self.context:
+                    self._schedule()
+
+
+class BrowserReader:
+    def __init__(self, runtime, authorize, root, account):
+        self.runtime = runtime
+        self.authorize = authorize
+        self.root = root
+        self.account = native_id(account)
+
+    async def read(self, text):
+        target = await self.target(text)
+        return await self.runtime.run(self.authorize, expected=self.account, target=target)
+
+    async def target(self, text):
+        if not await self.authorize():
+            raise PermissionError
+        return await asyncio.to_thread(resolve, text.strip(), redirect)
+
+    async def comments(self, text):
+        target = await self.target(text)
+        return target.note, await self.runtime.run(self.authorize, expected=self.account, target=target, comments=True)
+
+
+def configured_browser(root):
+    path = os.getenv("FFA_XHS_CHROMIUM")
+    if not path:
+        return None
+    return BrowserRuntime(root / "chromium-profile", path,
+                          headless=os.getenv("FFA_XHS_CHROMIUM_HEADLESS") != "0")

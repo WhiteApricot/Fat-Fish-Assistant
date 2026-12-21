@@ -198,7 +198,7 @@ async def handle_read(gateway, client, message, principal, args, owner):
     if not owner():
         raise PermissionError
     if action == "read":
-        status = "公开正文已复核" if card["public_verified"] else "仅当前账号可读，公开性未核实"
+        status = "公开正文已复核" if card["public_verified"] else "当前账号读取成功，公开性未核实"
         return (f"{card.get('title') or '无标题'}\n{card['desc'][:2400]}\n"
                 f"作者 {card['user']['user_id']} · {len(card.get('image_list', []))} 图 · {status}\n"
                 f"笔记 {card['note_id']}")

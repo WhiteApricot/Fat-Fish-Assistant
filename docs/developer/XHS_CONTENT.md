@@ -37,6 +37,8 @@ Linux 资源验收要在工作进程所在 cgroup 内记录 `memory.peak`、`mem
 
 ## 验证
 
+可选 Chromium 适配器通过实例环境变量 `FFA_XHS_CHROMIUM` 指向本机可执行文件，并由核心环境提供 Playwright 1.57.0。只允许使用实例私有的 `xhs/chromium-profile`，设置预期的 `FFA_XHS_BOT_ID`。首次使用同一配置在部署机上打开官方页面完成扫码，退出窗口后由 `/xhs account verify` 核验。只读任务启动单个浏览器上下文，空闲 30 秒关闭。有界面模式可用 `FFA_XHS_CHROMIUM_HEADLESS=0`，Linux 需提供本机显示环境。浏览器保持沙箱启用。当前适配器提供身份复核、正文与已加载评论。公开来源核验、发布及互动需要单独补齐。Linux 使用有界面 Chrome 通过实机扫码步骤，无头模式仍受平台限制。两个环境各自保存授权配置。
+
 使用 CPython 3.12、项目测试依赖与 `PYTHONPATH=src` 运行 `python -m unittest discover -s tests -p "test_xhs*.py"`，另运行 `test_desktop_xhs`、`test_reading_recall`、`test_command_matrix` 和管理备份恢复用例。单独运行测试模块时将 tests 目录加入导入路径。不要把真实账号文件放进夹具。
 
 当前阻塞项包括个人号的稳定会话、真实多图和通知字段、独立公开核验、官方 AI 的结构化提及、创作声明和长时资源验收。自动外发默认关闭。真实账号未通过身份检查时不得登记为已完成平台交付。
