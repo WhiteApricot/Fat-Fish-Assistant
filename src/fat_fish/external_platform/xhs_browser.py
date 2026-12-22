@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import os
+import re
 from urllib.parse import quote, urlencode, urlsplit
 
 from .xhs_auth import Unavailable
@@ -349,6 +350,9 @@ class BrowserReader:
         short = query.split("#", 1)[0].strip()
         if short and short != query:
             candidates_q.append(short)
+        first_clause = re.split(r"[？?！!，,|—]", short or query, maxsplit=1)[0].strip()
+        if len(first_clause) >= 4 and first_clause not in candidates_q:
+            candidates_q.append(first_clause)
         for q in candidates_q:
             try:
                 rows = await self.search(q)

@@ -2645,7 +2645,15 @@ class PlatformGateway:
             if runtime.accepts(message):
                 fresh, fresh_role = await asyncio.to_thread(runtime.identities.resolve_principal, message.sender)
                 if fresh == principal and fresh_role == Role.OWNER:
-                    if await event.send(event.plain_result(system_text(reply))) is not False:
+                    fenced = getattr(event, "fenced_send", None)
+                    result = event.plain_result(system_text(reply))
+                    if fenced is not None:
+                        async def _allow_whitelist(preflight=False):
+                            return True
+                        sent = await fenced(result, _allow_whitelist)
+                    else:
+                        sent = await event.send(result)
+                    if sent is not False:
                         runtime.record_context_delivery(principal, message.conversation, reply)
         except BaseException:
             runtime.seen.finish_delivery("group-whitelist-command", message.event_id, "unknown")

@@ -493,3 +493,142 @@ class XhsChatStoreTests(unittest.TestCase):
             "content": json.dumps({"content": "对方发来一张卡片", "notUnreadCount": False}),
         })})
         self.assertEqual(p_rich["text"], "对方发来一张卡片")
+
+    def test_group_whitelist_command_uses_fenced_send(self):
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
+        from fat_fish.core.identity import Role
+        from fat_fish.gateway.platform_gateway import PlatformGateway
+
+        addr = ProviderId("xhs", "xhs")
+        room = Conversation(addr, self.bot, ChatKind.GROUP, "138250629201253710", "room")
+        sender = Account(addr, self.peer)
+        msg = MessageEvent(
+            conversation=room, sender=sender, message_id="wl-1", timestamp=100.0,
+            text="/whitelist add", mentions=(self.bot,),
+        )
+        sent_fenced = []
+        sent_plain = []
+        recorded = []
+
+        class FakeEvent:
+            def stop_event(self):
+                pass
+
+            def plain_result(self, text):
+                return text
+
+            async def send(self, result):
+                sent_plain.append(result)
+                return False
+
+            async def fenced_send(self, result, allowed):
+                self.allowed_ok = await allowed(preflight=True)
+                sent_fenced.append(result)
+                return SimpleNamespace(verified=True)
+
+        class FakeRuntime:
+            def __init__(self):
+                self.identities = SimpleNamespace(
+                    resolve_principal=lambda acc: ("owner-1", Role.OWNER),
+                    is_room_blocked=lambda r, acc: False,
+                )
+                self.seen = SimpleNamespace(
+                    begin_delivery=lambda scope, eid: True,
+                    finish_delivery=lambda scope, eid, state: None,
+                )
+
+            def accepts(self, m):
+                return True
+
+            def record_context_delivery(self, principal, conv, reply):
+                recorded.append((principal, conv.peer, reply))
+
+        gw = object.__new__(PlatformGateway)
+
+        async def fake_change(runtime, m, r, add):
+            return "已将该群加入白名单。"
+
+        gw._change_admission = fake_change
+        ev = FakeEvent()
+        ok = asyncio.run(gw._group_whitelist_command(FakeRuntime(), msg, ev))
+        self.assertTrue(ok)
+        self.assertEqual(sent_plain, [])
+        self.assertEqual(len(sent_fenced), 1)
+        self.assertIn("已将该群加入白名单", sent_fenced[0])
+        self.assertEqual(recorded, [("owner-1", "138250629201253710", "已将该群加入白名单。")])
+
+    def test_shared_action_no_duplicate_resolve_or_tokenless_read(self):
+        from unittest.mock import patch
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
+        from fat_fish.core.identity import Role
+        from fat_fish.gateway.xhs_commands import XhsRuntime
+
+        addr = ProviderId("xhs", "xhs")
+        msg = MessageEvent(
+            conversation=Conversation(addr, self.bot, ChatKind.PRIVATE, self.peer, "dm"),
+            sender=Account(addr, self.peer),
+            message_id="sh-1",
+            timestamp=100.0,
+            text="分享卡片",
+        )
+        nid = "d" * 24
+        resolve_calls = []
+        comment_calls = []
+        read_calls = []
+
+        class FakeReader:
+            def __init__(self, browser, authorize, root, expected, *, targets=None, authors=None):
+                self._targets = targets or {}
+                self.account = expected
+                self.root = root
+
+            async def resolve_missing_token(self, note_id, title):
+                resolve_calls.append((note_id, title))
+                return None
+
+            async def comments(self, source, *, public_evidence=False):
+                comment_calls.append(source)
+                raise AssertionError("comments should not be called on tokenless share after failed resolve")
+
+        class FakeEvent:
+            def get_extra(self, k, default=None):
+                return "让本科生慢科研？何不食肉糜？" if k == "_ffa_xhs_card_title" else default
+
+        class FakeSession:
+            def __init__(self, root):
+                self.expected = self.expected_uid
+
+        FakeSession.expected_uid = self.bot
+        cmds = object.__new__(XhsRuntime)
+        cmds.gateway = SimpleNamespace(
+            memory_bridge=SimpleNamespace(),
+            identities=SimpleNamespace(),
+            permissions=SimpleNamespace(authorize=lambda *a, **k: True),
+        )
+        cmds.browser = object()
+        cmds.root = Path(self.tmp.name)
+        cmds._targets = {}
+        cmds._authors = {}
+        cmds.enabled = lambda: True
+
+        async def fake_handle_read(*args, **kwargs):
+            read_calls.append(args)
+            return "fallback"
+
+        fake_runtime = SimpleNamespace(
+            authorize=lambda m: SimpleNamespace(role=Role.OWNER, principal_id="owner-1"),
+        )
+        admission = SimpleNamespace(role=Role.OWNER, principal_id="owner-1")
+        share_url = f"https://www.xiaohongshu.com/explore/{nid}"
+
+        with patch("fat_fish.gateway.xhs_commands.Session", FakeSession), \
+                patch("fat_fish.gateway.xhs_commands.BrowserReader", FakeReader), \
+                patch("fat_fish.gateway.xhs_read.handle_read", side_effect=fake_handle_read):
+            result = asyncio.run(cmds.dispatch(
+                fake_runtime, msg, admission, ["/xhs", "shared", share_url], FakeEvent(),
+            ))
+
+        self.assertEqual(len(resolve_calls), 1)
+        self.assertEqual(comment_calls, [])
+        self.assertEqual(read_calls, [])
+        self.assertIn("暂无法直接读取公开正文", result)
