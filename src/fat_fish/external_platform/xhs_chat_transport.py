@@ -1,17 +1,20 @@
 """Chromium-backed Xiaohongshu chat transport (DM send/receive & read-only group sync)."""
 import asyncio
 import json
+import re
 import time
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 from fat_fish.communication.model import Capability, ChatKind, NotSubmitted, ProviderId
 
 from .xhs_auth import Unavailable
 from .xhs_chat import XhsChatStore
 from .xhs_interaction_evidence import native_id
+from .xhs_notes import shared_note
 
 CHAT_URL = "https://www.xiaohongshu.com/chat"
 IM_HOST = "edith.xiaohongshu.com"
+_NOTE_HEX = re.compile(r"^[0-9a-f]{24}$")
 
 
 def _match_path(response, path):
@@ -72,33 +75,155 @@ def parse_chat_summary(payload):
     return out
 
 
-def extract_message_text(msg):
+def _is_xhscdn_url(value):
+    if not isinstance(value, str) or not value.startswith(("https://", "http://")) or "\\" in value:
+        return False
+    parsed = urlsplit(value)
+    host = parsed.netloc.lower()
+    return (host.endswith(".xhscdn.com") and host != ".xhscdn.com"
+            and all(ch.isalnum() or ch in "-." for ch in host))
+
+
+def _scan_nested_payload(obj, state, depth=0):
+    if depth > 4:
+        return
+    if isinstance(obj, str):
+        s = obj.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                _scan_nested_payload(json.loads(s), state, depth + 1)
+            except ValueError:
+                pass
+        return
+    if isinstance(obj, list):
+        for item in obj[:12]:
+            _scan_nested_payload(item, state, depth + 1)
+        return
+    if not isinstance(obj, dict):
+        return
+
+    nid = obj.get("note_id") or obj.get("noteId")
+    if isinstance(nid, str) and _NOTE_HEX.fullmatch(nid.strip()) and not state["note_link"]:
+        tok = obj.get("xsec_token") or obj.get("xsecToken")
+        base = f"https://www.xiaohongshu.com/explore/{nid.strip()}"
+        if isinstance(tok, str) and tok.strip():
+            base = f"{base}?{urlencode({'xsec_token': tok.strip()})}"
+        state["note_link"] = base
+    title = obj.get("title") or obj.get("note_title") or obj.get("display_title")
+    if isinstance(title, str) and title.strip() and not state["title"]:
+        state["title"] = title.strip()[:120]
+
+    for key in ("share_url", "shareUrl", "jump_url", "jumpUrl", "note_url", "url"):
+        val = obj.get(key)
+        if isinstance(val, str):
+            if not state["note_link"]:
+                found = shared_note(val)
+                if found:
+                    state["note_link"] = found
+            if key in ("url", "image_url", "origin_url", "url_default") and _is_xhscdn_url(val):
+                https_val = "https://" + val.split("://", 1)[1]
+                if https_val not in state["image_urls"]:
+                    state["image_urls"].append(https_val)
+
+    for key in ("image_url", "origin_url", "url_default", "urlDefault", "pic_url"):
+        val = obj.get(key)
+        if _is_xhscdn_url(val):
+            https_val = "https://" + val.split("://", 1)[1]
+            if https_val not in state["image_urls"]:
+                state["image_urls"].append(https_val)
+
+    for key in ("audio_url", "voice_url", "audioUrl", "voiceUrl"):
+        if obj.get(key):
+            state["has_voice"] = True
+    if "duration" in obj and ("audio" in obj or "voice" in obj or state["content_type"] == 3):
+        state["has_voice"] = True
+
+    if isinstance(obj.get("content"), str) and not obj["content"].strip().startswith("{"):
+        txt = obj["content"].strip()
+        if txt and not state["inner_text"]:
+            state["inner_text"] = txt[:2000]
+            if not state["note_link"]:
+                found = shared_note(txt)
+                if found:
+                    state["note_link"] = found
+
+    for val in obj.values():
+        if isinstance(val, (dict, list)) or (isinstance(val, str) and val.strip().startswith("{")):
+            _scan_nested_payload(val, state, depth + 1)
+
+
+def extract_message_payload(msg):
+    """Parse XHS IM message wrapper into text, optional native note_link, and image_urls."""
     if not isinstance(msg, dict):
-        return ""
+        return {"text": "", "note_link": None, "image_urls": (), "content_type": None}
     raw = msg.get("content")
     if raw is None:
-        return ""
+        return {"text": "", "note_link": None, "image_urls": (), "content_type": None}
+
+    outer = None
     if isinstance(raw, dict):
-        for key in ("text", "content", "msg"):
-            val = raw.get(key)
+        outer = raw
+    else:
+        raw_str = str(raw).strip()
+        if not raw_str:
+            return {"text": "", "note_link": None, "image_urls": (), "content_type": None}
+        if raw_str.startswith("{"):
+            try:
+                parsed = json.loads(raw_str)
+                if isinstance(parsed, dict):
+                    outer = parsed
+            except ValueError:
+                pass
+        if outer is None:
+            return {
+                "text": raw_str[:2000],
+                "note_link": shared_note(raw_str),
+                "image_urls": (),
+                "content_type": None,
+            }
+
+    ctype = outer.get("content_type")
+    state = {
+        "content_type": ctype,
+        "inner_text": "",
+        "title": "",
+        "note_link": None,
+        "image_urls": [],
+        "has_voice": ctype == 3,
+    }
+    _scan_nested_payload(outer, state)
+
+    text = state["inner_text"]
+    if state["note_link"]:
+        if state["title"] and state["title"] not in text:
+            text = f"[分享] {state['title']}\n{state['note_link']}"
+        elif not text:
+            text = state["note_link"]
+        elif state["note_link"] not in text:
+            text = f"{text}\n{state['note_link']}"
+    elif state["image_urls"] and not text:
+        text = "[图片消息]"
+    elif (ctype == 2 or ("图片" in text and not state["image_urls"] and len(text) <= 12)) and not state["image_urls"]:
+        text = "[图片消息（小红书网页端未提供可读原图）]"
+    elif state["has_voice"] or (ctype == 3 and not text):
+        text = "[语音消息（小红书网页端暂未提供可读音频）]"
+    elif not text:
+        for key in ("text", "msg"):
+            val = outer.get(key)
             if isinstance(val, str) and val.strip():
-                return val.strip()[:2000]
-        return ""
-    text = str(raw).strip()
-    if text.startswith("{"):
-        try:
-            obj = json.loads(text)
-        except ValueError:
-            return text[:2000]
-        if isinstance(obj, dict):
-            for key in ("text", "content", "msg"):
-                val = obj.get(key)
-                if isinstance(val, str) and val.strip():
-                    return val.strip()[:2000]
-            if isinstance(obj.get("title"), str) and obj["title"].strip():
-                return obj["title"].strip()[:2000]
-            return ""
-    return text[:2000]
+                text = val.strip()[:2000]
+                break
+
+    return {
+        "text": text[:2000],
+        "note_link": state["note_link"],
+        "image_urls": tuple(state["image_urls"][:4]),
+        "content_type": ctype,
+    }
+
+
+def extract_message_text(msg):
+    return extract_message_payload(msg)["text"]
 
 
 def _extract_history_list(payload):
@@ -287,8 +412,8 @@ class XhsChatProvider:
                     continue
                 new_msgs = self.store.apply_messages(kind, cid, batch)
                 for msg in new_msgs:
-                    text = extract_message_text(msg)
-                    if not text:
+                    parsed = extract_message_payload(msg)
+                    if not parsed["text"] and not parsed["note_link"] and not parsed["image_urls"]:
                         continue
                     fresh.append({
                         "kind": kind,
@@ -296,7 +421,9 @@ class XhsChatProvider:
                         "sender_id": str(msg.get("sender_id") or ""),
                         "msg_id": str(msg.get("id") or ""),
                         "store_id": int(msg.get("store_id") or 0),
-                        "text": text,
+                        "text": parsed["text"],
+                        "note_link": parsed["note_link"],
+                        "image_urls": parsed["image_urls"],
                     })
             return {"summary": summary, "fresh": fresh}
 

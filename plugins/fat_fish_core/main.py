@@ -222,6 +222,9 @@ class FatFishGuard(Star):
             request.system_prompt = (request.system_prompt or "") + (
                 "\n此私聊每轮发送一条纯文本。完整回答当前问题，控制在 220 个汉字以内。"
                 "使用自然换行，不把后续内容留给另一条消息，也不要声称发送了图片、语音或附件。")
+        if event.get_platform_name() == "xhs" and not event.get_extra("_ffa_single_native_reply"):
+            request.system_prompt = (request.system_prompt or "") + (
+                "\n小红书私信当前仅支持发送文字消息，暂不支持发送图片、语音或文件，请不要声称已发送图片、表情包或附件。")
         notes = event.get_extra("_ffa_persona_notes", "")
         if not event.get_extra("_ffa_single_native_reply"):
             request.system_prompt = (request.system_prompt or "") + (

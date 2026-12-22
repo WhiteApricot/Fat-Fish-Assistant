@@ -197,7 +197,10 @@ class XhsChatStoreTests(unittest.TestCase):
         fake_modules = {
             "astrbot": types.ModuleType("astrbot"),
             "astrbot.api": types.ModuleType("astrbot.api"),
-            "astrbot.api.message_components": types.SimpleNamespace(Plain=lambda t: t),
+            "astrbot.api.message_components": types.SimpleNamespace(
+                Plain=lambda t: ("plain", t),
+                Image=types.SimpleNamespace(fromURL=lambda u: ("image", u)),
+            ),
             "astrbot.core": types.ModuleType("astrbot.core"),
             "astrbot.core.platform": types.ModuleType("astrbot.core.platform"),
             "astrbot.core.platform.astr_message_event": types.SimpleNamespace(AstrMessageEvent=FakeAstrMessageEvent),
@@ -228,10 +231,16 @@ class XhsChatStoreTests(unittest.TestCase):
         )
         completion = SimpleNamespace(done=lambda: False)
         with patch.dict(sys.modules, fake_modules):
-            event = create_chat_event(msg, FakeProvider(), completion)
+            event = create_chat_event(
+                msg, FakeProvider(), completion,
+                note_link="https://www.xiaohongshu.com/explore/" + "c" * 24,
+                image_urls=("https://sns-webpic-qc.xhscdn.com/test.jpg",),
+            )
         self.assertEqual(event.get_platform_name(), "xhs")
         self.assertEqual(event.get_sender_id(), self.peer)
-        self.assertTrue(event.get_extra("_ffa_single_native_reply"))
+        self.assertIsNone(event.get_extra("_ffa_single_native_reply"))
+        self.assertEqual(event.get_extra("_ffa_qq_xhs_card_link"), "https://www.xiaohongshu.com/explore/" + "c" * 24)
+        self.assertEqual(event._payload.message, [("plain", "你好"), ("image", "https://sns-webpic-qc.xhscdn.com/test.jpg")])
         self.assertIs(event.get_extra("_ffa_native_completion"), completion)
 
         async def run_check():
@@ -246,3 +255,37 @@ class XhsChatStoreTests(unittest.TestCase):
             self.assertTrue(await event.verify_fenced_reply(receipt))
 
         asyncio.run(run_check())
+
+    def test_extract_message_payload_nested_media_and_note_share(self):
+        from fat_fish.external_platform.xhs_chat_transport import extract_message_payload
+
+        p_text = extract_message_payload({"content": json.dumps({"content_type": 1, "content": "哈喽"})})
+        self.assertEqual(p_text["text"], "哈喽")
+        self.assertIsNone(p_text["note_link"])
+        self.assertEqual(p_text["image_urls"], ())
+
+        nid = "e" * 24
+        p_note = extract_message_payload({"content": json.dumps({
+            "content_type": 4,
+            "content": json.dumps({"note_id": nid, "xsec_token": "tok123", "title": "测试笔记"}),
+        })})
+        self.assertEqual(p_note["note_link"], f"https://www.xiaohongshu.com/explore/{nid}?xsec_token=tok123")
+        self.assertIn("测试笔记", p_note["text"])
+
+        p_img = extract_message_payload({"content": json.dumps({
+            "content_type": 2,
+            "content": json.dumps({"image_url": "https://sns-webpic-qc.xhscdn.com/a.jpg"}),
+        })})
+        self.assertEqual(p_img["image_urls"], ("https://sns-webpic-qc.xhscdn.com/a.jpg",))
+
+        p_img_missing = extract_message_payload({"content": json.dumps({"content_type": 2, "content": ""})})
+        self.assertIn("图片消息", p_img_missing["text"])
+
+        p_voice = extract_message_payload({"content": json.dumps({"content_type": 3, "content": ""})})
+        self.assertIn("语音消息", p_voice["text"])
+
+        p_rich = extract_message_payload({"content": json.dumps({
+            "content_type": 4,
+            "content": json.dumps({"content": "对方发来一张卡片", "notUnreadCount": False}),
+        })})
+        self.assertEqual(p_rich["text"], "对方发来一张卡片")

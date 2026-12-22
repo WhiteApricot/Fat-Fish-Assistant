@@ -2,8 +2,8 @@
 from fat_fish.communication.model import NativeReplyReceipt, NotSubmitted
 
 
-def create_chat_event(message, provider, completion):
-    from astrbot.api.message_components import Plain
+def create_chat_event(message, provider, completion, *, note_link=None, image_urls=()):
+    from astrbot.api.message_components import Image, Plain
     from astrbot.core.platform.astr_message_event import AstrMessageEvent
     from astrbot.core.platform.astrbot_message import AstrBotMessage, MessageMember
     from astrbot.core.platform.message_type import MessageType
@@ -18,7 +18,11 @@ def create_chat_event(message, provider, completion):
     payload.message_id = message.message_id
     payload.timestamp = message.timestamp
     payload.message_str = message.text
-    payload.message = [Plain(message.text)]
+    parts = [Plain(message.text)] if message.text else []
+    for url in image_urls or ():
+        if isinstance(url, str) and url.startswith("https://"):
+            parts.append(Image.fromURL(url))
+    payload.message = parts or [Plain(message.text)]
     payload.raw_message = None
     meta = PlatformMetadata(
         "xhs", "Xiaohongshu private chat", room.provider.instance,
@@ -34,7 +38,7 @@ def create_chat_event(message, provider, completion):
             material = result.get_plain_text() if hasattr(result, "get_plain_text") else result
             body = str(material or "").strip() if isinstance(material, str) else ""
             if not body and getattr(result, "chain", None):
-                body = "小红书私信暂时无法发送这类附件。"
+                body = "小红书私信暂不支持发送图片或附件。"
             if not body or not await allowed(preflight=True):
                 raise NotSubmitted("Xiaohongshu private reply unavailable")
             if len(body) > 500:
@@ -49,5 +53,6 @@ def create_chat_event(message, provider, completion):
 
     event = XhsChatEvent(message.text, payload, meta, payload.session_id)
     event.set_extra("_ffa_native_completion", completion)
-    event.set_extra("_ffa_single_native_reply", True)
+    if note_link:
+        event.set_extra("_ffa_qq_xhs_card_link", note_link)
     return event

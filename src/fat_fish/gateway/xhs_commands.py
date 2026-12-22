@@ -120,7 +120,11 @@ class XhsRuntime:
                         timestamp=time.time(),
                         text=text,
                     )
-                    await self.gateway._dispatch_xhs_chat(msg_event, provider)
+                    await self.gateway._dispatch_xhs_chat(
+                        msg_event, provider,
+                        note_link=item.get("note_link"),
+                        image_urls=item.get("image_urls") or (),
+                    )
                     logger.info("XHS DM dispatched to Chat Core peer=%s store_id=%s", sender[-6:], item.get("store_id"))
             except asyncio.CancelledError:
                 raise
