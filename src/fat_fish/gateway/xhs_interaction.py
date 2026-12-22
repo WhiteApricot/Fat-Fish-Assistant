@@ -191,6 +191,25 @@ async def handle_interaction(gateway, message, principal, args, client, account,
                     ("interaction_evidence", "submit_interaction", "interaction_receipt"))
         if group == "block" and words in ([], ["list"]):
             return "小红书互动黑名单：" + ("、".join(sorted(p.blocked)) or "空")
+        if group == "interact" and words == ["on"]:
+            words = ["restricted"]
+        if group == "reply-policy":
+            if len(words) >= 2 and words[0] == "save":
+                try:
+                    stranger = int(words[1])
+                    rest = words[2:]
+                    known = int(rest.pop(0).removeprefix("users=")) if rest and rest[0].startswith("users=") else p.known_limit
+                    updated = replace(p, stranger_limit=stranger, known_limit=known,
+                                      authors=frozenset(rest) if rest else p.authors)
+                    store.change(updated)
+                except (ValueError, PermissionError):
+                    return "设置未保存。请检查回复额度及作者 ID。"
+                return "小红书自动回复策略已保存。"
+            return (f"陌生用户每七天最多 {p.stranger_limit} 条，"
+                    f"肥鱼助手用户最多 {p.known_limit} 条。受限作者 " + ("、".join(sorted(p.authors)) or "无") + "。")
+        if group == "interact" and (not words or words == ["status"]):
+            state = {"full": "完全模式", "restricted": "受限模式", "off": "禁用模式"}[p.mode]
+            return f"小红书自主互动授权：{state}。" + ("" if ready else "\n" + UNAVAILABLE)
         if not words or words == ["status"]:
             return _describe(p) + ("" if ready else "\n" + UNAVAILABLE)
         if group == "comment" and words == ["candidates"]:
@@ -244,11 +263,16 @@ async def handle_interaction(gateway, message, principal, args, client, account,
             return f"任务 {i.operation}，{STATES[state]}。"
         updated = _setting(p, group, words)
         if updated:
-            if words == ["off"] or group == "block" and words[0] == "add":
-                return settings_reply(event, _describe(store.change(updated)), applied=True)
-            preview = _preview(store, scope, group, {"setting": words, "revision": p.revision},
-                               "变更后可能在公开笔记互动，其他人可见。\n" + _describe(updated))
-            return settings_reply(event, preview, code="review")
+            if group == "interact":
+                if words in (["restricted"], ["full"]):
+                    updated = replace(updated, automatic=updated.automatic | {"reply"})
+                updated = replace(updated, grant_owner=principal, grant_room=message.conversation.storage_key)
+                saved = store.change(updated)
+                if words in (["off"], ["restricted"], ["full"]):
+                    state = {"full": "完全模式", "restricted": "受限模式", "off": "禁用模式"}[saved.mode]
+                    return settings_reply(event, f"小红书自主互动授权：{state}。", applied=True)
+                return settings_reply(event, _describe(saved), applied=True)
+            return settings_reply(event, _describe(store.change(updated)), applied=True)
         if len(words) == 2 and words[0] in ("result", "reconcile"):
             op = store.operation(words[1], scope)
             if not op or (group != op["action"] and not (group == "comment" and op["action"] == "reply")):
@@ -276,10 +300,20 @@ async def handle_interaction(gateway, message, principal, args, client, account,
         i = _draft(group, words, e, p.revision, scope, inquiry)
         if not p.permits(i, e, manual=True):
             return "当前互动范围、笔记状态或目标不符合要求，未提交。"
-        return _preview(store, scope, group, dict(intent=asdict(i), revision=p.revision, task=task,
-                        digest=i.digest(account), expires=time.time() + 90),
-                        f"公开操作 {i.action}，账号 {account}，笔记 {i.note}，作者 {i.author}\n"
-                        f"父评 {i.parent or '无'}，回复对象 {i.target or '无'}，提及 {i.mention or '无'}\n{i.body}")
+        if group == "outsource":
+            return _preview(store, scope, group, dict(intent=asdict(i), revision=p.revision, task=task,
+                            digest=i.digest(account), expires=time.time() + 90),
+                            f"公开操作 {i.action}，账号 {account}，笔记 {i.note}，作者 {i.author}\n"
+                            f"父评 {i.parent or '无'}，回复对象 {i.target or '无'}，提及 {i.mention or '无'}\n{i.body}")
+        digest = i.digest(account)
+        if not store.claim(i, e, p, int(time.time()), approval=digest):
+            return "账号、目标、时限、权限或额度不符合要求，未提交。"
+        try:
+            receipt = await client.submit_interaction(i)
+            state = store.reconcile(i.operation, **receipt)
+        except Exception:
+            state = "unknown"
+        return f"任务 {i.operation}，{STATES[state]}。"
     except (ValueError, KeyError, TypeError):
         return "请检查小红书账号、目标和命令参数。"
     except (OSError, Unavailable):

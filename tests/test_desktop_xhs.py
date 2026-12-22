@@ -52,21 +52,14 @@ class DesktopXhs(unittest.IsolatedAsyncioTestCase):
 
     async def test_preview_confirm_and_chat(self):
         result = await self.command("interaction", "restricted")
-        self.assertFalse(self.event.applied)
-        self.assertEqual(self.event.code, "review")
-        token = re.search(r"confirm ([0-9a-f]{10})", result)[1]
-        await self.command("confirm", token)
         self.assertTrue(self.event.applied)
-        await self.command("confirm", token)
-        self.assertFalse(self.event.applied)
+        self.assertEqual(result, "小红书自主互动授权：受限模式。")
         view = snapshot(self.gateway.xhs, "owner")
         self.assertEqual(view["interaction"], "restricted")
         self.assertEqual(view["revision"], 1)
         self.assertNotIn("SECRET", json.dumps(view))
-        preview = await self.command("quota", "1", "4")
-        token = re.search(r"confirm ([0-9a-f]{10})", preview)[1]
-        await self.gateway.xhs.dispatch(self.runtime, self.msg, self.owner,
-                                        ("/xhs", "interact", "confirm", token), None)
+        await self.command("quota", "1", "4")
+        self.assertTrue(self.event.applied)
         self.assertEqual(snapshot(self.gateway.xhs, "owner")["known_limit"], 4)
         await self.command("budget", "6")
         self.assertEqual(snapshot(self.gateway.xhs, "owner")["budget"], 6)

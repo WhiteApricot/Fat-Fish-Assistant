@@ -62,10 +62,33 @@ def _status(p, now):
             f"本地总结 {p.digest or '关闭'}，{p.digest_hour} 时，每 {p.interval} 天，{expiry}。不自动发布。")
 
 
+def _shared_interests(gateway, principal, fallback_p=None):
+    cs = getattr(gateway, "chat_settings", None)
+    if cs is not None and hasattr(cs, "external_interest_topics"):
+        try:
+            bot_topics = tuple(cs.external_interest_topics("bot", "assistant", purpose="exploration") or ())
+        except Exception:
+            bot_topics = ()
+        try:
+            mine_topics = tuple(cs.external_interest_topics("user", principal, purpose="recommendation") or ())
+        except Exception:
+            mine_topics = ()
+        return bot_topics, mine_topics
+    if fallback_p is not None:
+        return (fallback_p.bot if fallback_p.use_bot else ()), (fallback_p.mine if fallback_p.use_mine else ())
+    return (), ()
+
+
+def _interest_matches(text, topics, exclude):
+    if matches(text, exclude):
+        return False
+    return not topics or matches(text, topics)
+
+
 async def _explore(gateway, client, db, p, message, authorize, now, runtime):
     if not p.budget or not await authorize():
         return "当前无可用探索额度或授权。"
-    terms = p.bot if p.use_bot else ()
+    terms, _ = _shared_interests(gateway, p.principal, p)
     # Owner preferences only filter local recommendations. Never use them as platform queries.
     rows = await client.search(terms[(now // DAY) % len(terms)]) if terms else await client.feed()
     read = []
@@ -89,7 +112,8 @@ async def _explore(gateway, client, db, p, message, authorize, now, runtime):
         if not await authorize():
             break
         db.finish(p, card, digest)
-        read.append(result[:450] + "\n" + target.canonical if len(result) > 450 else result)
+        display_url = target.web_url
+        read.append(result[:450] + "\n" + display_url if len(result) > 450 else result)
         if len(read) >= p.budget:
             break
     return "\n".join(read)[:3000] or "没有符合条件的新公开笔记，或已达到阅读预算。"
@@ -108,9 +132,10 @@ async def _valid(client, row, authorize):
     return version(fresh, row["note"]) == row["digest"] and await authorize()
 
 
-async def _recommend(client, db, p, authorize, now):
+async def _recommend(client, db, p, authorize, now, *, mine_topics=None):
+    topics = p.mine if mine_topics is None else mine_topics
     for row in db.recent(p, now - 30 * DAY):
-        if not p.interested(row["title"] + row["synopsis"]):
+        if not _interest_matches(row["title"] + row["synopsis"], topics, p.exclude):
             continue
         if await _valid(client, row, authorize):
             token = db.offer(p, row["note"], now)
@@ -119,15 +144,20 @@ async def _recommend(client, db, p, authorize, now):
     return None, None
 
 
-def _link(row):
-    return f"《{row['title']}》\nhttps://www.xiaohongshu.com/explore/{row['note']}"
+def _link(row, client=None):
+    from fat_fish.external_platform.xhs_notes import Target
+    targets = getattr(client, "_targets", None) or {}
+    target = targets.get(row["note"])
+    url = target.web_url if target is not None else Target(row["note"], row.get("xsec_token") or "").web_url
+    return f"《{row['title']}》\n{url}"
 
 
-async def _share(runtime, client, db, p, message, channel, token, authorize, now):
+async def _share(runtime, client, db, p, message, channel, token, authorize, now, *, mine_topics=None):
     if channel not in ("qq", "lark", "here"):
         return "该渠道尚未核实真实送达能力。"
     row = db.lookup(p, token, now)
-    if not row or not p.interested(row["title"] + row["synopsis"]) or not await _valid(client, row, authorize):
+    topics = p.mine if mine_topics is None else mine_topics
+    if not row or not _interest_matches(row["title"] + row["synopsis"], topics, p.exclude) or not await _valid(client, row, authorize):
         return "推荐不可用、已使用或来源发生变化。"
     requested = Channel(message.conversation.provider.platform if channel == "here" else channel)
     routes = ShareDispatch(runtime, None)
@@ -147,7 +177,7 @@ async def _share(runtime, client, db, p, message, channel, token, authorize, now
     if not allowed() or not db.dispatch(p, row["token"], channel):
         return "未授权或已有发送记录。"
     try:
-        sent = await runtime.send(account, room, Outgoing(_link(row)), "xhs-share:" + row["token"],
+        sent = await runtime.send(account, room, Outgoing(_link(row, client)), "xhs-share:" + row["token"],
                                   proactive=True, recheck=allowed)
     except (OSError, RuntimeError, ValueError, LookupError):
         sent = False
@@ -195,17 +225,65 @@ async def handle_explore(gateway, message, principal, args, client, account, roo
         async def authorize():
             return _authorized(runtime, message, principal) and db.settings().get(principal, p) == p
 
-        if words[:1] == ["interest"] and len(words) <= 2:
-            return (f"主人（仅本地匹配）{'开' if p.use_mine else '关'}：{'、'.join(p.mine)}\n"
-                    f"肥鱼助手（用于公开搜索）{'开' if p.use_bot else '关'}：{'、'.join(p.bot)}")
-        if words == ["explore", "run"]:
+        if words[:1] == ["interest"]:
+            usage = "用法：/xhs interest <mine|bot> [on|off|add 主题|remove 主题]"
+            cs = getattr(gateway, "chat_settings", None)
+            if cs is not None and hasattr(cs, "configure_external_interest"):
+                if len(words) < 2 or words[1] not in ("mine", "bot"):
+                    return usage
+                kind = "user" if words[1] == "mine" else "bot"
+                subject = principal if kind == "user" else "assistant"
+                act = words[2] if len(words) > 2 else "list"
+                if (act in ("add", "remove") and len(words) < 4) or (act not in ("add", "remove") and len(words) > 3):
+                    return usage
+                try:
+                    state = cs.configure_external_interest(
+                        kind, subject, act, " ".join(words[3:]), source=message.event_id,
+                        authorize=lambda: _authorized(runtime, message, principal),
+                    )
+                except ValueError:
+                    return usage
+                enabled = "开启" if state["enabled"] else "关闭"
+                label = "本人推荐兴趣" if kind == "user" else "肥鱼助手自主兴趣"
+                topics = "、".join(state["topics"])[:850] or "暂无"
+                return f"{label}（{enabled}）：{topics}。"
+            if len(words) <= 2:
+                return (f"本人推荐兴趣（{'开启' if p.use_mine else '关闭'}）：{'、'.join(p.mine) or '暂无'}。\n"
+                        f"肥鱼助手自主兴趣（{'开启' if p.use_bot else '关闭'}）：{'、'.join(p.bot) or '暂无'}。")
+        _, mine_topics = _shared_interests(gateway, principal, p)
+        if words in (["explore"], ["explore", "run"]):
             return await _explore(gateway, client, db, p, message, authorize, now, runtime)
+        if words == ["explore", "push"]:
+            explored = await _explore(gateway, client, db, p, message, authorize, now, runtime)
+            token, row = await _recommend(client, db, p, authorize, now, mine_topics=mine_topics)
+            if not token:
+                return explored + "\n没有新的匹配笔记或已达推荐额度。"
+            channel = p.channel or "here"
+            sent_msg = await _share(runtime, client, db, p, message, channel, token, authorize, now, mine_topics=mine_topics)
+            return f"{explored}\n{_link(row, client)}\n{sent_msg}"
         if words == ["recommend"]:
-            token, row = await _recommend(client, db, p, authorize, now)
-            return f"{_link(row)}\n推荐号 {token}" if token else "没有新的匹配笔记或已达推荐额度。"
+            token, row = await _recommend(client, db, p, authorize, now, mine_topics=mine_topics)
+            return f"{_link(row, client)}\n推荐号 {token}" if token else "没有新的匹配笔记或已达推荐额度。"
+        if words == ["recommend", "off"]:
+            updated = replace(p, channel="", revision=p.revision + 1)
+            db.save(updated, now)
+            return settings_reply(event, "主动推荐已关闭。", applied=True)
+        if words == ["recommend", "status"]:
+            return f"主动推荐：{'已开启 · ' + p.channel + f' 每日 {p.send_hour} 时' if p.channel else '已关闭'}。"
+        if words == ["schedule"]:
+            return (f"肥鱼助手自主探索：{'开启' if p.enabled else '关闭'}，"
+                    f"每日 {p.hour} 时，24 小时预算 {p.budget} 篇。")
+        if words[:2] == ["schedule", "on"]:
+            updated = replace(p, enabled=True, revision=p.revision + 1)
+            db.save(updated, now)
+            return settings_reply(event, f"肥鱼助手自主探索已开启，每日 {updated.hour} 时，24 小时预算 {updated.budget} 篇。", applied=True)
+        if words[:2] == ["schedule", "off"]:
+            updated = replace(p, enabled=False, revision=p.revision + 1)
+            db.save(updated, now)
+            return settings_reply(event, "肥鱼助手自主探索已关闭。", applied=True)
         if words[0] == "share" and 2 <= len(words) <= 3:
             return await _share(runtime, client, db, p, message, words[1], words[2] if len(words) == 3 else "",
-                                authorize, now)
+                                authorize, now, mine_topics=mine_topics)
         if words == ["policy", "reconcile"]:
             return await _preview_digest(client, db, p, authorize, now)
         if len(words) == 1 or words[1:] == ["status"]:

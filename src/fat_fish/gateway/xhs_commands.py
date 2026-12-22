@@ -247,7 +247,19 @@ class XhsRuntime:
         args = " ".join(words[1:])
         if action == "publish" and message.text.strip().startswith("/xhs publish "):
             args = message.text.strip()[5:]
-        if action == "account":
+        if action == "login-status":
+            action = "verify"
+            args = "verify"
+        elif action == "creator":
+            action = "author"
+            args = "author " + " ".join(words[2:])
+        elif action == "results":
+            if len(words) == 2 or (len(words) == 3 and words[2] == "next"):
+                action = "next"
+                args = "next"
+            else:
+                return xhs_help("search")
+        elif action == "account":
             if len(words) > 3 or len(words) == 3 and words[2] not in ("login", "logout", "status", "verify"):
                 return xhs_help("account")
             action = words[2] if len(words) == 3 else "status"
@@ -255,148 +267,48 @@ class XhsRuntime:
             return xhs_help()
         session = Session(self.root)
         if self.browser:
-            if action == "disable":
-                save_private(self.root / "disabled", b"1")
-                await self.stop()
-                return "小红书已停用。"
-            if action == "enable":
-                (self.root / "disabled").unlink(missing_ok=True)
-                self.start()
-                return "已启用小红书。"
-            if action in ("status", "runtime", "capabilities"):
-                state = "已启用" if self.enabled() else "已停用"
-                bound = "已绑定账号" if session.expected else "尚未配置账号"
-                return (
-                    f"小红书{state}（{bound}）。\n"
-                    "当前支持：账号核验、搜索、首页推荐、作者笔记、正文与评论阅读、公开图文深读、指定图片细节、"
-                    "转发卡片自然聊天与跨平台公开记忆、点赞收藏、评论与父评回复、自主探索推荐以及私信收发与群聊同步。\n"
-                    "当前限制：图文发布提交、结构化 @点点、原创与 AI 声明暂不可用。"
-                )
-            if action == "login":
-                await self.browser.stop()
-                return "请在运行本实例的设备上打开小红书官方页面扫码登录，完成后发送 /xhs account verify 核验。"
-            if action == "logout":
-                await self.browser.stop()
-                return "请在运行本实例的设备上从小红书官方页面退出登录。"
-            trusted = action == "comment" and len(words) > 3 and words[2] == "candidates"
-            if not await authorize():
-                return "小红书已停用。"
-            if not trusted and action not in (
-                "verify", "read", "comments", "deep", "image", "shared",
-                "search", "feed", "author", "next",
-                "explore", "interest", "recommend", "share", "policy", "daily-recommendation",
-                "publish", "confirm", "cancel",
-                "interact", "comment", "like", "favorite", "block",
-                "bind", "chat", "group",
-            ):
-                return "这项操作当前尚未开放。"
-            if not session.expected:
-                return "请先完成小红书账号配置。"
-            if action == "verify":
-                await self.browser.run(authorize, expected=session.expected)
-                return "小红书 BOT 身份已核验。"
-            if action in ("bind", "chat", "group"):
-                return await self._handle_chat_command(action, words[2:], principal, session.expected, authorize)
-            if action in ("publish", "confirm", "cancel"):
-                from fat_fish.external_platform.xhs_browser_publication import BrowserPublisher
-                from .xhs_publication import handle_publication
-                client = BrowserPublisher(self.browser, authorize, self.root, session.expected)
-                return await handle_publication(self.gateway, message, principal, args, client, client.account,
-                                                client.root, runtime=runtime, event=event)
-            if action in ("interact", "comment", "like", "favorite", "block") and not trusted:
-                from fat_fish.external_platform.xhs_browser_interaction import BrowserInteractionClient
-                from .xhs_interaction import handle_interaction
-                client = BrowserInteractionClient(self.browser, authorize, self.root, session.expected)
-                return await handle_interaction(self.gateway, message, principal, args, client, client.account,
-                                                client.root, runtime=runtime, event=event)
-            if action in ("explore", "interest", "recommend", "share", "policy", "daily-recommendation"):
-                from .xhs_explore import handle_explore
-                client = BrowserReader(self.browser, authorize, self.root, session.expected,
-                                       targets=self._targets, authors=self._authors)
-                return await handle_explore(self.gateway, message, principal, args, client, client.account,
-                                            client.root, runtime=runtime, event=event)
-            from .xhs_read import comment_lines, describe_note, handle_read, related_share
-            client = BrowserReader(self.browser, authorize, self.root, session.expected,
-                                   targets=self._targets, authors=self._authors)
-            if trusted:
-                from fat_fish.external_platform.xhs_interaction_transport import _evidence
-                _, loaded = await client.comments(" ".join(words[3:]))
-                evidence, _ = _evidence(client.account, loaded["note_card"], loaded["comments"])
-                labels = {"own_note": "自有笔记评论", "direct": "直接回复", "mention": "原生提及"}
-                candidates = []
-                for cid in evidence.detail.comments:
-                    relation = evidence.detail.relation(cid, client.account, verified_mentions=evidence.mentions)
-                    if relation:
-                        candidates.append(f"{labels[relation]} {cid}")
-                if not await authorize():
-                    raise PermissionError
-                return "\n".join(candidates[:20]) or "已加载评论中没有可核实的可信互动候选。"
-            if action == "shared":
-                source = args.partition(" ")[2]
-                card_title = event.get_extra("_ffa_xhs_card_title") if event is not None else None
-                m_id = source.rstrip("/").split("/")[-1].split("?")[0]
-                tried_resolve = False
-                resolved_tok = None
-                if (card_title and "xsec_token=" not in source
-                        and m_id not in client._targets and hasattr(client, "resolve_missing_token")):
-                    tried_resolve = True
-                    fast_tok = await client.resolve_missing_token(m_id, card_title)
-                    if fast_tok is not None:
-                        source = fast_tok.note
-                        resolved_tok = fast_tok
-                        logger.info("XHS resolved missing xsec_token via title search note_suffix=%s", fast_tok.note[-6:])
+            slow_actions = {
+                "search", "feed", "author", "next", "read", "deep", "image", "comments",
+                "explore", "recommend", "share", "verify", "comment", "like", "favorite",
+                "publish", "schedule",
+            }
+            use_progress = (
+                event is not None and action != "shared"
+                and (action in slow_actions or (action == "chat" and words[2:3] in (["sync"], ["send"])))
+            )
+            progress_fn = None
+            finish_fn = None
+            if use_progress:
                 try:
-                    if "xsec_token=" not in source and m_id not in client._targets and tried_resolve and resolved_tok is None:
-                        raise Unavailable("Missing xsec_token after title search")
-                    ident, loaded = await client.comments(source, public_evidence=True)
-                    note = describe_note(loaded["note_card"])
-                    excerpt = "\n".join(label for _, label in list(comment_lines(loaded, ident))[:5])
-                except (Unavailable, ValueError, LookupError, TypeError):
-                    if not tried_resolve and card_title and hasattr(client, "resolve_missing_token"):
-                        tried_resolve = True
-                        resolved_tok = await client.resolve_missing_token(m_id, card_title)
-                    if resolved_tok is not None:
-                        try:
-                            ident, loaded = await client.comments(resolved_tok.note, public_evidence=True)
-                            note = describe_note(loaded["note_card"])
-                            excerpt = "\n".join(label for _, label in list(comment_lines(loaded, ident))[:5])
-                        except (Unavailable, ValueError, LookupError, TypeError):
-                            note = await handle_read(self.gateway, client, message, principal, "read " + resolved_tok.note, owner)
-                            excerpt = "未取得评论证据"
-                            loaded = None
-                    elif "xsec_token=" not in source and m_id not in client._targets:
-                        note = f"小红书笔记（{card_title or '未取得标题'}）暂无法直接读取公开正文，请转发带链接的小红书分享或直接发送网页链接。"
-                        excerpt = "未取得评论证据"
-                        loaded = None
-                    else:
-                        note = await handle_read(self.gateway, client, message, principal, "read " + source, owner)
-                        excerpt = "未取得评论证据"
-                        loaded = None
-                related = ""
-                if loaded and loaded["note_card"]["public_verified"]:
-                    card = loaded["note_card"]
-                    related = await related_share(self.gateway, client, card)
-                    try:
-                        await self.gateway.memory_bridge.xhs_read_completed(
-                            message, principal, message.event_id, ident,
-                            card.get("title") or "无标题", card["desc"][:1200],
-                            public_verified=True, authorize=authorize,
-                        )
-                    except (OSError, RuntimeError, ValueError):
-                        pass
-                if not await authorize():
-                    raise PermissionError
-                return note + "\n已加载的评论节选\n" + (excerpt or "暂无可核实评论") + related
-            if action == "comments":
-                parts = words[2:]
-                pages = 1
-                if len(parts) >= 2 and parts[-1].isdigit():
-                    pages = max(1, min(int(parts[-1]), 5))
-                    parts = parts[:-1]
-                note, loaded = await client.comments(" ".join(parts), pages=pages)
-                lines = [f"{ident} {label}" for ident, label in comment_lines(loaded, note)]
-                return ("\n".join(lines) or "当前页面无已核实的评论。") + f"\n仅显示已加载的评论（已滚动 {pages} 屏）。"
-            return await handle_read(self.gateway, client, message, principal, args, owner)
+                    from fat_fish.integrations.web_chat import finish_web_progress, start_web_progress
+                    labels = {
+                        "search": "正在搜索小红书笔记，完成后会发送结果。",
+                        "feed": "正在加载小红书首页推荐，完成后会发送结果。",
+                        "author": "正在查看作者的公开笔记，完成后会发送结果。",
+                        "next": "正在加载下一页候选，完成后会发送结果。",
+                        "read": "正在读取小红书笔记，完成后会发送结果。",
+                        "deep": "正在深读小红书笔记，完成后会发送结果。",
+                        "image": "正在查看小红书笔记图片，完成后会发送结果。",
+                        "comments": "正在加载小红书评论，完成后会发送结果。",
+                        "explore": "正在执行小红书自主探索，完成后会发送结果。",
+                        "recommend": "正在生成小红书推荐，完成后会发送结果。",
+                        "share": "正在核验并分享小红书推荐，完成后会发送结果。",
+                        "verify": "正在核验小红书登录状态，完成后会发送结果。",
+                        "comment": "正在处理小红书评论，完成后会发送结果。",
+                        "like": "正在处理小红书点赞，完成后会发送结果。",
+                        "favorite": "正在处理小红书收藏，完成后会发送结果。",
+                        "publish": "正在处理小红书发布，完成后会发送结果。",
+                        "chat": "正在同步或发送小红书私信，完成后会发送结果。",
+                    }
+                    start_web_progress(event, activity="xhs", system_message=labels.get(action, "正在处理小红书请求，完成后会发送结果。"))
+                    finish_fn = finish_web_progress
+                except Exception:
+                    finish_fn = None
+            try:
+                return await self._dispatch_browser_body(runtime, message, principal, action, args, words, session, owner, authorize, event)
+            finally:
+                if finish_fn is not None:
+                    await finish_fn(event)
         if action == "runtime" and args not in ("runtime", "runtime status"):
             from .xhs_maintenance import maintain
             return await maintain(self, args.partition(" ")[2], owner)
@@ -515,14 +427,161 @@ class XhsRuntime:
             return f"已同步小红书会话：私聊 {len(summary['private'])}（未读 {unread_dm}），群聊 {len(summary['group'])}（未读 {unread_grp}）。"
         return xhs_help("chat")
 
+    async def _dispatch_browser_body(self, runtime, message, principal, action, args, words, session, owner, authorize, event):
+        if action == "disable":
+            save_private(self.root / "disabled", b"1")
+            await self.stop()
+            return "小红书已停用。"
+        if action == "enable":
+            (self.root / "disabled").unlink(missing_ok=True)
+            self.start()
+            return "已启用小红书。"
+        if action in ("status", "runtime", "capabilities"):
+            state = "已启用" if self.enabled() else "已停用"
+            bound = "已绑定账号" if session.expected else "尚未配置账号"
+            return (
+                f"小红书{state}（{bound}）。\n"
+                "当前支持：账号核验、搜索、首页推荐、作者笔记、正文与评论阅读、公开图文深读、指定图片细节、"
+                "转发卡片自然聊天与跨平台公开记忆、点赞收藏、评论与父评回复、自主探索推荐以及私信收发与群聊同步。\n"
+                "当前限制：图文发布提交、结构化 @点点、原创与 AI 声明暂不可用。"
+            )
+        if action == "login":
+            await self.browser.stop()
+            return "请在运行本实例的设备上打开小红书官方页面扫码登录，完成后发送 /xhs login-status 核验。"
+        if action == "logout":
+            await self.browser.stop()
+            return "请在运行本实例的设备上从小红书官方页面退出登录。"
+        trusted = action == "comment" and len(words) > 3 and words[2] == "candidates"
+        if not await authorize():
+            return "小红书已停用。"
+        if not trusted and action not in (
+            "verify", "read", "comments", "deep", "image", "shared",
+            "search", "feed", "author", "next",
+            "explore", "schedule", "interest", "recommend", "share", "policy", "daily-recommendation",
+            "publish", "confirm", "cancel",
+            "interact", "reply-policy", "comment", "like", "favorite", "block",
+            "bind", "chat", "group",
+        ):
+            return "这项操作当前尚未开放。"
+        if not session.expected:
+            return "请先完成小红书账号配置。"
+        if action == "verify":
+            await self.browser.run(authorize, expected=session.expected)
+            return "小红书账号已核验，登录状态正常。"
+        if action in ("bind", "chat", "group"):
+            return await self._handle_chat_command(action, words[2:], principal, session.expected, authorize)
+        if action in ("publish", "confirm", "cancel"):
+            from fat_fish.external_platform.xhs_browser_publication import BrowserPublisher
+            from .xhs_publication import handle_publication
+            client = BrowserPublisher(self.browser, authorize, self.root, session.expected)
+            return await handle_publication(self.gateway, message, principal, args, client, client.account,
+                                            client.root, runtime=runtime, event=event)
+        if action in ("interact", "reply-policy", "comment", "like", "favorite", "block") and not trusted:
+            from fat_fish.external_platform.xhs_browser_interaction import BrowserInteractionClient
+            from .xhs_interaction import handle_interaction
+            client = BrowserInteractionClient(self.browser, authorize, self.root, session.expected,
+                                              targets=self._targets, authors=self._authors)
+            return await handle_interaction(self.gateway, message, principal, args, client, client.account,
+                                            client.root, runtime=runtime, event=event)
+        if action in ("explore", "schedule", "interest", "recommend", "share", "policy", "daily-recommendation"):
+            from .xhs_explore import handle_explore
+            client = BrowserReader(self.browser, authorize, self.root, session.expected,
+                                   targets=self._targets, authors=self._authors)
+            return await handle_explore(self.gateway, message, principal, args, client, client.account,
+                                        client.root, runtime=runtime, event=event)
+        from .xhs_read import comment_lines, describe_note, handle_read, related_share
+        client = BrowserReader(self.browser, authorize, self.root, session.expected,
+                               targets=self._targets, authors=self._authors)
+        if trusted:
+            from fat_fish.external_platform.xhs_interaction_transport import _evidence
+            _, loaded = await client.comments(" ".join(words[3:]))
+            evidence, _ = _evidence(client.account, loaded["note_card"], loaded["comments"])
+            labels = {"own_note": "自有笔记评论", "direct": "直接回复", "mention": "原生提及"}
+            candidates = []
+            for cid in evidence.detail.comments:
+                relation = evidence.detail.relation(cid, client.account, verified_mentions=evidence.mentions)
+                if relation:
+                    candidates.append(f"{labels[relation]} {cid}")
+            if not await authorize():
+                raise PermissionError
+            return "\n".join(candidates[:20]) or "已加载评论中没有可核实的可信互动候选。"
+        if action == "shared":
+            source = args.partition(" ")[2]
+            card_title = event.get_extra("_ffa_xhs_card_title") if event is not None else None
+            m_id = source.rstrip("/").split("/")[-1].split("?")[0]
+            tried_resolve = False
+            resolved_tok = None
+            if (card_title and "xsec_token=" not in source
+                    and m_id not in client._targets and hasattr(client, "resolve_missing_token")):
+                tried_resolve = True
+                fast_tok = await client.resolve_missing_token(m_id, card_title)
+                if fast_tok is not None:
+                    source = fast_tok.note
+                    resolved_tok = fast_tok
+                    logger.info("XHS resolved missing xsec_token via title search note_suffix=%s", fast_tok.note[-6:])
+            try:
+                if "xsec_token=" not in source and m_id not in client._targets and tried_resolve and resolved_tok is None:
+                    raise Unavailable("Missing xsec_token after title search")
+                ident, loaded = await client.comments(source, public_evidence=True)
+                note = describe_note(loaded["note_card"])
+                excerpt = "\n".join(label for _, label in list(comment_lines(loaded, ident))[:5])
+            except (Unavailable, ValueError, LookupError, TypeError):
+                if not tried_resolve and card_title and hasattr(client, "resolve_missing_token"):
+                    tried_resolve = True
+                    resolved_tok = await client.resolve_missing_token(m_id, card_title)
+                if resolved_tok is not None:
+                    try:
+                        ident, loaded = await client.comments(resolved_tok.note, public_evidence=True)
+                        note = describe_note(loaded["note_card"])
+                        excerpt = "\n".join(label for _, label in list(comment_lines(loaded, ident))[:5])
+                    except (Unavailable, ValueError, LookupError, TypeError):
+                        note = await handle_read(self.gateway, client, message, principal, "read " + resolved_tok.note, owner)
+                        excerpt = "未取得评论证据"
+                        loaded = None
+                elif "xsec_token=" not in source and m_id not in client._targets:
+                    note = f"小红书笔记（{card_title or '未取得标题'}）暂无法直接读取公开正文，请转发带链接的小红书分享或直接发送网页链接。"
+                    excerpt = "未取得评论证据"
+                    loaded = None
+                else:
+                    note = await handle_read(self.gateway, client, message, principal, "read " + source, owner)
+                    excerpt = "未取得评论证据"
+                    loaded = None
+            related = ""
+            if loaded and loaded["note_card"]["public_verified"]:
+                card = loaded["note_card"]
+                related = await related_share(self.gateway, client, card)
+                try:
+                    await self.gateway.memory_bridge.xhs_read_completed(
+                        message, principal, message.event_id, ident,
+                        card.get("title") or "无标题", card["desc"][:1200],
+                        public_verified=True, authorize=authorize,
+                    )
+                except (OSError, RuntimeError, ValueError):
+                    pass
+            if not await authorize():
+                raise PermissionError
+            return note + "\n已加载的评论节选\n" + (excerpt or "暂无可核实评论") + related
+        if action == "comments":
+            parts = words[2:]
+            pages = 1
+            if len(parts) >= 2 and parts[-1].isdigit():
+                pages = max(1, min(int(parts[-1]), 5))
+                parts = parts[:-1]
+            note, loaded = await client.comments(" ".join(parts), pages=pages)
+            lines = [f"{ident} {label}" for ident, label in comment_lines(loaded, note)]
+            return ("\n".join(lines) or "当前页面无已核实的评论。") + f"\n仅显示已加载的评论（已滚动 {pages} 屏）。"
+        return await handle_read(self.gateway, client, message, principal, args, owner)
+
 
 def _is_readonly_management_xhs(words):
     if len(words) < 2:
         return True
     action = words[1]
-    if action in ("status", "capabilities", "help", "verify", "search", "feed", "author", "read", "deep", "image", "comments", "recommend"):
+    if action in ("status", "capabilities", "help", "verify", "login-status", "search", "feed", "author", "creator", "results", "read", "deep", "image", "comments", "recommend"):
         return True
     if action in ("explore", "interact", "policy") and len(words) == 3 and words[2] == "status":
+        return True
+    if action == "reply-policy" and len(words) == 2:
         return True
     if action == "comment" and len(words) == 3 and words[2] == "candidates":
         return True

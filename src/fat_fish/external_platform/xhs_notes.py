@@ -1,7 +1,7 @@
 """Note targets and representations shared across the XHS content tasks."""
 import re
 from dataclasses import dataclass
-from urllib.parse import parse_qs, urljoin, urlsplit
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
 from .xhs_auth import Unavailable
 from .xhs_interaction_evidence import native_id
@@ -32,6 +32,15 @@ class Target:
     @property
     def canonical(self):
         return "https://www.xiaohongshu.com/explore/" + self.note
+
+    @property
+    def web_url(self):
+        if not self.token:
+            return self.canonical
+        params = {"xsec_token": self.token}
+        if self.source:
+            params["xsec_source"] = self.source
+        return self.canonical + "?" + urlencode(params)
 
 
 def checked_url(url):

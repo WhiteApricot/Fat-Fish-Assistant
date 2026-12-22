@@ -61,6 +61,7 @@ async def deep(gateway, client, message, principal, card, owner, image=None):
     title = card.get("title") or "无标题"
     note = card["note_id"]
     url = Target(note).canonical
+    display_url = Target(note, card.get("xsec_token") or "", card.get("xsec_source") or "pc_feed").web_url
     body = card["desc"]
     images = card.get("image_list", [])
     if not card["public_verified"] or sensitive_information(title + body):
@@ -104,7 +105,7 @@ async def deep(gateway, client, message, principal, card, owner, image=None):
         coverage += "本次未能保存阅读记录。"
     if not owner() or hits and not bridge.related_active(url, hits):
         raise PermissionError
-    return f"{title}\n{answer[:1800]}\n{coverage}\n{url}"
+    return f"{title}\n{answer[:1800]}\n{coverage}\n{display_url}"
 
 
 def comment_lines(page, note):
@@ -129,9 +130,10 @@ def describe_note(card):
     status = "公开正文已复核" if card["public_verified"] else "当前账号读取成功，公开性未核实"
     author = str((card.get("user") or {}).get("nickname") or "").strip()
     meta = f"作者 {author} · " if author else ""
+    display_url = Target(card["note_id"], card.get("xsec_token") or "", card.get("xsec_source") or "pc_feed").web_url
     return (f"{card.get('title') or '无标题'}\n{card['desc'][:2400]}\n"
             f"{meta}{len(card.get('image_list', []))} 图 · {status}\n"
-            f"https://www.xiaohongshu.com/explore/{card['note_id']}")
+            f"{display_url}")
 
 
 async def related_share(gateway, client, card):
@@ -200,12 +202,15 @@ class Pages:
         header = f"{_LIST_TITLES[action]}第 {page_num} 页，以下是候选。"
         blocks = [header]
         for idx, entry in enumerate(batch, 1):
-            ident, title, author = entry[0], entry[1], entry[2] if len(entry) > 2 else ""
+            ident, title = entry[0], entry[1]
+            author = entry[2] if len(entry) > 2 else ""
+            token = entry[3] if len(entry) > 3 else ""
+            source = entry[4] if len(entry) > 4 else "pc_feed"
             meta = f"{title} · {author}" if author else title
-            blocks.append(f"{idx}. {meta}\n{Target(ident).canonical}")
+            blocks.append(f"{idx}. {meta}\n{Target(ident, token, source).web_url}")
         blocks.append("想读其中一条，请发送它的链接并说明要阅读。")
         if has_more:
-            blocks.append("查下一页可用 /xhs next。")
+            blocks.append("查下一页可用 /xhs results next（或 /xhs next）。")
         return "\n\n".join(blocks)
 
     async def render(self, action, text="", cursor="", seen=(), items_cache=None, page_num=1):
@@ -256,7 +261,7 @@ class Pages:
             for item, title in rows:
                 if item.note not in visited:
                     visited.add(item.note)
-                    entries.append([item.note, title, author_lookup(item.note)])
+                    entries.append([item.note, title, author_lookup(item.note), item.token, item.source])
         if not entries:
             return "没有可核验的结果。"
         batch = entries[:PAGE_SIZE]

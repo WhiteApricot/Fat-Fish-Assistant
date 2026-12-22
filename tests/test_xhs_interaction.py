@@ -162,20 +162,10 @@ class TestCommands(unittest.IsolatedAsyncioTestCase):
                                         runtime=SimpleNamespace(authorize=lambda m: self.user), event=None)
 
     async def test_scope_change_and_timeout(self):
-        import re
-
-        async def preview(args):
-            result = await self.run_cmd(args)
-            return re.search(r"confirm ([a-z0-9]+)", result)[1]
-
-        token = await preview("interact restricted")
-        self.assertIn("无效", await self.run_cmd("interact confirm " + token, "other"))
-        self.assertIn("restricted", await self.run_cmd("interact confirm " + token))
-        token = await preview("comment draft task hello")
-        self.assertIn("结果未知", await self.run_cmd("comment confirm " + token))
-        self.assertIn("无效", await self.run_cmd("comment confirm " + token))
+        self.assertEqual(await self.run_cmd("interact restricted"), "小红书自主互动授权：受限模式。")
+        self.assertIn("结果未知", await self.run_cmd("comment draft task hello"))
         self.client.submit_interaction.assert_awaited_once()
-        token = await preview("comment draft task new")
-        await self.run_cmd("interact off")
-        self.assertIn("无效", await self.run_cmd("comment confirm " + token))
+        # Same operation id is not re-submitted when disabled.
+        self.assertEqual(await self.run_cmd("interact off"), "小红书自主互动授权：禁用模式。")
+        self.assertIn("不符合要求", await self.run_cmd("comment draft task new"))
         self.client.submit_interaction.assert_awaited_once()

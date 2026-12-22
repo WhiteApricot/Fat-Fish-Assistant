@@ -225,6 +225,9 @@ class BrowserRuntime:
                 await self.page.wait_for_function(DETAIL, arg=target.note, timeout=10000)
                 payload = await self.page.evaluate(DETAIL, target.note)
                 card = verified_card({"items": [{"id": target.note, "note_card": payload}]}, target)
+                if target.token:
+                    card["xsec_token"] = target.token
+                    card["xsec_source"] = target.source
                 if comments:
                     await self.page.wait_for_function(COMMENTS, arg=target.note, timeout=10000)
                     extra_scrolls = max(0, min(int(comment_pages) - 1, 4))

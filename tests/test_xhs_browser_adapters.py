@@ -105,7 +105,7 @@ class BrowserInteractionTests(unittest.IsolatedAsyncioTestCase):
             p1 = await pages.render("search", "塔里木河")
             self.assertIn("小红书搜索第 1 页，以下是候选。", p1)
             self.assertIn("1. 标题1 · 作者1", p1)
-            self.assertIn("查下一页可用 /xhs next。", p1)
+            self.assertIn("查下一页可用 /xhs results next（或 /xhs next）。", p1)
             self.assertNotIn("标题9", p1)
             p2 = await pages.render(*pages.load(""))
             self.assertIn("小红书搜索第 2 页，以下是候选。", p2)
@@ -163,6 +163,49 @@ class BrowserInteractionTests(unittest.IsolatedAsyncioTestCase):
         ok = await _valid(FakeClient(), {"note": nid, "title": "公开标题", "digest": digest}, AsyncMock(return_value=True))
         self.assertTrue(ok)
         self.assertEqual(called, [nid])
+
+    async def test_target_web_url_and_shared_interests_and_no_confirm_interact(self):
+        from fat_fish.core.identity import Role
+        from fat_fish.external_platform.xhs_notes import Target
+        from fat_fish.gateway.xhs_explore import _shared_interests
+        from fat_fish.gateway.xhs_interaction import handle_interaction
+
+        nid = "a" * 24
+        t = Target(nid, "tok123", "pc_search")
+        self.assertEqual(t.canonical, f"https://www.xiaohongshu.com/explore/{nid}")
+        self.assertIn("xsec_token=tok123", t.web_url)
+        self.assertIn("xsec_source=pc_search", t.web_url)
+
+        class FakeChatSettings:
+            def external_interest_topics(self, kind, subject, *, purpose):
+                return ("科技", "动画") if kind == "bot" else ("旅行",)
+
+        gw = SimpleNamespace(chat_settings=FakeChatSettings())
+        bot_t, mine_t = _shared_interests(gw, "owner-1")
+        self.assertEqual(bot_t, ("科技", "动画"))
+        self.assertEqual(mine_t, ("旅行",))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            msg = SimpleNamespace(
+                conversation=SimpleNamespace(kind=__import__("fat_fish.communication.model", fromlist=["ChatKind"]).ChatKind.PRIVATE, storage_key="priv:1"),
+                sender=SimpleNamespace(subject="123"),
+            )
+            rt = SimpleNamespace(authorize=lambda m: SimpleNamespace(role=Role.OWNER, principal_id="owner-1"))
+            client = SimpleNamespace(
+                interaction_evidence=AsyncMock(),
+                submit_interaction=AsyncMock(),
+                interaction_receipt=AsyncMock(),
+            )
+            reply = await handle_interaction(gw, msg, "owner-1", "interact restricted", client, "b" * 24, Path(tmp), runtime=rt, event=None)
+            self.assertEqual(reply, "小红书自主互动授权：受限模式。")
+            reply_policy = await handle_interaction(gw, msg, "owner-1", "reply-policy", client, "b" * 24, Path(tmp), runtime=rt, event=None)
+            self.assertIn("陌生用户每七天最多", reply_policy)
+            self.assertIn("肥鱼助手用户最多", reply_policy)
+            # Confirm 'reply' was auto-enabled when switching to restricted mode.
+            from fat_fish.external_platform.xhs_interaction import InteractionLedger
+            policy = InteractionLedger(Path(tmp) / "xhs-interaction.sqlite3", "b" * 24).policy()
+            self.assertEqual(policy.mode, "restricted")
+            self.assertIn("reply", policy.automatic)
 
     async def test_poll_interactions_records_baseline_and_new_events(self):
         bot, note_id, c1, c2 = "a" * 24, "b" * 24, "c" * 24, "d" * 24
