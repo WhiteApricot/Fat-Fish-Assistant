@@ -5,9 +5,33 @@ import random
 from fat_fish.communication.model import ChatKind, NativeReplyReceipt, NotSubmitted
 
 
+def _chunk_bubble(body, limit=900):
+    text = str(body or "").strip()
+    if not text:
+        return []
+    if len(text) <= limit:
+        return [text]
+    chunks = []
+    current = ""
+    for line in text.splitlines():
+        if not current:
+            current = line
+        elif len(current) + 1 + len(line) <= limit:
+            current += "\n" + line
+        else:
+            if current.strip():
+                chunks.append(current.strip())
+            current = line
+        while len(current) > limit:
+            chunks.append(current[:limit - 1] + "…")
+            current = current[limit - 1:]
+    if current.strip():
+        chunks.append(current.strip())
+    return chunks
+
+
 def _split_bubbles(body):
-    lines = [line.strip() for line in str(body or "").splitlines() if line.strip()]
-    return lines[:6] if lines else []
+    return _chunk_bubble(body)
 
 
 def create_chat_event(message, provider, completion, *, note_link=None, note_title=None,
@@ -66,13 +90,15 @@ def create_chat_event(message, provider, completion, *, note_link=None, note_tit
         async def fenced_send(self, result, allowed):
             chain = getattr(result, "chain", None)
             if isinstance(chain, (list, tuple)):
-                raw_parts = [str(part.text) for part in chain
-                             if type(part).__name__ == "Plain" and isinstance(getattr(part, "text", None), str)]
-                bubbles = [line.strip() for chunk in raw_parts for line in chunk.splitlines() if line.strip()][:6]
+                raw_parts = [str(part.text).strip() for part in chain
+                             if type(part).__name__ == "Plain"
+                             and isinstance(getattr(part, "text", None), str)
+                             and str(part.text).strip()]
+                bubbles = [chunk for part in raw_parts for chunk in _chunk_bubble(part)]
             else:
                 material = result.get_plain_text() if hasattr(result, "get_plain_text") else result
                 body = str(material or "").strip() if isinstance(material, str) else ""
-                bubbles = _split_bubbles(body)
+                bubbles = _chunk_bubble(body)
             if not bubbles and chain:
                 bubbles = ["小红书暂不支持发送图片或附件。"]
             if not bubbles or not await allowed(preflight=True):
@@ -80,8 +106,6 @@ def create_chat_event(message, provider, completion, *, note_link=None, note_tit
             target_kind = "group" if is_group else "private"
             receipt = None
             for idx, bubble in enumerate(bubbles):
-                if len(bubble) > 500:
-                    bubble = bubble[:499] + "…"
                 if idx > 0:
                     await asyncio.sleep(random.uniform(1.0, 2.0))
                 receipt = await provider.send_text(room.peer, bubble, kind=target_kind)

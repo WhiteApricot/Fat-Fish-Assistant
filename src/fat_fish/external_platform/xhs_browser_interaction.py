@@ -6,6 +6,7 @@ from .xhs_browser import BrowserReader, COMMENTS, DETAIL, verified_card
 from .xhs_interaction import Page
 from .xhs_interaction_evidence import native_id
 from .xhs_interaction_transport import InteractionTransport, _evidence
+from .xhs_notes import Target
 
 
 API_HOSTS = frozenset({"edith.xiaohongshu.com", "www.xiaohongshu.com"})
@@ -54,6 +55,25 @@ def parse_mentions_page(payload):
     return Page(tuple(events), str(cursor) if has_more else None)
 
 
+def parse_mentions_targets(payload):
+    data = payload.get("data") if isinstance(payload, dict) and "data" in payload else payload
+    if not isinstance(data, dict) or not isinstance(data.get("message_list"), list):
+        return ()
+    targets = []
+    for raw in data["message_list"]:
+        if not isinstance(raw, dict):
+            continue
+        item = raw.get("item_info") or {}
+        note = item.get("id")
+        token = item.get("xsec_token") or item.get("xsecToken") or ""
+        if note and token:
+            try:
+                targets.append(Target(native_id(note), str(token), "pc_notice"))
+            except ValueError:
+                pass
+    return tuple(targets)
+
+
 class BrowserInteractionClient(BrowserReader, InteractionTransport):
     """Reuse InteractionLedger and trusted-relation checks over official Chromium pages."""
 
@@ -73,6 +93,8 @@ class BrowserInteractionClient(BrowserReader, InteractionTransport):
 
         payload = await self.runtime.run(self.authorize, expected=self.account, approved_action=load_notifications)
         first_page = parse_mentions_page(payload)
+        for target in parse_mentions_targets(payload):
+            self.remember(target)
 
         async def fetch(cursor):
             if cursor:

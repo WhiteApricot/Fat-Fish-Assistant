@@ -618,8 +618,6 @@ class XhsChatProvider:
                 continue
             by_conv.setdefault((kind, conv), []).append(msg)
         for (kind, conv), batch in by_conv.items():
-            if kind == "group" and not self.store.get_group_rule(conv).allowed:
-                continue
             fresh.extend(self.store.apply_messages(kind, conv, batch))
         return fresh
 
@@ -648,7 +646,12 @@ class XhsChatProvider:
             editor = page.locator('.xhs-im-input-bar-editor[contenteditable="true"]').first
             await editor.wait_for(timeout=10000)
             await editor.click(timeout=5000)
-            await page.keyboard.insert_text(clean_text)
+            lines = clean_text.split("\n")
+            for idx, line in enumerate(lines):
+                if idx > 0:
+                    await page.keyboard.press("Shift+Enter")
+                if line:
+                    await page.keyboard.insert_text(line)
             await page.wait_for_timeout(150)
             await page.keyboard.press("Enter")
             await page.wait_for_timeout(800)

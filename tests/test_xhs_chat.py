@@ -632,3 +632,74 @@ class XhsChatStoreTests(unittest.TestCase):
         self.assertEqual(comment_calls, [])
         self.assertEqual(read_calls, [])
         self.assertIn("暂无法直接读取公开正文", result)
+
+    def test_single_multiline_plain_stays_one_bubble_preserving_newlines(self):
+        import sys
+        import types
+        from unittest.mock import patch
+        from fat_fish.adapters.xhs_astrbot_native import create_chat_event
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
+
+        class FakeAstrMessageEvent:
+            def __init__(self, text, payload, meta, session_id):
+                self._extras = {}
+            def set_extra(self, k, v):
+                self._extras[k] = v
+            def get_extra(self, k, default=None):
+                return self._extras.get(k, default)
+
+        class FakeMeta:
+            def __init__(self, name, description, id, **kwargs):
+                self.name = name
+                self.id = id
+
+        fake_modules = {
+            "astrbot": types.ModuleType("astrbot"),
+            "astrbot.api": types.ModuleType("astrbot.api"),
+            "astrbot.api.message_components": types.SimpleNamespace(
+                At=lambda qq: ("at", qq),
+                Plain=lambda t: ("plain", t),
+                Image=types.SimpleNamespace(fromURL=lambda u: ("image", u)),
+                Record=types.SimpleNamespace(fromURL=lambda u: ("record", u)),
+                Reply=lambda id, chain=None, sender_id=None, message_str="": ("reply", id),
+            ),
+            "astrbot.core": types.ModuleType("astrbot.core"),
+            "astrbot.core.platform": types.ModuleType("astrbot.core.platform"),
+            "astrbot.core.platform.astr_message_event": types.SimpleNamespace(AstrMessageEvent=FakeAstrMessageEvent),
+            "astrbot.core.platform.astrbot_message": types.SimpleNamespace(
+                AstrBotMessage=lambda: SimpleNamespace(),
+                MessageMember=lambda uid: SimpleNamespace(user_id=uid),
+            ),
+            "astrbot.core.platform.message_type": types.SimpleNamespace(
+                MessageType=SimpleNamespace(FRIEND_MESSAGE="friend", GROUP_MESSAGE="group"),
+            ),
+            "astrbot.core.platform.platform_metadata": types.SimpleNamespace(PlatformMetadata=FakeMeta),
+        }
+
+        sent = []
+        class FakeProvider:
+            async def send_text(self, conv_id, text, *, kind="private"):
+                sent.append((conv_id, text, kind))
+                return {"conv_id": conv_id, "store_id": 101, "cleared": True, "verified": True}
+
+        addr = ProviderId("xhs", "xhs")
+        msg = MessageEvent(
+            conversation=Conversation(addr, self.bot, ChatKind.PRIVATE, self.peer, "dm"),
+            sender=Account(addr, self.peer),
+            message_id="help-1",
+            timestamp=100.0,
+            text="/help",
+        )
+        with patch.dict(sys.modules, fake_modules):
+            event = create_chat_event(msg, FakeProvider(), SimpleNamespace())
+
+        class Plain:
+            def __init__(self, text):
+                self.text = text
+
+        help_text = "【系统】帮助菜单\n/help 查看帮助\n/groupmode 切换群聊模式\n/whitelist 管理白名单"
+        async def allow(preflight=False):
+            return True
+        receipt = asyncio.run(event.fenced_send(SimpleNamespace(chain=[Plain(help_text)]), allow))
+        self.assertTrue(receipt.verified)
+        self.assertEqual(sent, [(self.peer, help_text, "private")])

@@ -15,30 +15,63 @@ async def _deliver(client, db, intent):
     return db.reconcile(intent.operation, **result)
 
 
-async def process_notifications(client, propose, authorize, *, memory=None, limit=5):
+async def process_notifications(client, propose, authorize, *, memory=None, limit=5,
+                                policy_override=None, mention_classifier=None):
     """propose receives public text only. No conversation history or model actions."""
     db = client.interaction_ledger()
-    policy = db.policy()
+    stored_policy = db.policy()
+    policy = policy_override if policy_override is not None else stored_policy
     if policy.mode == "off" or "reply" not in policy.automatic or not await authorize():
         return []
     results = []
     for note, cid in (await client.poll_interactions())[:limit]:
-        if not await authorize() or db.policy() != policy:
+        if not await authorize() or db.policy() != stored_policy:
             break
         e = await client.interaction_evidence(note, "")
         parent = e.detail.comments.get(cid)
         if not parent or e.detail.id != note or e.bot != db.bot:
             db.ack(note, cid)
             continue
+        relation = e.detail.relation(cid, db.bot, verified_mentions=e.mentions)
         i = Intent(fingerprint(db.bot, note, cid), "reply", note, e.detail.author,
                    policy.revision, "preview", cid, parent.author)
         if (not policy.permits(i, e, manual=False) or sensitive_information(parent.body)
                 or not isinstance(e.detail.title, str) or sensitive_information(e.detail.title)):
             db.ack(note, cid)
             continue
-        if not await authorize() or db.policy() != policy:
+        if not await authorize() or db.policy() != stored_policy:
             break
-        candidate = {"public_title": e.detail.title[:150], "text": parent.body[:500]}
+        trigger_map = {
+            "own_note": "owned_post_comment",
+            "direct": "direct_reply",
+            "mention": "verified_mention",
+        }
+        candidate = {
+            "trigger": trigger_map.get(relation, "direct_reply"),
+            "public_title": e.detail.title[:150],
+            "text": parent.body[:500],
+        }
+        if parent.parent and (grandparent := e.detail.comments.get(parent.parent)):
+            if not sensitive_information(grandparent.body):
+                candidate["public_parent_comment"] = grandparent.body[:300]
+        context = {}
+        if isinstance(e.detail.body, str) and e.detail.body.strip() and not sensitive_information(e.detail.body):
+            context["note_desc"] = e.detail.body[:800]
+        recent_comments = [
+            c.body[:160] for c in list(e.detail.comments.values())[:6]
+            if c.id != cid and c.active and not sensitive_information(c.body)
+        ][:5]
+        if recent_comments:
+            context["comments"] = recent_comments
+        if context:
+            candidate["context"] = context
+        if relation == "mention" and mention_classifier is not None:
+            intent_action = await mention_classifier(candidate)
+            if intent_action == "ignore":
+                db.ack(note, cid)
+                continue
+            if intent_action == "ordinary":
+                candidate["mention_reply_mode"] = "ordinary"
         url = "https://www.xiaohongshu.com/explore/" + note
         hits = ()
         if memory:

@@ -77,7 +77,8 @@ async def _explore(gateway, client, db, p, message, authorize, now, runtime):
             break
         if not db.reserve(p, target.note, now):
             continue
-        card = await client.read(target.note)
+        pub_read = getattr(client, "public_read", client.read)
+        card = await pub_read(target.note)
         digest = version(card, target.note)
         if not digest or matches(card["title"] + card["desc"], p.exclude) or not await authorize():
             continue
@@ -97,7 +98,13 @@ async def _explore(gateway, client, db, p, message, authorize, now, runtime):
 async def _valid(client, row, authorize):
     if not await authorize():
         return False
-    fresh = await client.read(row["note"])
+    note = row["note"]
+    if (not getattr(client, "_targets", None) or note not in client._targets) and hasattr(client, "resolve_missing_token"):
+        resolved = await client.resolve_missing_token(note, row.get("title") or "")
+        if resolved is not None:
+            note = resolved.note
+    pub_read = getattr(client, "public_read", client.read)
+    fresh = await pub_read(note)
     return version(fresh, row["note"]) == row["digest"] and await authorize()
 
 

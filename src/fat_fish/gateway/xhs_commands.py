@@ -59,14 +59,16 @@ class XhsRuntime:
             try:
                 if (self.root / "verification-required").exists():
                     break
-                inter = BrowserInteractionClient(self.browser, authorize, self.root, expected)
+                inter = BrowserInteractionClient(self.browser, authorize, self.root, expected,
+                                                 targets=self._targets, authors=self._authors)
                 await run_automatic(self.gateway, inter, authorize)
             except Exception as exc:
                 logger.warning("XHS browser run_automatic stopped for this cycle (%s)", type(exc).__name__)
             try:
                 if (self.root / "verification-required").exists():
                     break
-                reader = BrowserReader(self.browser, authorize, self.root, expected)
+                reader = BrowserReader(self.browser, authorize, self.root, expected,
+                                       targets=self._targets, authors=self._authors)
                 await tick(self.gateway, reader, authorize)
             except Exception as exc:
                 logger.warning("XHS browser tick stopped for this cycle (%s)", type(exc).__name__)

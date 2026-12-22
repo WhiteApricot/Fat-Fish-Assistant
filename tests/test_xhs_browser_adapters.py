@@ -121,19 +121,48 @@ class BrowserInteractionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(banned, text)
 
     def test_parse_mentions_page_extracts_note_and_comment_ids(self):
+        from fat_fish.external_platform.xhs_browser_interaction import parse_mentions_targets
         note_id, cid = "a" * 24, "b" * 24
         page = parse_mentions_page({
             "data": {
                 "has_more": True,
                 "strCursor": "next-1",
                 "message_list": [
-                    {"item_info": {"id": note_id}, "comment_info": {"id": cid}},
+                    {"item_info": {"id": note_id, "xsec_token": "tok_abc"}, "comment_info": {"id": cid}},
                     {"item_info": {}, "comment_info": {}},
                 ],
             }
         })
         self.assertEqual(page.events, ((note_id, cid),))
         self.assertEqual(page.next_cursor, "next-1")
+        targets = parse_mentions_targets({
+            "data": {"message_list": [{"item_info": {"id": note_id, "xsec_token": "tok_abc"}}]}
+        })
+        self.assertEqual(len(targets), 1)
+        self.assertEqual(targets[0].note, note_id)
+        self.assertEqual(targets[0].token, "tok_abc")
+
+    async def test_explore_valid_uses_public_read(self):
+        from fat_fish.gateway.xhs_explore import _valid
+        from fat_fish.tasks.xhs_explore import version
+        nid, uid = "e" * 24, "f" * 24
+        card = {"note_id": nid, "user": {"user_id": uid}, "title": "公开标题", "desc": "公开正文", "public_verified": True}
+        digest = version(card, nid)
+        called = []
+
+        class FakeClient:
+            _targets = {nid: SimpleNamespace(note=nid, token="tok")}
+
+            async def read(self, target):
+                raise AssertionError("should prefer public_read")
+
+            async def public_read(self, target):
+                called.append(target)
+                return card
+
+        ok = await _valid(FakeClient(), {"note": nid, "title": "公开标题", "digest": digest}, AsyncMock(return_value=True))
+        self.assertTrue(ok)
+        self.assertEqual(called, [nid])
 
     async def test_poll_interactions_records_baseline_and_new_events(self):
         bot, note_id, c1, c2 = "a" * 24, "b" * 24, "c" * 24, "d" * 24
