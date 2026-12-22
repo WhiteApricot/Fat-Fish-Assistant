@@ -270,11 +270,13 @@ class XhsRuntime:
             slow_actions = {
                 "search", "feed", "author", "next", "read", "deep", "image", "comments",
                 "explore", "recommend", "share", "verify", "comment", "like", "favorite",
-                "publish", "schedule",
+                "publish", "schedule", "reply-auto",
             }
             use_progress = (
                 event is not None and action != "shared"
-                and (action in slow_actions or (action == "chat" and words[2:3] in (["sync"], ["send"])))
+                and (action in slow_actions
+                     or (action == "interact" and words[2:3] in (["poll"], ["run"]))
+                     or (action == "chat" and words[2:3] in (["sync"], ["send"])))
             )
             progress_fn = None
             finish_fn = None
@@ -299,6 +301,8 @@ class XhsRuntime:
                         "favorite": "正在处理小红书收藏，完成后会发送结果。",
                         "publish": "正在处理小红书发布，完成后会发送结果。",
                         "chat": "正在同步或发送小红书私信，完成后会发送结果。",
+                        "interact": "正在检查小红书评论和 @ 通知，完成后会发送结果。",
+                        "reply-auto": "正在检查小红书评论和 @ 通知，完成后会发送结果。",
                     }
                     start_web_progress(event, activity="xhs", system_message=labels.get(action, "正在处理小红书请求，完成后会发送结果。"))
                     finish_fn = finish_web_progress
@@ -459,7 +463,7 @@ class XhsRuntime:
             "search", "feed", "author", "next",
             "explore", "schedule", "interest", "recommend", "share", "policy", "daily-recommendation",
             "publish", "confirm", "cancel",
-            "interact", "reply-policy", "comment", "like", "favorite", "block",
+            "interact", "reply-policy", "reply-auto", "comment", "like", "favorite", "block",
             "bind", "chat", "group",
         ):
             return "这项操作当前尚未开放。"
@@ -476,7 +480,7 @@ class XhsRuntime:
             client = BrowserPublisher(self.browser, authorize, self.root, session.expected)
             return await handle_publication(self.gateway, message, principal, args, client, client.account,
                                             client.root, runtime=runtime, event=event)
-        if action in ("interact", "reply-policy", "comment", "like", "favorite", "block") and not trusted:
+        if action in ("interact", "reply-policy", "reply-auto", "comment", "like", "favorite", "block") and not trusted:
             from fat_fish.external_platform.xhs_browser_interaction import BrowserInteractionClient
             from .xhs_interaction import handle_interaction
             client = BrowserInteractionClient(self.browser, authorize, self.root, session.expected,

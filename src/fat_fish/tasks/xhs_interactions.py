@@ -20,7 +20,8 @@ async def _deliver(client, db, intent):
 
 
 async def process_notifications(client, propose, authorize, *, memory=None, limit=5,
-                                policy_override=None, mention_classifier=None):
+                                policy_override=None, mention_classifier=None,
+                                include_existing=False, max_replies=1):
     """propose receives public text only. No conversation history or model actions."""
     db = client.interaction_ledger()
     stored_policy = db.policy()
@@ -28,9 +29,18 @@ async def process_notifications(client, propose, authorize, *, memory=None, limi
     if policy.mode == "off" or "reply" not in policy.automatic or not await authorize():
         return []
     results = []
-    for note, cid in (await client.poll_interactions())[:limit]:
+    try:
+        events = await client.poll_interactions(include_existing=include_existing)
+    except TypeError:
+        events = await client.poll_interactions()
+    for note, cid in events[:limit]:
         if not await authorize() or db.policy() != stored_policy:
             break
+        op_id = fingerprint(db.bot, note, cid)
+        with db.transaction() as con:
+            if con.execute("SELECT 1 FROM xhs_action WHERE bot=? AND op=?", (db.bot, op_id)).fetchone():
+                db.ack(note, cid)
+                continue
         try:
             e = await client.interaction_evidence(note, "")
         except Unavailable as exc:
@@ -106,6 +116,7 @@ async def process_notifications(client, propose, authorize, *, memory=None, limi
         if db.claim(i, fresh, policy, int(time.time())):
             db.ack(note, cid)
             results.append(await _deliver(client, db, i))
-            break  # one write per run, no pressure on account limits
+            if len(results) >= max_replies:
+                break
         db.ack(note, cid)
     return results

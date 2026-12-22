@@ -1,5 +1,6 @@
 """Trusted owner commands and scheduled public reading. No publishing authority here."""
 
+import asyncio
 from dataclasses import replace
 import sqlite3
 import time
@@ -85,16 +86,82 @@ def _interest_matches(text, topics, exclude):
     return not topics or matches(text, topics)
 
 
+MIN_EXPLORATION_LIKES = 30
+EXPLORE_PER_RUN = 3
+
+
+def _clean_summary(text, limit=160):
+    lines = []
+    for raw in str(text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith(("https://www.xiaohongshu.com/explore/", "http://www.xiaohongshu.com/explore/")):
+            continue
+        if line.startswith(("共 ", "仅有文字证据", "未读取视频内容", "本次未能保存阅读记录", "按序观察")):
+            continue
+        if "缺少视觉证据" in line:
+            continue
+        lines.append(line)
+    # First line is the title repeated by deep().
+    body = " ".join(lines[1:] if len(lines) > 1 else lines).strip()
+    if len(body) <= limit:
+        return body
+    cut = body[:limit]
+    for sep in ("。", "！", "？", "；", "\n"):
+        idx = cut.rfind(sep)
+        if idx >= limit // 2:
+            return cut[:idx + 1]
+    return cut.rstrip() + "…"
+
+
+async def _compose_push_message(gateway, row, url, authorize):
+    from fat_fish.persona.persona_reply import public_default_voice, request_public_text
+
+    title = str(row["title"] if "title" in row.keys() else "无标题").strip()
+    synopsis = str(row["synopsis"] if "synopsis" in row.keys() else "").strip()
+    fallback = f"我刚刚逛小红书看到一篇挺有意思的笔记，分享给你看看：\n\n《{title}》\n{url}"
+    ctx = getattr(gateway, "context", None)
+    if ctx is None or not title:
+        return fallback
+    try:
+        material = {"笔记标题": title[:100], "公开内容摘要": synopsis[:400]}
+        voice = public_default_voice(ctx)
+        if voice:
+            material["语气参考"] = voice
+        async with asyncio.timeout(20):
+            intro = await request_public_text(
+                ctx, "xhs:reading", material,
+                instructions=(
+                    "请用肥鱼助手平时聊天的自然口吻，写 1 到 2 句简短推荐语，向主人分享这篇你刚读到的小红书笔记。"
+                    "不要使用【系统】前缀、不要罗列图片数量或分析过程、不要输出链接或 @ 符号、不要编造材料中没有的内容。"
+                ),
+            )
+    except Exception:
+        intro = None
+    if not await authorize():
+        return fallback
+    clean = str(intro or "").strip()
+    if not clean or "://" in clean or clean.startswith("【系统】") or sensitive_information(clean):
+        return fallback
+    return f"{clean[:220]}\n\n《{title}》\n{url}"
+
+
 async def _explore(gateway, client, db, p, message, authorize, now, runtime):
     if not p.budget or not await authorize():
         return "当前无可用探索额度或授权。"
     terms, _ = _shared_interests(gateway, p.principal, p)
     # Owner preferences only filter local recommendations. Never use them as platform queries.
     rows = await client.search(terms[(now // DAY) % len(terms)]) if terms else await client.feed()
+    like_lookup = getattr(client, "like_count", lambda _nid: None)
+    per_run = min(p.budget, EXPLORE_PER_RUN)
     read = []
     for target, title in rows[:30]:
         if (not title or title == "无标题" or matches(title, p.exclude)
                 or sensitive_information(title)):
+            continue
+        likes = like_lookup(target.note)
+        if likes is not None and likes < MIN_EXPLORATION_LIKES:
             continue
         if not await authorize():
             break
@@ -102,6 +169,8 @@ async def _explore(gateway, client, db, p, message, authorize, now, runtime):
             continue
         pub_read = getattr(client, "public_read", None) or client.read
         card = await pub_read(target.note)
+        if not card.get("image_list") and len(str(card.get("desc") or "").strip()) < 15:
+            continue
         digest = version(card, target.note)
         if not digest or matches(card["title"] + card["desc"], p.exclude) or not await authorize():
             continue
@@ -112,11 +181,15 @@ async def _explore(gateway, client, db, p, message, authorize, now, runtime):
         if not await authorize():
             break
         db.finish(p, card, digest)
-        display_url = target.web_url
-        read.append(result[:450] + "\n" + display_url if len(result) > 450 else result)
-        if len(read) >= p.budget:
+        summary = _clean_summary(result)
+        note_title = (card.get("title") or title or "无标题").strip()
+        block = f"{len(read) + 1}. 《{note_title}》\n{summary}\n{target.web_url}" if summary else f"{len(read) + 1}. 《{note_title}》\n{target.web_url}"
+        read.append(block)
+        if len(read) >= per_run:
             break
-    return "\n".join(read)[:3000] or "没有符合条件的新公开笔记，或已达到阅读预算。"
+    if not read:
+        return "没有符合条件的新公开笔记，或已达到阅读预算。"
+    return f"本次探索共读完 {len(read)} 篇小红书笔记：\n\n" + "\n\n".join(read)
 
 
 async def _valid(client, row, authorize):
@@ -154,7 +227,7 @@ def _link(row, client=None):
     return f"《{row['title']}》\n{url}"
 
 
-async def _share(runtime, client, db, p, message, channel, token, authorize, now, *, mine_topics=None):
+async def _share(runtime, client, db, p, message, channel, token, authorize, now, *, mine_topics=None, gateway=None):
     if channel not in ("qq", "lark", "here"):
         return "该渠道尚未核实真实送达能力。"
     row = db.lookup(p, token, now)
@@ -178,8 +251,14 @@ async def _share(runtime, client, db, p, message, channel, token, authorize, now
 
     if not allowed() or not db.dispatch(p, row["token"], channel):
         return "未授权或已有发送记录。"
+    targets = getattr(client, "_targets", None) or {}
+    from fat_fish.external_platform.xhs_notes import Target
+    target = targets.get(row["note"])
+    row_token = row["xsec_token"] if "xsec_token" in row.keys() else ""
+    url = target.web_url if target is not None else Target(row["note"], row_token or "").web_url
+    body = await _compose_push_message(gateway, row, url, authorize)
     try:
-        sent = await runtime.send(account, room, Outgoing(_link(row, client)), "xhs-share:" + row["token"],
+        sent = await runtime.send(account, room, Outgoing(body), "xhs-share:" + row["token"],
                                   proactive=True, recheck=allowed)
     except (OSError, RuntimeError, ValueError, LookupError):
         sent = False
@@ -259,10 +338,11 @@ async def handle_explore(gateway, message, principal, args, client, account, roo
             explored = await _explore(gateway, client, db, p, message, authorize, now, runtime)
             token, row = await _recommend(client, db, p, authorize, now, mine_topics=mine_topics)
             if not token:
-                return explored + "\n没有新的匹配笔记或已达推荐额度。"
+                return explored + "\n\n当前没有新的匹配笔记或已达今日推荐额度。"
             channel = p.channel or "here"
-            sent_msg = await _share(runtime, client, db, p, message, channel, token, authorize, now, mine_topics=mine_topics)
-            return f"{explored}\n{_link(row, client)}\n{sent_msg}"
+            sent_msg = await _share(runtime, client, db, p, message, channel, token, authorize, now,
+                                    mine_topics=mine_topics, gateway=gateway)
+            return f"{explored}\n\n推荐推送：{sent_msg}"
         if words == ["recommend"]:
             token, row = await _recommend(client, db, p, authorize, now, mine_topics=mine_topics)
             return f"{_link(row, client)}\n推荐号 {token}" if token else "没有新的匹配笔记或已达推荐额度。"
@@ -285,7 +365,7 @@ async def handle_explore(gateway, message, principal, args, client, account, roo
             return settings_reply(event, "肥鱼助手自主探索已关闭。", applied=True)
         if words[0] == "share" and 2 <= len(words) <= 3:
             return await _share(runtime, client, db, p, message, words[1], words[2] if len(words) == 3 else "",
-                                authorize, now, mine_topics=mine_topics)
+                                authorize, now, mine_topics=mine_topics, gateway=gateway)
         if words == ["policy", "reconcile"]:
             return await _preview_digest(client, db, p, authorize, now)
         if len(words) == 1 or words[1:] == ["status"]:
@@ -326,7 +406,7 @@ async def tick(gateway, client, authorize):
                     result = "已检查"
                 elif kind == "send":
                     token, _ = await _recommend(client, db, p, allowed, now)
-                    result = (await _share(runtime, client, db, p, message, p.channel, token, allowed, now)
+                    result = (await _share(runtime, client, db, p, message, p.channel, token, allowed, now, gateway=gateway)
                               if token else "无候选")
                 else:
                     result = await _digest(client, db, p, allowed, now)

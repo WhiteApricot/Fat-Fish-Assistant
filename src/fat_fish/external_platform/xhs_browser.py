@@ -77,7 +77,25 @@ def user_posted_response(response):
             and response.ok)
 
 
-def _extract_note_rows(items, source, authors=None):
+def _parse_count(raw):
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return max(0, raw)
+    text = str(raw).strip().replace(",", "").replace("+", "")
+    if not text:
+        return None
+    try:
+        if text.endswith("万"):
+            return int(float(text[:-1]) * 10000)
+        if text.endswith("千"):
+            return int(float(text[:-1]) * 1000)
+        return int(float(text))
+    except ValueError:
+        return None
+
+
+def _extract_note_rows(items, source, authors=None, likes=None):
     rows = []
     seen = set()
     for item in items or ():
@@ -99,6 +117,13 @@ def _extract_note_rows(items, source, authors=None):
         author = str(item.get("author") or user.get("nickname") or user.get("nickName") or user.get("nick_name") or "").strip()
         if authors is not None and author:
             authors[nid] = author[:60]
+        if likes is not None:
+            info = card.get("interact_info") or card.get("interactInfo") or item.get("interact_info") or {}
+            cnt = _parse_count(info.get("liked_count") if isinstance(info, dict) else None)
+            if cnt is None and isinstance(info, dict):
+                cnt = _parse_count(info.get("likedCount"))
+            if cnt is not None:
+                likes[nid] = cnt
         token = str(item.get("xsec_token") or item.get("xsecToken") or "").strip()
         rows.append((Target(nid, token, source if token else ""), title[:120]))
     return rows
@@ -312,16 +337,20 @@ class BrowserRuntime:
 
 
 class BrowserReader:
-    def __init__(self, runtime, authorize, root, account, *, targets=None, authors=None):
+    def __init__(self, runtime, authorize, root, account, *, targets=None, authors=None, likes=None):
         self.runtime = runtime
         self.authorize = authorize
         self.root = root
         self.account = native_id(account)
         self._targets = targets if targets is not None else {}
         self._authors = authors if authors is not None else {}
+        self._likes = likes if likes is not None else {}
 
     def author_name(self, note_id):
         return self._authors.get(note_id, "")
+
+    def like_count(self, note_id):
+        return self._likes.get(note_id)
 
     def remember(self, target):
         if target.token:
@@ -382,7 +411,7 @@ class BrowserReader:
             return items
 
         items = await self.runtime.run(self.authorize, expected=self.account, approved_action=load_feed)
-        rows = _extract_note_rows(items, "pc_feed", self._authors)
+        rows = _extract_note_rows(items, "pc_feed", self._authors, self._likes)
         for item, _ in rows:
             self.remember(item)
         return rows
@@ -400,7 +429,7 @@ class BrowserReader:
             return (payload.get("data") or {}).get("items") if isinstance(payload, dict) else None
 
         items = await self.runtime.run(self.authorize, expected=self.account, approved_action=load_search)
-        rows = _extract_note_rows(items, "pc_search", self._authors)
+        rows = _extract_note_rows(items, "pc_search", self._authors, self._likes)
         for item, _ in rows:
             self.remember(item)
         return rows

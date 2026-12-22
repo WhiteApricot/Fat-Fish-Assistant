@@ -22,7 +22,7 @@ class InteractionClient(Protocol):
     async def outsource_inquiry(self, task: str, scope: str) -> Inquiry: ...
 
 
-async def run_automatic(gateway, client, authorize):
+async def run_automatic(gateway, client, authorize, *, manual_poll=False):
     from fat_fish.communication.model import Account, Conversation, MessageEvent, ProviderId
     from fat_fish.external_platform.bili_public_text import ChatCoreBiliPublicText
     from fat_fish.tasks.xhs_interactions import process_notifications
@@ -88,6 +88,8 @@ async def run_automatic(gateway, client, authorize):
     return await process_notifications(
         client, propose, allowed, memory=gateway.memory_bridge,
         policy_override=effective_policy, mention_classifier=classify_mention,
+        include_existing=manual_poll, max_replies=5 if manual_poll else 1,
+        limit=15 if manual_poll else 5,
     )
 
 
@@ -193,6 +195,15 @@ async def handle_interaction(gateway, message, principal, args, client, account,
             return "小红书互动黑名单：" + ("、".join(sorted(p.blocked)) or "空")
         if group == "interact" and words == ["on"]:
             words = ["restricted"]
+        if (group == "reply-auto" and not words) or (group == "interact" and words in (["poll"], ["run"])):
+            if not ready:
+                return UNAVAILABLE
+            async def manual_auth():
+                return authorized()
+            results = await run_automatic(gateway, client, manual_auth, manual_poll=True)
+            if not results:
+                return "已检查小红书评论和 @ 通知，当前没有新的可回复内容。"
+            return f"已检查小红书评论和 @ 通知，本次处理了 {len(results)} 条回复（状态：{'、'.join(STATES.get(r, str(r)) for r in results)}）。"
         if group == "reply-policy":
             if len(words) >= 2 and words[0] == "save":
                 try:

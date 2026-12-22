@@ -84,7 +84,7 @@ class BrowserInteractionClient(BrowserReader, InteractionTransport):
         card = await self.read(task)
         return _evidence(self.account, card, ())
 
-    async def poll_interactions(self):
+    async def poll_interactions(self, *, include_existing=False):
         async def load_notifications(page):
             async with page.expect_response(mentions_response, timeout=15000) as resp:
                 await page.goto("https://www.xiaohongshu.com/notification",
@@ -96,12 +96,42 @@ class BrowserInteractionClient(BrowserReader, InteractionTransport):
         for target in parse_mentions_targets(payload):
             self.remember(target)
 
+        if include_existing:
+            ledger = self.interaction_ledger()
+            if first_page.events:
+                with ledger.transaction() as db:
+                    for note, cid in first_page.events:
+                        db.execute("INSERT OR IGNORE INTO xhs_event VALUES(?,?,?,1)", (self.account, note, cid))
+                    db.execute("INSERT OR REPLACE INTO xhs_stream VALUES(?,?,?)",
+                               (self.account, "mentions", first_page.events[0][1]))
+            return list(first_page.events)
+
         async def fetch(cursor):
             if cursor:
                 return Page((), None)
             return first_page
 
-        return await self.interaction_ledger().poll_async("mentions", fetch)
+        ledger = self.interaction_ledger()
+        try:
+            return await ledger.poll_async("mentions", fetch)
+        except ValueError as exc:
+            if "missing notification boundary" not in str(exc):
+                raise
+            # Old head rolled off page 1 or was deleted; recover by advancing head and queueing unseen events.
+            recovered = []
+            with ledger.transaction() as db:
+                seen = {
+                    (r["note"], r["cid"])
+                    for r in db.execute("SELECT note, cid FROM xhs_event WHERE bot=?", (self.account,)).fetchall()
+                }
+                for note, cid in first_page.events:
+                    if (note, cid) not in seen:
+                        db.execute("INSERT OR IGNORE INTO xhs_event VALUES(?,?,?,1)", (self.account, note, cid))
+                        recovered.append((note, cid))
+                if first_page.events:
+                    db.execute("INSERT OR REPLACE INTO xhs_stream VALUES(?,?,?)",
+                               (self.account, "mentions", first_page.events[0][1]))
+            return recovered
 
     async def submit_interaction(self, intent):
         note = native_id(intent.note)

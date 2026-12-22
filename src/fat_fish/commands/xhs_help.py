@@ -41,6 +41,7 @@ _OWNER_HELP = {
     "interact": ("评论与互动", (
         ("login-status", "只读核实小红书登录状态（兼容 /xhs account verify）。"),
         ("interact [full|restricted|off|on]", "查看或直接设置完全、受限或禁用模式（立即生效）。"),
+        ("interact poll", "立即检查收到的评论和 @，回复权限内所有待处理内容（兼容 /xhs reply-auto）。"),
         ("interact authors <ID|self>", "设置允许互动的作者范围。"),
         ("interact auto <reply|comment|like|favorite> <on|off>", "独立开关自动互动动作。"),
         ("reply-policy [save <陌生人额度> [users=<成员额度>] [作者ID...]]", "查看或修改自动回复额度策略。"),
@@ -80,7 +81,7 @@ _ALIASES = {
     "feed": "search", "author": "search", "creator": "search", "next": "search", "results": "search",
     "interest": "recommend", "daily-recommendation": "recommend",
     "comment": "interact", "like": "interact", "favorite": "interact",
-    "block": "interact", "outsource": "interact", "reply-policy": "interact", "login-status": "interact",
+    "block": "interact", "outsource": "interact", "reply-policy": "interact", "reply-auto": "interact", "login-status": "interact",
     "confirm": "publish", "cancel": "publish",
     "bind": "share",
     "group": "chat",

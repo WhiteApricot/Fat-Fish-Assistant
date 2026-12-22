@@ -275,6 +275,59 @@ class BrowserInteractionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(res, [])
             self.assertEqual(seen_notes, ["a" * 24, nid])
 
+    async def test_notification_boundary_recovery_and_explore_quality_and_clean_summary(self):
+        from fat_fish.external_platform.xhs_browser import _parse_count
+        from fat_fish.gateway.xhs_explore import _clean_summary, _compose_push_message
+
+        self.assertEqual(_parse_count(120), 120)
+        self.assertEqual(_parse_count("1.2万"), 12000)
+        self.assertEqual(_parse_count("2千"), 2000)
+        self.assertEqual(_parse_count("520+"), 520)
+        self.assertIsNone(_parse_count(""))
+
+        raw_deep = (
+            "Codex动画教程\n"
+            "这篇笔记讲的是用代码做动效，先写清目标和验收标准。\n"
+            "共 8 图，尝试分析前 3 图。\n"
+            "图3缺少视觉证据\n"
+            "https://www.xiaohongshu.com/explore/6a9ebe41000000001203edbc"
+        )
+        cleaned = _clean_summary(raw_deep)
+        self.assertIn("用代码做动效", cleaned)
+        self.assertNotIn("共 8 图", cleaned)
+        self.assertNotIn("缺少视觉证据", cleaned)
+        self.assertNotIn("https://", cleaned)
+
+        import sqlite3
+        con = sqlite3.connect(":memory:")
+        con.row_factory = sqlite3.Row
+        con.execute("CREATE TABLE r (title TEXT, synopsis TEXT)")
+        con.execute("INSERT INTO r VALUES (?,?)", ("Codex动画教程", "结合 Remotion 用代码化方式做动画"))
+        row = con.execute("SELECT * FROM r").fetchone()
+        msg = await _compose_push_message(SimpleNamespace(context=None), row, "https://www.xiaohongshu.com/explore/abc?xsec_token=t", AsyncMock(return_value=True))
+        self.assertIn("《Codex动画教程》", msg)
+        self.assertIn("xsec_token=t", msg)
+        self.assertNotIn("【系统】", msg)
+
+        # Boundary recovery when old stream head rolled off page 1.
+        bot, n1, old_head, new_c = "a" * 24, "b" * 24, "c" * 24, "d" * 24
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = AsyncMock()
+            runtime.run = AsyncMock(return_value={
+                "data": {"has_more": True, "strCursor": "cur1", "message_list": [
+                    {"item_info": {"id": n1, "xsec_token": "tok1"}, "comment_info": {"id": new_c}},
+                ]}
+            })
+            client = BrowserInteractionClient(runtime, AsyncMock(return_value=True), Path(tmp), bot)
+            ledger = client.interaction_ledger()
+            with ledger.transaction() as db:
+                db.execute("INSERT INTO xhs_stream VALUES(?,?,?)", (bot, "mentions", old_head))
+            recovered = await client.poll_interactions(include_existing=False)
+            self.assertEqual(recovered, [(n1, new_c)])
+            # Calling manual include_existing=True returns recent events directly.
+            manual = await client.poll_interactions(include_existing=True)
+            self.assertEqual(manual, [(n1, new_c)])
+
     async def test_poll_interactions_records_baseline_and_new_events(self):
         bot, note_id, c1, c2 = "a" * 24, "b" * 24, "c" * 24, "d" * 24
         with tempfile.TemporaryDirectory() as tmp:
