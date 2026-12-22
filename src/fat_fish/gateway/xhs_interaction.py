@@ -91,8 +91,8 @@ async def run_automatic(gateway, client, authorize, *, manual_poll=False):
     return await process_notifications(
         client, propose, allowed, memory=gateway.memory_bridge,
         policy_override=effective_policy, mention_classifier=classify_mention,
-        include_existing=manual_poll, max_replies=5 if manual_poll else 1,
-        limit=15 if manual_poll else 5,
+        include_existing=manual_poll, max_replies=2 if manual_poll else 1,
+        limit=5,
     )
 
 
@@ -203,7 +203,14 @@ async def handle_interaction(gateway, message, principal, args, client, account,
                 return UNAVAILABLE
             async def manual_auth():
                 return authorized()
-            results = await run_automatic(gateway, client, manual_auth, manual_poll=True)
+            gate = getattr(getattr(gateway, "xhs", None), "interaction_poll", None)
+            if gate is None:
+                results = await run_automatic(gateway, client, manual_auth, manual_poll=True)
+            elif gate.locked():
+                return "正在检查小红书评论和 @ 通知，请稍后查看。"
+            else:
+                async with gate:
+                    results = await run_automatic(gateway, client, manual_auth, manual_poll=True)
             if not results:
                 return "已检查小红书评论和 @ 通知，当前没有新的可回复内容。"
             return f"已检查小红书评论和 @ 通知，本次处理了 {len(results)} 条回复（状态：{'、'.join(STATES.get(r, str(r)) for r in results)}）。"

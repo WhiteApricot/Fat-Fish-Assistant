@@ -35,11 +35,15 @@ async def process_notifications(client, propose, authorize, *, memory=None, limi
     if policy.mode == "off" or "reply" not in policy.automatic or not await authorize():
         return []
     results = []
+    snapshots = {}
+    started = time.monotonic()
     try:
         events = await client.poll_interactions(include_existing=include_existing)
     except TypeError:
         events = await client.poll_interactions()
     for note, cid in events[:limit]:
+        if time.monotonic() - started >= 90:
+            break
         if not await authorize() or db.policy() != stored_policy:
             break
         op_id = fingerprint(db.bot, note, cid)
@@ -48,7 +52,9 @@ async def process_notifications(client, propose, authorize, *, memory=None, limi
                 db.ack(note, cid)
                 continue
         try:
-            e = await load(note, cid)
+            if note not in snapshots:
+                snapshots[note] = await load(note, cid)
+            e = snapshots[note]
         except Unavailable as exc:
             logger.warning("XHS notification evidence unavailable note=%s (%s)", note[-6:], str(exc)[:100])
             continue
@@ -141,10 +147,13 @@ async def process_notifications(client, propose, authorize, *, memory=None, limi
             continue
         if db.claim(i, fresh, policy, int(time.time()), expected_policy=stored_policy):
             db.ack(note, cid)
+            snapshots.pop(note, None)
             results.append(await _deliver(client, db, i))
             if len(results) >= max_replies:
                 break
         else:
             logger.info("XHS notification skipped reason=claim_failed note=%s cid=%s", note[-6:], cid[-6:])
         db.ack(note, cid)
+    logger.info("XHS interaction batch finished candidates=%d replies=%d elapsed_seconds=%.1f",
+                min(len(events), limit), len(results), time.monotonic() - started)
     return results

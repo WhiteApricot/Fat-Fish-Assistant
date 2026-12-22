@@ -296,8 +296,13 @@ class BrowserRuntime:
             )
             page = await observer.new_page()
             query = urlencode({"xsec_token": target.token, "xsec_source": target.source}) if target.token else ""
-            await page.goto(target.canonical + ("?" + query if query else ""), wait_until="domcontentloaded", timeout=12000)
+            response = await page.goto(target.canonical + ("?" + query if query else ""),
+                                       wait_until="domcontentloaded", timeout=12000)
             if checked_url(page.url).path != "/explore/" + target.note:
+                path = urlsplit(page.url).path
+                category = "not_found" if "404" in path else "login" if "login" in path else "other"
+                logger.info("XHS public evidence redirected note=%s route=%s status=%s",
+                            target.note[-6:], category, response.status if response else None)
                 return
             await page.wait_for_function(DETAIL, arg=target.note, timeout=5000)
             snapshot = await page.evaluate(DETAIL, target.note)
@@ -313,6 +318,8 @@ class BrowserRuntime:
                 if current == public or (cur_paths and cur_paths == pub_paths):
                     card["public_images"] = browser_images
                 card["public_verified"] = True
+            else:
+                logger.info("XHS public evidence did not match note=%s", target.note[-6:])
         except Exception as exc:
             logger.info("XHS anonymous evidence unavailable (%s)", type(exc).__name__)
         finally:

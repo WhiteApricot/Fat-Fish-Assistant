@@ -324,9 +324,11 @@ class BrowserInteractionTests(unittest.IsolatedAsyncioTestCase):
                 db.execute("INSERT INTO xhs_stream VALUES(?,?,?)", (bot, "mentions", old_head))
             recovered = await client.poll_interactions(include_existing=False)
             self.assertEqual(recovered, [(n1, new_c)])
-            # Calling manual include_existing=True returns recent events directly.
+            # Manual polling can seed unseen events but cannot replay acknowledged ones.
             manual = await client.poll_interactions(include_existing=True)
             self.assertEqual(manual, [(n1, new_c)])
+            ledger.ack(n1, new_c)
+            self.assertEqual(await client.poll_interactions(include_existing=True), [])
 
     async def test_own_note_public_from_other_comment_and_slash_progress_system_only(self):
         from unittest.mock import patch

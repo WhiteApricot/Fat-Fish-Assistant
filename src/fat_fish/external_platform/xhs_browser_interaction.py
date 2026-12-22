@@ -96,9 +96,7 @@ class BrowserInteractionClient(BrowserReader, InteractionTransport):
         return _evidence(self.account, card, ())
 
     async def notification_evidence(self, task, comment):
-        evidence, _ = await self._snapshot(task)
-        if comment not in evidence.detail.comments:
-            evidence, _ = await self._snapshot(task, pages=3)
+        evidence, _ = await self._snapshot(task, pages=3)
         return evidence
 
     async def poll_interactions(self, *, include_existing=False):
@@ -121,7 +119,8 @@ class BrowserInteractionClient(BrowserReader, InteractionTransport):
                         db.execute("INSERT OR IGNORE INTO xhs_event VALUES(?,?,?,1)", (self.account, note, cid))
                     db.execute("INSERT OR REPLACE INTO xhs_stream VALUES(?,?,?)",
                                (self.account, "mentions", first_page.events[0][1]))
-            return list(first_page.events)
+            pending = set(ledger.pending())
+            return [item for item in first_page.events if item in pending]
 
         async def fetch(cursor):
             if cursor:

@@ -26,6 +26,7 @@ class XhsRuntime:
         self.notice = ""
         self.lock = asyncio.Lock()
         self.requests = asyncio.Lock()
+        self.interaction_poll = asyncio.Lock()
         self._targets = {}
         self._authors = {}
 
@@ -61,7 +62,9 @@ class XhsRuntime:
                     break
                 inter = BrowserInteractionClient(self.browser, authorize, self.root, expected,
                                                  targets=self._targets, authors=self._authors)
-                await run_automatic(self.gateway, inter, authorize)
+                if not self.interaction_poll.locked():
+                    async with self.interaction_poll:
+                        await run_automatic(self.gateway, inter, authorize)
             except Exception as exc:
                 logger.warning("XHS browser run_automatic stopped for this cycle (%s: %s)", type(exc).__name__, str(exc)[:120])
             try:
