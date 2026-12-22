@@ -1,8 +1,8 @@
-"""Xiaohongshu private events for the shared AstrBot conversation pipeline."""
+"""Xiaohongshu private and group events for the shared AstrBot conversation pipeline."""
 import asyncio
 import random
 
-from fat_fish.communication.model import NativeReplyReceipt, NotSubmitted
+from fat_fish.communication.model import ChatKind, NativeReplyReceipt, NotSubmitted
 
 
 def _split_bubbles(body):
@@ -12,18 +12,23 @@ def _split_bubbles(body):
 
 def create_chat_event(message, provider, completion, *, note_link=None, note_title=None,
                       image_urls=(), voice_url=None, reply_to=None, quoted_sender=None, quote_text=None):
-    from astrbot.api.message_components import Image, Plain, Record, Reply
+    from astrbot.api.message_components import At, Image, Plain, Record, Reply
     from astrbot.core.platform.astr_message_event import AstrMessageEvent
     from astrbot.core.platform.astrbot_message import AstrBotMessage, MessageMember
     from astrbot.core.platform.message_type import MessageType
     from astrbot.core.platform.platform_metadata import PlatformMetadata
 
     room = message.conversation
+    is_group = room.kind is ChatKind.GROUP
     payload = AstrBotMessage()
-    payload.type = MessageType.FRIEND_MESSAGE
+    payload.type = MessageType.GROUP_MESSAGE if is_group else MessageType.FRIEND_MESSAGE
     payload.self_id = room.bot
     payload.sender = MessageMember(message.sender.subject)
-    payload.session_id = f"{room.bot}/{room.peer}"
+    if is_group:
+        payload.group_id = room.peer
+        payload.session_id = f"{room.bot}/group/{room.peer}"
+    else:
+        payload.session_id = f"{room.bot}/{room.peer}"
     payload.message_id = message.message_id
     payload.timestamp = message.timestamp
     payload.message_str = message.text
@@ -36,6 +41,9 @@ def create_chat_event(message, provider, completion, *, note_link=None, note_tit
             message_str=quote_text or "",
         )
         parts.append(reply_comp)
+    for uid in getattr(message, "mentions", ()) or ():
+        if uid:
+            parts.append(At(qq=str(uid)))
     if message.text:
         parts.append(Plain(message.text))
     for url in image_urls or ():
@@ -46,7 +54,7 @@ def create_chat_event(message, provider, completion, *, note_link=None, note_tit
     payload.message = parts or [Plain(message.text)]
     payload.raw_message = None
     meta = PlatformMetadata(
-        "xhs", "Xiaohongshu private chat", room.provider.instance,
+        "xhs", "Xiaohongshu chat", room.provider.instance,
         support_streaming_message=False, support_proactive_message=False,
     )
 
@@ -66,18 +74,20 @@ def create_chat_event(message, provider, completion, *, note_link=None, note_tit
                 body = str(material or "").strip() if isinstance(material, str) else ""
                 bubbles = _split_bubbles(body)
             if not bubbles and chain:
-                bubbles = ["小红书私信暂不支持发送图片或附件。"]
+                bubbles = ["小红书暂不支持发送图片或附件。"]
             if not bubbles or not await allowed(preflight=True):
-                raise NotSubmitted("Xiaohongshu private reply unavailable")
+                raise NotSubmitted("Xiaohongshu reply unavailable")
+            target_kind = "group" if is_group else "private"
             receipt = None
             for idx, bubble in enumerate(bubbles):
                 if len(bubble) > 500:
                     bubble = bubble[:499] + "…"
                 if idx > 0:
                     await asyncio.sleep(random.uniform(2.0, 3.0))
-                receipt = await provider.send_text(room.peer, bubble, kind="private")
+                receipt = await provider.send_text(room.peer, bubble, kind=target_kind)
             self.native_receipt = receipt
-            return NativeReplyReceipt(str((receipt or {}).get("store_id") or message.message_id), False)
+            ok = bool(receipt and (receipt.get("verified") or receipt.get("cleared")))
+            return NativeReplyReceipt(str((receipt or {}).get("store_id") or message.message_id), ok)
 
         async def verify_fenced_reply(self, receipt):
             stored = getattr(self, "native_receipt", None)

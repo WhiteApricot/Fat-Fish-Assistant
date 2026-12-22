@@ -35,7 +35,10 @@ def unread_response(response):
 
 
 def history_response(response):
-    return _match_path(response, "/api/im/web/messages/history")
+    return (
+        _match_path(response, "/api/im/web/messages/history")
+        or _match_path(response, "/api/im/web/red/group/messages/history")
+    )
 
 
 def _row_is_following(row):
@@ -186,13 +189,13 @@ def _scan_nested_payload(obj, state, depth=0):
             _scan_nested_payload(val, state, depth + 1)
 
 
-def extract_message_payload(msg, *, history_by_id=None):
-    """Parse XHS IM message wrapper into text, note_link, image_urls, voice_url, and ref chain."""
+def extract_message_payload(msg, *, history_by_id=None, bot_id=None):
+    """Parse XHS IM message wrapper into text, note_link, image_urls, voice_url, mentions, and ref chain."""
     if not isinstance(msg, dict):
-        return {"text": "", "note_link": None, "note_title": "", "image_urls": (), "voice_url": None, "content_type": None}
+        return {"text": "", "note_link": None, "note_title": "", "image_urls": (), "voice_url": None, "mentions": (), "content_type": None}
     raw = msg.get("content")
     if raw is None:
-        return {"text": "", "note_link": None, "note_title": "", "image_urls": (), "voice_url": None, "content_type": None}
+        return {"text": "", "note_link": None, "note_title": "", "image_urls": (), "voice_url": None, "mentions": (), "content_type": None}
 
     outer = None
     if isinstance(raw, dict):
@@ -200,7 +203,7 @@ def extract_message_payload(msg, *, history_by_id=None):
     else:
         raw_str = str(raw).strip()
         if not raw_str:
-            return {"text": "", "note_link": None, "note_title": "", "image_urls": (), "voice_url": None, "content_type": None}
+            return {"text": "", "note_link": None, "note_title": "", "image_urls": (), "voice_url": None, "mentions": (), "content_type": None}
         if raw_str.startswith("{"):
             try:
                 parsed = json.loads(raw_str)
@@ -215,6 +218,7 @@ def extract_message_payload(msg, *, history_by_id=None):
                 "note_title": "",
                 "image_urls": (),
                 "voice_url": None,
+                "mentions": (),
                 "content_type": None,
             }
 
@@ -308,12 +312,31 @@ def extract_message_payload(msg, *, history_by_id=None):
                 chain_texts.append("引用消息附近上下文：\n" + "\n".join(nearby))
             quote_text = "\n".join(chain_texts)
 
+    mentions = []
+    for src in (outer, msg):
+        if not isinstance(src, dict):
+            continue
+        for key in ("at_user_ids", "atUserIds", "at_users", "mentions"):
+            val = src.get(key)
+            if isinstance(val, list):
+                for entry in val:
+                    if isinstance(entry, str) and entry.strip():
+                        mentions.append(entry.strip())
+                    elif isinstance(entry, dict):
+                        uid = entry.get("user_id") or entry.get("userId") or entry.get("id")
+                        if isinstance(uid, str) and uid.strip():
+                            mentions.append(uid.strip())
+    if bot_id and text and any(tag in text for tag in ("@我只是个传说", "@肥鱼", "@大肥鱼")):
+        if str(bot_id) not in mentions:
+            mentions.append(str(bot_id))
+
     return {
         "text": text[:2000],
         "note_link": state["note_link"],
         "note_title": state["title"],
         "image_urls": tuple(state["image_urls"][:4]),
         "voice_url": state["voice_url"],
+        "mentions": tuple(dict.fromkeys(mentions)),
         "content_type": ctype,
         "reply_to": reply_to,
         "quoted_sender": quoted_sender,
@@ -355,8 +378,8 @@ def _unread_count_map(unread_payload, key):
 class XhsChatProvider:
     """Registerable CommunicationRuntime endpoint for Xiaohongshu private DM and read-only groups."""
 
-    capabilities = frozenset({Capability.DIRECT_MESSAGE})
-    verification_capabilities = frozenset({Capability.DIRECT_MESSAGE})
+    capabilities = frozenset({Capability.DIRECT_MESSAGE, Capability.GROUP_MESSAGE})
+    verification_capabilities = frozenset({Capability.DIRECT_MESSAGE, Capability.GROUP_MESSAGE})
     requires_native_access = False
 
     def __init__(self, runtime, authorize, root, account):
@@ -393,6 +416,8 @@ class XhsChatProvider:
     async def verify_account(self, event):
         if event.conversation.provider != self.address:
             return None
+        if event.conversation.kind is ChatKind.GROUP:
+            return event.sender
         subject = event.sender.subject
         if self.store.get_access(subject) == "deny":
             return None
@@ -493,8 +518,6 @@ class XhsChatProvider:
             ):
                 for row in rows:
                     cid = row["conv_id"]
-                    if kind == "group" and not self.store.get_group_rule(cid).allowed:
-                        continue
                     if requested is not None:
                         if cid not in requested:
                             continue
@@ -520,7 +543,9 @@ class XhsChatProvider:
                         self._msg_history_by_id.pop(old_key, None)
                 new_msgs = self.store.apply_messages(kind, cid, batch)
                 for msg in new_msgs:
-                    parsed = extract_message_payload(msg, history_by_id=self._msg_history_by_id)
+                    if kind == "group" and (str(msg.get("sender_id") or "") == cid or msg.get("command") is not None):
+                        continue
+                    parsed = extract_message_payload(msg, history_by_id=self._msg_history_by_id, bot_id=self.account)
                     if not (parsed["text"] or parsed["note_link"] or parsed["image_urls"] or parsed["voice_url"]):
                         continue
                     fresh.append({
@@ -534,6 +559,7 @@ class XhsChatProvider:
                         "note_title": parsed.get("note_title") or "",
                         "image_urls": parsed["image_urls"],
                         "voice_url": parsed.get("voice_url"),
+                        "mentions": parsed.get("mentions") or (),
                         "reply_to": parsed.get("reply_to"),
                         "quoted_sender": parsed.get("quoted_sender"),
                         "quote_text": parsed.get("quote_text"),

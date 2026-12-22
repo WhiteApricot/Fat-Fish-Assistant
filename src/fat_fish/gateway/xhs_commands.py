@@ -99,27 +99,35 @@ class XhsRuntime:
                     continue
                 result = await provider.sync_unread_messages()
                 for item in result.get("fresh") or []:
-                    if item.get("kind") != "private":
+                    item_kind = item.get("kind")
+                    if item_kind not in ("private", "group"):
                         continue
                     sender = item.get("sender_id") or ""
+                    conv_id = item.get("conv_id") or sender
                     text = (item.get("text") or "").strip()
-                    if not sender or not text:
-                        continue
-                    is_bind = text.startswith("/link ") or text.startswith("/xhs bind link ")
-                    if chat_store.get_access(sender) == "deny" and not is_bind:
-                        logger.info("XHS DM denied peer=%s store_id=%s", sender[-6:], item.get("store_id"))
-                        continue
-                    if not is_bind and not provider.is_following(sender) and not chat_store.is_dm_allowed(sender):
-                        logger.info("XHS DM ignored unauthorized peer=%s store_id=%s", sender[-6:], item.get("store_id"))
+                    if not sender or not conv_id or not text:
                         continue
                     addr = ProviderId("xhs", "xhs")
-                    conv = Conversation(addr, expected, ChatKind.PRIVATE, sender, "dm")
+                    if item_kind == "private":
+                        is_bind = text.startswith("/link ") or text.startswith("/xhs bind link ")
+                        if chat_store.get_access(sender) == "deny" and not is_bind:
+                            logger.info("XHS DM denied peer=%s store_id=%s", sender[-6:], item.get("store_id"))
+                            continue
+                        if not is_bind and not provider.is_following(sender) and not chat_store.is_dm_allowed(sender):
+                            logger.info("XHS DM ignored unauthorized peer=%s store_id=%s", sender[-6:], item.get("store_id"))
+                            continue
+                        conv = Conversation(addr, expected, ChatKind.PRIVATE, sender, "dm")
+                        mentions = ()
+                    else:
+                        conv = Conversation(addr, expected, ChatKind.GROUP, conv_id, conv_id)
+                        mentions = tuple(item.get("mentions") or ())
                     msg_event = MessageEvent(
                         conversation=conv,
                         sender=Account(addr, sender),
                         message_id=str(item.get("msg_id") or f"xhs-{item.get('store_id')}"),
                         timestamp=time.time(),
                         text=text,
+                        mentions=mentions,
                         reply_to=item.get("reply_to"),
                         quoted_sender=item.get("quoted_sender"),
                     )
@@ -135,7 +143,7 @@ class XhsRuntime:
                     ))
                     self._dm_tasks.add(task)
                     task.add_done_callback(self._dm_tasks.discard)
-                    logger.info("XHS DM dispatched to Chat Core peer=%s store_id=%s", sender[-6:], item.get("store_id"))
+                    logger.info("XHS %s dispatched to Chat Core conv=%s store_id=%s", item_kind, conv_id[-6:], item.get("store_id"))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

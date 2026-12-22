@@ -198,6 +198,7 @@ class XhsChatStoreTests(unittest.TestCase):
             "astrbot": types.ModuleType("astrbot"),
             "astrbot.api": types.ModuleType("astrbot.api"),
             "astrbot.api.message_components": types.SimpleNamespace(
+                At=lambda qq: ("at", qq),
                 Plain=lambda t: ("plain", t),
                 Image=types.SimpleNamespace(fromURL=lambda u: ("image", u)),
                 Record=types.SimpleNamespace(fromURL=lambda u: ("record", u)),
@@ -278,9 +279,100 @@ class XhsChatStoreTests(unittest.TestCase):
             self.assertEqual(len(sleeps), 1)
             self.assertGreaterEqual(sleeps[0], 2.0)
             self.assertLessEqual(sleeps[0], 3.0)
+            self.assertTrue(receipt.verified)
             self.assertTrue(await event.verify_fenced_reply(receipt))
 
         asyncio.run(run_check())
+
+    def test_xhs_group_event_history_matcher_and_mentions(self):
+        import sys
+        import types
+        from unittest.mock import patch
+        from fat_fish.adapters.xhs_astrbot_native import create_chat_event
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
+        from fat_fish.external_platform.xhs_chat_transport import extract_message_payload, history_response
+
+        self.assertTrue(history_response(SimpleNamespace(
+            url="https://edith.xiaohongshu.com/api/im/web/messages/history?a=1", ok=True
+        )))
+        self.assertTrue(history_response(SimpleNamespace(
+            url="https://edith.xiaohongshu.com/api/im/web/red/group/messages/history?a=1", ok=True
+        )))
+        self.assertFalse(history_response(SimpleNamespace(
+            url="https://evil.example/api/im/web/red/group/messages/history", ok=True
+        )))
+
+        p_mention = extract_message_payload({
+            "content": json.dumps({"content_type": 1, "content": "@肥鱼 你好呀"}),
+            "at_user_ids": ["1" * 24],
+        }, bot_id=self.bot)
+        self.assertEqual(p_mention["mentions"], ("1" * 24, self.bot))
+
+        class FakeAstrMessageEvent:
+            def __init__(self, text, payload, meta, session_id):
+                self._payload = payload
+                self._meta = meta
+                self._extras = {}
+
+            def set_extra(self, k, v):
+                self._extras[k] = v
+
+        fake_modules = {
+            "astrbot": types.ModuleType("astrbot"),
+            "astrbot.api": types.ModuleType("astrbot.api"),
+            "astrbot.api.message_components": types.SimpleNamespace(
+                At=lambda qq: ("at", qq),
+                Plain=lambda t: ("plain", t),
+                Image=types.SimpleNamespace(fromURL=lambda u: ("image", u)),
+                Record=types.SimpleNamespace(fromURL=lambda u: ("record", u)),
+                Reply=lambda id, chain=None, sender_id=None, message_str="": ("reply", id),
+            ),
+            "astrbot.core": types.ModuleType("astrbot.core"),
+            "astrbot.core.platform": types.ModuleType("astrbot.core.platform"),
+            "astrbot.core.platform.astr_message_event": types.SimpleNamespace(AstrMessageEvent=FakeAstrMessageEvent),
+            "astrbot.core.platform.astrbot_message": types.SimpleNamespace(
+                AstrBotMessage=lambda: SimpleNamespace(),
+                MessageMember=lambda uid: SimpleNamespace(user_id=uid),
+            ),
+            "astrbot.core.platform.message_type": types.SimpleNamespace(
+                MessageType=SimpleNamespace(FRIEND_MESSAGE="friend", GROUP_MESSAGE="group"),
+            ),
+            "astrbot.core.platform.platform_metadata": types.SimpleNamespace(
+                PlatformMetadata=lambda name, desc, id, **kw: SimpleNamespace(name=name, id=id),
+            ),
+        }
+
+        sent = []
+        class FakeProvider:
+            async def send_text(self, conv_id, text, *, kind="private"):
+                sent.append((conv_id, text, kind))
+                return {"conv_id": conv_id, "store_id": 77, "cleared": True, "verified": True}
+
+        addr = ProviderId("xhs", "xhs")
+        msg = MessageEvent(
+            conversation=Conversation(addr, self.bot, ChatKind.GROUP, "138250629201253710", "138250629201253710"),
+            sender=Account(addr, self.peer),
+            message_id="grp-1",
+            timestamp=100.0,
+            text="@肥鱼 你好",
+            mentions=(self.bot,),
+        )
+        with patch.dict(sys.modules, fake_modules):
+            event = create_chat_event(msg, FakeProvider(), SimpleNamespace(done=lambda: False))
+        self.assertEqual(event._payload.type, "group")
+        self.assertEqual(event._payload.group_id, "138250629201253710")
+        self.assertEqual(event._payload.message[0], ("at", self.bot))
+
+        async def run_grp():
+            async def allowed(preflight=False):
+                return True
+            class Plain:
+                def __init__(self, t): self.text = t
+            receipt = await event.fenced_send(SimpleNamespace(chain=[Plain("群里好呀")]), allowed)
+            self.assertTrue(receipt.verified)
+            self.assertEqual(sent, [("138250629201253710", "群里好呀", "group")])
+
+        asyncio.run(run_grp())
 
     def test_extract_message_payload_nested_media_and_note_share(self):
         from fat_fish.external_platform.xhs_chat_transport import extract_message_payload
