@@ -22,6 +22,7 @@ class XhsRuntime:
         self.root = gateway.path.with_name("xhs")
         self.browser = configured_browser(self.root)
         self.login = self.runner = self.chat_runner = None
+        self._dm_tasks = set()
         self.notice = ""
         self.lock = asyncio.Lock()
         self.requests = asyncio.Lock()
@@ -119,12 +120,19 @@ class XhsRuntime:
                         message_id=str(item.get("msg_id") or f"xhs-{item.get('store_id')}"),
                         timestamp=time.time(),
                         text=text,
+                        reply_to=item.get("reply_to"),
+                        quoted_sender=item.get("quoted_sender"),
                     )
-                    await self.gateway._dispatch_xhs_chat(
+                    task = asyncio.create_task(self.gateway._dispatch_xhs_chat(
                         msg_event, provider,
                         note_link=item.get("note_link"),
                         image_urls=item.get("image_urls") or (),
-                    )
+                        reply_to=item.get("reply_to"),
+                        quoted_sender=item.get("quoted_sender"),
+                        quote_text=item.get("quote_text"),
+                    ))
+                    self._dm_tasks.add(task)
+                    task.add_done_callback(self._dm_tasks.discard)
                     logger.info("XHS DM dispatched to Chat Core peer=%s store_id=%s", sender[-6:], item.get("store_id"))
             except asyncio.CancelledError:
                 raise
@@ -133,11 +141,12 @@ class XhsRuntime:
             await asyncio.sleep(5)
 
     async def stop(self):
-        running = [task for task in (self.login, self.runner, self.chat_runner) if task and not task.done()]
+        running = [task for task in (self.login, self.runner, self.chat_runner, *self._dm_tasks) if task and not task.done()]
         for task in running:
             task.cancel()
         await asyncio.gather(*running, return_exceptions=True)
         self.login = self.runner = self.chat_runner = None
+        self._dm_tasks.clear()
         if self.browser:
             await self.browser.stop()
 

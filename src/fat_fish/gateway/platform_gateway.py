@@ -2300,13 +2300,18 @@ class PlatformGateway:
             event.stop_event()
             logger.warning("Bilibili shared chat pipeline timed out")
 
-    async def _dispatch_xhs_chat(self, message, provider, *, note_link=None, image_urls=()):
+    async def _dispatch_xhs_chat(self, message, provider, *, note_link=None, image_urls=(),
+                                 reply_to=None, quoted_sender=None, quote_text=None):
         from fat_fish.adapters.xhs_astrbot_native import create_chat_event
 
         if self.context is None:
             return
         completion = asyncio.get_running_loop().create_future()
-        event = create_chat_event(message, provider, completion, note_link=note_link, image_urls=image_urls)
+        event = create_chat_event(
+            message, provider, completion,
+            note_link=note_link, image_urls=image_urls,
+            reply_to=reply_to, quoted_sender=quoted_sender, quote_text=quote_text,
+        )
         self.context.get_event_queue().put_nowait(event)
         try:
             await asyncio.wait_for(completion, timeout=100)

@@ -200,6 +200,7 @@ class XhsChatStoreTests(unittest.TestCase):
             "astrbot.api.message_components": types.SimpleNamespace(
                 Plain=lambda t: ("plain", t),
                 Image=types.SimpleNamespace(fromURL=lambda u: ("image", u)),
+                Reply=lambda id, chain=None, sender_id=None, message_str="": ("reply", id, sender_id, message_str),
             ),
             "astrbot.core": types.ModuleType("astrbot.core"),
             "astrbot.core.platform": types.ModuleType("astrbot.core.platform"),
@@ -250,8 +251,8 @@ class XhsChatStoreTests(unittest.TestCase):
             async def allowed(preflight=False):
                 return True
 
-            receipt = await event.fenced_send(SimpleNamespace(get_plain_text=lambda: "你好呀"), allowed)
-            self.assertEqual(sent, [(self.peer, "你好呀", "private")])
+            receipt = await event.fenced_send(SimpleNamespace(get_plain_text=lambda: "你好呀\n第二条"), allowed)
+            self.assertEqual(sent, [(self.peer, "你好呀", "private"), (self.peer, "第二条", "private")])
             self.assertTrue(await event.verify_fenced_reply(receipt))
 
         asyncio.run(run_check())
@@ -281,7 +282,46 @@ class XhsChatStoreTests(unittest.TestCase):
         p_img_missing = extract_message_payload({"content": json.dumps({"content_type": 2, "content": ""})})
         self.assertIn("图片消息", p_img_missing["text"])
 
-        p_voice = extract_message_payload({"content": json.dumps({"content_type": 3, "content": ""})})
+        p_real_share = extract_message_payload({"content": json.dumps({
+            "content_type": 3,
+            "content": json.dumps({
+                "type": "note",
+                "id": nid,
+                "link": f"xhsdiscover://item/{nid}?xsec_token=tok999",
+                "title": "Borderline的人生",
+            }),
+        })})
+        self.assertEqual(p_real_share["note_link"], f"https://www.xiaohongshu.com/explore/{nid}?xsec_token=tok999")
+        self.assertIn("Borderline的人生", p_real_share["text"])
+        self.assertNotIn("语音", p_real_share["text"])
+
+        p_img_link = extract_message_payload({"content": json.dumps({
+            "content_type": 2,
+            "content": json.dumps({"link": "https://msg-img.xhscdn.com/cat.jpg"}),
+        })})
+        self.assertEqual(p_img_link["image_urls"], ("https://msg-img.xhscdn.com/cat.jpg",))
+
+        p_ref = extract_message_payload({
+            "content": json.dumps({"content_type": 1, "content": "追问"}),
+            "ref_message": {
+                "id": "r2",
+                "sender_id": self.bot,
+                "content": json.dumps({"content_type": 1, "content": "回复内容"}),
+                "ref_message": {
+                    "id": "r1",
+                    "sender_id": self.peer,
+                    "content": json.dumps({"content_type": 1, "content": "最初问题"}),
+                },
+            },
+        })
+        self.assertEqual(p_ref["reply_to"], "r2")
+        self.assertEqual(p_ref["quoted_sender"], self.bot)
+        self.assertEqual(p_ref["quote_text"], "回复内容 <- 最初问题")
+
+        p_voice = extract_message_payload({"content": json.dumps({
+            "content_type": 4,
+            "content": json.dumps({"type": "voice", "audio_url": "https://example.com/a.mp3"}),
+        })})
         self.assertIn("语音消息", p_voice["text"])
 
         p_rich = extract_message_payload({"content": json.dumps({

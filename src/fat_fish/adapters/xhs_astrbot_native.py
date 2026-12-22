@@ -1,9 +1,17 @@
 """Xiaohongshu private events for the shared AstrBot conversation pipeline."""
+import asyncio
+
 from fat_fish.communication.model import NativeReplyReceipt, NotSubmitted
 
 
-def create_chat_event(message, provider, completion, *, note_link=None, image_urls=()):
-    from astrbot.api.message_components import Image, Plain
+def _split_bubbles(body):
+    lines = [line.strip() for line in str(body or "").splitlines() if line.strip()]
+    return lines[:6] if lines else []
+
+
+def create_chat_event(message, provider, completion, *, note_link=None, image_urls=(),
+                      reply_to=None, quoted_sender=None, quote_text=None):
+    from astrbot.api.message_components import Image, Plain, Reply
     from astrbot.core.platform.astr_message_event import AstrMessageEvent
     from astrbot.core.platform.astrbot_message import AstrBotMessage, MessageMember
     from astrbot.core.platform.message_type import MessageType
@@ -18,7 +26,17 @@ def create_chat_event(message, provider, completion, *, note_link=None, image_ur
     payload.message_id = message.message_id
     payload.timestamp = message.timestamp
     payload.message_str = message.text
-    parts = [Plain(message.text)] if message.text else []
+    parts = []
+    if reply_to:
+        reply_comp = Reply(
+            id=str(reply_to),
+            chain=[Plain(quote_text)] if quote_text else [],
+            sender_id=str(quoted_sender) if quoted_sender else None,
+            message_str=quote_text or "",
+        )
+        parts.append(reply_comp)
+    if message.text:
+        parts.append(Plain(message.text))
     for url in image_urls or ():
         if isinstance(url, str) and url.startswith("https://"):
             parts.append(Image.fromURL(url))
@@ -41,11 +59,18 @@ def create_chat_event(message, provider, completion, *, note_link=None, image_ur
                 body = "小红书私信暂不支持发送图片或附件。"
             if not body or not await allowed(preflight=True):
                 raise NotSubmitted("Xiaohongshu private reply unavailable")
-            if len(body) > 500:
-                body = body[:499] + "…"
-            receipt = await provider.send_text(room.peer, body, kind="private")
+            bubbles = _split_bubbles(body)
+            if not bubbles:
+                raise NotSubmitted("Empty reply")
+            receipt = None
+            for idx, bubble in enumerate(bubbles):
+                if len(bubble) > 500:
+                    bubble = bubble[:499] + "…"
+                if idx > 0:
+                    await asyncio.sleep(0.45)
+                receipt = await provider.send_text(room.peer, bubble, kind="private")
             self.native_receipt = receipt
-            return NativeReplyReceipt(str(receipt.get("store_id") or message.message_id), False)
+            return NativeReplyReceipt(str((receipt or {}).get("store_id") or message.message_id), False)
 
         async def verify_fenced_reply(self, receipt):
             stored = getattr(self, "native_receipt", None)
@@ -55,4 +80,6 @@ def create_chat_event(message, provider, completion, *, note_link=None, image_ur
     event.set_extra("_ffa_native_completion", completion)
     if note_link:
         event.set_extra("_ffa_qq_xhs_card_link", note_link)
+    if quote_text:
+        event.set_extra("_ffa_verified_own_quote", quote_text)
     return event

@@ -3,7 +3,7 @@ import asyncio
 import json
 import re
 import time
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from fat_fish.communication.model import Capability, ChatKind, NotSubmitted, ProviderId
 
@@ -103,12 +103,34 @@ def _scan_nested_payload(obj, state, depth=0):
         return
 
     nid = obj.get("note_id") or obj.get("noteId")
+    if not (isinstance(nid, str) and _NOTE_HEX.fullmatch(nid.strip())):
+        if obj.get("type") == "note" and isinstance(obj.get("id"), str) and _NOTE_HEX.fullmatch(obj["id"].strip()):
+            nid = obj["id"].strip()
     if isinstance(nid, str) and _NOTE_HEX.fullmatch(nid.strip()) and not state["note_link"]:
         tok = obj.get("xsec_token") or obj.get("xsecToken")
+        link_val = obj.get("link")
+        if not tok and isinstance(link_val, str) and link_val.startswith("xhsdiscover://"):
+            qs = parse_qs(urlsplit(link_val).query)
+            tok = (qs.get("xsec_token") or [None])[0]
         base = f"https://www.xiaohongshu.com/explore/{nid.strip()}"
         if isinstance(tok, str) and tok.strip():
             base = f"{base}?{urlencode({'xsec_token': tok.strip()})}"
         state["note_link"] = base
+    link_val = obj.get("link")
+    if isinstance(link_val, str):
+        if link_val.startswith("xhsdiscover://item/") and not state["note_link"]:
+            parsed_link = urlsplit(link_val)
+            cand = parsed_link.path.strip("/").split("/")[-1]
+            if _NOTE_HEX.fullmatch(cand):
+                tok = (parse_qs(parsed_link.query).get("xsec_token") or [None])[0]
+                base = f"https://www.xiaohongshu.com/explore/{cand}"
+                if tok:
+                    base = f"{base}?{urlencode({'xsec_token': tok})}"
+                state["note_link"] = base
+        elif _is_xhscdn_url(link_val) and state["content_type"] == 2:
+            https_val = "https://" + link_val.split("://", 1)[1]
+            if https_val not in state["image_urls"]:
+                state["image_urls"].append(https_val)
     title = obj.get("title") or obj.get("note_title") or obj.get("display_title")
     if isinstance(title, str) and title.strip() and not state["title"]:
         state["title"] = title.strip()[:120]
@@ -135,7 +157,9 @@ def _scan_nested_payload(obj, state, depth=0):
     for key in ("audio_url", "voice_url", "audioUrl", "voiceUrl"):
         if obj.get(key):
             state["has_voice"] = True
-    if "duration" in obj and ("audio" in obj or "voice" in obj or state["content_type"] == 3):
+    if str(obj.get("type") or "").lower() in ("audio", "voice"):
+        state["has_voice"] = True
+    if "duration" in obj and ("audio" in obj or "voice" in obj):
         state["has_voice"] = True
 
     if isinstance(obj.get("content"), str) and not obj["content"].strip().startswith("{"):
@@ -189,7 +213,7 @@ def extract_message_payload(msg):
         "title": "",
         "note_link": None,
         "image_urls": [],
-        "has_voice": ctype == 3,
+        "has_voice": False,
     }
     _scan_nested_payload(outer, state)
 
@@ -205,7 +229,7 @@ def extract_message_payload(msg):
         text = "[图片消息]"
     elif (ctype == 2 or ("图片" in text and not state["image_urls"] and len(text) <= 12)) and not state["image_urls"]:
         text = "[图片消息（小红书网页端未提供可读原图）]"
-    elif state["has_voice"] or (ctype == 3 and not text):
+    elif state["has_voice"]:
         text = "[语音消息（小红书网页端暂未提供可读音频）]"
     elif not text:
         for key in ("text", "msg"):
@@ -214,11 +238,31 @@ def extract_message_payload(msg):
                 text = val.strip()[:2000]
                 break
 
+    reply_to = quoted_sender = quote_text = None
+    ref = msg.get("ref_message")
+    if isinstance(ref, dict):
+        reply_to = str(ref.get("id") or ref.get("uuid") or ref.get("store_id") or "") or None
+        quoted_sender = str(ref.get("sender_id") or "") or None
+        chain_texts = []
+        cur = ref
+        depth = 0
+        while isinstance(cur, dict) and depth < 3:
+            parsed_ref = extract_message_payload(cur)
+            if parsed_ref["text"]:
+                chain_texts.append(parsed_ref["text"][:300])
+            cur = cur.get("ref_message")
+            depth += 1
+        if chain_texts:
+            quote_text = " <- ".join(chain_texts)
+
     return {
         "text": text[:2000],
         "note_link": state["note_link"],
         "image_urls": tuple(state["image_urls"][:4]),
         "content_type": ctype,
+        "reply_to": reply_to,
+        "quoted_sender": quoted_sender,
+        "quote_text": quote_text,
     }
 
 
@@ -424,6 +468,9 @@ class XhsChatProvider:
                         "text": parsed["text"],
                         "note_link": parsed["note_link"],
                         "image_urls": parsed["image_urls"],
+                        "reply_to": parsed.get("reply_to"),
+                        "quoted_sender": parsed.get("quoted_sender"),
+                        "quote_text": parsed.get("quote_text"),
                     })
             return {"summary": summary, "fresh": fresh}
 
