@@ -56,15 +56,19 @@ def create_chat_event(message, provider, completion, *, note_link=None, note_tit
             return False
 
         async def fenced_send(self, result, allowed):
-            material = result.get_plain_text() if hasattr(result, "get_plain_text") else result
-            body = str(material or "").strip() if isinstance(material, str) else ""
-            if not body and getattr(result, "chain", None):
-                body = "小红书私信暂不支持发送图片或附件。"
-            if not body or not await allowed(preflight=True):
+            chain = getattr(result, "chain", None)
+            if isinstance(chain, (list, tuple)):
+                raw_parts = [str(part.text) for part in chain
+                             if type(part).__name__ == "Plain" and isinstance(getattr(part, "text", None), str)]
+                bubbles = [line.strip() for chunk in raw_parts for line in chunk.splitlines() if line.strip()][:6]
+            else:
+                material = result.get_plain_text() if hasattr(result, "get_plain_text") else result
+                body = str(material or "").strip() if isinstance(material, str) else ""
+                bubbles = _split_bubbles(body)
+            if not bubbles and chain:
+                bubbles = ["小红书私信暂不支持发送图片或附件。"]
+            if not bubbles or not await allowed(preflight=True):
                 raise NotSubmitted("Xiaohongshu private reply unavailable")
-            bubbles = _split_bubbles(body)
-            if not bubbles:
-                raise NotSubmitted("Empty reply")
             receipt = None
             for idx, bubble in enumerate(bubbles):
                 if len(bubble) > 500:

@@ -323,15 +323,21 @@ class XhsRuntime:
                 return "\n".join(candidates[:20]) or "已加载评论中没有可核实的可信互动候选。"
             if action == "shared":
                 source = args.partition(" ")[2]
+                card_title = event.get_extra("_ffa_xhs_card_title") if event is not None else None
+                m_id = source.rstrip("/").split("/")[-1].split("?")[0]
+                if (card_title and "xsec_token=" not in source
+                        and m_id not in client._targets and hasattr(client, "resolve_missing_token")):
+                    fast_tok = await client.resolve_missing_token(m_id, card_title)
+                    if fast_tok is not None:
+                        source = fast_tok.note
+                        logger.info("XHS resolved missing xsec_token via title search note_suffix=%s", fast_tok.note[-6:])
                 try:
                     ident, loaded = await client.comments(source, public_evidence=True)
                     note = describe_note(loaded["note_card"])
                     excerpt = "\n".join(label for _, label in list(comment_lines(loaded, ident))[:5])
                 except (Unavailable, ValueError, LookupError, TypeError):
-                    card_title = event.get_extra("_ffa_xhs_card_title") if event is not None else None
                     resolved_tok = None
                     if card_title and hasattr(client, "resolve_missing_token"):
-                        m_id = source.rstrip("/").split("/")[-1].split("?")[0]
                         resolved_tok = await client.resolve_missing_token(m_id, card_title)
                     if resolved_tok is not None:
                         try:

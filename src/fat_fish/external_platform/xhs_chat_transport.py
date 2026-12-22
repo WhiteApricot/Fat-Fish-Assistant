@@ -278,6 +278,34 @@ def extract_message_payload(msg, *, history_by_id=None):
             cur = nxt
             depth += 1
         if chain_texts:
+            nearby = []
+            if history_by_id:
+                ref_sid = ref.get("store_id")
+                if ref_sid is None:
+                    cached_ref = history_by_id.get(str(ref.get("id") or ref.get("uuid") or ""))
+                    ref_sid = cached_ref.get("store_id") if isinstance(cached_ref, dict) else None
+                try:
+                    ref_sid_int = int(ref_sid) if ref_sid is not None else None
+                except (TypeError, ValueError):
+                    ref_sid_int = None
+                if ref_sid_int is not None:
+                    ordered = sorted(
+                        (r for r in history_by_id.values() if isinstance(r, dict) and r.get("store_id") is not None),
+                        key=lambda r: int(r.get("store_id") or 0),
+                    )
+                    ctx_rows = [
+                        r for r in ordered
+                        if ref_sid_int - 2 <= int(r.get("store_id") or 0) <= ref_sid_int + 2
+                        and int(r.get("store_id") or 0) != ref_sid_int
+                    ]
+                    bot_uid = msg.get("receiver_id") if msg.get("sender_id") != msg.get("receiver_id") else None
+                    for r in ctx_rows[-4:]:
+                        parsed_ctx = extract_message_payload(r)
+                        if parsed_ctx["text"]:
+                            who = "我" if (bot_uid and r.get("sender_id") == bot_uid) else "对方"
+                            nearby.append(f"{who}：{parsed_ctx['text'][:160]}")
+            if nearby:
+                chain_texts.append("引用消息附近上下文：\n" + "\n".join(nearby))
             quote_text = "\n".join(chain_texts)
 
     return {

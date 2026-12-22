@@ -264,8 +264,16 @@ class XhsChatStoreTests(unittest.TestCase):
             async def fake_sleep(delay):
                 sleeps.append(delay)
 
+            class Plain:
+                def __init__(self, text):
+                    self.text = text
+
+            chain_result = SimpleNamespace(
+                chain=[Plain("你好呀"), Plain("第二条")],
+                get_plain_text=lambda: "你好呀 第二条",
+            )
             with patch("fat_fish.adapters.xhs_astrbot_native.asyncio.sleep", side_effect=fake_sleep):
-                receipt = await event.fenced_send(SimpleNamespace(get_plain_text=lambda: "你好呀\n第二条"), allowed)
+                receipt = await event.fenced_send(chain_result, allowed)
             self.assertEqual(sent, [(self.peer, "你好呀", "private"), (self.peer, "第二条", "private")])
             self.assertEqual(len(sleeps), 1)
             self.assertGreaterEqual(sleeps[0], 1.0)
@@ -319,8 +327,15 @@ class XhsChatStoreTests(unittest.TestCase):
         self.assertEqual(p_img_link["image_urls"], ("https://msg-img.xhscdn.com/cat.jpg",))
 
         history_by_id = {
+            "r0": {
+                "id": "r0",
+                "store_id": 10,
+                "sender_id": self.peer,
+                "content": json.dumps({"content_type": 1, "content": "前面聊到的上下文"}),
+            },
             "r2": {
                 "id": "r2",
+                "store_id": 11,
                 "sender_id": self.bot,
                 "content": json.dumps({"content_type": 1, "content": "复述我引用的这条消息"}),
                 "ref_message": {
@@ -328,9 +343,17 @@ class XhsChatStoreTests(unittest.TestCase):
                     "sender_id": self.peer,
                     "content": json.dumps({"content_type": 1, "content": "最初问题"}),
                 },
-            }
+            },
+            "r3": {
+                "id": "r3",
+                "store_id": 12,
+                "sender_id": self.peer,
+                "content": json.dumps({"content_type": 1, "content": "紧接着说的那句"}),
+            },
         }
         p_ref = extract_message_payload({
+            "sender_id": self.peer,
+            "receiver_id": self.bot,
             "content": json.dumps({"content_type": 1, "content": "追问"}),
             "ref_message": {
                 "id": "r2",
@@ -342,6 +365,9 @@ class XhsChatStoreTests(unittest.TestCase):
         self.assertEqual(p_ref["quoted_sender"], self.bot)
         self.assertIn("直接引用：复述我引用的这条消息", p_ref["quote_text"])
         self.assertIn("第2层更早引用：最初问题", p_ref["quote_text"])
+        self.assertIn("引用消息附近上下文：", p_ref["quote_text"])
+        self.assertIn("前面聊到的上下文", p_ref["quote_text"])
+        self.assertIn("紧接着说的那句", p_ref["quote_text"])
 
         p_voice9 = extract_message_payload({"content": json.dumps({
             "content_type": 9,
