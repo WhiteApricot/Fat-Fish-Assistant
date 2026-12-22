@@ -277,8 +277,8 @@ class XhsChatStoreTests(unittest.TestCase):
                 receipt = await event.fenced_send(chain_result, allowed)
             self.assertEqual(sent, [(self.peer, "你好呀", "private"), (self.peer, "第二条", "private")])
             self.assertEqual(len(sleeps), 1)
-            self.assertGreaterEqual(sleeps[0], 2.0)
-            self.assertLessEqual(sleeps[0], 3.0)
+            self.assertGreaterEqual(sleeps[0], 1.0)
+            self.assertLessEqual(sleeps[0], 2.0)
             self.assertTrue(receipt.verified)
             self.assertTrue(await event.verify_fenced_reply(receipt))
 

@@ -464,22 +464,10 @@ class XhsRuntime:
                 return "已解除小红书账号绑定。" if store.unlink(principal) else "当前没有已绑定的小红书账号。"
             return xhs_help("bind")
         if action == "group":
-            verb = subargs[0] if subargs else "list"
-            if verb == "list":
-                groups = store.list_groups()
-                if not groups:
-                    return "暂无小红书群白名单记录。"
-                return "\n".join(f"{g.group_id} · {'允许' if g.allowed else '拒绝'} · {g.mode} · 记忆{'开' if g.memory else '关'}" for g in groups)
-            if verb in ("allow", "deny") and len(subargs) == 2:
-                rule = store.set_group_rule(subargs[1], allowed=verb == "allow")
-                return f"群 {rule.group_id} 已{'加入白名单' if rule.allowed else '移出白名单'}。"
-            if verb == "mode" and len(subargs) == 3:
-                rule = store.set_group_rule(subargs[1], mode=subargs[2])
-                return f"群 {rule.group_id} 模式已设为 {rule.mode}。"
-            if verb in ("memory", "summary") and len(subargs) == 3 and subargs[2] in ("on", "off"):
-                rule = store.set_group_rule(subargs[1], **{verb: subargs[2] == "on"})
-                return f"群 {rule.group_id} {verb} 已{'开启' if subargs[2] == 'on' else '关闭'}。"
-            return xhs_help("group")
+            return (
+                "小红书群聊已接入统一对话核心与群管理，不再维护单独白名单。\n"
+                "请直接使用通用指令：/whitelist add [群ID]、/groupmode、/groupsettings 与 /groupmemory。"
+            )
         verb = subargs[0] if subargs else "status"
         if verb == "status":
             cfg = store.settings()

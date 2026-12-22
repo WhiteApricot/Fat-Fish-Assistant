@@ -51,10 +51,7 @@ _OWNER_HELP = {
         ("bind invite <目标ID>", "发起小红书账号绑定挑战。"),
         ("bind link <一次性码>", "完成绑定核验。"),
         ("bind [status|cancel|unlink]", "查看、取消或解除绑定。"),
-        ("group list", "查看群聊白名单。"),
-        ("group <allow|deny> <群ID>", "加入或移出群聊白名单。"),
-        ("group mode <群ID> <readonly|mention>", "设置群聊模式。"),
-        ("group <memory|summary> <群ID> <on|off>", "开关群记忆或总结。"),
+        ("group", "群聊已接入统一管理，请直接使用 /whitelist add、/groupmode、/groupsettings 与 /groupmemory。"),
     )),
     "account": ("账号与状态", (
         ("status", "查看小红书当前运行状态。"),

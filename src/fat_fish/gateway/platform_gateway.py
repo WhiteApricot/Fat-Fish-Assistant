@@ -3148,8 +3148,7 @@ class PlatformGateway:
                     await ready_to_submit()
                 prev_send = self._conversation_last_send.get(receipt_key)
                 if prev_send is not None:
-                    lo, hi = (2.0, 3.0) if message.conversation.provider.platform == "xhs" else (1.0, 2.0)
-                    gap = random.uniform(lo, hi) - (time.monotonic() - prev_send)
+                    gap = random.uniform(1.0, 2.0) - (time.monotonic() - prev_send)
                     if gap > 0:
                         await asyncio.sleep(gap)
                 if event.get_extra("_ffa_reply_superseded", False) or not current_context():
