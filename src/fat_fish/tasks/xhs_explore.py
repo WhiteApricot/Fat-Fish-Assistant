@@ -27,7 +27,7 @@ class Schedule:
     revision: int = 0
     enabled: bool = False
     hour: int = 12
-    budget: int = 10
+    budget: int = 30
     exclude: tuple = ()
     bot: tuple = ()
     mine: tuple = ()
@@ -41,7 +41,7 @@ class Schedule:
     expiry: int = 0
 
     def __post_init__(self):
-        if (not 0 <= self.budget <= 20 or not 1 <= self.interval <= 30
+        if (not 0 <= self.budget <= 100 or not 1 <= self.interval <= 30
                 or any(not 0 <= h < 24 for h in (self.hour, self.send_hour, self.digest_hour))
                 or self.digest not in ("", "summary", "highlight", "both")
                 or self.channel not in ("", "qq", "lark", "here")):

@@ -267,52 +267,7 @@ class XhsRuntime:
             return xhs_help()
         session = Session(self.root)
         if self.browser:
-            slow_actions = {
-                "search", "feed", "author", "next", "read", "deep", "image", "comments",
-                "explore", "recommend", "share", "verify", "comment", "like", "favorite",
-                "publish", "schedule", "reply-auto",
-            }
-            use_progress = (
-                event is not None and action != "shared"
-                and (action in slow_actions
-                     or (action == "interact" and words[2:3] in (["poll"], ["run"]))
-                     or (action == "chat" and words[2:3] in (["sync"], ["send"])))
-            )
-            progress_fn = None
-            finish_fn = None
-            if use_progress:
-                try:
-                    from fat_fish.integrations.web_chat import finish_web_progress, start_web_progress
-                    labels = {
-                        "search": "正在搜索小红书笔记，完成后会发送结果。",
-                        "feed": "正在加载小红书首页推荐，完成后会发送结果。",
-                        "author": "正在查看作者的公开笔记，完成后会发送结果。",
-                        "next": "正在加载下一页候选，完成后会发送结果。",
-                        "read": "正在读取小红书笔记，完成后会发送结果。",
-                        "deep": "正在深读小红书笔记，完成后会发送结果。",
-                        "image": "正在查看小红书笔记图片，完成后会发送结果。",
-                        "comments": "正在加载小红书评论，完成后会发送结果。",
-                        "explore": "正在执行小红书自主探索，完成后会发送结果。",
-                        "recommend": "正在生成小红书推荐，完成后会发送结果。",
-                        "share": "正在核验并分享小红书推荐，完成后会发送结果。",
-                        "verify": "正在核验小红书登录状态，完成后会发送结果。",
-                        "comment": "正在处理小红书评论，完成后会发送结果。",
-                        "like": "正在处理小红书点赞，完成后会发送结果。",
-                        "favorite": "正在处理小红书收藏，完成后会发送结果。",
-                        "publish": "正在处理小红书发布，完成后会发送结果。",
-                        "chat": "正在同步或发送小红书私信，完成后会发送结果。",
-                        "interact": "正在检查小红书评论和 @ 通知，完成后会发送结果。",
-                        "reply-auto": "正在检查小红书评论和 @ 通知，完成后会发送结果。",
-                    }
-                    start_web_progress(event, activity="xhs", system_message=labels.get(action, "正在处理小红书请求，完成后会发送结果。"))
-                    finish_fn = finish_web_progress
-                except Exception:
-                    finish_fn = None
-            try:
-                return await self._dispatch_browser_body(runtime, message, principal, action, args, words, session, owner, authorize, event)
-            finally:
-                if finish_fn is not None:
-                    await finish_fn(event)
+            return await self._dispatch_browser_body(runtime, message, principal, action, args, words, session, owner, authorize, event)
         if action == "runtime" and args not in ("runtime", "runtime status"):
             from .xhs_maintenance import maintain
             return await maintain(self, args.partition(" ")[2], owner)

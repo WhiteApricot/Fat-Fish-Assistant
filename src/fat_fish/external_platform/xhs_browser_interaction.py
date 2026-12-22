@@ -80,7 +80,18 @@ class BrowserInteractionClient(BrowserReader, InteractionTransport):
     async def _snapshot(self, task, *, comments=True):
         if comments:
             _, loaded = await self.comments(task, public_evidence=True)
-            return _evidence(self.account, loaded["note_card"], loaded["comments"])
+            card = loaded["note_card"]
+            # If anonymous cloud observer hit /404 on BOT's own note, an active comment from
+            # another user is native proof the note is publicly accessible (private notes cannot
+            # receive comments from other accounts).
+            if (not card.get("public_verified")
+                    and str((card.get("user") or {}).get("user_id") or "") == self.account):
+                for raw in loaded.get("comments") or ():
+                    uid = str(((raw.get("user_info") or {}).get("user_id")) or "")
+                    if uid and uid != self.account and raw.get("invalid") is not True and raw.get("status") == 0:
+                        card["public_verified"] = True
+                        break
+            return _evidence(self.account, card, loaded["comments"])
         card = await self.read(task)
         return _evidence(self.account, card, ())
 

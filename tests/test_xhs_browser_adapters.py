@@ -328,6 +328,72 @@ class BrowserInteractionTests(unittest.IsolatedAsyncioTestCase):
             manual = await client.poll_interactions(include_existing=True)
             self.assertEqual(manual, [(n1, new_c)])
 
+    async def test_own_note_public_from_other_comment_and_slash_progress_system_only(self):
+        from unittest.mock import patch
+        from fat_fish.integrations.web_chat import start_web_progress
+
+        bot, other, nid, c1 = "a" * 24, "b" * 24, "c" * 24, "d" * 24
+        with tempfile.TemporaryDirectory() as tmp:
+            client = BrowserInteractionClient(AsyncMock(), AsyncMock(return_value=True), Path(tmp), bot)
+            loaded_with_other = {
+                "note_card": {"note_id": nid, "user": {"user_id": bot}, "title": "BOT笔记", "desc": "hi", "public_verified": False},
+                "comments": [{"id": c1, "note_id": nid, "content": "鱼，你幸福不", "user_info": {"user_id": other}, "invalid": False, "status": 0}],
+            }
+            client.comments = AsyncMock(return_value=(nid, loaded_with_other))
+            ev, _ = await client._snapshot(nid, comments=True)
+            self.assertTrue(ev.public)
+
+            loaded_self_only = {
+                "note_card": {"note_id": nid, "user": {"user_id": bot}, "title": "BOT私密笔记", "desc": "hi", "public_verified": False},
+                "comments": [{"id": c1, "note_id": nid, "content": "自评", "user_info": {"user_id": bot}, "invalid": False, "status": 0}],
+            }
+            client.comments = AsyncMock(return_value=(nid, loaded_self_only))
+            ev2, _ = await client._snapshot(nid, comments=True)
+            self.assertFalse(ev2.public)
+
+        # Verify slash command skips persona compose and sends only 【系统】 waiting text.
+        import sys, types
+        sent = []
+        class FakeEvent:
+            def __init__(self):
+                self._extras = {
+                    "_ffa_platform_admission": object(),
+                    "_ffa_platform_authorize": lambda: True,
+                    "_ffa_reply_is_command": True,
+                    "_ffa_wait_context": object(),
+                    "_ffa_latest_arrival": 0.0,
+                }
+            def get_extra(self, k, default=None):
+                return self._extras.get(k, default)
+            def set_extra(self, k, v):
+                self._extras[k] = v
+            def is_stopped(self):
+                return True
+            async def send(self, msg):
+                sent.append(msg)
+
+        class FakeChain:
+            def __init__(self, type=None):
+                self.type = type
+                self.text = ""
+            def message(self, text):
+                self.text = text
+                return self
+
+        fake_astr = {
+            "astrbot": types.ModuleType("astrbot"),
+            "astrbot.api": types.ModuleType("astrbot.api"),
+            "astrbot.api.event": types.SimpleNamespace(MessageChain=FakeChain),
+        }
+        ev = FakeEvent()
+        with patch.dict(sys.modules, fake_astr), \
+                patch("fat_fish.integrations.web_chat.prepare_voice") as mock_voice:
+            start_web_progress(ev, activity="xhs", system_message="正在执行小红书任务，完成后会发送结果。", allow_stopped=True)
+            await ev.get_extra("_ffa_web_progress_task")
+            mock_voice.assert_not_called()
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0].text, "【系统】正在执行小红书任务，完成后会发送结果。")
+
     async def test_poll_interactions_records_baseline_and_new_events(self):
         bot, note_id, c1, c2 = "a" * 24, "b" * 24, "c" * 24, "d" * 24
         with tempfile.TemporaryDirectory() as tmp:

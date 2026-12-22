@@ -52,6 +52,7 @@ async def process_notifications(client, propose, authorize, *, memory=None, limi
             continue
         parent = e.detail.comments.get(cid)
         if not parent or e.detail.id != note or e.bot != db.bot:
+            logger.info("XHS notification skipped reason=comment_not_loaded note=%s cid=%s", note[-6:], cid[-6:])
             db.ack(note, cid)
             continue
         relation = e.detail.relation(cid, db.bot, verified_mentions=e.mentions)
@@ -59,6 +60,10 @@ async def process_notifications(client, propose, authorize, *, memory=None, limi
                    policy.revision, "preview", cid, parent.author)
         if (not policy.permits(i, e, manual=False) or sensitive_information(parent.body)
                 or not isinstance(e.detail.title, str) or sensitive_information(e.detail.title)):
+            logger.info(
+                "XHS notification skipped reason=policy_rejected note=%s cid=%s public=%s relation=%s mode=%s",
+                note[-6:], cid[-6:], e.public, relation, policy.mode,
+            )
             db.ack(note, cid)
             continue
         if not await authorize() or db.policy() != stored_policy:
@@ -90,6 +95,7 @@ async def process_notifications(client, propose, authorize, *, memory=None, limi
         if relation == "mention" and mention_classifier is not None:
             intent_action = await mention_classifier(candidate)
             if intent_action == "ignore":
+                logger.info("XHS notification skipped reason=mention_ignored note=%s cid=%s", note[-6:], cid[-6:])
                 db.ack(note, cid)
                 continue
             if intent_action == "ordinary":
@@ -103,6 +109,7 @@ async def process_notifications(client, propose, authorize, *, memory=None, limi
         text = await propose(candidate)
         if (not isinstance(text, str) or not text.strip() or len(text) > 300
                 or sensitive_information(text) or any(s in text for s in ("@", "＠", "://"))):
+            logger.info("XHS notification skipped reason=propose_empty note=%s cid=%s", note[-6:], cid[-6:])
             db.ack(note, cid)
             continue
         i = replace(i, body=text)
@@ -111,6 +118,7 @@ async def process_notifications(client, propose, authorize, *, memory=None, limi
             break
         if (fresh.detail.comments.get(cid) != parent or fresh.detail.title != e.detail.title
                 or (hits and not memory.related_active(url, hits))):
+            logger.info("XHS notification skipped reason=fresh_changed note=%s cid=%s", note[-6:], cid[-6:])
             db.ack(note, cid)
             continue
         if db.claim(i, fresh, policy, int(time.time())):
@@ -118,5 +126,7 @@ async def process_notifications(client, propose, authorize, *, memory=None, limi
             results.append(await _deliver(client, db, i))
             if len(results) >= max_replies:
                 break
+        else:
+            logger.info("XHS notification skipped reason=claim_failed note=%s cid=%s", note[-6:], cid[-6:])
         db.ack(note, cid)
     return results
