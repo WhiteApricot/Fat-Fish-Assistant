@@ -121,6 +121,7 @@ class XhsChatProvider:
     """Registerable CommunicationRuntime endpoint for Xiaohongshu private DM and read-only groups."""
 
     capabilities = frozenset({Capability.DIRECT_MESSAGE})
+    verification_capabilities = frozenset({Capability.DIRECT_MESSAGE})
     requires_native_access = False
 
     def __init__(self, runtime, authorize, root, account):
@@ -141,6 +142,13 @@ class XhsChatProvider:
 
     async def healthy(self):
         return self._started
+
+    async def verify_account(self, event):
+        if event.conversation.provider != self.address:
+            return None
+        if not self.store.is_dm_allowed(event.sender.subject):
+            return None
+        return event.sender
 
     async def _load_chat_summaries(self, page):
         results = {"unread": {}, "private": [], "group": []}

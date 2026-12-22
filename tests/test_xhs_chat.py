@@ -105,6 +105,19 @@ class XhsChatStoreTests(unittest.TestCase):
         self.assertEqual(provider.address.instance, "xhs")
         self.assertEqual(provider.bot, self.bot)
         self.assertFalse(provider.requires_native_access)
+        self.assertTrue(provider.verification_capabilities)
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
+        addr = ProviderId("xhs", "xhs")
+        ev = MessageEvent(
+            conversation=Conversation(addr, self.bot, ChatKind.PRIVATE, self.peer, "dm"),
+            sender=Account(addr, self.peer),
+            message_id="m-verify",
+            timestamp=100.0,
+            text="hi",
+        )
+        self.assertIsNone(asyncio.run(provider.verify_account(ev)))
+        provider.store.set_access(self.peer, "allow")
+        self.assertEqual(asyncio.run(provider.verify_account(ev)), ev.sender)
 
     def test_xhs_astrbot_native_event_fenced_send_and_verify(self):
         import sys
