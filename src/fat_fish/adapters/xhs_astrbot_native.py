@@ -74,7 +74,7 @@ def create_chat_event(message, provider, completion, *, note_link=None, note_tit
                 if len(bubble) > 500:
                     bubble = bubble[:499] + "…"
                 if idx > 0:
-                    await asyncio.sleep(random.uniform(1.0, 2.0))
+                    await asyncio.sleep(random.uniform(2.0, 3.0))
                 receipt = await provider.send_text(room.peer, bubble, kind="private")
             self.native_receipt = receipt
             return NativeReplyReceipt(str((receipt or {}).get("store_id") or message.message_id), False)
