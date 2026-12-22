@@ -105,7 +105,10 @@ class XhsRuntime:
                     if not sender or not text:
                         continue
                     is_bind = text.startswith("/link ") or text.startswith("/xhs bind link ")
-                    if not is_bind and not chat_store.is_dm_allowed(sender):
+                    if chat_store.get_access(sender) == "deny" and not is_bind:
+                        logger.info("XHS DM denied peer=%s store_id=%s", sender[-6:], item.get("store_id"))
+                        continue
+                    if not is_bind and not provider.is_following(sender) and not chat_store.is_dm_allowed(sender):
                         logger.info("XHS DM ignored unauthorized peer=%s store_id=%s", sender[-6:], item.get("store_id"))
                         continue
                     addr = ProviderId("xhs", "xhs")

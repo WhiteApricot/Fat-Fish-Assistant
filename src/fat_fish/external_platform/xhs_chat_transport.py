@@ -1,8 +1,10 @@
 """Chromium-backed Xiaohongshu chat transport (DM send/receive & read-only group sync)."""
+import asyncio
 import json
+import time
 from urllib.parse import urlsplit
 
-from fat_fish.communication.model import Capability, NotSubmitted, ProviderId
+from fat_fish.communication.model import Capability, ChatKind, NotSubmitted, ProviderId
 
 from .xhs_auth import Unavailable
 from .xhs_chat import XhsChatStore
@@ -33,6 +35,14 @@ def history_response(response):
     return _match_path(response, "/api/im/web/messages/history")
 
 
+def _row_is_following(row):
+    info = row.get("info") if isinstance(row.get("info"), dict) else {}
+    if info.get("is_block") is True:
+        return False
+    status = str(info.get("follow_status") or "").strip().upper()
+    return status in {"BOTH", "FOLLOWING", "FOLLOW"} or info.get("is_friend") is True
+
+
 def parse_chat_summary(payload):
     data = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), dict) else payload
     if not isinstance(data, dict):
@@ -57,6 +67,7 @@ def parse_chat_summary(payload):
             "max_store_id": int(row.get("max_store_id") or 0),
             "last_msg_time": int(row.get("last_msg_time") or 0),
             "last_msg_content": str(row.get("last_msg_content") or "")[:200],
+            "is_following": _row_is_following(row),
         })
     return out
 
@@ -133,6 +144,17 @@ class XhsChatProvider:
         self.address = ProviderId("xhs", "xhs")
         self.store = XhsChatStore(root / self.account / "xhs-chat.sqlite3", self.account)
         self._started = False
+        self._following_cache = {}
+
+    def is_following(self, user_id):
+        entry = self._following_cache.get(str(user_id))
+        if not entry:
+            return False
+        stamp, val = entry
+        if time.monotonic() - stamp > 120:
+            self._following_cache.pop(str(user_id), None)
+            return False
+        return bool(val)
 
     async def start(self):
         self._started = True
@@ -146,9 +168,27 @@ class XhsChatProvider:
     async def verify_account(self, event):
         if event.conversation.provider != self.address:
             return None
-        if not self.store.is_dm_allowed(event.sender.subject):
+        subject = event.sender.subject
+        if self.store.get_access(subject) == "deny":
             return None
-        return event.sender
+        if (self.is_following(subject)
+                or self.store.is_dm_allowed(subject)
+                or str(getattr(event, "text", "") or "").strip().startswith("/link ")):
+            return event.sender
+        return None
+
+    async def refresh_native_access(self, event, message, identities):
+        room, account = message.conversation, message.sender
+        if room.kind is not ChatKind.PRIVATE or room.provider != self.address or room.bot != self.bot:
+            return None
+        if self.store.get_access(account.subject) == "deny":
+            identities.set_native_access(account, room, allowed=False)
+            return False
+        if self.is_following(account.subject) or self.store.is_dm_allowed(account.subject):
+            identities.set_native_access(account, room, allowed=True)
+            await asyncio.to_thread(identities.admit_native_member, account, room)
+            return True
+        return None
 
     async def _load_chat_summaries(self, page):
         results = {"unread": {}, "private": [], "group": []}
@@ -183,6 +223,10 @@ class XhsChatProvider:
             items = parse_chat_summary(payload)
             if items:
                 results[kind] = items
+                if kind == "private":
+                    now = time.monotonic()
+                    for item in items:
+                        self._following_cache[item["conv_id"]] = (now, bool(item.get("is_following")))
         return results
 
     async def _open_and_read_history(self, page, conv_id):

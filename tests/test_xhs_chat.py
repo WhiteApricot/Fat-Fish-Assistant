@@ -119,6 +119,49 @@ class XhsChatStoreTests(unittest.TestCase):
         provider.store.set_access(self.peer, "allow")
         self.assertEqual(asyncio.run(provider.verify_account(ev)), ev.sender)
 
+    def test_parse_chat_summary_following_and_refresh_native_access(self):
+        import time
+        rows = parse_chat_summary({"data": {"chats": [
+            {"chat_user_id": self.peer, "max_store_id": 1, "info": {"follow_status": "BOTH", "is_friend": True}},
+            {"chat_user_id": "c" * 24, "max_store_id": 2, "info": {"follow_status": "FOLLOWED", "is_friend": False}},
+            {"chat_user_id": "d" * 24, "max_store_id": 3, "info": {"follow_status": "BOTH", "is_block": True}},
+        ]}})
+        self.assertTrue(rows[0]["is_following"])
+        self.assertFalse(rows[1]["is_following"])
+        self.assertFalse(rows[2]["is_following"])
+
+        async def allow():
+            return True
+
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
+        provider = XhsChatProvider(None, allow, Path(self.tmp.name), self.bot)
+        addr = ProviderId("xhs", "xhs")
+        conv = Conversation(addr, self.bot, ChatKind.PRIVATE, self.peer, "dm")
+        msg = MessageEvent(conversation=conv, sender=Account(addr, self.peer), message_id="m-follow", timestamp=100.0, text="hi")
+        link_msg = MessageEvent(conversation=conv, sender=Account(addr, self.peer), message_id="m-link", timestamp=100.0, text="/link abc")
+
+        self.assertEqual(asyncio.run(provider.verify_account(link_msg)), link_msg.sender)
+
+        calls = []
+        class FakeIdentities:
+            def set_native_access(self, account, room, *, allowed):
+                calls.append(("set", account.subject, allowed))
+            def admit_native_member(self, account, room):
+                calls.append(("admit", account.subject))
+
+        fake_id = FakeIdentities()
+        self.assertIsNone(asyncio.run(provider.refresh_native_access(None, msg, fake_id)))
+        self.assertEqual(calls, [])
+
+        provider._following_cache[self.peer] = (time.monotonic(), True)
+        self.assertTrue(asyncio.run(provider.refresh_native_access(None, msg, fake_id)))
+        self.assertEqual(calls, [("set", self.peer, True), ("admit", self.peer)])
+
+        calls.clear()
+        provider.store.set_access(self.peer, "deny")
+        self.assertFalse(asyncio.run(provider.refresh_native_access(None, msg, fake_id)))
+        self.assertEqual(calls, [("set", self.peer, False)])
+
     def test_xhs_astrbot_native_event_fenced_send_and_verify(self):
         import sys
         import types

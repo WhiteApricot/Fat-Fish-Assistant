@@ -2575,7 +2575,14 @@ class PlatformGateway:
             except (PermissionError, ValueError):
                 response = "账号操作未完成，请核对授权、邀请和当前账号。"
             async def submit_identity():
-                sent = await event.send(event.plain_result(system_text(response)))
+                fenced = getattr(event, "fenced_send", None)
+                if fenced is not None:
+                    async def _allow_identity(preflight=False):
+                        return True
+
+                    sent = await fenced(event.plain_result(system_text(response)), _allow_identity)
+                else:
+                    sent = await event.send(event.plain_result(system_text(response)))
                 if sent is not False:
                     if arm_preview is not None:
                         arm_preview()
