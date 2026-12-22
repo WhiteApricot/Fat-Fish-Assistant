@@ -119,6 +119,7 @@ async def _execute(service, scope, args, gateway, runtime, event, message, owner
         return _receipt(await service.reconcile(scope, op))
 
     actor = scope.owner, message.sender.storage_key
+    confirmation_scope = message.conversation.storage_key
     pending = gateway.pending
     refs = {}
     if action == "draft":
@@ -129,14 +130,21 @@ async def _execute(service, scope, args, gateway, runtime, event, message, owner
         preview = await asyncio.to_thread(service.preview, scope, op)
         note, images, version = preview.note, preview.images, preview.version
         if action == "cancel":
+            ident = event.get_extra("_ffa_xhs_pending_id") if hasattr(event, "get_extra") else None
+            item = pending.peek(actor, confirmation_scope, ident)
+            if item and item[1] in ("xhs-publish", "xhs-publish-preparing") and item[2] == preview.binding:
+                pending.consume_latest(actor, confirmation_scope, ident)
             return "已取消这篇笔记。" if await asyncio.to_thread(service.cancel, preview) else "草稿已变化。"
         if not service.sources_active(preview):
             return "引用材料已失效，请取消草稿并重新起草。"
         if action == "confirm":
             if not await asyncio.to_thread(service.authorized, preview):
                 return "当前账号或接口未核验发布权限与可见范围，未提交。"
-            if pending.consume_latest(actor, scope.key) != ("xhs-publish", preview.binding):
+            ident = event.get_extra("_ffa_xhs_pending_id") if hasattr(event, "get_extra") else None
+            item = pending.peek(actor, confirmation_scope, ident)
+            if item is None or item[1:3] != ("xhs-publish", preview.binding):
                 return "请先用 /xhs publish preview 在本会话重新预览。"
+            pending.consume_latest(actor, confirmation_scope, ident)
             return _receipt(await service.confirm(preview, message.event_id))
         if action == "edit":
             if value.startswith("rewrite "):
@@ -173,7 +181,7 @@ async def _execute(service, scope, args, gateway, runtime, event, message, owner
         if not service.sources_active(preview):
             return "引用材料已失效，请取消草稿并重新起草。"
 
-    arm = pending.prepare(actor, scope.key, "xhs-publish", preview.binding)
+    arm = pending.prepare(actor, confirmation_scope, "xhs-publish", preview.binding)
     word = action == "word"
     artifact = await gateway._deliver_publication_preview(
         runtime, message, event, "word" if word else "text", preview.text, owner,
@@ -189,4 +197,4 @@ async def _execute(service, scope, args, gateway, runtime, event, message, owner
             return ("仅本地预览。当前接口不支持 AI 或原创声明。仅在确实无需相应声明时"
                     "才可用 /xhs publish edit ai off 或 /xhs publish edit original off 修改。")
         return "仅本地预览，当前接口未验证发布能力。"
-    return "确认最新版请在 90 秒内发送 /xhs confirm，取消请发送 /xhs cancel。"
+    return "发布这份预览请在 90 秒内发送 /confirm，取消请发送 /cancel。"

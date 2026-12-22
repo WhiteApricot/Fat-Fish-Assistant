@@ -29,7 +29,7 @@ _OWNER_HELP = {
         ("schedule [on|off]", "查看、开启或关闭肥鱼助手自主探索。"),
     )),
     "policy": ("阅读总结计划", (
-        ("policy [schedule|on|off|reconcile]", "管理本地阅读总结计划（不自动发布）。"),
+        ("policy [schedule|on|off|preview|reconcile]", "管理本地阅读总结计划，也可立即预览，不自动发布。"),
     )),
     "publish": ("图文发布", (
         ("publish draft <标题> 换行写正文并附图", "创建图文草稿预览。"),

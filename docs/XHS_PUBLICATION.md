@@ -18,11 +18,11 @@
 | 调整可见范围 | `/xhs publish edit visibility private` 或 `/xhs publish edit visibility public` |
 | 逐项核对原创和 AI 声明 | `/xhs publish edit original on`、`/xhs publish edit ai on`。仅在相应声明确实不适用时可将 on 改成 off |
 | 用 Word 改正文 | `/xhs publish word`，编辑指定正文区域后附文件发送 `/xhs publish import`。需要当前会话支持文件 |
-| 重新预览、取消 | `/xhs publish preview`、`/xhs cancel` |
+| 重新预览、取消 | `/xhs publish preview`、`/cancel` |
 | 检查进度、重新核对本人作品 | `/xhs publish status`、`/xhs publish reconcile` |
 
 **只有实际支持的接口与参数才能提交。** 当前创作接口缺少原创与 AI 声明选项，勾选任一声明时仅提供预览。草稿默认开启 AI 声明，模型改稿也会开启。需要声明时请保留它并通过平台官方入口发布。未能唯一核实话题时也会停止提交。
 
-完整预览送达后，在同一私聊 **90 秒内**发送 `/xhs confirm`。每次改稿都需要检查新版。确认超时或重启后请重新预览，图片最多保存 24 小时。取消只能终止尚未派发的草稿。
+完整预览送达后，在同一私聊 **90 秒内**发送一次 `/confirm`。每次改稿会更新预览和待确认版本。确认超时或重启后请重新预览，图片最多保存 24 小时。取消只能终止尚未派发的草稿。
 
 若提示结果未知，使用对账指令，避免重复发帖。本人可见不能证明他人可见。若作品列表缺少审核、图片顺序或可见性证据，可能一直无法结算，当前会话和账号的新草稿也会暂停。

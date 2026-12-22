@@ -1738,6 +1738,7 @@ class PlatformGateway:
                           "group-moderator": "本群管理授权", "scoped-moderator": "指定群管理授权",
                           "global-admin": "全局管理员授权", "grant-role": "角色授权", "room-trust": "信任群聊",
                           "bili-comment": "发布评论", "bili-dynamic": "发布动态", "bili-dynamic-revision": "修改动态",
+                          "xhs-publish": "发布小红书笔记",
                           "work-approval": "任务审批", "work-apply": "应用补丁", "work-overwrite": "覆盖文件",
                           "work-computer": "电脑操作"}
                 return "请指定待确认操作：" + "；".join(
@@ -1792,6 +1793,16 @@ class PlatformGateway:
                                              approved=command == "/confirm")
             return await decide(self._work_service, message, admission, latest[2],
                                 approved=command == "/confirm")
+        if (command in {"/confirm", "/cancel"} and latest
+                and latest[1] in {"xhs-publish", "xhs-publish-preparing"}):
+            if (event is None or isinstance(event, _ManagementEvent) or admission.role != Role.OWNER
+                    or room.kind is not ChatKind.PRIVATE):
+                return "请由主人在原私聊直接确认或取消小红书草稿。"
+            event.set_extra("_ffa_xhs_pending_id", ident)
+            try:
+                return await self._xhs_command(runtime, message, admission, ["/xhs", command[1:]], event)
+            finally:
+                event.set_extra("_ffa_xhs_pending_id", None)
         if (command == "/confirm" and not args and latest
                 and latest[1] in {"bili-dynamic", "bili-dynamic-revision", "bili-dynamic-preparing",
                                   "bili-comment", "bili-comment-preparing"}):

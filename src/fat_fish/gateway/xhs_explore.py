@@ -284,11 +284,14 @@ async def _digest(client, db, p, authorize, now):
     return " ".join(sources)
 
 
-async def _preview_digest(client, db, p, authorize, now):
-    latest = db.latest(p, "digest")
-    if not latest or not latest["result"]:
-        return "暂无可预览的总结。"
-    ids = latest["result"].split()
+async def _preview_digest(client, db, p, authorize, now, *, current=False):
+    if current:
+        ids = (await _digest(client, db, p, authorize, now)).split()
+    else:
+        latest = db.latest(p, "digest")
+        if not latest or not latest["result"]:
+            return "暂无可预览的总结。"
+        ids = latest["result"].split()
     items = []
     for row in db.recent(p, now - 31 * DAY):
         if (row["note"] in ids and not matches(row["title"] + row["synopsis"], p.exclude)
@@ -376,6 +379,8 @@ async def handle_explore(gateway, message, principal, args, client, account, roo
                                 authorize, now, mine_topics=mine_topics, gateway=gateway)
         if words == ["policy", "reconcile"]:
             return await _preview_digest(client, db, p, authorize, now)
+        if words == ["policy", "preview"]:
+            return await _preview_digest(client, db, p, authorize, now, current=True)
         if len(words) == 1 or words[1:] == ["status"]:
             status = _status(p, now) + "\n排除词：" + ("、".join(p.exclude) or "无")
             for kind, label in (("read", "探索"), ("send", "推荐")):

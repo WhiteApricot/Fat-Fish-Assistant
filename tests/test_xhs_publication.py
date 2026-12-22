@@ -151,6 +151,7 @@ class Notes(unittest.IsolatedAsyncioTestCase):
         self.client.upload.assert_not_awaited()
         deliver.return_value = ("text", "receipt")
         self.assertIn("90", await command("publish edit visibility public"))
+        self.assertEqual(gateway.pending.peek(("p", "sender"), "room")[1], "xhs-publish")
         self.assertIn("公开", deliver.await_args.args[4])
         self.assertIn("结果未知", await command("confirm"))
         self.client.create.assert_awaited_once()

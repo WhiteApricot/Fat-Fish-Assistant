@@ -70,7 +70,7 @@ class Preview:
         topics = " ".join("#" + t for t in n.topics) or "无"
         after = (f"\n正文结束\n话题 {topics}\n按所附顺序发布 {len(self.images)} 张，首图为封面"
                  f"\n原创声明 {'是' if n.original else '否'} · AI 声明 {'是' if n.ai else '否'}"
-                 f"\n目标账号 {self.scope.account}\n可见范围 {'仅自己可见' if n.visibility == 'private' else '公开'}")
+                 f"\n目标账号：当前绑定的小红书账号\n可见范围 {'仅自己可见' if n.visibility == 'private' else '公开'}")
         return WordPublicationBody(self.operation, self.version, self.digest, before, n.body, after)
 
     @property

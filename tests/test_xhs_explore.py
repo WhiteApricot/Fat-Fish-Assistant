@@ -103,8 +103,10 @@ class TestExplore(unittest.IsolatedAsyncioTestCase):
             draft = await self.cmd("policy reconcile")
             self.assertIn("未发布", draft)
             self.assertIn("木构历史", draft)
+            self.assertIn("木构历史", await self.cmd("policy preview"))
             self.card["public_verified"] = False
             self.assertNotIn("木构历史", await self.cmd("policy reconcile"))
+            self.assertNotIn("木构历史", await self.cmd("policy preview"))
         self.runtime.send.assert_awaited_once()
         self.deep.assert_awaited_once()
 
