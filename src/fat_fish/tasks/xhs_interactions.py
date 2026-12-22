@@ -81,17 +81,21 @@ async def process_notifications(client, propose, authorize, *, memory=None, limi
         if parent.parent and (grandparent := e.detail.comments.get(parent.parent)):
             if not sensitive_information(grandparent.body):
                 candidate["public_parent_comment"] = grandparent.body[:300]
-        context = {}
+        ctx_parts = []
         if isinstance(e.detail.body, str) and e.detail.body.strip() and not sensitive_information(e.detail.body):
-            context["note_desc"] = e.detail.body[:800]
+            ctx_parts.append(e.detail.body.strip()[:800])
         recent_comments = [
             c.body[:160] for c in list(e.detail.comments.values())[:6]
             if c.id != cid and c.active and not sensitive_information(c.body)
         ][:5]
         if recent_comments:
-            context["comments"] = recent_comments
-        if context:
-            candidate["context"] = context
+            ctx_parts.append("评论参考：" + " / ".join(recent_comments))
+        if ctx_parts:
+            candidate["context"] = {
+                "kind": "dynamic",
+                "text": "\n".join(ctx_parts)[:1800],
+                "coverage": "dynamic_body",
+            }
         if relation == "mention" and mention_classifier is not None:
             intent_action = await mention_classifier(candidate)
             if intent_action == "ignore":

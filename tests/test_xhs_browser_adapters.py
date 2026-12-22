@@ -394,6 +394,74 @@ class BrowserInteractionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(sent), 1)
         self.assertEqual(sent[0].text, "【系统】正在执行小红书任务，完成后会发送结果。")
 
+    async def test_reply_context_schema_persona_await_and_explore_push_mine_interest(self):
+        import sqlite3
+        from unittest.mock import patch
+        from fat_fish.external_platform.bili_public_text import BiliPublicText
+        from fat_fish.external_platform.xhs_interaction import InteractionLedger
+        from fat_fish.external_platform.xhs_interaction_policy import Policy
+        from fat_fish.external_platform.xhs_interaction_transport import _evidence
+        from fat_fish.gateway.xhs_explore import _compose_push_message, _explore
+        from fat_fish.tasks.xhs_explore import ExploreStore, Schedule
+        from fat_fish.tasks.xhs_interactions import process_notifications
+
+        # 1. suggest_reply accepts the context produced by process_notifications.
+        bot, other, nid, c1 = "a" * 24, "b" * 24, "c" * 24, "d" * 24
+        card = {"note_id": nid, "user": {"user_id": bot}, "title": "测试笔记", "desc": "正文内容在这里", "public_verified": True}
+        ev, _ = _evidence(bot, card, [
+            {"id": c1, "note_id": nid, "content": "鱼，你幸福不", "user_info": {"user_id": other}, "invalid": False, "status": 0},
+        ])
+        captured = {}
+        writer = BiliPublicText()
+        writer._complete_public = AsyncMock(return_value='{"reply":"挺幸福的呀！"}')
+        async def fake_propose(candidate):
+            captured["candidate"] = candidate
+            return await writer.suggest_reply("s1", candidate, AsyncMock(return_value=True))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = InteractionLedger(Path(tmp) / "xhs-interaction.sqlite3", bot)
+            ledger.change(Policy(mode="full", automatic=frozenset({"reply"})))
+            class PollClient:
+                def interaction_ledger(self): return ledger
+                async def poll_interactions(self, **kw): return [(nid, c1)]
+                async def interaction_evidence(self, note, scope): return ev
+                async def submit_interaction(self, intent):
+                    captured["body"] = intent.body
+                    return {"evidence": ev}
+            await process_notifications(PollClient(), fake_propose, AsyncMock(return_value=True))
+        self.assertEqual(captured["candidate"]["context"]["kind"], "dynamic")
+        self.assertEqual(captured["candidate"]["context"]["coverage"], "dynamic_body")
+        self.assertEqual(captured["body"], "挺幸福的呀！")
+
+        # 2. _compose_push_message awaits public_default_voice and uses model persona intro.
+        con = sqlite3.connect(":memory:")
+        con.row_factory = sqlite3.Row
+        con.execute("CREATE TABLE r (title TEXT, synopsis TEXT)")
+        con.execute("INSERT INTO r VALUES (?,?)", ("好笔记", "有趣的内容"))
+        row = con.execute("SELECT * FROM r").fetchone()
+        with patch("fat_fish.persona.persona_reply.public_default_voice", new=AsyncMock(return_value="俏皮幽默")), \
+                patch("fat_fish.persona.persona_reply.request_public_text", new=AsyncMock(return_value="这篇超有意思，快来看看！")):
+            msg = await _compose_push_message(SimpleNamespace(context=object()), row, "https://www.xiaohongshu.com/explore/abc?xsec_token=t", AsyncMock(return_value=True))
+        self.assertTrue(msg.startswith("这篇超有意思，快来看看！"))
+        self.assertIn("xsec_token=t", msg)
+
+        # 3. _explore(prefer_mine=True) searches using mine interests (randomly chosen), not bot interests.
+        searched = []
+        class FakeCS:
+            def external_interest_topics(self, kind, subject, *, purpose):
+                return ("科技", "动画") if kind == "bot" else ("美食", "旅行")
+        class FakeSearchClient:
+            async def search(self, term):
+                searched.append(term)
+                return []
+        with tempfile.TemporaryDirectory() as tmp:
+            db = ExploreStore(Path(tmp), bot)
+            p = Schedule("owner-1", '["qq","i","1","private","2","2"]', budget=5)
+            await _explore(SimpleNamespace(chat_settings=FakeCS()), FakeSearchClient(), db, p,
+                           SimpleNamespace(), AsyncMock(return_value=True), 1000, SimpleNamespace(), prefer_mine=True)
+        self.assertEqual(len(searched), 1)
+        self.assertIn(searched[0], ("美食", "旅行"))
+
     async def test_poll_interactions_records_baseline_and_new_events(self):
         bot, note_id, c1, c2 = "a" * 24, "b" * 24, "c" * 24, "d" * 24
         with tempfile.TemporaryDirectory() as tmp:

@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import replace
+import random
 import sqlite3
 import time
 
@@ -126,7 +127,7 @@ async def _compose_push_message(gateway, row, url, authorize):
         return fallback
     try:
         material = {"笔记标题": title[:100], "公开内容摘要": synopsis[:400]}
-        voice = public_default_voice(ctx)
+        voice = await public_default_voice(ctx)
         if voice:
             material["语气参考"] = voice
         async with asyncio.timeout(20):
@@ -147,12 +148,17 @@ async def _compose_push_message(gateway, row, url, authorize):
     return f"{clean[:220]}\n\n《{title}》\n{url}"
 
 
-async def _explore(gateway, client, db, p, message, authorize, now, runtime):
+async def _explore(gateway, client, db, p, message, authorize, now, runtime, *, prefer_mine=False):
     if not p.budget or not await authorize():
         return "当前无可用探索额度或授权。"
-    terms, _ = _shared_interests(gateway, p.principal, p)
-    # Owner preferences only filter local recommendations. Never use them as platform queries.
-    rows = await client.search(terms[(now // DAY) % len(terms)]) if terms else await client.feed()
+    bot_topics, mine_topics = _shared_interests(gateway, p.principal, p)
+    if prefer_mine:
+        if not mine_topics:
+            return "探索并推荐需要先启用你的推荐兴趣。可用 /xhs interest mine on 和 /xhs interest mine add <主题> 设置。"
+        terms = mine_topics
+    else:
+        terms = bot_topics
+    rows = await client.search(random.choice(terms)) if terms else await client.feed()
     like_lookup = getattr(client, "like_count", lambda _nid: None)
     per_run = min(p.budget, EXPLORE_PER_RUN)
     read = []
@@ -335,7 +341,9 @@ async def handle_explore(gateway, message, principal, args, client, account, roo
         if words in (["explore"], ["explore", "run"]):
             return await _explore(gateway, client, db, p, message, authorize, now, runtime)
         if words == ["explore", "push"]:
-            explored = await _explore(gateway, client, db, p, message, authorize, now, runtime)
+            explored = await _explore(gateway, client, db, p, message, authorize, now, runtime, prefer_mine=True)
+            if explored.startswith("探索并推荐需要先启用你的推荐兴趣"):
+                return explored
             token, row = await _recommend(client, db, p, authorize, now, mine_topics=mine_topics)
             if not token:
                 return explored + "\n\n当前没有新的匹配笔记或已达今日推荐额度。"
