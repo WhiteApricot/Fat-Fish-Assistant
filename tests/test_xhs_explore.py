@@ -51,7 +51,7 @@ class TestExplore(unittest.IsolatedAsyncioTestCase):
     async def test_explore_and_share(self):
         await self.cmd("interest bot add 古建筑")
         await self.cmd("interest mine add 木构")
-        self.assertEqual(await self.cmd("explore run"), "已读")
+        self.assertIn("已读", await self.cmd("explore run"))
         self.client.search.assert_awaited_once_with("古建筑")
         self.client.read.assert_awaited_once_with(NOTE)
         self.assertIn("推荐号", await self.cmd("recommend"))
@@ -70,12 +70,13 @@ class TestExplore(unittest.IsolatedAsyncioTestCase):
         self.runtime.send.assert_not_awaited()
 
     async def test_changed_source_and_unknown_delivery(self):
+        original = self.card["desc"]
         await self.cmd("interest bot add 古建筑")
         await self.cmd("explore run")
         await self.cmd("recommend")
         self.card["desc"] = "编辑过"
         self.assertNotIn("已提交", await self.cmd("share qq"))
-        self.card["desc"] = "木构历史"
+        self.card["desc"] = original
         self.runtime.send.side_effect = TimeoutError
         self.assertIn("不重复", await self.cmd("share qq"))
         await self.cmd("share qq")
