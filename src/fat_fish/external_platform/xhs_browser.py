@@ -345,13 +345,21 @@ class BrowserReader:
         query = str(title or "").strip()
         if not nid or not query:
             return None
-        try:
-            rows = await self.search(query)
-        except Exception:
-            return None
-        for item, _ in rows:
-            if item.note == nid and item.token:
-                return self.remember(item)
+        candidates_q = [query]
+        short = query.split("#", 1)[0].strip()
+        if short and short != query:
+            candidates_q.append(short)
+        for q in candidates_q:
+            try:
+                rows = await self.search(q)
+            except Exception as exc:
+                logger.info("XHS resolve_missing_token search error (%s)", type(exc).__name__)
+                continue
+            for item, _ in rows:
+                if item.note == nid and item.token:
+                    logger.info("XHS resolve_missing_token matched note_suffix=%s", nid[-6:])
+                    return self.remember(item)
+            logger.info("XHS resolve_missing_token no match note_suffix=%s rows=%d", nid[-6:], len(rows))
         return None
 
     async def comments(self, text, *, public_evidence=False, pages=1):

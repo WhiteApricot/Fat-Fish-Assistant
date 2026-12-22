@@ -307,6 +307,20 @@ class XhsChatStoreTests(unittest.TestCase):
             "at_user_ids": ["1" * 24],
         }, bot_id=self.bot)
         self.assertEqual(p_mention["mentions"], ("1" * 24, self.bot))
+        self.assertEqual(p_mention["text"], "你好呀")
+
+        p_atme = extract_message_payload({
+            "content": json.dumps({"content_type": 1, "content": "@小肥鱼 /whitelist add"}),
+            "command": json.dumps({
+                "type": "AtMe",
+                "info": json.dumps({
+                    "types": 1,
+                    "atUsers": [{"userId": self.bot, "userName": "小肥鱼 "}],
+                }),
+            }),
+        }, bot_id=self.bot)
+        self.assertEqual(p_atme["mentions"], (self.bot,))
+        self.assertEqual(p_atme["text"], "/whitelist add")
 
         class FakeAstrMessageEvent:
             def __init__(self, text, payload, meta, session_id):

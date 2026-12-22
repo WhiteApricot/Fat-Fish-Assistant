@@ -313,6 +313,25 @@ def extract_message_payload(msg, *, history_by_id=None, bot_id=None):
             quote_text = "\n".join(chain_texts)
 
     mentions = []
+    at_names = []
+    cmd_raw = msg.get("command")
+    if isinstance(cmd_raw, str) and cmd_raw.strip().startswith("{"):
+        try:
+            cmd_obj = json.loads(cmd_raw)
+            if isinstance(cmd_obj, dict) and cmd_obj.get("type") == "AtMe":
+                info_raw = cmd_obj.get("info")
+                info_obj = json.loads(info_raw) if isinstance(info_raw, str) and info_raw.strip().startswith("{") else info_raw
+                if isinstance(info_obj, dict):
+                    for entry in info_obj.get("atUsers") or []:
+                        if isinstance(entry, dict):
+                            uid = str(entry.get("userId") or entry.get("user_id") or "").strip()
+                            if uid:
+                                mentions.append(uid)
+                            uname = str(entry.get("userName") or entry.get("user_name") or "").strip()
+                            if uname:
+                                at_names.append(uname)
+        except ValueError:
+            pass
     for src in (outer, msg):
         if not isinstance(src, dict):
             continue
@@ -326,9 +345,16 @@ def extract_message_payload(msg, *, history_by_id=None, bot_id=None):
                         uid = entry.get("user_id") or entry.get("userId") or entry.get("id")
                         if isinstance(uid, str) and uid.strip():
                             mentions.append(uid.strip())
-    if bot_id and text and any(tag in text for tag in ("@我只是个传说", "@肥鱼", "@大肥鱼")):
+    if bot_id and text and any(tag in text for tag in ("@我只是个传说", "@小肥鱼", "@肥鱼", "@大肥鱼")):
         if str(bot_id) not in mentions:
             mentions.append(str(bot_id))
+    # Strip leading @<bot_name> so "@小肥鱼 /whitelist add" reaches the shared command parser cleanly.
+    if bot_id and str(bot_id) in mentions and text:
+        for name in (*at_names, "小肥鱼", "我只是个传说", "肥鱼", "大肥鱼"):
+            prefix = f"@{name}"
+            if text.startswith(prefix):
+                text = text[len(prefix):].lstrip()
+                break
 
     return {
         "text": text[:2000],
@@ -543,7 +569,7 @@ class XhsChatProvider:
                         self._msg_history_by_id.pop(old_key, None)
                 new_msgs = self.store.apply_messages(kind, cid, batch)
                 for msg in new_msgs:
-                    if kind == "group" and (str(msg.get("sender_id") or "") == cid or msg.get("command") is not None):
+                    if kind == "group" and str(msg.get("sender_id") or "") == cid:
                         continue
                     parsed = extract_message_payload(msg, history_by_id=self._msg_history_by_id, bot_id=self.account)
                     if not (parsed["text"] or parsed["note_link"] or parsed["image_urls"] or parsed["voice_url"]):
