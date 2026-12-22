@@ -94,13 +94,13 @@ async def _explore(gateway, client, db, p, message, authorize, now, runtime):
     read = []
     for target, title in rows[:30]:
         if (not title or title == "无标题" or matches(title, p.exclude)
-                or (terms and not matches(title, terms)) or sensitive_information(title)):
+                or sensitive_information(title)):
             continue
         if not await authorize():
             break
         if not db.reserve(p, target.note, now):
             continue
-        pub_read = getattr(client, "public_read", client.read)
+        pub_read = getattr(client, "public_read", None) or client.read
         card = await pub_read(target.note)
         digest = version(card, target.note)
         if not digest or matches(card["title"] + card["desc"], p.exclude) or not await authorize():
@@ -124,10 +124,11 @@ async def _valid(client, row, authorize):
         return False
     note = row["note"]
     if (not getattr(client, "_targets", None) or note not in client._targets) and hasattr(client, "resolve_missing_token"):
-        resolved = await client.resolve_missing_token(note, row.get("title") or "")
+        row_title = row["title"] if "title" in row.keys() else ""
+        resolved = await client.resolve_missing_token(note, row_title or "")
         if resolved is not None:
             note = resolved.note
-    pub_read = getattr(client, "public_read", client.read)
+    pub_read = getattr(client, "public_read", None) or client.read
     fresh = await pub_read(note)
     return version(fresh, row["note"]) == row["digest"] and await authorize()
 
@@ -148,7 +149,8 @@ def _link(row, client=None):
     from fat_fish.external_platform.xhs_notes import Target
     targets = getattr(client, "_targets", None) or {}
     target = targets.get(row["note"])
-    url = target.web_url if target is not None else Target(row["note"], row.get("xsec_token") or "").web_url
+    row_token = row["xsec_token"] if "xsec_token" in row.keys() else ""
+    url = target.web_url if target is not None else Target(row["note"], row_token or "").web_url
     return f"《{row['title']}》\n{url}"
 
 

@@ -113,8 +113,7 @@ class Policy:
                 or evidence.public is not True or detail.id != intent.note
                 or intent.author != detail.author or detail.author in self.blocked
                 or (self.mode == "restricted" and detail.author != bot
-                    and detail.author not in self.authors
-                    and detail.author not in self.owners)):
+                    and detail.author not in self.authors)):
             return False
         action = intent.action
         if action == "outsource":

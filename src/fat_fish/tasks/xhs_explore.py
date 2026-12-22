@@ -27,7 +27,7 @@ class Schedule:
     revision: int = 0
     enabled: bool = False
     hour: int = 12
-    budget: int = 3
+    budget: int = 10
     exclude: tuple = ()
     bot: tuple = ()
     mine: tuple = ()

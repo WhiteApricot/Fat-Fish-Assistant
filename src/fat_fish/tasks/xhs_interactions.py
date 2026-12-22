@@ -1,12 +1,16 @@
 """One bounded run of the XHS public interaction worker."""
 
 from dataclasses import replace
+import logging
 import time
 
+from fat_fish.external_platform.xhs_auth import Unavailable
 from fat_fish.external_platform.xhs_interaction import Intent
 from fat_fish.external_platform.xhs_interaction_policy import fingerprint
 from fat_fish.memory.experience import sensitive_information
 from fat_fish.memory.reading_recall import background
+
+logger = logging.getLogger(__name__)
 
 
 async def _deliver(client, db, intent):
@@ -27,7 +31,15 @@ async def process_notifications(client, propose, authorize, *, memory=None, limi
     for note, cid in (await client.poll_interactions())[:limit]:
         if not await authorize() or db.policy() != stored_policy:
             break
-        e = await client.interaction_evidence(note, "")
+        try:
+            e = await client.interaction_evidence(note, "")
+        except Unavailable as exc:
+            logger.warning("XHS notification evidence unavailable note=%s (%s)", note[-6:], str(exc)[:100])
+            continue
+        except (ValueError, LookupError, TypeError) as exc:
+            logger.warning("XHS notification evidence skipped note=%s (%s: %s)", note[-6:], type(exc).__name__, str(exc)[:100])
+            db.ack(note, cid)
+            continue
         parent = e.detail.comments.get(cid)
         if not parent or e.detail.id != note or e.bot != db.bot:
             db.ack(note, cid)

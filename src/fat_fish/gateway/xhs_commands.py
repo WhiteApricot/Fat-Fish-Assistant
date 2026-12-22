@@ -63,7 +63,7 @@ class XhsRuntime:
                                                  targets=self._targets, authors=self._authors)
                 await run_automatic(self.gateway, inter, authorize)
             except Exception as exc:
-                logger.warning("XHS browser run_automatic stopped for this cycle (%s)", type(exc).__name__)
+                logger.warning("XHS browser run_automatic stopped for this cycle (%s: %s)", type(exc).__name__, str(exc)[:120])
             try:
                 if (self.root / "verification-required").exists():
                     break
@@ -71,7 +71,7 @@ class XhsRuntime:
                                        targets=self._targets, authors=self._authors)
                 await tick(self.gateway, reader, authorize)
             except Exception as exc:
-                logger.warning("XHS browser tick stopped for this cycle (%s)", type(exc).__name__)
+                logger.warning("XHS browser tick stopped for this cycle (%s: %s)", type(exc).__name__, str(exc)[:120])
             await asyncio.sleep(300)
 
     async def _schedule_chat(self):

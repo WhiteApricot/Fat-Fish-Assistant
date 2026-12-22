@@ -207,6 +207,74 @@ class BrowserInteractionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(policy.mode, "restricted")
             self.assertIn("reply", policy.automatic)
 
+    async def test_sqlite_row_explore_restricted_owner_and_malformed_subcomment(self):
+        import sqlite3
+        from fat_fish.external_platform.xhs_interaction import InteractionLedger
+        from fat_fish.external_platform.xhs_interaction_policy import Intent, Policy
+        from fat_fish.external_platform.xhs_interaction_transport import _evidence
+        from fat_fish.gateway.xhs_explore import _link, _valid
+        from fat_fish.tasks.xhs_explore import version
+        from fat_fish.tasks.xhs_interactions import process_notifications
+
+        nid, uid, bot, c1, c2 = "1" * 24, "2" * 24, "3" * 24, "4" * 24, "5" * 24
+        card = {"note_id": nid, "user": {"user_id": uid}, "title": "科技动态", "desc": "正文", "public_verified": True}
+        digest = version(card, nid)
+
+        con = sqlite3.connect(":memory:")
+        con.row_factory = sqlite3.Row
+        con.execute("CREATE TABLE r (note TEXT, title TEXT, digest TEXT)")
+        con.execute("INSERT INTO r VALUES (?,?,?)", (nid, "科技动态", digest))
+        row = con.execute("SELECT * FROM r").fetchone()
+
+        class FakeClient:
+            _targets = {}
+            async def resolve_missing_token(self, note, title):
+                return None
+            async def public_read(self, note):
+                return card
+
+        self.assertTrue(await _valid(FakeClient(), row, AsyncMock(return_value=True)))
+        self.assertIn(nid, _link(row, FakeClient()))
+
+        # Malformed sub-comment (missing target_comment user_id) is skipped safely.
+        ev, _ = _evidence(bot, card, [{
+            "id": c1, "note_id": nid, "content": "父评", "user_info": {"user_id": uid},
+            "invalid": False, "status": 0,
+            "sub_comments": [{
+                "id": c2, "note_id": nid, "content": "坏子评", "user_info": {"user_id": uid},
+                "invalid": False, "status": 0, "target_comment": {"id": c1, "user_info": {}},
+            }],
+        }])
+        self.assertIn(c1, ev.detail.comments)
+        self.assertNotIn(c2, ev.detail.comments)
+
+        # Restricted mode rejects owner-authored note unless explicitly listed in authors.
+        pol = Policy(mode="restricted", owners=frozenset({uid}), automatic=frozenset({"reply"}))
+        intent = Intent("op1", "comment", nid, uid, pol.revision, "hi")
+        self.assertFalse(pol.permits(intent, ev, manual=True))
+        self.assertTrue(Policy(mode="full", automatic=frozenset({"reply"})).permits(intent, ev, manual=True))
+
+        # Failing evidence on first notification does not block the second.
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = InteractionLedger(Path(tmp) / "xhs-interaction.sqlite3", bot)
+            ledger.change(Policy(mode="full", automatic=frozenset({"reply"})))
+            seen_notes = []
+
+            class PollClient:
+                def interaction_ledger(self):
+                    return ledger
+                async def poll_interactions(self):
+                    return [("a" * 24, c1), (nid, c1)]
+                async def interaction_evidence(self, note, scope):
+                    seen_notes.append(note)
+                    if note == "a" * 24:
+                        raise ValueError("malformed note")
+                    return ev
+
+            res = await process_notifications(PollClient(), AsyncMock(return_value=""), AsyncMock(return_value=True))
+            self.assertEqual(res, [])
+            self.assertEqual(seen_notes, ["a" * 24, nid])
+
     async def test_poll_interactions_records_baseline_and_new_events(self):
         bot, note_id, c1, c2 = "a" * 24, "b" * 24, "c" * 24, "d" * 24
         with tempfile.TemporaryDirectory() as tmp:

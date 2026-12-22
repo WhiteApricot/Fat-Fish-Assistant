@@ -26,9 +26,17 @@ def _evidence(account, card, comments):
     author = native_id(card["user"]["user_id"])
     mentions, timestamps, roots = set(), {}, []
     for raw in comments:
-        row = _comment(raw, mentions, timestamps)
-        row["subComments"] = [_comment(child, mentions, timestamps)
-                              for child in raw.get("sub_comments") or ()]
+        try:
+            row = _comment(raw, mentions, timestamps)
+        except (ValueError, KeyError, TypeError):
+            continue
+        subs = []
+        for child in raw.get("sub_comments") or ():
+            try:
+                subs.append(_comment(child, mentions, timestamps))
+            except (ValueError, KeyError, TypeError):
+                continue
+        row["subComments"] = subs
         roots.append(row)
     detail = Detail(dict(note=dict(noteId=note, title=card.get("title", ""), desc=card.get("desc", ""),
                                    user=dict(userId=author), imageList=[]),
