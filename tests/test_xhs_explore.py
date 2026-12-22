@@ -35,7 +35,8 @@ class TestExplore(unittest.IsolatedAsyncioTestCase):
             identities=SimpleNamespace(accounts_for=lambda *_: [self.sender], principal_id=lambda _: "principal"),
             authorize=lambda _: self.owner, send=AsyncMock(return_value=True))
         self.gateway = SimpleNamespace(communication=lambda: self.runtime)
-        self.card = dict(title="古建筑", desc="木构历史", note_id=NOTE, user={"user_id": AUTHOR}, public_verified=True)
+        self.card = dict(title="古建筑", desc="木构历史与斗拱形制的演变及建筑保存方法",
+                         note_id=NOTE, user={"user_id": AUTHOR}, public_verified=True)
         rows = [(Target(OTHER), "不感兴趣"), (Target(NOTE), "古建筑"), (Target(NOTE), "古建筑")]
         self.client = SimpleNamespace(account=BOT, root=self.root, feed=AsyncMock(return_value=rows),
                                       search=AsyncMock(return_value=rows), read=AsyncMock(return_value=self.card))
