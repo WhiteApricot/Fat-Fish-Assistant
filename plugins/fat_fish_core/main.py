@@ -225,6 +225,9 @@ class FatFishGuard(Star):
         if event.get_platform_name() == "xhs" and not event.get_extra("_ffa_single_native_reply"):
             request.system_prompt = (request.system_prompt or "") + (
                 "\n小红书私信当前仅支持发送文字消息，暂不支持发送图片、语音或文件，请不要声称已发送图片、表情包或附件。")
+        if quote_ctx := event.get_extra("_ffa_xhs_quote_context"):
+            request.system_prompt = (request.system_prompt or "") + (
+                "\n本轮用户引用了历史消息，已核实的引用链（从直接引用到更早被引用）：\n" + str(quote_ctx)[:1000])
         notes = event.get_extra("_ffa_persona_notes", "")
         if not event.get_extra("_ffa_single_native_reply"):
             request.system_prompt = (request.system_prompt or "") + (

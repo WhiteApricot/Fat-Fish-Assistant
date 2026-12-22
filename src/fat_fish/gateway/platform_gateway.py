@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import random
 import re
 import secrets
 import sqlite3
@@ -102,6 +103,7 @@ class PlatformGateway:
         self._recent_bili_sources = OrderedDict()
         self._recent_xhs_sources = OrderedDict()
         self._recent_xhs_by_message = OrderedDict()
+        self._conversation_last_send = OrderedDict()
         self._qq_card_reads = RecentCardReads()
         self._bili_draft_quotes = OrderedDict()
         self._editable_bili_word_previews = OrderedDict()
@@ -2300,8 +2302,8 @@ class PlatformGateway:
             event.stop_event()
             logger.warning("Bilibili shared chat pipeline timed out")
 
-    async def _dispatch_xhs_chat(self, message, provider, *, note_link=None, image_urls=(),
-                                 reply_to=None, quoted_sender=None, quote_text=None):
+    async def _dispatch_xhs_chat(self, message, provider, *, note_link=None, note_title=None, image_urls=(),
+                                 voice_url=None, reply_to=None, quoted_sender=None, quote_text=None):
         from fat_fish.adapters.xhs_astrbot_native import create_chat_event
 
         if self.context is None:
@@ -2309,8 +2311,8 @@ class PlatformGateway:
         completion = asyncio.get_running_loop().create_future()
         event = create_chat_event(
             message, provider, completion,
-            note_link=note_link, image_urls=image_urls,
-            reply_to=reply_to, quoted_sender=quoted_sender, quote_text=quote_text,
+            note_link=note_link, note_title=note_title, image_urls=image_urls,
+            voice_url=voice_url, reply_to=reply_to, quoted_sender=quoted_sender, quote_text=quote_text,
         )
         self.context.get_event_queue().put_nowait(event)
         try:
@@ -2823,7 +2825,7 @@ class PlatformGateway:
                 event.set_extra("_ffa_work_file_hold", work_hold)
         text = message.text.strip()
         item = None
-        qq_material = message.conversation.provider.platform == "qq" and bool(message.media)
+        qq_material = message.conversation.provider.platform in {"qq", "xhs"} and bool(message.media)
         work_file = standalone_private_file(event, message) if self._work_service is not None else None
         if ((text or qq_material or work_file) and not text.startswith("/") and (not message.media or qq_material)
                 and not message.reply_to and not event.get_extra("_ffa_external_envelope")):
@@ -3144,6 +3146,11 @@ class PlatformGateway:
                     await before_reply()
                 if turn is not None:
                     await ready_to_submit()
+                prev_send = self._conversation_last_send.get(receipt_key)
+                if prev_send is not None:
+                    gap = random.uniform(1.0, 2.0) - (time.monotonic() - prev_send)
+                    if gap > 0:
+                        await asyncio.sleep(gap)
                 if event.get_extra("_ffa_reply_superseded", False) or not current_context():
                     raise Superseded("FFA reply source or memory authorization changed")
 
@@ -3192,7 +3199,12 @@ class PlatformGateway:
                                    source_message.event_id, type(exc).__name__)
                     raise
                 if response is not False and not web_progress:
-                    event.set_extra("_ffa_native_reply_complete", time.monotonic())
+                    now_sent = time.monotonic()
+                    event.set_extra("_ffa_native_reply_complete", now_sent)
+                    self._conversation_last_send[receipt_key] = now_sent
+                    self._conversation_last_send.move_to_end(receipt_key)
+                    if len(self._conversation_last_send) > 256:
+                        self._conversation_last_send.popitem(last=False)
                 return response
 
             async def verify_fenced(receipt):

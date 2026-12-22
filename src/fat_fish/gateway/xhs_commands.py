@@ -126,7 +126,9 @@ class XhsRuntime:
                     task = asyncio.create_task(self.gateway._dispatch_xhs_chat(
                         msg_event, provider,
                         note_link=item.get("note_link"),
+                        note_title=item.get("note_title") or None,
                         image_urls=item.get("image_urls") or (),
+                        voice_url=item.get("voice_url"),
                         reply_to=item.get("reply_to"),
                         quoted_sender=item.get("quoted_sender"),
                         quote_text=item.get("quote_text"),
@@ -326,9 +328,24 @@ class XhsRuntime:
                     note = describe_note(loaded["note_card"])
                     excerpt = "\n".join(label for _, label in list(comment_lines(loaded, ident))[:5])
                 except (Unavailable, ValueError, LookupError, TypeError):
-                    note = await handle_read(self.gateway, client, message, principal, "read " + source, owner)
-                    excerpt = "未取得评论证据"
-                    loaded = None
+                    card_title = event.get_extra("_ffa_xhs_card_title") if event is not None else None
+                    resolved_tok = None
+                    if card_title and hasattr(client, "resolve_missing_token"):
+                        m_id = source.rstrip("/").split("/")[-1].split("?")[0]
+                        resolved_tok = await client.resolve_missing_token(m_id, card_title)
+                    if resolved_tok is not None:
+                        try:
+                            ident, loaded = await client.comments(resolved_tok.note, public_evidence=True)
+                            note = describe_note(loaded["note_card"])
+                            excerpt = "\n".join(label for _, label in list(comment_lines(loaded, ident))[:5])
+                        except (Unavailable, ValueError, LookupError, TypeError):
+                            note = await handle_read(self.gateway, client, message, principal, "read " + resolved_tok.note, owner)
+                            excerpt = "未取得评论证据"
+                            loaded = None
+                    else:
+                        note = await handle_read(self.gateway, client, message, principal, "read " + source, owner)
+                        excerpt = "未取得评论证据"
+                        loaded = None
                 related = ""
                 if loaded and loaded["note_card"]["public_verified"]:
                     card = loaded["note_card"]

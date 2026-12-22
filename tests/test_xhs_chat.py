@@ -200,6 +200,7 @@ class XhsChatStoreTests(unittest.TestCase):
             "astrbot.api.message_components": types.SimpleNamespace(
                 Plain=lambda t: ("plain", t),
                 Image=types.SimpleNamespace(fromURL=lambda u: ("image", u)),
+                Record=types.SimpleNamespace(fromURL=lambda u: ("record", u)),
                 Reply=lambda id, chain=None, sender_id=None, message_str="": ("reply", id, sender_id, message_str),
             ),
             "astrbot.core": types.ModuleType("astrbot.core"),
@@ -235,13 +236,20 @@ class XhsChatStoreTests(unittest.TestCase):
             event = create_chat_event(
                 msg, FakeProvider(), completion,
                 note_link="https://www.xiaohongshu.com/explore/" + "c" * 24,
+                note_title="标题测试",
                 image_urls=("https://sns-webpic-qc.xhscdn.com/test.jpg",),
+                voice_url="https://msg-video.xhscdn.com/voice.aac",
             )
         self.assertEqual(event.get_platform_name(), "xhs")
         self.assertEqual(event.get_sender_id(), self.peer)
         self.assertIsNone(event.get_extra("_ffa_single_native_reply"))
         self.assertEqual(event.get_extra("_ffa_qq_xhs_card_link"), "https://www.xiaohongshu.com/explore/" + "c" * 24)
-        self.assertEqual(event._payload.message, [("plain", "你好"), ("image", "https://sns-webpic-qc.xhscdn.com/test.jpg")])
+        self.assertEqual(event.get_extra("_ffa_xhs_card_title"), "标题测试")
+        self.assertEqual(event._payload.message, [
+            ("plain", "你好"),
+            ("image", "https://sns-webpic-qc.xhscdn.com/test.jpg"),
+            ("record", "https://msg-video.xhscdn.com/voice.aac"),
+        ])
         self.assertIs(event.get_extra("_ffa_native_completion"), completion)
 
         async def run_check():
@@ -251,8 +259,17 @@ class XhsChatStoreTests(unittest.TestCase):
             async def allowed(preflight=False):
                 return True
 
-            receipt = await event.fenced_send(SimpleNamespace(get_plain_text=lambda: "你好呀\n第二条"), allowed)
+            sleeps = []
+
+            async def fake_sleep(delay):
+                sleeps.append(delay)
+
+            with patch("fat_fish.adapters.xhs_astrbot_native.asyncio.sleep", side_effect=fake_sleep):
+                receipt = await event.fenced_send(SimpleNamespace(get_plain_text=lambda: "你好呀\n第二条"), allowed)
             self.assertEqual(sent, [(self.peer, "你好呀", "private"), (self.peer, "第二条", "private")])
+            self.assertEqual(len(sleeps), 1)
+            self.assertGreaterEqual(sleeps[0], 1.0)
+            self.assertLessEqual(sleeps[0], 2.0)
             self.assertTrue(await event.verify_fenced_reply(receipt))
 
         asyncio.run(run_check())
@@ -301,22 +318,37 @@ class XhsChatStoreTests(unittest.TestCase):
         })})
         self.assertEqual(p_img_link["image_urls"], ("https://msg-img.xhscdn.com/cat.jpg",))
 
-        p_ref = extract_message_payload({
-            "content": json.dumps({"content_type": 1, "content": "追问"}),
-            "ref_message": {
+        history_by_id = {
+            "r2": {
                 "id": "r2",
                 "sender_id": self.bot,
-                "content": json.dumps({"content_type": 1, "content": "回复内容"}),
+                "content": json.dumps({"content_type": 1, "content": "复述我引用的这条消息"}),
                 "ref_message": {
                     "id": "r1",
                     "sender_id": self.peer,
                     "content": json.dumps({"content_type": 1, "content": "最初问题"}),
                 },
+            }
+        }
+        p_ref = extract_message_payload({
+            "content": json.dumps({"content_type": 1, "content": "追问"}),
+            "ref_message": {
+                "id": "r2",
+                "sender_id": self.bot,
+                "content": json.dumps({"content_type": 1, "content": "复述我引用的这条消息"}),
             },
-        })
+        }, history_by_id=history_by_id)
         self.assertEqual(p_ref["reply_to"], "r2")
         self.assertEqual(p_ref["quoted_sender"], self.bot)
-        self.assertEqual(p_ref["quote_text"], "回复内容 <- 最初问题")
+        self.assertIn("直接引用：复述我引用的这条消息", p_ref["quote_text"])
+        self.assertIn("第2层更早引用：最初问题", p_ref["quote_text"])
+
+        p_voice9 = extract_message_payload({"content": json.dumps({
+            "content_type": 9,
+            "content": json.dumps({"voiceFileId": "vf1", "duration": 4, "link": "https://msg-video.xhscdn.com/v.aac"}),
+        })})
+        self.assertEqual(p_voice9["voice_url"], "https://msg-video.xhscdn.com/v.aac")
+        self.assertEqual(p_voice9["text"], "[语音消息]")
 
         p_voice = extract_message_payload({"content": json.dumps({
             "content_type": 4,

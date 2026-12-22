@@ -1,5 +1,6 @@
 """Xiaohongshu private events for the shared AstrBot conversation pipeline."""
 import asyncio
+import random
 
 from fat_fish.communication.model import NativeReplyReceipt, NotSubmitted
 
@@ -9,9 +10,9 @@ def _split_bubbles(body):
     return lines[:6] if lines else []
 
 
-def create_chat_event(message, provider, completion, *, note_link=None, image_urls=(),
-                      reply_to=None, quoted_sender=None, quote_text=None):
-    from astrbot.api.message_components import Image, Plain, Reply
+def create_chat_event(message, provider, completion, *, note_link=None, note_title=None,
+                      image_urls=(), voice_url=None, reply_to=None, quoted_sender=None, quote_text=None):
+    from astrbot.api.message_components import Image, Plain, Record, Reply
     from astrbot.core.platform.astr_message_event import AstrMessageEvent
     from astrbot.core.platform.astrbot_message import AstrBotMessage, MessageMember
     from astrbot.core.platform.message_type import MessageType
@@ -40,6 +41,8 @@ def create_chat_event(message, provider, completion, *, note_link=None, image_ur
     for url in image_urls or ():
         if isinstance(url, str) and url.startswith("https://"):
             parts.append(Image.fromURL(url))
+    if isinstance(voice_url, str) and voice_url.startswith("https://"):
+        parts.append(Record.fromURL(voice_url))
     payload.message = parts or [Plain(message.text)]
     payload.raw_message = None
     meta = PlatformMetadata(
@@ -67,7 +70,7 @@ def create_chat_event(message, provider, completion, *, note_link=None, image_ur
                 if len(bubble) > 500:
                     bubble = bubble[:499] + "…"
                 if idx > 0:
-                    await asyncio.sleep(0.45)
+                    await asyncio.sleep(random.uniform(1.0, 2.0))
                 receipt = await provider.send_text(room.peer, bubble, kind="private")
             self.native_receipt = receipt
             return NativeReplyReceipt(str((receipt or {}).get("store_id") or message.message_id), False)
@@ -80,6 +83,9 @@ def create_chat_event(message, provider, completion, *, note_link=None, image_ur
     event.set_extra("_ffa_native_completion", completion)
     if note_link:
         event.set_extra("_ffa_qq_xhs_card_link", note_link)
+    if note_title:
+        event.set_extra("_ffa_xhs_card_title", note_title)
     if quote_text:
         event.set_extra("_ffa_verified_own_quote", quote_text)
+        event.set_extra("_ffa_xhs_quote_context", quote_text)
     return event

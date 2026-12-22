@@ -340,6 +340,20 @@ class BrowserReader:
             return self.remember(resolved)
         return self._targets.get(resolved.note, resolved)
 
+    async def resolve_missing_token(self, note_id, title):
+        nid = str(note_id or "").strip()
+        query = str(title or "").strip()
+        if not nid or not query:
+            return None
+        try:
+            rows = await self.search(query)
+        except Exception:
+            return None
+        for item, _ in rows:
+            if item.note == nid and item.token:
+                return self.remember(item)
+        return None
+
     async def comments(self, text, *, public_evidence=False, pages=1):
         target = await self.target(text)
         return target.note, await self.runtime.run(

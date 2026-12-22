@@ -155,11 +155,21 @@ def _scan_nested_payload(obj, state, depth=0):
                 state["image_urls"].append(https_val)
 
     for key in ("audio_url", "voice_url", "audioUrl", "voiceUrl"):
-        if obj.get(key):
+        val = obj.get(key)
+        if isinstance(val, str) and val.startswith(("https://", "http://")):
             state["has_voice"] = True
+            if _is_xhscdn_url(val) and not state["voice_url"]:
+                state["voice_url"] = "https://" + val.split("://", 1)[1]
+        elif val:
+            state["has_voice"] = True
+    if "voiceFileId" in obj or state["content_type"] == 9:
+        state["has_voice"] = True
+        lval = obj.get("link")
+        if _is_xhscdn_url(lval) and not state["voice_url"]:
+            state["voice_url"] = "https://" + lval.split("://", 1)[1]
     if str(obj.get("type") or "").lower() in ("audio", "voice"):
         state["has_voice"] = True
-    if "duration" in obj and ("audio" in obj or "voice" in obj):
+    if "duration" in obj and ("audio" in obj or "voice" in obj or "voiceFileId" in obj):
         state["has_voice"] = True
 
     if isinstance(obj.get("content"), str) and not obj["content"].strip().startswith("{"):
@@ -176,13 +186,13 @@ def _scan_nested_payload(obj, state, depth=0):
             _scan_nested_payload(val, state, depth + 1)
 
 
-def extract_message_payload(msg):
-    """Parse XHS IM message wrapper into text, optional native note_link, and image_urls."""
+def extract_message_payload(msg, *, history_by_id=None):
+    """Parse XHS IM message wrapper into text, note_link, image_urls, voice_url, and ref chain."""
     if not isinstance(msg, dict):
-        return {"text": "", "note_link": None, "image_urls": (), "content_type": None}
+        return {"text": "", "note_link": None, "note_title": "", "image_urls": (), "voice_url": None, "content_type": None}
     raw = msg.get("content")
     if raw is None:
-        return {"text": "", "note_link": None, "image_urls": (), "content_type": None}
+        return {"text": "", "note_link": None, "note_title": "", "image_urls": (), "voice_url": None, "content_type": None}
 
     outer = None
     if isinstance(raw, dict):
@@ -190,7 +200,7 @@ def extract_message_payload(msg):
     else:
         raw_str = str(raw).strip()
         if not raw_str:
-            return {"text": "", "note_link": None, "image_urls": (), "content_type": None}
+            return {"text": "", "note_link": None, "note_title": "", "image_urls": (), "voice_url": None, "content_type": None}
         if raw_str.startswith("{"):
             try:
                 parsed = json.loads(raw_str)
@@ -202,7 +212,9 @@ def extract_message_payload(msg):
             return {
                 "text": raw_str[:2000],
                 "note_link": shared_note(raw_str),
+                "note_title": "",
                 "image_urls": (),
+                "voice_url": None,
                 "content_type": None,
             }
 
@@ -213,7 +225,8 @@ def extract_message_payload(msg):
         "title": "",
         "note_link": None,
         "image_urls": [],
-        "has_voice": False,
+        "voice_url": None,
+        "has_voice": ctype == 9,
     }
     _scan_nested_payload(outer, state)
 
@@ -230,7 +243,7 @@ def extract_message_payload(msg):
     elif (ctype == 2 or ("图片" in text and not state["image_urls"] and len(text) <= 12)) and not state["image_urls"]:
         text = "[图片消息（小红书网页端未提供可读原图）]"
     elif state["has_voice"]:
-        text = "[语音消息（小红书网页端暂未提供可读音频）]"
+        text = "[语音消息]" if state["voice_url"] else "[语音消息（小红书网页端暂未提供可读音频）]"
     elif not text:
         for key in ("text", "msg"):
             val = outer.get(key)
@@ -244,21 +257,35 @@ def extract_message_payload(msg):
         reply_to = str(ref.get("id") or ref.get("uuid") or ref.get("store_id") or "") or None
         quoted_sender = str(ref.get("sender_id") or "") or None
         chain_texts = []
+        seen_ids = set()
         cur = ref
         depth = 0
         while isinstance(cur, dict) and depth < 3:
+            cid = str(cur.get("id") or cur.get("uuid") or "")
+            if cid and cid in seen_ids:
+                break
+            if cid:
+                seen_ids.add(cid)
             parsed_ref = extract_message_payload(cur)
             if parsed_ref["text"]:
-                chain_texts.append(parsed_ref["text"][:300])
-            cur = cur.get("ref_message")
+                label = "直接引用" if depth == 0 else f"第{depth + 1}层更早引用"
+                chain_texts.append(f"{label}：{parsed_ref['text'][:300]}")
+            nxt = cur.get("ref_message")
+            if not isinstance(nxt, dict) and history_by_id and cid:
+                cached = history_by_id.get(cid)
+                if isinstance(cached, dict):
+                    nxt = cached.get("ref_message")
+            cur = nxt
             depth += 1
         if chain_texts:
-            quote_text = " <- ".join(chain_texts)
+            quote_text = "\n".join(chain_texts)
 
     return {
         "text": text[:2000],
         "note_link": state["note_link"],
+        "note_title": state["title"],
         "image_urls": tuple(state["image_urls"][:4]),
+        "voice_url": state["voice_url"],
         "content_type": ctype,
         "reply_to": reply_to,
         "quoted_sender": quoted_sender,
@@ -314,6 +341,7 @@ class XhsChatProvider:
         self.store = XhsChatStore(root / self.account / "xhs-chat.sqlite3", self.account)
         self._started = False
         self._following_cache = {}
+        self._msg_history_by_id = {}
 
     def is_following(self, user_id):
         entry = self._following_cache.get(str(user_id))
@@ -454,10 +482,18 @@ class XhsChatProvider:
                     batch = await self._open_and_read_history(page, cid)
                 except Exception:
                     continue
+                for row in batch:
+                    if isinstance(row, dict):
+                        rid = str(row.get("id") or row.get("uuid") or "")
+                        if rid:
+                            self._msg_history_by_id[rid] = row
+                if len(self._msg_history_by_id) > 500:
+                    for old_key in list(self._msg_history_by_id.keys())[:-500]:
+                        self._msg_history_by_id.pop(old_key, None)
                 new_msgs = self.store.apply_messages(kind, cid, batch)
                 for msg in new_msgs:
-                    parsed = extract_message_payload(msg)
-                    if not parsed["text"] and not parsed["note_link"] and not parsed["image_urls"]:
+                    parsed = extract_message_payload(msg, history_by_id=self._msg_history_by_id)
+                    if not (parsed["text"] or parsed["note_link"] or parsed["image_urls"] or parsed["voice_url"]):
                         continue
                     fresh.append({
                         "kind": kind,
@@ -467,7 +503,9 @@ class XhsChatProvider:
                         "store_id": int(msg.get("store_id") or 0),
                         "text": parsed["text"],
                         "note_link": parsed["note_link"],
+                        "note_title": parsed.get("note_title") or "",
                         "image_urls": parsed["image_urls"],
+                        "voice_url": parsed.get("voice_url"),
                         "reply_to": parsed.get("reply_to"),
                         "quoted_sender": parsed.get("quoted_sender"),
                         "quote_text": parsed.get("quote_text"),
