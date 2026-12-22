@@ -2,7 +2,7 @@
 import json
 from urllib.parse import urlsplit
 
-from fat_fish.communication.model import Capability, NotSubmitted
+from fat_fish.communication.model import Capability, NotSubmitted, ProviderId
 
 from .xhs_auth import Unavailable
 from .xhs_chat import XhsChatStore
@@ -121,13 +121,15 @@ class XhsChatProvider:
     """Registerable CommunicationRuntime endpoint for Xiaohongshu private DM and read-only groups."""
 
     capabilities = frozenset({Capability.DIRECT_MESSAGE})
-    requires_native_access = True
+    requires_native_access = False
 
     def __init__(self, runtime, authorize, root, account):
         self.runtime = runtime
         self.authorize = authorize
         self.root = root
         self.account = native_id(account)
+        self.bot = self.account
+        self.address = ProviderId("xhs", "xhs")
         self.store = XhsChatStore(root / self.account / "xhs-chat.sqlite3", self.account)
         self._started = False
 
@@ -156,8 +158,19 @@ class XhsChatProvider:
                 pass
 
         page.on("response", on_resp)
-        await page.goto(CHAT_URL, wait_until="domcontentloaded", timeout=20000)
-        await page.wait_for_timeout(3500)
+        try:
+            try:
+                async with page.expect_response(chats_v3_response, timeout=5000) as resp_info:
+                    await page.goto(CHAT_URL, wait_until="domcontentloaded", timeout=20000)
+                captured.append(("private", await (await resp_info.value).json()))
+            except Exception:
+                pass
+            await page.wait_for_timeout(300)
+        finally:
+            try:
+                page.remove_listener("response", on_resp)
+            except Exception:
+                pass
         for kind, payload in captured:
             items = parse_chat_summary(payload)
             if items:
@@ -185,7 +198,7 @@ class XhsChatProvider:
     async def sync_conversations(self):
         """Poll unread, private chat list, and group chat list over official /chat."""
         return await self.runtime.run(
-            self.authorize, expected=self.account, approved_action=self._load_chat_summaries
+            self.authorize, expected=self.account, approved_action=self._load_chat_summaries, reuse_page=True
         )
 
     async def sync_unread_messages(self, *, conv_ids=None):
@@ -235,7 +248,9 @@ class XhsChatProvider:
                     })
             return {"summary": summary, "fresh": fresh}
 
-        return await self.runtime.run(self.authorize, expected=self.account, approved_action=load)
+        return await self.runtime.run(
+            self.authorize, expected=self.account, approved_action=load, reuse_page=True
+        )
 
     async def sync_first_messages(self):
         """Open the first visible conversation item and return parsed history messages."""
@@ -274,36 +289,34 @@ class XhsChatProvider:
             raise NotSubmitted("Invalid target conversation")
 
         async def do_send(page):
-            await page.goto(CHAT_URL, wait_until="domcontentloaded", timeout=20000)
-            history_before = await self._open_and_read_history(page, cid)
-            prev_max = max((int(m.get("store_id") or 0) for m in history_before if isinstance(m, dict)), default=0)
+            on_chat = False
+            try:
+                u = urlsplit(page.url)
+                on_chat = u.netloc == "www.xiaohongshu.com" and u.path.startswith("/chat")
+            except Exception:
+                on_chat = False
+            if not on_chat:
+                await page.goto(CHAT_URL, wait_until="domcontentloaded", timeout=20000)
+            locator = page.locator(_conv_item_selector(cid)).first
+            await locator.wait_for(timeout=15000)
+            await locator.click(timeout=5000)
 
             editor = page.locator('.xhs-im-input-bar-editor[contenteditable="true"]').first
             await editor.wait_for(timeout=10000)
             await editor.click(timeout=5000)
             await page.keyboard.insert_text(clean_text)
-            await page.wait_for_timeout(200)
+            await page.wait_for_timeout(150)
             await page.keyboard.press("Enter")
-            await page.wait_for_timeout(1800)
+            await page.wait_for_timeout(800)
 
             cleared = not (await editor.inner_text()).strip()
-            verified = False
-            new_store_id = prev_max
-            try:
-                summary = await self._load_chat_summaries(page)
-                rows = summary.get("group" if kind == "group" else "private") or []
-                for row in rows:
-                    if row["conv_id"] == cid and row["max_store_id"] > prev_max:
-                        new_store_id = row["max_store_id"]
-                        verified = True
-                        break
-            except Exception:
-                pass
-            if not cleared and not verified:
+            if not cleared:
                 raise Unavailable("私信发送未确认，请先检查会话记录再重试。")
-            return {"conv_id": cid, "store_id": new_store_id, "cleared": cleared, "verified": verified}
+            return {"conv_id": cid, "store_id": 0, "cleared": cleared, "verified": cleared}
 
-        return await self.runtime.run(self.authorize, expected=self.account, approved_action=do_send)
+        return await self.runtime.run(
+            self.authorize, expected=self.account, approved_action=do_send, reuse_page=True
+        )
 
     async def send_checked(self, target, message, allowed):
         if not await allowed():

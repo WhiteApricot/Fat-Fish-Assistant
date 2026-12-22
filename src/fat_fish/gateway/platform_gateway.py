@@ -2300,6 +2300,20 @@ class PlatformGateway:
             event.stop_event()
             logger.warning("Bilibili shared chat pipeline timed out")
 
+    async def _dispatch_xhs_chat(self, message, provider):
+        from fat_fish.adapters.xhs_astrbot_native import create_chat_event
+
+        if self.context is None:
+            return
+        completion = asyncio.get_running_loop().create_future()
+        event = create_chat_event(message, provider, completion)
+        self.context.get_event_queue().put_nowait(event)
+        try:
+            await asyncio.wait_for(completion, timeout=100)
+        except TimeoutError:
+            event.stop_event()
+            logger.warning("Xiaohongshu shared chat pipeline timed out")
+
     _settings_owner_source = desktop_settings.settings_owner_source
 
     _desktop_bili_values = desktop_settings.desktop_bili_values
@@ -2582,7 +2596,7 @@ class PlatformGateway:
         principal, role = await asyncio.to_thread(identities.resolve_principal, account)
         if not principal or role < Role.MEMBER:
             raise PermissionError("Unlink requires an admitted account")
-        labels = {"qq": "QQ", "lark": "飞书", "bilibili": "B 站"}
+        labels = {"qq": "QQ", "lark": "飞书", "bilibili": "B 站", "xhs": "小红书"}
         platform = platform_name(args[0])
         accounts = await asyncio.to_thread(identities.platform_accounts, principal, platform)
         if not accounts:
@@ -2755,7 +2769,8 @@ class PlatformGateway:
 
     async def run(self, event, downstream):
         token = event.get_extra("_ffa_inbox_token")
-        native_completion = event.get_extra("_ffa_bili_native_completion")
+        native_completion = (event.get_extra("_ffa_bili_native_completion")
+                             or event.get_extra("_ffa_native_completion"))
         task = asyncio.current_task()
         try:
             if self._stopping:

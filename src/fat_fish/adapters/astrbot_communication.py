@@ -14,7 +14,7 @@ ADAPTER_ID = "astrbot"
 def filter_native_chat_outline(record):
     """Suppress message outlines at the fixed host's user-chat logging boundary."""
     return not (getattr(record, "category", None) == "user_chat"
-                and getattr(record, "platform_type", None) in {ONEBOT_NAME, "qq", "lark", "bilibili"})
+                and getattr(record, "platform_type", None) in {ONEBOT_NAME, "qq", "lark", "bilibili", "xhs"})
 
 
 def provider_id(event):
@@ -75,7 +75,7 @@ def convert(event):
     kind = ChatKind.PRIVATE if event.is_private_chat() else ChatKind.GROUP
     peer = sender.subject if kind is ChatKind.PRIVATE else _id(event.get_group_id())
     native_session = event.get_session_id() if hasattr(event, "get_session_id") else getattr(event, "session_id", peer)
-    thread = "dm" if provider.platform == "bilibili" and kind is ChatKind.PRIVATE else _id(native_session or peer)
+    thread = "dm" if provider.platform in {"bilibili", "xhs"} and kind is ChatKind.PRIVATE else _id(native_session or peer)
     conversation = Conversation(provider, _id(event.get_self_id()), kind, peer, thread)
     is_onebot = event.get_platform_name() == ONEBOT_NAME
     if is_onebot:

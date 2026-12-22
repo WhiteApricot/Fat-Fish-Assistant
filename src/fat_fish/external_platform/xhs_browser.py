@@ -186,7 +186,7 @@ class BrowserRuntime:
             raise Unavailable("小红书页面要求验证，已停止。")
 
     async def run(self, authorize, *, expected, target=None, comments=False, comment_pages=1,
-                  public_evidence=False, approved_action=None):
+                  public_evidence=False, approved_action=None, reuse_page=False):
         async with self.lock:
             if not await authorize():
                 raise PermissionError
@@ -195,14 +195,24 @@ class BrowserRuntime:
                 self.timer = None
             try:
                 await self._open()
-                await self._visit(HOME)
-                try:
-                    await self.page.wait_for_function(IDENTITY, timeout=8000)
-                    actual = native_id(await self.page.evaluate(IDENTITY))
-                except Exception:
-                    raise Unavailable("浏览器会话未通过账号核验。") from None
-                if expected and actual != native_id(expected):
-                    raise Unavailable("官方页面显示的账号与预期 BOT 不符。")
+                actual = None
+                if reuse_page and self.page is not None:
+                    try:
+                        if checked_url(self.page.url).netloc == "www.xiaohongshu.com":
+                            current_uid = await self.page.evaluate(IDENTITY)
+                            if current_uid and expected and native_id(current_uid) == native_id(expected):
+                                actual = native_id(current_uid)
+                    except Exception:
+                        actual = None
+                if actual is None:
+                    await self._visit(HOME)
+                    try:
+                        await self.page.wait_for_function(IDENTITY, timeout=8000)
+                        actual = native_id(await self.page.evaluate(IDENTITY))
+                    except Exception:
+                        raise Unavailable("浏览器会话未通过账号核验。") from None
+                    if expected and actual != native_id(expected):
+                        raise Unavailable("官方页面显示的账号与预期 BOT 不符。")
                 if not await authorize():
                     raise PermissionError
                 if approved_action is not None:

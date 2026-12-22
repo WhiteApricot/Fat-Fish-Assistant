@@ -72,16 +72,21 @@ class XhsRuntime:
             await asyncio.sleep(300)
 
     async def _schedule_chat(self):
-        import re
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
         from fat_fish.external_platform.xhs_chat import XhsChatStore
         from fat_fish.external_platform.xhs_chat_transport import XhsChatProvider
-        from fat_fish.persona.persona_reply import request_public_text
 
         expected = Session(self.root).expected
         logger.info("XHS chat poller started")
 
         async def authorize():
             return self.enabled() and bool(expected)
+
+        provider = XhsChatProvider(self.browser, authorize, self.root, expected)
+        comm = self.gateway.communication()
+        if provider.address not in comm.connections:
+            comm.register(provider)
+        await comm.enable(provider.address)
 
         while await authorize():
             try:
@@ -91,7 +96,6 @@ class XhsRuntime:
                 if not chat_store.settings().enabled:
                     await asyncio.sleep(30)
                     continue
-                provider = XhsChatProvider(self.browser, authorize, self.root, expected)
                 result = await provider.sync_unread_messages()
                 for item in result.get("fresh") or []:
                     if item.get("kind") != "private":
@@ -100,32 +104,26 @@ class XhsRuntime:
                     text = (item.get("text") or "").strip()
                     if not sender or not text:
                         continue
-                    bind_match = re.fullmatch(r"/xhs\s+bind\s+link\s+([A-Fa-f0-9]{8})", text)
-                    if bind_match:
-                        linked = chat_store.verify_link(sender, bind_match.group(1))
-                        reply = "已完成小红书账号绑定。" if linked else "绑定码无效或已过期。"
-                        await provider.send_text(sender, reply, kind="private")
-                        logger.info("XHS DM bind peer=%s linked=%s", sender[-6:], bool(linked))
-                        continue
-                    if not chat_store.is_dm_allowed(sender):
+                    is_bind = text.startswith("/link ") or text.startswith("/xhs bind link ")
+                    if not is_bind and not chat_store.is_dm_allowed(sender):
                         logger.info("XHS DM ignored unauthorized peer=%s store_id=%s", sender[-6:], item.get("store_id"))
                         continue
-                    reply = await request_public_text(
-                        self.gateway.context,
-                        f"xhs:dm:{sender}",
-                        {"对方私信": text[:1500]},
-                        instructions="以肥鱼助手的自然口吻直接回复这条小红书私信，简短友好，不要暴露任何系统内部信息。",
+                    addr = ProviderId("xhs", "xhs")
+                    conv = Conversation(addr, expected, ChatKind.PRIVATE, sender, "dm")
+                    msg_event = MessageEvent(
+                        conversation=conv,
+                        sender=Account(addr, sender),
+                        message_id=str(item.get("msg_id") or f"xhs-{item.get('store_id')}"),
+                        timestamp=time.time(),
+                        text=text,
                     )
-                    replied = False
-                    if reply and reply.strip() and await authorize():
-                        await provider.send_text(sender, reply.strip()[:500], kind="private")
-                        replied = True
-                    logger.info("XHS DM inbound peer=%s store_id=%s replied=%s", sender[-6:], item.get("store_id"), replied)
+                    await self.gateway._dispatch_xhs_chat(msg_event, provider)
+                    logger.info("XHS DM dispatched to Chat Core peer=%s store_id=%s", sender[-6:], item.get("store_id"))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.warning("XHS browser chat poll error (%s)", type(exc).__name__)
-            await asyncio.sleep(25)
+            await asyncio.sleep(5)
 
     async def stop(self):
         running = [task for task in (self.login, self.runner, self.chat_runner) if task and not task.done()]

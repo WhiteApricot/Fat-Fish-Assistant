@@ -95,3 +95,98 @@ class XhsChatStoreTests(unittest.TestCase):
         provider.store.update_settings(enabled=True)
         with self.assertRaises(NotSubmitted):
             asyncio.run(provider.send_checked(target, msg, allow))
+
+    def test_xhs_provider_address_and_adapter_registration_fields(self):
+        async def allow():
+            return True
+
+        provider = XhsChatProvider(None, allow, Path(self.tmp.name), self.bot)
+        self.assertEqual(provider.address.platform, "xhs")
+        self.assertEqual(provider.address.instance, "xhs")
+        self.assertEqual(provider.bot, self.bot)
+        self.assertFalse(provider.requires_native_access)
+
+    def test_xhs_astrbot_native_event_fenced_send_and_verify(self):
+        import sys
+        import types
+        from unittest.mock import patch
+        from fat_fish.adapters.xhs_astrbot_native import create_chat_event
+        from fat_fish.communication.model import Account, ChatKind, Conversation, MessageEvent, ProviderId
+
+        class FakeAstrMessageEvent:
+            def __init__(self, text, payload, meta, session_id):
+                self._text = text
+                self._payload = payload
+                self._meta = meta
+                self._session_id = session_id
+                self._extras = {}
+
+            def get_platform_name(self):
+                return self._meta.name
+
+            def get_sender_id(self):
+                return self._payload.sender.user_id
+
+            def set_extra(self, k, v):
+                self._extras[k] = v
+
+            def get_extra(self, k, default=None):
+                return self._extras.get(k, default)
+
+        class FakeMeta:
+            def __init__(self, name, description, id, **kwargs):
+                self.name = name
+                self.id = id
+
+        fake_modules = {
+            "astrbot": types.ModuleType("astrbot"),
+            "astrbot.api": types.ModuleType("astrbot.api"),
+            "astrbot.api.message_components": types.SimpleNamespace(Plain=lambda t: t),
+            "astrbot.core": types.ModuleType("astrbot.core"),
+            "astrbot.core.platform": types.ModuleType("astrbot.core.platform"),
+            "astrbot.core.platform.astr_message_event": types.SimpleNamespace(AstrMessageEvent=FakeAstrMessageEvent),
+            "astrbot.core.platform.astrbot_message": types.SimpleNamespace(
+                AstrBotMessage=lambda: SimpleNamespace(),
+                MessageMember=lambda uid: SimpleNamespace(user_id=uid),
+            ),
+            "astrbot.core.platform.message_type": types.SimpleNamespace(
+                MessageType=SimpleNamespace(FRIEND_MESSAGE="friend"),
+            ),
+            "astrbot.core.platform.platform_metadata": types.SimpleNamespace(PlatformMetadata=FakeMeta),
+        }
+
+        sent = []
+
+        class FakeProvider:
+            async def send_text(self, conv_id, text, *, kind="private"):
+                sent.append((conv_id, text, kind))
+                return {"conv_id": conv_id, "store_id": 99, "cleared": True, "verified": True}
+
+        addr = ProviderId("xhs", "xhs")
+        msg = MessageEvent(
+            conversation=Conversation(addr, self.bot, ChatKind.PRIVATE, self.peer, "dm"),
+            sender=Account(addr, self.peer),
+            message_id="msg-1",
+            timestamp=100.0,
+            text="你好",
+        )
+        completion = SimpleNamespace(done=lambda: False)
+        with patch.dict(sys.modules, fake_modules):
+            event = create_chat_event(msg, FakeProvider(), completion)
+        self.assertEqual(event.get_platform_name(), "xhs")
+        self.assertEqual(event.get_sender_id(), self.peer)
+        self.assertTrue(event.get_extra("_ffa_single_native_reply"))
+        self.assertIs(event.get_extra("_ffa_native_completion"), completion)
+
+        async def run_check():
+            self.assertFalse(await event.send(SimpleNamespace(get_plain_text=lambda: "bypass")))
+            self.assertEqual(sent, [])
+
+            async def allowed(preflight=False):
+                return True
+
+            receipt = await event.fenced_send(SimpleNamespace(get_plain_text=lambda: "你好呀"), allowed)
+            self.assertEqual(sent, [(self.peer, "你好呀", "private")])
+            self.assertTrue(await event.verify_fenced_reply(receipt))
+
+        asyncio.run(run_check())

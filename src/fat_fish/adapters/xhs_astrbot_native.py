@@ -1,0 +1,53 @@
+"""Xiaohongshu private events for the shared AstrBot conversation pipeline."""
+from fat_fish.communication.model import NativeReplyReceipt, NotSubmitted
+
+
+def create_chat_event(message, provider, completion):
+    from astrbot.api.message_components import Plain
+    from astrbot.core.platform.astr_message_event import AstrMessageEvent
+    from astrbot.core.platform.astrbot_message import AstrBotMessage, MessageMember
+    from astrbot.core.platform.message_type import MessageType
+    from astrbot.core.platform.platform_metadata import PlatformMetadata
+
+    room = message.conversation
+    payload = AstrBotMessage()
+    payload.type = MessageType.FRIEND_MESSAGE
+    payload.self_id = room.bot
+    payload.sender = MessageMember(message.sender.subject)
+    payload.session_id = f"{room.bot}/{room.peer}"
+    payload.message_id = message.message_id
+    payload.timestamp = message.timestamp
+    payload.message_str = message.text
+    payload.message = [Plain(message.text)]
+    payload.raw_message = None
+    meta = PlatformMetadata(
+        "xhs", "Xiaohongshu private chat", room.provider.instance,
+        support_streaming_message=False, support_proactive_message=False,
+    )
+
+    class XhsChatEvent(AstrMessageEvent):
+        # The native transport is reachable only through the verified Core send hook.
+        async def send(self, result):
+            return False
+
+        async def fenced_send(self, result, allowed):
+            material = result.get_plain_text() if hasattr(result, "get_plain_text") else result
+            body = str(material or "").strip() if isinstance(material, str) else ""
+            if not body and getattr(result, "chain", None):
+                body = "小红书私信暂时无法发送这类附件。"
+            if not body or not await allowed(preflight=True):
+                raise NotSubmitted("Xiaohongshu private reply unavailable")
+            if len(body) > 500:
+                body = body[:499] + "…"
+            receipt = await provider.send_text(room.peer, body, kind="private")
+            self.native_receipt = receipt
+            return NativeReplyReceipt(str(receipt.get("store_id") or message.message_id), False)
+
+        async def verify_fenced_reply(self, receipt):
+            stored = getattr(self, "native_receipt", None)
+            return bool(stored and (stored.get("verified") or stored.get("cleared")))
+
+    event = XhsChatEvent(message.text, payload, meta, payload.session_id)
+    event.set_extra("_ffa_native_completion", completion)
+    event.set_extra("_ffa_single_native_reply", True)
+    return event
