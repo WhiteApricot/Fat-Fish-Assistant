@@ -323,10 +323,15 @@ class FatFishGuard(Star):
             from astrbot.core.fat_fish_gateway import gateway
             from fat_fish.gateway.xhs_commands import xhs_command
             from fat_fish.integrations.web_chat import finish_web_progress, start_web_progress
+            xhs_action = xhs_words[1] if len(xhs_words) > 1 else "shared"
+            xhs_wait_msg = {
+                "image": "正在查看小红书笔记图片，完成后会发送结果。",
+                "comments": "正在加载更多小红书评论，完成后会发送结果。",
+            }.get(xhs_action, "正在读取小红书笔记，完成后会发送结果。")
             start_web_progress(
                 event,
                 activity="xhs",
-                system_message="正在读取小红书笔记，完成后会发送结果。",
+                system_message=xhs_wait_msg,
             )
             try:
                 evidence = await xhs_command(

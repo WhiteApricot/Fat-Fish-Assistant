@@ -1,9 +1,15 @@
 from pathlib import Path
+from types import SimpleNamespace
+import asyncio
+import json
 import tempfile
 import unittest
 
+from fat_fish.communication.model import NotSubmitted
 from fat_fish.external_platform.xhs_chat import XhsChatStore
-from fat_fish.external_platform.xhs_chat_transport import parse_chat_summary
+from fat_fish.external_platform.xhs_chat_transport import (
+    XhsChatProvider, extract_message_text, parse_chat_summary,
+)
 
 
 class XhsChatStoreTests(unittest.TestCase):
@@ -60,3 +66,32 @@ class XhsChatStoreTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["conv_id"], self.peer)
         self.assertEqual(rows[0]["max_store_id"], 42)
+
+    def test_is_dm_allowed_rules(self):
+        self.assertFalse(self.store.is_dm_allowed(self.peer))
+        code, _ = self.store.create_invite("owner-1", self.peer)
+        self.store.verify_link(self.peer, code)
+        self.assertTrue(self.store.is_dm_allowed(self.peer))
+        self.store.set_access(self.peer, "deny")
+        self.assertFalse(self.store.is_dm_allowed(self.peer))
+        self.store.set_access(self.peer, "allow")
+        self.assertTrue(self.store.is_dm_allowed(self.peer))
+
+    def test_extract_message_text(self):
+        self.assertEqual(extract_message_text({"content": "hello"}), "hello")
+        self.assertEqual(extract_message_text({"content": json.dumps({"text": "hi json"})}), "hi json")
+        self.assertEqual(extract_message_text({"content": json.dumps({"foo": "bar"})}), "")
+        self.assertEqual(extract_message_text({"content": ""}), "")
+
+    def test_send_checked_fail_closed(self):
+        async def allow():
+            return True
+
+        provider = XhsChatProvider(None, allow, Path(self.tmp.name), self.bot)
+        target = SimpleNamespace(conversation_id=self.peer, user_id=self.peer)
+        msg = SimpleNamespace(text="hello")
+        with self.assertRaises(NotSubmitted):
+            asyncio.run(provider.send_checked(target, msg, allow))
+        provider.store.update_settings(enabled=True)
+        with self.assertRaises(NotSubmitted):
+            asyncio.run(provider.send_checked(target, msg, allow))

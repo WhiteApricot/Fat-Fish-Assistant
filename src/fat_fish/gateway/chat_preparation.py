@@ -28,6 +28,33 @@ class PreparedChat:
     publication_quote_ready: bool
 
 
+import re as _re
+
+_CN_IMAGE_DIGITS = {
+    "1": "1", "一": "1",
+    "2": "2", "二": "2", "两": "2",
+    "3": "3", "三": "3",
+    "4": "4", "四": "4",
+    "5": "5", "五": "5",
+    "6": "6", "六": "6",
+    "7": "7", "七": "7",
+    "8": "8", "八": "8",
+    "9": "9", "九": "9",
+}
+
+
+def _parse_xhs_image_index(text: str) -> str | None:
+    if not text:
+        return None
+    m = _re.search(r"第\s*([1-9一二三四五六七八九两])\s*张(?:图|片)?|图\s*([1-9一二三四五六七八九两])", text)
+    if m:
+        raw = m.group(1) or m.group(2)
+        return _CN_IMAGE_DIGITS.get(raw)
+    if _re.search(r"首图|封面图?", text):
+        return "1"
+    return None
+
+
 async def prepare_chat(self, event, message, runtime, slot, admission, pending, allowed, source_message, turn,
                        *, private) -> PreparedChat | None:
     """Return the resolved command and prepared source, or consume the event."""
@@ -45,7 +72,6 @@ async def prepare_chat(self, event, message, runtime, slot, admission, pending, 
                 and not runtime.identities.is_room_blocked(message.conversation, account))
 
     if private and admission.role == Role.OWNER and words and not words[0].startswith("/"):
-        import re as _re
         from fat_fish.external_platform.xhs_notes import shared_note
         card_link = event.get_extra("_ffa_qq_xhs_card_link")
         if not card_link and turn:
@@ -59,19 +85,28 @@ async def prepare_chat(self, event, message, runtime, slot, admission, pending, 
         if isinstance(link, str) and self.xhs.browser and self.xhs.enabled():
             remember_xhs = getattr(self, "_remember_xhs_source", None)
             if callable(remember_xhs):
-                remember_xhs(message, admission.principal_id, link)
+                turn_ids = tuple(item.message.message_id for item in turn.items if getattr(item.message, "message_id", None)) if turn else ()
+                try:
+                    remember_xhs(message, admission.principal_id, link, message_ids=turn_ids)
+                except TypeError:
+                    remember_xhs(message, admission.principal_id, link)
             event.set_extra("_ffa_xhs_card_prefetch", (runtime, message, admission, ("/xhs", "shared", link)))
             return PreparedChat(words, media, author_allowed, None, False)
         if self.xhs.browser and self.xhs.enabled():
             recent_fn = getattr(self, "_recent_xhs_source", None)
-            recent = recent_fn(message, admission.principal_id) if callable(recent_fn) else None
+            if callable(recent_fn):
+                try:
+                    recent = recent_fn(message, admission.principal_id, reply_to=getattr(message, "reply_to", None))
+                except TypeError:
+                    recent = recent_fn(message, admission.principal_id)
+            else:
+                recent = None
             if isinstance(recent, str):
-                img_match = _re.search(r"第\s*([1-9])\s*张图|图\s*([1-9])", message.text)
-                if img_match:
-                    idx = img_match.group(1) or img_match.group(2)
+                idx = _parse_xhs_image_index(message.text)
+                if idx is not None:
                     event.set_extra("_ffa_xhs_card_prefetch", (runtime, message, admission, ("/xhs", "image", recent, idx)))
                     return PreparedChat(words, media, author_allowed, None, False)
-                if _re.search(r"更多评论|多看.{0,4}评论|展开评论|评论区还有", message.text):
+                if _re.search(r"更多评论|多看.{0,4}评论|展开评论|评论区还有|看看评论区", message.text):
                     event.set_extra("_ffa_xhs_card_prefetch", (runtime, message, admission, ("/xhs", "comments", recent, "3")))
                     return PreparedChat(words, media, author_allowed, None, False)
 

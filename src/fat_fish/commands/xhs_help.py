@@ -43,9 +43,10 @@ _OWNER_HELP = {
         ("cancel", "取消当前待发布预览。"),
     )),
     "chat": ("私信与群聊", (
-        ("chat [status|on|off]", "查看或开关小红书私信与群聊同步。"),
+        ("chat [status|on|off]", "查看或开关小红书私信收发与群聊同步。"),
         ("chat mode <auto|poll>", "设置聊天同步方式。"),
         ("chat sync", "立即同步一次私信与群聊会话。"),
+        ("chat send <账号> <正文>", "向指定小红书账号发送私信。"),
         ("chat access <账号> [allow|deny|default]", "查看或设置私聊准入。"),
         ("bind invite <目标ID>", "发起小红书账号绑定挑战。"),
         ("bind link <一次性码>", "完成绑定核验。"),

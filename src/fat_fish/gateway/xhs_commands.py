@@ -21,7 +21,7 @@ class XhsRuntime:
         self.gateway = gateway
         self.root = gateway.path.with_name("xhs")
         self.browser = configured_browser(self.root)
-        self.login = self.runner = None
+        self.login = self.runner = self.chat_runner = None
         self.notice = ""
         self.lock = asyncio.Lock()
         self.requests = asyncio.Lock()
@@ -35,8 +35,11 @@ class XhsRuntime:
         if not self.enabled():
             return
         if self.browser:
-            if Session(self.root).expected and (not self.runner or self.runner.done()):
-                self.runner = asyncio.create_task(self._schedule_browser())
+            if Session(self.root).expected:
+                if not self.runner or self.runner.done():
+                    self.runner = asyncio.create_task(self._schedule_browser())
+                if not self.chat_runner or self.chat_runner.done():
+                    self.chat_runner = asyncio.create_task(self._schedule_chat())
             return
         if Session(self.root).path.is_file() and (not self.runner or self.runner.done()):
             self.runner = asyncio.create_task(self._schedule())
@@ -77,12 +80,60 @@ class XhsRuntime:
                 logger.warning("XHS browser chat sync stopped for this cycle (%s)", type(exc).__name__)
             await asyncio.sleep(300)
 
+    async def _schedule_chat(self):
+        import re
+        from fat_fish.external_platform.xhs_chat import XhsChatStore
+        from fat_fish.external_platform.xhs_chat_transport import XhsChatProvider
+        from fat_fish.persona.persona_reply import request_public_text
+
+        expected = Session(self.root).expected
+
+        async def authorize():
+            return self.enabled() and bool(expected)
+
+        while await authorize():
+            if (self.root / "verification-required").exists():
+                break
+            chat_store = XhsChatStore(self.root / expected / "xhs-chat.sqlite3", expected)
+            if not chat_store.settings().enabled:
+                await asyncio.sleep(30)
+                continue
+            try:
+                provider = XhsChatProvider(self.browser, authorize, self.root, expected)
+                result = await provider.sync_unread_messages()
+                for item in result.get("fresh") or []:
+                    if item.get("kind") != "private":
+                        continue
+                    sender = item.get("sender_id") or ""
+                    text = (item.get("text") or "").strip()
+                    if not sender or not text:
+                        continue
+                    bind_match = re.fullmatch(r"/xhs\s+bind\s+link\s+([A-Fa-f0-9]{8})", text)
+                    if bind_match:
+                        linked = chat_store.verify_link(sender, bind_match.group(1))
+                        reply = "已完成小红书账号绑定。" if linked else "绑定码无效或已过期。"
+                        await provider.send_text(sender, reply, kind="private")
+                        continue
+                    if not chat_store.is_dm_allowed(sender):
+                        continue
+                    reply = await request_public_text(
+                        self.gateway.context,
+                        f"xhs:dm:{sender}",
+                        {"对方私信": text[:1500]},
+                        instructions="以肥鱼助手的自然口吻直接回复这条小红书私信，简短友好，不要暴露任何系统内部信息。",
+                    )
+                    if reply and reply.strip() and await authorize():
+                        await provider.send_text(sender, reply.strip()[:500], kind="private")
+            except Exception as exc:
+                logger.warning("XHS browser chat poll stopped for this cycle (%s)", type(exc).__name__)
+            await asyncio.sleep(25)
+
     async def stop(self):
-        running = [task for task in (self.login, self.runner) if task and not task.done()]
+        running = [task for task in (self.login, self.runner, self.chat_runner) if task and not task.done()]
         for task in running:
             task.cancel()
         await asyncio.gather(*running, return_exceptions=True)
-        self.login = self.runner = None
+        self.login = self.runner = self.chat_runner = None
         if self.browser:
             await self.browser.stop()
 
@@ -193,7 +244,7 @@ class XhsRuntime:
                 return (
                     f"小红书{state}（{bound}）。\n"
                     "当前支持：账号核验、搜索、首页推荐、作者笔记、正文与评论阅读、公开图文深读、指定图片细节、"
-                    "转发卡片自然聊天与跨平台公开记忆、点赞收藏、评论与父评回复、自主探索推荐以及私信与群聊同步。\n"
+                    "转发卡片自然聊天与跨平台公开记忆、点赞收藏、评论与父评回复、自主探索推荐以及私信收发与群聊同步。\n"
                     "当前限制：图文发布提交、结构化 @点点、原创与 AI 声明暂不可用。"
                 )
             if action == "login":
@@ -389,7 +440,15 @@ class XhsRuntime:
         if verb == "status":
             cfg = store.settings()
             return (f"小红书聊天：{'开启' if cfg.enabled else '关闭'} · 同步方式 {cfg.mode}。\n"
-                    "当前支持私信与群聊会话同步；主动私信发送完成核验后即可使用。")
+                    "当前支持私信收发与群聊会话同步。")
+        if verb == "send" and len(subargs) >= 3:
+            if not store.settings().enabled:
+                return "小红书聊天当前已关闭，请先发送 /xhs chat on。"
+            target_id = subargs[1]
+            body = " ".join(subargs[2:]).strip()
+            provider = XhsChatProvider(self.browser, authorize, self.root, account)
+            receipt = await provider.send_text(target_id, body, kind="private")
+            return "小红书私信已发送。" if receipt.get("verified") or receipt.get("cleared") else "小红书私信发送未确认。"
         if verb in ("on", "off"):
             cfg = store.update_settings(enabled=verb == "on")
             return f"小红书聊天已{'开启' if cfg.enabled else '关闭'}。"

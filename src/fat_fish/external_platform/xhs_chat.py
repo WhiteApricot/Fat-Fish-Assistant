@@ -213,6 +213,17 @@ class XhsChatStore:
                 db.execute("INSERT OR REPLACE INTO xhs_chat_access VALUES(?,?,?,?)", (self.bot, uid, state, time.time()))
         return state
 
+    def is_dm_allowed(self, user_id):
+        uid = native_id(user_id)
+        state = self.get_access(uid)
+        if state == "deny":
+            return False
+        if state == "allow":
+            return True
+        with self._tx() as db:
+            row = db.execute("SELECT 1 FROM xhs_bind_link WHERE bot=? AND target_id=?", (self.bot, uid)).fetchone()
+        return bool(row)
+
     def apply_messages(self, kind, conv_id, messages):
         """Record baseline on first sync; return only new, unseen inbound messages thereafter."""
         if kind not in ("private", "group") or not conv_id:

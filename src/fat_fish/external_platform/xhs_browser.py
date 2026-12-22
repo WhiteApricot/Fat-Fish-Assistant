@@ -254,7 +254,8 @@ class BrowserRuntime:
                 chromium_sandbox=True, timeout=12000,
             )
             page = await observer.new_page()
-            await page.goto(target.canonical, wait_until="domcontentloaded", timeout=12000)
+            query = urlencode({"xsec_token": target.token, "xsec_source": target.source}) if target.token else ""
+            await page.goto(target.canonical + ("?" + query if query else ""), wait_until="domcontentloaded", timeout=12000)
             if checked_url(page.url).path != "/explore/" + target.note:
                 return
             await page.wait_for_function(DETAIL, arg=target.note, timeout=5000)
@@ -264,7 +265,11 @@ class BrowserRuntime:
                 fields = ("url_default", "width", "height")
                 current = [tuple(item.get(k) for k in fields) for item in card["image_list"]]
                 public = [tuple(item.get(k) for k in fields) for item in browser_images]
-                if current == public:
+                cur_paths = [(urlsplit(str(item.get("url_default") or "")).path, item.get("width"), item.get("height"))
+                             for item in card["image_list"]]
+                pub_paths = [(urlsplit(str(item.get("url_default") or "")).path, item.get("width"), item.get("height"))
+                             for item in browser_images]
+                if current == public or (cur_paths and cur_paths == pub_paths):
                     card["public_images"] = browser_images
                 card["public_verified"] = True
         except Exception as exc:

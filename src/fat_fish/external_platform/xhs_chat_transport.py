@@ -1,4 +1,5 @@
-"""Chromium-backed Xiaohongshu chat transport (DM & read-only group sync)."""
+"""Chromium-backed Xiaohongshu chat transport (DM send/receive & read-only group sync)."""
+import json
 from urllib.parse import urlsplit
 
 from fat_fish.communication.model import Capability, NotSubmitted
@@ -40,18 +41,79 @@ def parse_chat_summary(payload):
     if not isinstance(chats, list):
         return []
     out = []
+    seen = set()
     for row in chats:
         if not isinstance(row, dict):
             continue
         peer = row.get("chat_user_id") or row.get("group_id") or row.get("id")
         if not peer:
             continue
+        cid = str(peer)
+        if cid in seen:
+            continue
+        seen.add(cid)
         out.append({
-            "conv_id": str(peer),
+            "conv_id": cid,
             "max_store_id": int(row.get("max_store_id") or 0),
             "last_msg_time": int(row.get("last_msg_time") or 0),
             "last_msg_content": str(row.get("last_msg_content") or "")[:200],
         })
+    return out
+
+
+def extract_message_text(msg):
+    if not isinstance(msg, dict):
+        return ""
+    raw = msg.get("content")
+    if raw is None:
+        return ""
+    if isinstance(raw, dict):
+        for key in ("text", "content", "msg"):
+            val = raw.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()[:2000]
+        return ""
+    text = str(raw).strip()
+    if text.startswith("{"):
+        try:
+            obj = json.loads(text)
+        except ValueError:
+            return text[:2000]
+        if isinstance(obj, dict):
+            for key in ("text", "content", "msg"):
+                val = obj.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()[:2000]
+            if isinstance(obj.get("title"), str) and obj["title"].strip():
+                return obj["title"].strip()[:2000]
+            return ""
+    return text[:2000]
+
+
+def _extract_history_list(payload):
+    data = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), dict) else payload
+    rows = data.get("out_message_list") if isinstance(data, dict) else None
+    return rows if isinstance(rows, list) else []
+
+
+def _conv_item_selector(conv_id):
+    safe = "".join(ch for ch in str(conv_id or "") if ch.isalnum() or ch in ("_", "-"))
+    if not safe:
+        raise ValueError("Invalid conversation ID")
+    return f'.xhs-im-conv-item[data-conv-id="{safe}"]'
+
+
+def _unread_count_map(unread_payload, key):
+    raw = (unread_payload or {}).get(key)
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for cid, count in raw.items():
+        try:
+            if int(count) > 0:
+                out[str(cid)] = int(count)
+        except (TypeError, ValueError):
+            continue
     return out
 
 
@@ -78,31 +140,100 @@ class XhsChatProvider:
     async def healthy(self):
         return self._started
 
+    async def _load_chat_summaries(self, page):
+        results = {"unread": {}, "private": [], "group": []}
+        captured = []
+
+        async def on_resp(resp):
+            try:
+                if unread_response(resp):
+                    results["unread"] = (await resp.json()).get("data") or {}
+                elif chats_v3_response(resp):
+                    captured.append(("private", await resp.json()))
+                elif group_chats_response(resp):
+                    captured.append(("group", await resp.json()))
+            except Exception:
+                pass
+
+        page.on("response", on_resp)
+        await page.goto(CHAT_URL, wait_until="domcontentloaded", timeout=20000)
+        await page.wait_for_timeout(3500)
+        for kind, payload in captured:
+            items = parse_chat_summary(payload)
+            if items:
+                results[kind] = items
+        return results
+
+    async def _open_and_read_history(self, page, conv_id):
+        locator = page.locator(_conv_item_selector(conv_id)).first
+        await locator.wait_for(timeout=15000)
+        async with page.expect_response(history_response, timeout=15000) as resp:
+            await locator.click(timeout=5000)
+        payload = await (await resp.value).json()
+        return _extract_history_list(payload)
+
+    def _stored_cursor(self, kind, conv_id):
+        with self.store._tx() as db:
+            row = db.execute(
+                "SELECT max_store_id, initialized FROM xhs_chat_cursor WHERE bot=? AND kind=? AND conv_id=?",
+                (self.account, kind, str(conv_id)),
+            ).fetchone()
+        if not row:
+            return None, 0
+        return bool(row["initialized"]), int(row["max_store_id"])
+
     async def sync_conversations(self):
         """Poll unread, private chat list, and group chat list over official /chat."""
+        return await self.runtime.run(
+            self.authorize, expected=self.account, approved_action=self._load_chat_summaries
+        )
+
+    async def sync_unread_messages(self, *, conv_ids=None):
+        """Open conversations with unread/new store_ids, update cursors, return fresh inbound DMs."""
+        requested = set(str(c) for c in conv_ids) if conv_ids is not None else None
+
         async def load(page):
-            results = {"unread": {}, "private": [], "group": []}
-            captured = []
-
-            async def on_resp(resp):
+            summary = await self._load_chat_summaries(page)
+            unread_dm = _unread_count_map(summary.get("unread"), "user_chat_unread_counts")
+            unread_grp = _unread_count_map(summary.get("unread"), "group_chat_unread_counts")
+            targets = []
+            for kind, rows, unread_map in (
+                ("private", summary.get("private") or [], unread_dm),
+                ("group", summary.get("group") or [], unread_grp),
+            ):
+                for row in rows:
+                    cid = row["conv_id"]
+                    if kind == "group" and not self.store.get_group_rule(cid).allowed:
+                        continue
+                    if requested is not None:
+                        if cid not in requested:
+                            continue
+                    else:
+                        initialized, prev_max = self._stored_cursor(kind, cid)
+                        has_new = (not initialized) or row["max_store_id"] > prev_max or cid in unread_map
+                        if not has_new:
+                            continue
+                    targets.append((kind, cid))
+            fresh = []
+            for kind, cid in targets:
                 try:
-                    if unread_response(resp):
-                        results["unread"] = (await resp.json()).get("data") or {}
-                    elif chats_v3_response(resp):
-                        captured.append(("private", await resp.json()))
-                    elif group_chats_response(resp):
-                        captured.append(("group", await resp.json()))
+                    batch = await self._open_and_read_history(page, cid)
                 except Exception:
-                    pass
-
-            page.on("response", on_resp)
-            await page.goto(CHAT_URL, wait_until="domcontentloaded", timeout=20000)
-            await page.wait_for_timeout(3500)
-            for kind, payload in captured:
-                items = parse_chat_summary(payload)
-                if items:
-                    results[kind] = items
-            return results
+                    continue
+                new_msgs = self.store.apply_messages(kind, cid, batch)
+                for msg in new_msgs:
+                    text = extract_message_text(msg)
+                    if not text:
+                        continue
+                    fresh.append({
+                        "kind": kind,
+                        "conv_id": cid,
+                        "sender_id": str(msg.get("sender_id") or ""),
+                        "msg_id": str(msg.get("id") or ""),
+                        "store_id": int(msg.get("store_id") or 0),
+                        "text": text,
+                    })
+            return {"summary": summary, "fresh": fresh}
 
         return await self.runtime.run(self.authorize, expected=self.account, approved_action=load)
 
@@ -114,8 +245,7 @@ class XhsChatProvider:
                 await page.locator(".xhs-im-conv-item").first.wait_for(timeout=15000)
                 await page.locator(".xhs-im-conv-item").first.click(timeout=5000)
             payload = await (await resp.value).json()
-            data = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), dict) else payload
-            return (data.get("out_message_list") if isinstance(data, dict) else None) or []
+            return _extract_history_list(payload)
 
         messages = await self.runtime.run(self.authorize, expected=self.account, approved_action=load_history)
         fresh = []
@@ -134,13 +264,60 @@ class XhsChatProvider:
             fresh.extend(self.store.apply_messages(kind, conv, batch))
         return fresh
 
+    async def send_text(self, conv_id, text, *, kind="private"):
+        """Send a plain text message via official /chat WebSocket editor and verify readback."""
+        clean_text = str(text or "").strip()
+        if not clean_text:
+            raise NotSubmitted("Empty message")
+        cid = native_id(conv_id) if kind == "private" else str(conv_id or "").strip()
+        if not cid:
+            raise NotSubmitted("Invalid target conversation")
+
+        async def do_send(page):
+            await page.goto(CHAT_URL, wait_until="domcontentloaded", timeout=20000)
+            history_before = await self._open_and_read_history(page, cid)
+            prev_max = max((int(m.get("store_id") or 0) for m in history_before if isinstance(m, dict)), default=0)
+
+            editor = page.locator('.xhs-im-input-bar-editor[contenteditable="true"]').first
+            await editor.wait_for(timeout=10000)
+            await editor.click(timeout=5000)
+            await page.keyboard.insert_text(clean_text)
+            await page.wait_for_timeout(200)
+            await page.keyboard.press("Enter")
+            await page.wait_for_timeout(1800)
+
+            cleared = not (await editor.inner_text()).strip()
+            verified = False
+            new_store_id = prev_max
+            try:
+                summary = await self._load_chat_summaries(page)
+                rows = summary.get("group" if kind == "group" else "private") or []
+                for row in rows:
+                    if row["conv_id"] == cid and row["max_store_id"] > prev_max:
+                        new_store_id = row["max_store_id"]
+                        verified = True
+                        break
+            except Exception:
+                pass
+            if not cleared and not verified:
+                raise Unavailable("私信发送未确认，请先检查会话记录再重试。")
+            return {"conv_id": cid, "store_id": new_store_id, "cleared": cleared, "verified": verified}
+
+        return await self.runtime.run(self.authorize, expected=self.account, approved_action=do_send)
+
     async def send_checked(self, target, message, allowed):
         if not await allowed():
             raise NotSubmitted("Authorization revoked before Xiaohongshu DM send")
         text = str(message.text or "").strip()
         if not text:
             raise NotSubmitted("Empty message")
-        # Verified outbound requires an explicitly linked owner conversation.
         if not self.store.settings().enabled:
             raise NotSubmitted("Xiaohongshu chat is disabled")
-        raise NotSubmitted("Outbound DM send awaits verified per-target conversation navigation")
+        conv = getattr(target, "conversation_id", None) or getattr(target, "user_id", None) or ""
+        try:
+            cid = native_id(conv)
+        except Exception as exc:
+            raise NotSubmitted("Invalid Xiaohongshu target") from exc
+        if not self.store.is_dm_allowed(cid):
+            raise NotSubmitted("Target is not authorized for Xiaohongshu DM")
+        return await self.send_text(cid, text, kind="private")

@@ -101,6 +101,7 @@ class PlatformGateway:
         self._work_file_choices = {}
         self._recent_bili_sources = OrderedDict()
         self._recent_xhs_sources = OrderedDict()
+        self._recent_xhs_by_message = OrderedDict()
         self._qq_card_reads = RecentCardReads()
         self._bili_draft_quotes = OrderedDict()
         self._editable_bili_word_previews = OrderedDict()
@@ -823,20 +824,38 @@ class PlatformGateway:
         if len(self._recent_bili_sources) > 128:
             self._recent_bili_sources.popitem(last=False)
 
-    def _remember_xhs_source(self, message, principal, url):
+    def _remember_xhs_source(self, message, principal, url, message_ids=()):
         scope = (principal, message.sender.storage_key, message.conversation.storage_key)
-        self._recent_xhs_sources[scope] = (time.monotonic(), url)
+        now = time.monotonic()
+        self._recent_xhs_sources[scope] = (now, url)
         self._recent_xhs_sources.move_to_end(scope)
         if len(self._recent_xhs_sources) > 64:
             self._recent_xhs_sources.popitem(last=False)
+        for mid in (message.message_id, *message_ids):
+            if not mid:
+                continue
+            key = (scope, str(mid))
+            self._recent_xhs_by_message[key] = (now, url)
+            self._recent_xhs_by_message.move_to_end(key)
+            if len(self._recent_xhs_by_message) > 256:
+                self._recent_xhs_by_message.popitem(last=False)
 
-    def _recent_xhs_source(self, message, principal):
+    def _recent_xhs_source(self, message, principal, reply_to=None):
         scope = (principal, message.sender.storage_key, message.conversation.storage_key)
+        now = time.monotonic()
+        if reply_to:
+            key = (scope, str(reply_to))
+            by_msg = self._recent_xhs_by_message.get(key)
+            if by_msg:
+                stamp, url = by_msg
+                if now - stamp <= 1800:
+                    return url
+                self._recent_xhs_by_message.pop(key, None)
         entry = self._recent_xhs_sources.get(scope)
         if not entry:
             return None
         stamp, url = entry
-        if time.monotonic() - stamp > 1800:
+        if now - stamp > 1800:
             self._recent_xhs_sources.pop(scope, None)
             return None
         return url
