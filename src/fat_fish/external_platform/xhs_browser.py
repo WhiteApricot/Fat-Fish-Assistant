@@ -21,7 +21,7 @@ DETAIL = """id => {
     const user = note.user || {};
     const info = note.interactInfo || {};
     return {note_id: note.noteId, title: note.title, desc: note.desc, type: note.type,
-            user: {user_id: user.userId},
+            user: {user_id: user.userId, nickname: (user.nickname || user.nickName || '').trim()},
             interact_info: {liked: info.liked === true, collected: info.collected === true},
             image_list: (note.imageList || []).map(i => ({
                 url_default: i.urlDefault || i.url, width: i.width, height: i.height
@@ -35,6 +35,7 @@ HOMEFEED = """() => {
         id: x.id,
         xsec_token: x.xsecToken || x.xsec_token || '',
         title: (x.noteCard?.displayTitle || x.note_card?.display_title || '').trim(),
+        author: (x.noteCard?.user?.nickname || x.noteCard?.user?.nickName || x.note_card?.user?.nickname || '').trim(),
     }));
 }"""
 AUTHOR_STATE_NOTES = """() => {
@@ -50,6 +51,7 @@ AUTHOR_STATE_NOTES = """() => {
                     id: x.id,
                     xsec_token: x.xsecToken || x.xsec_token || '',
                     title: (x.noteCard?.displayTitle || x.note_card?.display_title || '').trim(),
+                    author: (x.noteCard?.user?.nickname || x.noteCard?.user?.nickName || x.note_card?.user?.nickname || '').trim(),
                 });
             }
         }
@@ -74,7 +76,7 @@ def user_posted_response(response):
             and response.ok)
 
 
-def _extract_note_rows(items, source):
+def _extract_note_rows(items, source, authors=None):
     rows = []
     seen = set()
     for item in items or ():
@@ -92,16 +94,22 @@ def _extract_note_rows(items, source):
         seen.add(nid)
         card = item.get("note_card") or item.get("noteCard") or {}
         title = (item.get("title") or card.get("display_title") or card.get("displayTitle") or "").strip() or "无标题"
+        user = card.get("user") or item.get("user") or {}
+        author = str(item.get("author") or user.get("nickname") or user.get("nickName") or user.get("nick_name") or "").strip()
+        if authors is not None and author:
+            authors[nid] = author[:60]
         token = str(item.get("xsec_token") or item.get("xsecToken") or "").strip()
         rows.append((Target(nid, token, source if token else ""), title[:120]))
     return rows
+
+
 COMMENTS = """id => {
     const state = window.__INITIAL_STATE__?.note?.noteDetailMap?.[id];
     if (!state || state.note?.noteId !== id || state.comments?.firstRequestFinish !== true ||
         !Array.isArray(state.comments.list)) return null;
     const project = c => ({id: c.id, note_id: c.noteId, content: c.content,
         invalid: c.invalid, status: c.status, create_time: c.createTime, is_top: c.isTop,
-        user_info: {user_id: c.userInfo?.userId},
+        user_info: {user_id: c.userInfo?.userId, nickname: (c.userInfo?.nickname || c.userInfo?.nickName || '').trim()},
         at_users: (c.atUsers || []).filter(u => /^[a-f0-9]{24}$/.test(u?.userId || ''))
             .map(u => ({user_id: u.userId})),
         target_comment: c.targetComment ? {id: c.targetComment.id,
@@ -267,12 +275,16 @@ class BrowserRuntime:
 
 
 class BrowserReader:
-    def __init__(self, runtime, authorize, root, account):
+    def __init__(self, runtime, authorize, root, account, *, targets=None, authors=None):
         self.runtime = runtime
         self.authorize = authorize
         self.root = root
         self.account = native_id(account)
-        self._targets = {}
+        self._targets = targets if targets is not None else {}
+        self._authors = authors if authors is not None else {}
+
+    def author_name(self, note_id):
+        return self._authors.get(note_id, "")
 
     def remember(self, target):
         if target.token:
@@ -305,9 +317,10 @@ class BrowserReader:
     async def feed(self):
         async def load_feed(page):
             items = await page.evaluate(HOMEFEED)
-            return _extract_note_rows(items, "pc_feed")
+            return items
 
-        rows = await self.runtime.run(self.authorize, expected=self.account, approved_action=load_feed)
+        items = await self.runtime.run(self.authorize, expected=self.account, approved_action=load_feed)
+        rows = _extract_note_rows(items, "pc_feed", self._authors)
         for item, _ in rows:
             self.remember(item)
         return rows
@@ -322,10 +335,10 @@ class BrowserReader:
             async with browser_page.expect_response(search_notes_response, timeout=15000) as resp:
                 await browser_page.goto(url, wait_until="domcontentloaded", timeout=20000)
             payload = await (await resp.value).json()
-            items = (payload.get("data") or {}).get("items") if isinstance(payload, dict) else None
-            return _extract_note_rows(items, "pc_search")
+            return (payload.get("data") or {}).get("items") if isinstance(payload, dict) else None
 
-        rows = await self.runtime.run(self.authorize, expected=self.account, approved_action=load_search)
+        items = await self.runtime.run(self.authorize, expected=self.account, approved_action=load_search)
+        rows = _extract_note_rows(items, "pc_search", self._authors)
         for item, _ in rows:
             self.remember(item)
         return rows
@@ -340,15 +353,14 @@ class BrowserReader:
                     await browser_page.goto(url, wait_until="domcontentloaded", timeout=20000)
                 payload = await (await resp.value).json()
                 items = (payload.get("data") or {}).get("notes") if isinstance(payload, dict) else None
-                rows = _extract_note_rows(items, "pc_user")
-                if rows:
-                    return rows
+                if items:
+                    return items
             except Exception:
                 await browser_page.wait_for_timeout(1500)
-            items = await browser_page.evaluate(AUTHOR_STATE_NOTES)
-            return _extract_note_rows(items, "pc_user")
+            return await browser_page.evaluate(AUTHOR_STATE_NOTES)
 
-        rows = await self.runtime.run(self.authorize, expected=self.account, approved_action=load_author)
+        items = await self.runtime.run(self.authorize, expected=self.account, approved_action=load_author)
+        rows = _extract_note_rows(items, "pc_user", self._authors)
         for item, _ in rows:
             self.remember(item)
         return rows

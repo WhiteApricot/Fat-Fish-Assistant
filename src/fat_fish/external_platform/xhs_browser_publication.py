@@ -104,7 +104,7 @@ class BrowserPublisher(BrowserReader):
                 raise Unavailable("创作表单字段或可见范围未通过复核。")
             submit = page.get_by_role("button", name="发布", exact=True).filter(visible=True)
             if await submit.count() != 1:
-                raise Unavailable("创作者页面未显示可复核的发布控件（受管浏览器可能受平台限制），未提交。")
+                raise Unavailable("创作者页面未显示可确认的发布按钮，本次未提交。")
             await submit.click(trial=True, timeout=5000)
             if not await self.authorize():
                 raise PermissionError

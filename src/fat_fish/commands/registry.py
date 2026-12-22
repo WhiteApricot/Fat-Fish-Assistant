@@ -31,7 +31,7 @@ ROUTES = {
                              "bind", "chat", "group"),
                             set(range(1, 13)))},
     'mode': {'': {0}, 'help': {1}, 'daily': {1}, 'developer': {1}},
-    'help': {'': {0}, 'bili': {1, 2}, 'work': {1, 2, 3, 4}, '*': {1}},
+    'help': {'': {0}, 'bili': {1, 2}, 'xhs': {1, 2}, 'work': {1, 2, 3, 4}, '*': {1}},
     'role': {'': {0}, 'help': {1}, 'list': {1, 2}, 'add': {2, 3}, 'remove': {2, 3},
              'set': {3, 4}, 'grant': {5}, 'moderator-add': {2}, 'moderator-remove': {2}, 'global': {2, 3}, 'undo': {1}},
     'globaladmin': {'list': {1}, 'add': {2}, 'remove': {2}},

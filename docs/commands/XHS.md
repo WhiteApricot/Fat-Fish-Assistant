@@ -1,6 +1,6 @@
-# 小红书指令（实验性）
+# 小红书指令
 
-**纯 HTTP 登录仍受平台限制。** 可选 Chromium 接入支持官方页面登录、账号核验及只读笔记访问。详见[部署说明](../developer/XHS_CONTENT.md)。发布时间表、互动和公开引用仍依赖各自的验证结果。
+在已认证的主人私聊中，可以直接使用小红书阅读、搜索、发现、互动、发布与聊天同步功能。部署和运维细节见[部署说明](../developer/XHS_CONTENT.md)。
 
 ## 从主人私聊开始
 
@@ -11,16 +11,19 @@
 
 ## 阅读与分享
 
-启用 Chromium 后，在已认证的主人私聊直接转发单个小红书分享链接，会回送正文和已加载的评论节选。可用 `/xhs deep <链接>` 独立核验公开材料并尝试深读。只有匿名浏览器也能确认的内容才参与历史阅读召回。匿名端无法取得相同图片时仅做文字部分。
+在已认证的主人私聊直接转发单个小红书笔记卡片或分享链接，肥鱼助手会像平时聊天一样概括内容、给出评价并回应提问；之后可以直接追问图片细节（例如「第 2 张图写了啥」）或「更多评论」。
 
 | 目的 | 指令 |
 |---|---|
-| 找笔记 | `/xhs search 天坛`、`/xhs feed`、`/xhs author <作者ID>`、`/xhs next <分页号>` |
-| 看正文和评论 | `/xhs read <链接或笔记ID>`、`/xhs comments <笔记ID>` |
-| 进一步理解 | `/xhs deep <笔记ID>`、`/xhs image <笔记ID> 2` |
+| 找笔记 | `/xhs search 天坛`、`/xhs feed`、`/xhs author <作者ID>`、`/xhs next` |
+| 看正文和评论 | `/xhs read <链接>`、`/xhs comments <链接> [页数]` |
+| 进一步理解 | `/xhs deep <链接>`、`/xhs image <链接> 2` |
 | 选择兴趣 | `/xhs interest bot add 古建筑`、`/xhs interest mine add 园林` |
 | 单次探索与推荐 | `/xhs explore run`、`/xhs recommend`、`/xhs share here <推荐号>` |
 | 查看周期性摘要 | `/xhs policy reconcile`，目前只生成本地预览 |
+| 私信与群聊 | `/xhs chat status`、`/xhs chat sync`、`/xhs bind status`、`/xhs group list` |
+
+搜索、首页推荐与作者列表每页显示 8 条候选，展示标题、作者用户名与链接，直接发送 `/xhs next` 即可翻页。输入 `/xhs help` 查看分类菜单，输入 `/xhs <类别> help` 或 `/help xhs <类别>` 查看该类别详细用法。
 
 读图按原图顺序，自动深读最多尝试前三张。只有独立核验公开的正文和公开图片可送入阅读模型。遇到无法观察的图像会说明覆盖范围。评论仅代表已核实的部分。分页号限制在当前账号、主人和会话，有效期 30 分钟。
 

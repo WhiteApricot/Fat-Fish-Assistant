@@ -74,17 +74,51 @@ class BrowserInteractionTests(unittest.IsolatedAsyncioTestCase):
 
     def test_extract_note_rows_dedups_and_keeps_xsec_token(self):
         n1, n2 = "a" * 24, "b" * 24
+        authors = {}
         rows = _extract_note_rows([
-            {"id": n1, "xsec_token": "tok1", "note_card": {"display_title": "第一篇"}},
+            {"id": n1, "xsec_token": "tok1", "note_card": {"display_title": "第一篇", "user": {"nickname": "测试作者"}}},
             {"id": n1, "xsec_token": "tok1", "note_card": {"display_title": "重复"}},
             {"id": n2, "title": "第二篇"},
             {"id": "bad"},
-        ], "pc_search")
+        ], "pc_search", authors)
         self.assertEqual(len(rows), 2)
         self.assertEqual(rows[0][0].note, n1)
         self.assertEqual(rows[0][0].token, "tok1")
         self.assertEqual(rows[0][1], "第一篇")
+        self.assertEqual(authors[n1], "测试作者")
         self.assertEqual(rows[1][0].note, n2)
+
+    async def test_pages_formats_cards_with_author_and_supports_bare_next(self):
+        from fat_fish.commands.xhs_help import xhs_help
+        from fat_fish.external_platform.xhs_notes import Target
+        from fat_fish.gateway.xhs_read import Pages
+        with tempfile.TemporaryDirectory() as tmp:
+            items = [(Target(f"{i:024x}", "tok", "pc_search"), f"标题{i}", ) for i in range(1, 11)]
+            authors = {f"{i:024x}": f"作者{i}" for i in range(1, 11)}
+            client = SimpleNamespace(
+                root=Path(tmp),
+                search=AsyncMock(return_value=items),
+                author_name=lambda nid: authors.get(nid, ""),
+            )
+            msg = SimpleNamespace(conversation=SimpleNamespace(storage_key="priv:1"))
+            pages = Pages(client, msg, "owner-1")
+            p1 = await pages.render("search", "塔里木河")
+            self.assertIn("小红书搜索第 1 页，以下是候选。", p1)
+            self.assertIn("1. 标题1 · 作者1", p1)
+            self.assertIn("查下一页可用 /xhs next。", p1)
+            self.assertNotIn("标题9", p1)
+            p2 = await pages.render(*pages.load(""))
+            self.assertIn("小红书搜索第 2 页，以下是候选。", p2)
+            self.assertIn("1. 标题9 · 作者9", p2)
+            self.assertNotIn("查下一页可用 /xhs next。", p2)
+        top = xhs_help()
+        self.assertIn("/xhs search help", top)
+        self.assertIn("/xhs chat help", top)
+        sub = xhs_help("search")
+        self.assertIn("/xhs next", sub)
+        for text in (top, sub, xhs_help("account"), xhs_help("chat"), xhs_help("publish")):
+            for banned in ("N07", "Chromium", "Playwright", "FFA_", "/api/", "等级", "受管浏览器"):
+                self.assertNotIn(banned, text)
 
     def test_parse_mentions_page_extracts_note_and_comment_ids(self):
         note_id, cid = "a" * 24, "b" * 24

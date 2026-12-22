@@ -25,6 +25,8 @@ class XhsRuntime:
         self.notice = ""
         self.lock = asyncio.Lock()
         self.requests = asyncio.Lock()
+        self._targets = {}
+        self._authors = {}
 
     def enabled(self):
         return not self.gateway._stopping and not (self.root / "disabled").exists()
@@ -164,6 +166,8 @@ class XhsRuntime:
         action = words[1] if len(words) > 1 else "status"
         if action == "help":
             return xhs_help(words[2] if len(words) > 2 else "")
+        if len(words) == 3 and words[2].lower() == "help":
+            return xhs_help(action)
         args = " ".join(words[1:])
         if action == "publish" and message.text.strip().startswith("/xhs publish "):
             args = message.text.strip()[5:]
@@ -185,22 +189,19 @@ class XhsRuntime:
                 return "已启用小红书。"
             if action in ("status", "runtime", "capabilities"):
                 state = "已启用" if self.enabled() else "已停用"
-                mode = "有界面" if getattr(self.browser, "headless", True) is False else "无头"
-                bound = "已配置 BOT ID" if session.expected else "未配置 FFA_XHS_BOT_ID"
+                bound = "已绑定账号" if session.expected else "尚未配置账号"
                 return (
-                    f"小红书{state}，运行环境：Chromium 官方页面（{mode}，{bound}）。\n"
-                    "可用能力：账号核验、搜索、首页流、作者页、正文、评论分页、公开图文深读、指定图号视觉分析、"
-                    "转发卡片自然聊天与跨平台公开记忆、点赞收藏（幂等）、通知收取、受控评论与父评回复、"
-                    "自主探索与推荐、聊天/绑定/群策略管理。\n"
-                    "已知限制：受管 Chromium 创作者发布页暂未渲染发布控件，图文提交保持保护性停用；"
-                    "结构化 @点点、原创与 AI 声明暂不可用。"
+                    f"小红书{state}（{bound}）。\n"
+                    "当前支持：账号核验、搜索、首页推荐、作者笔记、正文与评论阅读、公开图文深读、指定图片细节、"
+                    "转发卡片自然聊天与跨平台公开记忆、点赞收藏、评论与父评回复、自主探索推荐以及私信与群聊同步。\n"
+                    "当前限制：图文发布提交、结构化 @点点、原创与 AI 声明暂不可用。"
                 )
             if action == "login":
                 await self.browser.stop()
-                return "请在部署机使用本实例的 chromium-profile 打开小红书官方页面并扫码，关闭窗口后使用 /xhs account verify。"
+                return "请在运行本实例的设备上打开小红书官方页面扫码登录，完成后发送 /xhs account verify 核验。"
             if action == "logout":
                 await self.browser.stop()
-                return "请在部署机使用本实例的浏览器配置从小红书官方页面退出登录。"
+                return "请在运行本实例的设备上从小红书官方页面退出登录。"
             trusted = action == "comment" and len(words) > 3 and words[2] == "candidates"
             if not await authorize():
                 return "小红书已停用。"
@@ -212,9 +213,9 @@ class XhsRuntime:
                 "interact", "comment", "like", "favorite", "block",
                 "bind", "chat", "group",
             ):
-                return "这项操作尚未通过 Chromium 官方页面验收。"
+                return "这项操作当前尚未开放。"
             if not session.expected:
-                return "请先在实例中设置 FFA_XHS_BOT_ID。"
+                return "请先完成小红书账号配置。"
             if action == "verify":
                 await self.browser.run(authorize, expected=session.expected)
                 return "小红书 BOT 身份已核验。"
@@ -234,11 +235,13 @@ class XhsRuntime:
                                                 client.root, runtime=runtime, event=event)
             if action in ("explore", "interest", "recommend", "share", "policy", "daily-recommendation"):
                 from .xhs_explore import handle_explore
-                client = BrowserReader(self.browser, authorize, self.root, session.expected)
+                client = BrowserReader(self.browser, authorize, self.root, session.expected,
+                                       targets=self._targets, authors=self._authors)
                 return await handle_explore(self.gateway, message, principal, args, client, client.account,
                                             client.root, runtime=runtime, event=event)
             from .xhs_read import comment_lines, describe_note, handle_read, related_share
-            client = BrowserReader(self.browser, authorize, self.root, session.expected)
+            client = BrowserReader(self.browser, authorize, self.root, session.expected,
+                                   targets=self._targets, authors=self._authors)
             if trusted:
                 from fat_fish.external_platform.xhs_interaction_transport import _evidence
                 _, loaded = await client.comments(" ".join(words[3:]))
@@ -385,12 +388,11 @@ class XhsRuntime:
         verb = subargs[0] if subargs else "status"
         if verb == "status":
             cfg = store.settings()
-            return (f"小红书聊天：{'开启' if cfg.enabled else '关闭'} · 模式 {cfg.mode} · 当前等级 {cfg.grade}。\n"
-                    "网页端已验证私信与群列表读取接口（/api/im/web/v3/chats、/api/im/web/chats/group、/api/im/web/messages/history）；"
-                    "主动私信外发仍需完成逐会话跳转与回读实测。")
+            return (f"小红书聊天：{'开启' if cfg.enabled else '关闭'} · 同步方式 {cfg.mode}。\n"
+                    "当前支持私信与群聊会话同步；主动私信发送完成核验后即可使用。")
         if verb in ("on", "off"):
             cfg = store.update_settings(enabled=verb == "on")
-            return f"小红书聊天已{'开启' if cfg.enabled else '关闭'}（等级 {cfg.grade}）。"
+            return f"小红书聊天已{'开启' if cfg.enabled else '关闭'}。"
         if verb == "mode" and len(subargs) == 2 and subargs[1] in ("auto", "poll"):
             cfg = store.update_settings(mode=subargs[1])
             return f"小红书聊天同步模式已设为 {cfg.mode}。"

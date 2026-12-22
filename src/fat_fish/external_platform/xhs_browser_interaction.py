@@ -85,7 +85,7 @@ class BrowserInteractionClient(BrowserReader, InteractionTransport):
         note = native_id(intent.note)
         action = intent.action
         if action not in ("comment", "reply", "like", "favorite"):
-            raise Unavailable("受管浏览器当前仅支持受控评论、父评回复、点赞与收藏，不支持该互动动作。")
+            raise Unavailable("当前仅支持受控评论、父评回复、点赞与收藏，暂不支持该互动动作。")
         target = await self.target(note)
 
         if action in ("like", "favorite"):

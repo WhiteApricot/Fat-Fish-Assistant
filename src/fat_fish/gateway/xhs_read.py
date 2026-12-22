@@ -117,19 +117,21 @@ def comment_lines(page, note):
             if type(stamp) is int and 0 < stamp < 10**13:
                 value = stamp / 1000 if stamp >= 10**12 else stamp
                 date = datetime.fromtimestamp(value, timezone.utc).strftime("%Y-%m-%d UTC")
-            author = native_id(row["user_info"]["user_id"])
+            author = str(row["user_info"].get("nickname") or "").strip() or "小红书用户"
             prefix = "置顶 " if row.get("is_top") is True else ""
             if row is not root:
                 parent = (row.get("target_comment") or {}).get("id")
-                prefix = f"回复 {native_id(parent)} " if parent else "父评未核实 "
+                prefix = "回复 " if parent else "父评未核实 "
             yield native_id(row["id"]), f"{prefix}{author} · {date} {row['content'][:240]}"
 
 
 def describe_note(card):
     status = "公开正文已复核" if card["public_verified"] else "当前账号读取成功，公开性未核实"
+    author = str((card.get("user") or {}).get("nickname") or "").strip()
+    meta = f"作者 {author} · " if author else ""
     return (f"{card.get('title') or '无标题'}\n{card['desc'][:2400]}\n"
-            f"作者 {card['user']['user_id']} · {len(card.get('image_list', []))} 图 · {status}\n"
-            f"笔记 {card['note_id']}")
+            f"{meta}{len(card.get('image_list', []))} 图 · {status}\n"
+            f"https://www.xiaohongshu.com/explore/{card['note_id']}")
 
 
 async def related_share(gateway, client, card):
@@ -163,13 +165,27 @@ async def related_share(gateway, client, card):
     return "\n相关阅读\n" + reply.strip()[:450]
 
 
+PAGE_SIZE = 8
+_LIST_TITLES = {
+    "search": "小红书搜索",
+    "feed": "小红书首页推荐",
+    "author": "小红书作者笔记",
+}
+
+
 class Pages:
     def __init__(self, client, message, principal):
         scope = json.dumps([principal, message.conversation.storage_key]).encode()
         self.folder = client.root / "pages" / hashlib.sha256(scope).hexdigest()
         self.client = client
 
-    def load(self, key):
+    def load(self, key=""):
+        key = (key or "").strip()
+        if not key:
+            latest = self.folder / "latest.json"
+            if not latest.exists() or time.time() - latest.stat().st_mtime > 1800:
+                raise Unavailable("没有可翻页的列表，请先搜索或浏览首页推荐。")
+            return json.loads(latest.read_bytes())
         if not re.fullmatch("[a-f0-9]{16}", key):
             raise ValueError("Invalid page")
         path = self.folder / key
@@ -177,7 +193,22 @@ class Pages:
             raise Unavailable("该分页已过期或不属于当前会话。")
         return json.loads(path.read_bytes())
 
-    async def render(self, action, text="", cursor="", seen=()):
+    def _save_latest(self, state):
+        save_private(self.folder / "latest.json", json.dumps(state, ensure_ascii=False).encode())
+
+    def _format_cards(self, action, page_num, batch, has_more):
+        header = f"{_LIST_TITLES[action]}第 {page_num} 页，以下是候选。"
+        blocks = [header]
+        for idx, entry in enumerate(batch, 1):
+            ident, title, author = entry[0], entry[1], entry[2] if len(entry) > 2 else ""
+            meta = f"{title} · {author}" if author else title
+            blocks.append(f"{idx}. {meta}\n{Target(ident).canonical}")
+        blocks.append("想读其中一条，请发送它的链接并说明要阅读。")
+        if has_more:
+            blocks.append("查下一页可用 /xhs next。")
+        return "\n\n".join(blocks)
+
+    async def render(self, action, text="", cursor="", seen=(), items_cache=None, page_num=1):
         next_cursor = ""
         client = self.client
         if action == "comments":
@@ -186,6 +217,21 @@ class Pages:
             items = comment_lines(page, target.note)
             text = target.note
             next_cursor = page.get("cursor") if page.get("has_more") else ""
+            lines = []
+            visited = set(seen)
+            for ident, label in items:
+                if ident not in visited:
+                    visited.add(ident)
+                    lines.append(label)
+            lines.append("仅展示已加载且能核实来源的评论，可能缺少楼中楼或已删除内容。")
+            if next_cursor and next_cursor != cursor:
+                self._save_latest([action, text, next_cursor, sorted(visited), None, page_num + 1])
+                lines.append("查下一页可用 /xhs next。")
+            return "\n".join(lines) or "没有可核验的结果。"
+
+        author_lookup = getattr(client, "author_name", lambda _nid: "")
+        if items_cache is not None:
+            entries = list(items_cache)
         else:
             if action == "author":
                 if hasattr(client, "author") and not hasattr(client, "call"):
@@ -198,31 +244,30 @@ class Pages:
                         client.remember(target)
                     next_cursor = data.get("cursor") if data.get("has_more") else ""
             elif action == "search":
-                page = int(cursor or 1)
-                rows = await client.search(text, page)
-                if rows and page < 100:
-                    next_cursor = str(page + 1)
+                rows = await client.search(text, int(cursor or 1))
+                next_cursor = ""
             elif action == "feed":
                 rows = await client.feed()
+                next_cursor = ""
             else:
                 raise ValueError("Unknown listing")
-            items = ((item.note, title) for item, title in rows)
-        lines = []
-        visited = set(seen)
-        for ident, label in items:
-            if ident not in visited:
-                visited.add(ident)
-                lines.append(f"{ident} {label}")
-        if action == "comments":
-            lines.append("仅展示已加载且能核实来源的评论，可能缺少楼中楼或已删除内容。")
-        if next_cursor and next_cursor != cursor:
-            key = secrets.token_hex(8)
-            save_private(self.folder / key, json.dumps([action, text, next_cursor, sorted(visited)]).encode())
-            for path in self.folder.iterdir():
-                if time.time() - path.stat().st_mtime > 1800:
-                    path.unlink(missing_ok=True)
-            lines.append(f"下一页 /xhs next {key}")
-        return "\n".join(lines) or "没有可核验的结果。"
+            visited = set(seen)
+            entries = []
+            for item, title in rows:
+                if item.note not in visited:
+                    visited.add(item.note)
+                    entries.append([item.note, title, author_lookup(item.note)])
+        if not entries:
+            return "没有可核验的结果。"
+        batch = entries[:PAGE_SIZE]
+        rest = entries[PAGE_SIZE:]
+        if rest:
+            self._save_latest([action, text, next_cursor, [], rest, page_num + 1])
+        else:
+            latest = self.folder / "latest.json"
+            if latest.exists():
+                latest.unlink(missing_ok=True)
+        return self._format_cards(action, page_num, batch, bool(rest))
 
 
 async def handle_read(gateway, client, message, principal, args, owner):
