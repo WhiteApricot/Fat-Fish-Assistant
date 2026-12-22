@@ -82,6 +82,26 @@ async def prepare_chat(self, event, message, runtime, slot, admission, pending, 
             if len(card_links) == 1:
                 card_link = card_links[0]
         link = card_link or shared_note(message.text)
+        reply_to = getattr(message, "reply_to", None)
+        if not link and reply_to and self.xhs.browser and self.xhs.enabled():
+            from fat_fish.integrations.qq_xhs_card import quoted_xhs_link
+            quoted_link = await quoted_xhs_link(event, reply_to)
+            if isinstance(quoted_link, str):
+                remember_xhs = getattr(self, "_remember_xhs_source", None)
+                if callable(remember_xhs):
+                    try:
+                        remember_xhs(message, admission.principal_id, quoted_link, message_ids=(reply_to,))
+                    except TypeError:
+                        remember_xhs(message, admission.principal_id, quoted_link)
+                idx = _parse_xhs_image_index(message.text)
+                if idx is not None:
+                    event.set_extra("_ffa_xhs_card_prefetch", (runtime, message, admission, ("/xhs", "image", quoted_link, idx)))
+                    return PreparedChat(words, media, author_allowed, None, False)
+                if _re.search(r"更多评论|多看.{0,4}评论|展开评论|评论区还有|看看评论区", message.text):
+                    event.set_extra("_ffa_xhs_card_prefetch", (runtime, message, admission, ("/xhs", "comments", quoted_link, "3")))
+                    return PreparedChat(words, media, author_allowed, None, False)
+                event.set_extra("_ffa_xhs_card_prefetch", (runtime, message, admission, ("/xhs", "shared", quoted_link)))
+                return PreparedChat(words, media, author_allowed, None, False)
         if isinstance(link, str) and self.xhs.browser and self.xhs.enabled():
             remember_xhs = getattr(self, "_remember_xhs_source", None)
             if callable(remember_xhs):
@@ -96,7 +116,7 @@ async def prepare_chat(self, event, message, runtime, slot, admission, pending, 
             recent_fn = getattr(self, "_recent_xhs_source", None)
             if callable(recent_fn):
                 try:
-                    recent = recent_fn(message, admission.principal_id, reply_to=getattr(message, "reply_to", None))
+                    recent = recent_fn(message, admission.principal_id, reply_to=reply_to)
                 except TypeError:
                     recent = recent_fn(message, admission.principal_id)
             else:

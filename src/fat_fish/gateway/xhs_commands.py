@@ -69,15 +69,6 @@ class XhsRuntime:
                 await tick(self.gateway, reader, authorize)
             except Exception as exc:
                 logger.warning("XHS browser tick stopped for this cycle (%s)", type(exc).__name__)
-            try:
-                from fat_fish.external_platform.xhs_chat import XhsChatStore
-                from fat_fish.external_platform.xhs_chat_transport import XhsChatProvider
-                chat_store = XhsChatStore(self.root / expected / "xhs-chat.sqlite3", expected)
-                if chat_store.settings().enabled:
-                    provider = XhsChatProvider(self.browser, authorize, self.root, expected)
-                    await provider.sync_conversations()
-            except Exception as exc:
-                logger.warning("XHS browser chat sync stopped for this cycle (%s)", type(exc).__name__)
             await asyncio.sleep(300)
 
     async def _schedule_chat(self):
@@ -87,18 +78,19 @@ class XhsRuntime:
         from fat_fish.persona.persona_reply import request_public_text
 
         expected = Session(self.root).expected
+        logger.info("XHS chat poller started")
 
         async def authorize():
             return self.enabled() and bool(expected)
 
         while await authorize():
-            if (self.root / "verification-required").exists():
-                break
-            chat_store = XhsChatStore(self.root / expected / "xhs-chat.sqlite3", expected)
-            if not chat_store.settings().enabled:
-                await asyncio.sleep(30)
-                continue
             try:
+                if (self.root / "verification-required").exists():
+                    break
+                chat_store = XhsChatStore(self.root / expected / "xhs-chat.sqlite3", expected)
+                if not chat_store.settings().enabled:
+                    await asyncio.sleep(30)
+                    continue
                 provider = XhsChatProvider(self.browser, authorize, self.root, expected)
                 result = await provider.sync_unread_messages()
                 for item in result.get("fresh") or []:
@@ -113,8 +105,10 @@ class XhsRuntime:
                         linked = chat_store.verify_link(sender, bind_match.group(1))
                         reply = "已完成小红书账号绑定。" if linked else "绑定码无效或已过期。"
                         await provider.send_text(sender, reply, kind="private")
+                        logger.info("XHS DM bind peer=%s linked=%s", sender[-6:], bool(linked))
                         continue
                     if not chat_store.is_dm_allowed(sender):
+                        logger.info("XHS DM ignored unauthorized peer=%s store_id=%s", sender[-6:], item.get("store_id"))
                         continue
                     reply = await request_public_text(
                         self.gateway.context,
@@ -122,10 +116,15 @@ class XhsRuntime:
                         {"对方私信": text[:1500]},
                         instructions="以肥鱼助手的自然口吻直接回复这条小红书私信，简短友好，不要暴露任何系统内部信息。",
                     )
+                    replied = False
                     if reply and reply.strip() and await authorize():
                         await provider.send_text(sender, reply.strip()[:500], kind="private")
+                        replied = True
+                    logger.info("XHS DM inbound peer=%s store_id=%s replied=%s", sender[-6:], item.get("store_id"), replied)
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
-                logger.warning("XHS browser chat poll stopped for this cycle (%s)", type(exc).__name__)
+                logger.warning("XHS browser chat poll error (%s)", type(exc).__name__)
             await asyncio.sleep(25)
 
     async def stop(self):
@@ -451,6 +450,8 @@ class XhsRuntime:
             return "小红书私信已发送。" if receipt.get("verified") or receipt.get("cleared") else "小红书私信发送未确认。"
         if verb in ("on", "off"):
             cfg = store.update_settings(enabled=verb == "on")
+            if cfg.enabled:
+                self.start()
             return f"小红书聊天已{'开启' if cfg.enabled else '关闭'}。"
         if verb == "mode" and len(subargs) == 2 and subargs[1] in ("auto", "poll"):
             cfg = store.update_settings(mode=subargs[1])
@@ -461,6 +462,7 @@ class XhsRuntime:
             state = store.set_access(subargs[1], subargs[2])
             return f"账号 {subargs[1][-6:]} 私聊准入已设为 {state}。"
         if verb == "sync":
+            self.start()
             provider = XhsChatProvider(self.browser, authorize, self.root, account)
             summary = await provider.sync_conversations()
             unread_dm = len((summary.get("unread") or {}).get("user_chat_unread_counts") or {})

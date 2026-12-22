@@ -1,3 +1,4 @@
+import asyncio
 from collections import OrderedDict
 import json
 from types import SimpleNamespace
@@ -5,7 +6,7 @@ import unittest
 
 from fat_fish.gateway.chat_preparation import _parse_xhs_image_index
 from fat_fish.gateway.platform_gateway import PlatformGateway
-from fat_fish.integrations.qq_xhs_card import card_links, miniapp_links
+from fat_fish.integrations.qq_xhs_card import card_links, miniapp_links, quoted_xhs_link
 
 
 class CardLinksTests(unittest.TestCase):
@@ -55,3 +56,29 @@ class CardLinksTests(unittest.TestCase):
         self.assertEqual(gw._recent_xhs_source(msg2, "owner-1"), "https://xhslink.com/o/Second")
         self.assertEqual(gw._recent_xhs_source(msg2, "owner-1", reply_to="card-1"), "https://xhslink.com/o/First")
         self.assertEqual(gw._recent_xhs_source(msg2, "owner-1", reply_to="unknown"), "https://xhslink.com/o/Second")
+
+    def test_quoted_xhs_link_from_reply_chain(self):
+        class Reply:
+            def __init__(self, chain):
+                self.chain = chain
+                self.message_str = ""
+
+        class Json:
+            def __init__(self, data):
+                self.data = data
+
+        card = json.dumps({"meta": {"detail_1": {"appName": "小红书", "qqdocurl": "https://xhslink.com/o/Quoted1"}}})
+        ev = SimpleNamespace(get_messages=lambda: [Reply([Json(card)])])
+        self.assertEqual(asyncio.run(quoted_xhs_link(ev, "123")), "https://xhslink.com/o/Quoted1")
+
+    def test_quoted_xhs_link_from_get_msg_api(self):
+        async def fake_call(action, **kwargs):
+            self.assertEqual(action, "get_msg")
+            self.assertEqual(kwargs["message_id"], 456)
+            return {"data": {"message": [{"type": "text", "data": {"text": "看看这篇 https://xhslink.com/o/ApiNote"}}]}}
+
+        ev = SimpleNamespace(
+            get_messages=lambda: [],
+            bot=SimpleNamespace(api=SimpleNamespace(call_action=fake_call)),
+        )
+        self.assertEqual(asyncio.run(quoted_xhs_link(ev, "456")), "https://xhslink.com/o/ApiNote")

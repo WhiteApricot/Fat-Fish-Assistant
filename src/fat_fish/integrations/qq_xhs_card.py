@@ -100,3 +100,59 @@ def normalize_xhs_card(event):
     event.message_str = event.message_obj.message_str = text
     event.set_extra("_ffa_qq_xhs_card_link", url)
     return text
+
+
+async def quoted_xhs_link(event, reply_to=None):
+    """Extract a unique Xiaohongshu note link from a quoted QQ message (Reply chain or get_msg)."""
+    links = set()
+    get_msgs = getattr(event, "get_messages", None)
+    parts = get_msgs() if callable(get_msgs) else ()
+    for part in parts[:24]:
+        if type(part).__name__ != "Reply":
+            continue
+        chain = getattr(part, "chain", None) or ()
+        for item in chain[:24]:
+            links.update(native_links(item))
+            item_text = getattr(item, "text", None)
+            if isinstance(item_text, str):
+                found = shared_note(item_text)
+                if found:
+                    links.add(found)
+        msg_str = getattr(part, "message_str", None)
+        if isinstance(msg_str, str):
+            found = shared_note(msg_str)
+            if found:
+                links.add(found)
+    if len(links) == 1:
+        return next(iter(links))
+    if not reply_to:
+        return None
+    bot = getattr(event, "bot", None)
+    api = getattr(bot, "api", None)
+    call_action = getattr(api, "call_action", None)
+    if not callable(call_action):
+        return None
+    try:
+        mid = int(reply_to)
+        data = await call_action("get_msg", message_id=mid)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    payload = data.get("data") if isinstance(data.get("data"), dict) else data
+    raw_segments = payload.get("message")
+    if isinstance(raw_segments, list):
+        links.update(card_links(raw_segments))
+        for seg in raw_segments[:24]:
+            if isinstance(seg, dict) and seg.get("type") == "text":
+                txt = (seg.get("data") or {}).get("text")
+                if isinstance(txt, str):
+                    found = shared_note(txt)
+                    if found:
+                        links.add(found)
+    raw_msg = payload.get("raw_message")
+    if isinstance(raw_msg, str):
+        found = shared_note(raw_msg)
+        if found:
+            links.add(found)
+    return next(iter(links)) if len(links) == 1 else None

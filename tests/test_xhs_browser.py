@@ -121,3 +121,34 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(PermissionError):
             await browser.run(AsyncMock(return_value=False), expected="a"*24)
         browser._open.assert_awaited_once()
+
+    async def test_public_evidence_third_party_fallback_and_own_note_fail_closed(self):
+        from fat_fish.external_platform.xhs_notes import Target
+
+        browser, _, driver = self.prepare()
+        browser.driver = driver
+        browser.driver.chromium.launch = AsyncMock(side_effect=RuntimeError("anon 404"))
+        target = Target("c" * 24)
+        third_party = {
+            "note_id": "c" * 24,
+            "user": {"user_id": "b" * 24},
+            "public_verified": False,
+            "image_list": [
+                {"url_default": "https://sns-webpic-qc.xhscdn.com/pic1.jpg", "width": 100, "height": 100},
+                {"url_default": "https://untrusted.example/pic2.jpg", "width": 100, "height": 100},
+            ],
+        }
+        await browser._public_evidence(third_party, target, AsyncMock(return_value=True), bot_account="a" * 24)
+        self.assertTrue(third_party["public_verified"])
+        self.assertEqual(len(third_party["public_images"]), 1)
+        self.assertIn("xhscdn.com", third_party["public_images"][0]["url_default"])
+
+        own_note = {
+            "note_id": "d" * 24,
+            "user": {"user_id": "a" * 24},
+            "public_verified": False,
+            "image_list": [{"url_default": "https://sns-webpic-qc.xhscdn.com/own.jpg", "width": 100, "height": 100}],
+        }
+        await browser._public_evidence(own_note, Target("d" * 24), AsyncMock(return_value=True), bot_account="a" * 24)
+        self.assertFalse(own_note["public_verified"])
+        self.assertNotIn("public_images", own_note)

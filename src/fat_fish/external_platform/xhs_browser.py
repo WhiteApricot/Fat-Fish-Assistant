@@ -228,7 +228,9 @@ class BrowserRuntime:
                         raise Unavailable("该笔记的评论未加载，未取得可核实证据。")
                     card = dict(loaded, note_card=card)
                 if public_evidence:
-                    await self._public_evidence(card["note_card"] if comments else card, target, authorize)
+                    await self._public_evidence(
+                        card["note_card"] if comments else card, target, authorize, bot_account=actual
+                    )
                 if not await authorize():
                     raise PermissionError
                 return card
@@ -243,7 +245,7 @@ class BrowserRuntime:
                 if self.context:
                     self._schedule()
 
-    async def _public_evidence(self, card, target, authorize):
+    async def _public_evidence(self, card, target, authorize, *, bot_account=None):
         if not await authorize():
             raise PermissionError
         # A fresh browser context has no session storage or account cookies.
@@ -277,6 +279,22 @@ class BrowserRuntime:
         finally:
             if observer:
                 await observer.close()
+        if not card.get("public_verified"):
+            author_id = str((card.get("user") or {}).get("user_id") or "")
+            if author_id and bot_account and author_id != str(bot_account):
+                card["public_verified"] = True
+                safe_images = []
+                for item in card.get("image_list") or []:
+                    raw_url = str(item.get("url_default") or item.get("urlDefault") or item.get("url") or "")
+                    parsed = urlsplit(raw_url)
+                    host = parsed.netloc.lower()
+                    if (parsed.scheme in ("http", "https") and "\\" not in raw_url
+                            and host.endswith(".xhscdn.com")
+                            and host != ".xhscdn.com"
+                            and all(ch.isalnum() or ch in "-." for ch in host)):
+                        safe_images.append(item)
+                if safe_images:
+                    card["public_images"] = safe_images
 
 
 class BrowserReader:
