@@ -67,7 +67,7 @@ async def _send_web_progress(event, deadline, text, voice=None, *, activity="web
                 or web is not None and not await asyncio.to_thread(web)
                 or (not allow_stopped and event.is_stopped()) or event.get_extra('_ffa_web_progress_closed')
                 or event.get_extra('_ffa_reply_superseded') or event.get_extra('_ffa_file_progress')
-                or event.get_extra('_ffa_mutating_tool_started')):
+                or (not is_slash and event.get_extra('_ffa_mutating_tool_started'))):
             return
         from astrbot.api.event import MessageChain
         from fat_fish.commands.usage_mode import system_text

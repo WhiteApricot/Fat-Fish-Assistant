@@ -122,7 +122,7 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
             await browser.run(AsyncMock(return_value=False), expected="a"*24)
         browser._open.assert_awaited_once()
 
-    async def test_public_evidence_third_party_fallback_and_own_note_fail_closed(self):
+    async def test_public_evidence_requires_independent_access_for_all_authors(self):
         from fat_fish.external_platform.xhs_notes import Target
 
         browser, _, driver = self.prepare()
@@ -138,10 +138,9 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
                 {"url_default": "https://untrusted.example/pic2.jpg", "width": 100, "height": 100},
             ],
         }
-        await browser._public_evidence(third_party, target, AsyncMock(return_value=True), bot_account="a" * 24)
-        self.assertTrue(third_party["public_verified"])
-        self.assertEqual(len(third_party["public_images"]), 1)
-        self.assertIn("xhscdn.com", third_party["public_images"][0]["url_default"])
+        await browser._public_evidence(third_party, target, AsyncMock(return_value=True))
+        self.assertFalse(third_party["public_verified"])
+        self.assertNotIn("public_images", third_party)
 
         own_note = {
             "note_id": "d" * 24,
@@ -149,6 +148,6 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
             "public_verified": False,
             "image_list": [{"url_default": "https://sns-webpic-qc.xhscdn.com/own.jpg", "width": 100, "height": 100}],
         }
-        await browser._public_evidence(own_note, Target("d" * 24), AsyncMock(return_value=True), bot_account="a" * 24)
+        await browser._public_evidence(own_note, Target("d" * 24), AsyncMock(return_value=True))
         self.assertFalse(own_note["public_verified"])
         self.assertNotIn("public_images", own_note)

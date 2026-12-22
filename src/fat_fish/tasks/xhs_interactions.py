@@ -26,6 +26,12 @@ async def process_notifications(client, propose, authorize, *, memory=None, limi
     db = client.interaction_ledger()
     stored_policy = db.policy()
     policy = policy_override if policy_override is not None else stored_policy
+    async def load(note, cid):
+        targeted = getattr(client, "notification_evidence", None)
+        if targeted is not None:
+            return await targeted(note, cid)
+        return await client.interaction_evidence(note, "")
+
     if policy.mode == "off" or "reply" not in policy.automatic or not await authorize():
         return []
     results = []
@@ -42,7 +48,7 @@ async def process_notifications(client, propose, authorize, *, memory=None, limi
                 db.ack(note, cid)
                 continue
         try:
-            e = await client.interaction_evidence(note, "")
+            e = await load(note, cid)
         except Unavailable as exc:
             logger.warning("XHS notification evidence unavailable note=%s (%s)", note[-6:], str(exc)[:100])
             continue
@@ -56,6 +62,10 @@ async def process_notifications(client, propose, authorize, *, memory=None, limi
             db.ack(note, cid)
             continue
         relation = e.detail.relation(cid, db.bot, verified_mentions=e.mentions)
+        if any(reply.author == db.bot and reply.parent == cid and reply.target == parent.author
+               for reply in e.detail.comments.values()):
+            db.ack(note, cid)
+            continue
         i = Intent(fingerprint(db.bot, note, cid), "reply", note, e.detail.author,
                    policy.revision, "preview", cid, parent.author)
         if (not policy.permits(i, e, manual=False) or sensitive_information(parent.body)
@@ -117,7 +127,11 @@ async def process_notifications(client, propose, authorize, *, memory=None, limi
             db.ack(note, cid)
             continue
         i = replace(i, body=text)
-        fresh = await client.interaction_evidence(note, "")
+        try:
+            fresh = await load(note, cid)
+        except (Unavailable, ValueError, LookupError, TypeError):
+            logger.info("XHS notification skipped reason=fresh_unavailable note=%s cid=%s", note[-6:], cid[-6:])
+            continue
         if not await authorize():
             break
         if (fresh.detail.comments.get(cid) != parent or fresh.detail.title != e.detail.title
@@ -125,7 +139,7 @@ async def process_notifications(client, propose, authorize, *, memory=None, limi
             logger.info("XHS notification skipped reason=fresh_changed note=%s cid=%s", note[-6:], cid[-6:])
             db.ack(note, cid)
             continue
-        if db.claim(i, fresh, policy, int(time.time())):
+        if db.claim(i, fresh, policy, int(time.time()), expected_policy=stored_policy):
             db.ack(note, cid)
             results.append(await _deliver(client, db, i))
             if len(results) >= max_replies:

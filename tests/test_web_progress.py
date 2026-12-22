@@ -70,6 +70,16 @@ class WebProgressTests(unittest.IsolatedAsyncioTestCase):
                 await web_chat.finish_web_progress(event)
                 self.assertEqual(len(self.sent), 1)
 
+    async def test_explicit_mutating_command_gets_one_system_wait(self):
+        event = self.event("/xhs interact poll", elapsed=6, _ffa_reply_is_command=True,
+                           _ffa_mutating_tool_started=True)
+        web_chat.start_web_progress(event, activity="xhs", system_message="处理中",
+                                    allow_stopped=True)
+        await asyncio.wait_for(event.get_extra("_ffa_web_progress_task"), 1)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("【系统】", self.sent[0][1])
+        self.assertIn("处理中", self.sent[0][1])
+
     async def test_prefetch_delivers_before_slow_reader_returns_without_a_model_hint(self):
         event = self.event("看看 https://example.org")
         release = asyncio.Event()

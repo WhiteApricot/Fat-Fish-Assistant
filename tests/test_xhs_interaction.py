@@ -53,12 +53,22 @@ class TestJournal(unittest.TestCase):
         self.assertEqual(poll("all", pages.get), [(NOTE, CHILD)])
         db = InteractionLedger(self.path, BOT)
         self.assertEqual(db.pending(), [(NOTE, CHILD)])
+
         db.ack(NOTE, CHILD)
         self.assertEqual(db.poll("all", pages.get), [])
         with self.assertRaises(ValueError):
             db.poll("all", lambda _: Page(((NOTE, NEXT),), "loop"))
         self.assertEqual(db.pending(), [])
         self.assertEqual(db.poll("all", lambda _: Page(((NOTE, NEXT), (NOTE, CHILD)))), [(NOTE, NEXT)])
+
+    def test_claim_reconciles_identity_overlay_without_bypassing_revision(self):
+        effective = replace(self.p, owners=frozenset({USER}), known=frozenset({USER}))
+        self.assertFalse(self.db.claim(self.i, self.e, replace(effective, mode="full"), 100,
+                                       expected_policy=self.p))
+        self.assertTrue(self.db.claim(self.i, self.e, effective, 100, expected_policy=self.p))
+        self.db.change(replace(self.p, mode="off"))
+        self.assertFalse(self.db.claim(replace(self.i, operation="2"), self.e, effective, 101,
+                                       expected_policy=self.p))
 
     def test_scope_and_target_policy(self):
         for change in (dict(public=False), dict(bot=USER), dict(detail=detail()),

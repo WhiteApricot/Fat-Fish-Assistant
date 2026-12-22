@@ -77,9 +77,9 @@ def parse_mentions_targets(payload):
 class BrowserInteractionClient(BrowserReader, InteractionTransport):
     """Reuse InteractionLedger and trusted-relation checks over official Chromium pages."""
 
-    async def _snapshot(self, task, *, comments=True):
+    async def _snapshot(self, task, *, comments=True, pages=1):
         if comments:
-            _, loaded = await self.comments(task, public_evidence=True)
+            _, loaded = await self.comments(task, public_evidence=True, pages=pages)
             card = loaded["note_card"]
             # If anonymous cloud observer hit /404 on BOT's own note, an active comment from
             # another user is native proof the note is publicly accessible (private notes cannot
@@ -94,6 +94,12 @@ class BrowserInteractionClient(BrowserReader, InteractionTransport):
             return _evidence(self.account, card, loaded["comments"])
         card = await self.read(task)
         return _evidence(self.account, card, ())
+
+    async def notification_evidence(self, task, comment):
+        evidence, _ = await self._snapshot(task)
+        if comment not in evidence.detail.comments:
+            evidence, _ = await self._snapshot(task, pages=3)
+        return evidence
 
     async def poll_interactions(self, *, include_existing=False):
         async def load_notifications(page):

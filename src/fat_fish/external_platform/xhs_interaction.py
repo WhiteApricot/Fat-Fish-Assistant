@@ -179,16 +179,21 @@ class InteractionLedger:
                 (self.bot, i.note, fingerprint(i.body))).fetchone()
         return True
 
-    def claim(self, intent, evidence, policy, now, *, approval=None):
+    def claim(self, intent, evidence, policy, now, *, approval=None, expected_policy=None):
         """Commit before submitting. An unknown outcome consumes quota and the operation ID."""
         i = intent
         if evidence.bot != self.bot or (approval is not None and approval != i.digest(self.bot)):
             return False
         manual = approval is not None
+        stored = policy if expected_policy is None else expected_policy
+        if replace(policy, owners=stored.owners, known=stored.known) != stored:
+            return False
+        if not stored.owners <= policy.owners or not stored.known <= policy.known:
+            return False
         if not policy.permits(i, evidence, manual=manual):
             return False
         with self.transaction() as db:
-            if policy != self._policy(db) or not self._within_budget(db, i, policy, now, manual):
+            if stored != self._policy(db) or not self._within_budget(db, i, policy, now, manual):
                 return False
             return db.execute("""INSERT OR IGNORE INTO xhs_action
                 (bot,op,action,note,author,parent,target,body,mention,task,scope,revision,started)

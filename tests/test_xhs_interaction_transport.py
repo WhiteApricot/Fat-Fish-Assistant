@@ -71,9 +71,23 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
     async def test_complete(self):
         self.assertEqual(await self.process(), ["observed"])
         self.assertEqual(await self.process(), [])
-        self.propose.assert_awaited_once_with({"public_title": "笔记", "text": "你好"})
+        self.propose.assert_awaited_once_with({
+            "trigger": "owned_post_comment", "public_title": "笔记", "text": "你好",
+            "context": {"kind": "dynamic", "text": "公开材料", "coverage": "dynamic_body"},
+        })
         self.assertEqual(self.client.submits, [dict(note_id=NOTE, content="晚上好",
                                                     at_users=[], target_comment_id=CID)])
+
+    async def test_notification_with_synchronized_owner_submits_once(self):
+        from dataclasses import replace
+
+        owner = self.client.parent["user_info"]["user_id"]
+        policy = replace(self.db.policy(), owners=frozenset({owner}), known=frozenset({owner}))
+        self.assertEqual(await process_notifications(
+            self.client, self.propose, self.authorize, policy_override=policy), ["observed"])
+        self.assertEqual(await process_notifications(
+            self.client, self.propose, self.authorize, policy_override=policy), [])
+        self.assertEqual(len(self.client.submits), 1)
 
     async def test_private(self):
         self.client.public = False

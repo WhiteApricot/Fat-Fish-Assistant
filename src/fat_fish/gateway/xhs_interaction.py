@@ -42,6 +42,9 @@ async def run_automatic(gateway, client, authorize, *, manual_poll=False):
         current = gateway.communication().authorize(msg)
         return bool(current and current.role == Role.OWNER and current.principal_id == policy.grant_owner)
 
+    if not await allowed():
+        return []
+
     origin = "xhs:public:" + client.account
     model = ChatCoreBiliPublicText(gateway.context, origin, "xhs")
     xhs_provider = ProviderId("xhs", "xhs")
